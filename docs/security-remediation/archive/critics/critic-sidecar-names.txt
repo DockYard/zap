@@ -1,0 +1,81 @@
+SIDECAR-NAMES: CHANGES REQUESTED
+
+I reviewed bc6fda74 (D1), 51b8a775 (D2) and e4b63ae7 (CD-16b) against the lane-a handoff and critic-cd16. I made no edits, ran no builds or tests and created no files, so every claim below comes from reading the code. There are two BLOCKING findings.
+
+## BLOCKING
+
+**B1. A selected incremental rebuild of a struct with an underscore in its name now fails with `DuplicateMangledName`.**
+
+- **What D1 changed.** The sidecar's `zap_struct` used to be the packed prefix (`Foo__Bar`). It is now the source name (`Foo_Bar`), set at src/zir_builder.zig:1275.
+- **What the merge still compares against.** The merge drops a prior entry only when its `zap_struct` is in `selected_structs` (src/zap_symbol_table.zig:191, called from src/zir_backend.zig:1254). Those names are still packed prefixes:
+  - `selectAffectedIncrementalModulesFromFunctions` takes `function.struct_name.?` (src/main.zig:6215).
+  - The `current_hashes.modules` keys come from `func.struct_name` (src/main.zig:~6621).
+  - `shouldEmitStruct` matches them against the packed module names.
+- **What happens.**
+  1. `mergeAndWriteSelectedSidecar` first records the rebuilt entries.
+  2. It then keeps the prior `Foo_Bar` entries, because `Foo_Bar` is not in `{Foo__Bar}`.
+  3. The unchanged functions keep the same mangled key, so `encode` returns `error.DuplicateMangledName` (src/zap_symbol_table.zig:226).
+  4. The merge treats that as compile-fatal.
+- **Who is affected.** Any warm-daemon build whose output is an executable, since `emit_symbol_table_sidecar` defaults to true. This is exactly the flow d3cb2a03 just made reachable: a body edit in an underscored struct now selects the module.
+- **Why nothing caught it.** The merge tests in zir_backend.zig (1877ff) only use `"Beta"`, and the lane ran no daemon test.
+- **Fix.** Compare both sides in the same namespace at the merge. Decode each selected packed name with `ast.structSourceNameFromSymbolPrefix`, the existing exact inverse. Add a red merge test with an underscored struct (`Foo_Bar` and `Tool.Entry_Point`).
+
+**B2. `emitRuntimeReturningIf` (src/zir_builder.zig:3070) duplicates the existing `emitStatementIf`.**
+
+- `emitStatementIf(condition, then_body, then_is_noreturn)` (src/zir_builder.zig:11850) emits the same `emit_if_else_bodies(cond, then, void, {}, 0, void, noreturn, 0)`. It also copies the body to guard against capture-buffer aliasing.
+- CLAUDE.md makes duplicating a helper STRICTLY FORBIDDEN.
+- Fix: delete the new helper and call `emitStatementIf(data_is_null, null_return_insts.items, true)` and `emitStatementIf(vtable_non_null, vtable_return_insts.items, true)`. Nothing else changes.
+
+## Non-blocking
+
+**(1) Which functions carry `source_name`**
+
+- **Covered correctly.** Only three places in production code create an `ir.Function`: the clause entry (src/ir.zig:8723), the group entry (9119) and the `__try` variant (9270). All three set `groupSourceName(group)`.
+  - Closures, impl methods (spliced onto their target struct) and local groups all go through these.
+  - The `_owned` variants from `arc_param_convention` keep the name, because `cloneFunction` copies it and `cloneProgram` duplicates it into the final arena.
+  - Every other place that builds an `ir.Function` is a test fixture.
+- **The struct decode is exact.** `structSourceName` uses the round-trip-tested inverse. `struct_name` is only ever `structNameToPrefix` (src/ir.zig:7932, 21823), so the new `EmitFailed` path cannot fire on a valid program.
+- **Names that still print encoded:**
+  - Generic specializations print as `Enum_map__i64`, `X_f__clause_0__T` (src/monomorphize.zig:3541). The lane noted this as N-e.
+  - Memory-model clones print as `<name>__mm_<model>` (src/monomorphize.zig:4777), e.g. `Worker.loop__mm_bulk_or_never/1`. The lane did not record this one. Workers spawned under a non-default reclamation model print this in their crash traces.
+  - Synthesized `__fnref_eta_*`, anonymous-fn and `__for_*` names print as-is. They are never packed in the output, but they are not source identities either.
+  - Recommendation: give each specialization and clone group the source name of the group it came from, and ledger the `__mm_` gap next to N-e.
+- **The D1 tests are real.** The writer test would have failed on the old strip (`blow__up`). The IR test found `""` before the fix.
+
+**(2) D2: `impl_module` per concrete target kind**
+
+- **Correct for:**
+  - dotted targets (`Tool.Entry__Point`);
+  - underscored targets (`Foo__Bar`);
+  - plain native-backing structs (`Integer`, where the packed and sanitized names are the same);
+  - closure structs (`____closure__N`). Both concrete producers use `structNameToPrefix(impl_entry.target_type)` (src/ir.zig:17567, and the 3.7.b call site).
+- `implMethodReceiverConventionIsOwned` now matches underscored targets correctly.
+- **N-b is confirmed and still open.** The 3.7.d producer (src/ir.zig:17295) takes `located.struct_name`, which `locateGroupDefiningStruct` builds with `joinedWith("_")` (src/monomorphize.zig:1456), giving `Stage_Map`. Before D2 this went through `structToImportName` and gave the same `Stage_Map`, so D2 neither caused nor fixed it.
+  - The new doc at src/ir.zig:349-354 now describes that wrong value as the contract.
+  - Recommendation: reword the doc as a known defect pending N-b, or switch to `StructName.symbolPrefix` now. The specialized methods are spliced into the defining struct, so they are emitted under its packed prefix.
+
+**(3) CD-16b**
+
+- **The typed init is generic.** `emitProtocolBoxValue` names only `zap_runtime.ProtocolBox`, through `emitZapRuntimeField`, which is the same import plus field access as before. No anonymous `data_ptr`/`vtable` init remains in zir_builder.zig.
+- **The runtime branches are correct.**
+  - `then_is_noreturn = 1` means no dead `break` follows the `ret` (fork `addIfElseWithBodies`).
+  - Both conditions (`box.data_ptr == null`, `box.vtable != null`) are values of a runtime parameter.
+  - A runtime `condbr` still folds when its condition is comptime-known, so behaviour does not change.
+  - `share`'s comptime `policy_clone` still uses `cond_branch_with_bodies`, unchanged, which is correct.
+- **The unit tests are not tautological.** On the old code they would have found `struct_init_anon` = 1 and `condbr_inline` > 0. Like CD-16, though, they do not check the init's type operand. That needs the fork accessor (N-h).
+
+**(4) Deleting `findMonomorphizedImplFor`: it was truly dead.**
+
+- It needed a local name starting `<Target>_<func>__`.
+- Packed names double every source underscore, and operators encode as `_lt_gt` after escaping, so `X_<letter>` cannot follow a struct prefix. Worked examples:
+  - `member?` packs to `List__member_q____i64__2`, but the expected prefix was `List_member_q__`.
+  - `<>` packs to `List___lt_gt____i64__2`, but the expected prefix was `List__lt_gt__`.
+- Monomorphize rewrites call sites to the specialized names, so `findFunctionByName` already resolves them. No caller is left.
+
+**(5) addr2line and crash-trace symbolization under the concurrency gate**
+
+- **No new risk from D1 in lookups.** Lookup keys (the mangled names) are unchanged. The printers (src/runtime.zig:17993, 18163; src/main.zig:3259) only print `zap_struct`, `zap_local` and the arity. Operator names pass through JSON escaping safely.
+- **`script.zap_root_process_main` (N-d) predates this work.** The key is the bare emit name, so D1 did not change whether that frame is symbolized.
+- **Side observation, out of scope, predates this work since P1-02-A:** `shouldEmitStruct` tests `startsWith(struct_name, "__closure_")` (src/zir_builder.zig:4555). But Step 3 passes the packed module name `____closure__N`, so the "always emit closure structs" exemption never matches on a selected rebuild. It sits on the same incremental path as B1; ledger it with B1.
+
+**Landing:** fix B1, including the red merge test, and B2 before landing.

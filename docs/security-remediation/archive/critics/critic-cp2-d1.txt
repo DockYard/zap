@@ -1,0 +1,108 @@
+P0-01-CP2: VERIFY
+D1: VERIFY
+
+Scope: this is a read-only review. I made no edits and ran no builds. I read `git show` for f4a48e8d, ee0c09a1, 0aa11545, b92c1ae3 and 7f1293ea, the handoff, the verification logs and the prior critic. The CP2 verdict covers only this follow-up (B1, the CD-05 gap, T8, the trace pool, the shims, R3). B3 is still open from the prior iteration (item 9), so CP2 cannot be marked verified in the ledger yet.
+
+## P0-01 CP2
+
+1. **B1 is closed on every death path and on multi-core. Verified.**
+   - The held-envelope reclaim is now step 4e (scheduler.zig:5074–5078). It runs before `closeAndQuiesce` (5089) and before `propagateExitSignals` (5099).
+   - `teardownProcess` (scheduler.zig:4950) is the only teardown. Exit, fault and kill all go through it, and so do pool-shutdown stragglers (`teardownAsStraggler`, 3825). So the order holds on every core.
+   - The reclaim runs on the same thread before the DOWN push, and the mailbox push and pop give release and acquire. So the `Blob.live_count()` checks in P10, S6 and S7 are now deterministic.
+   - Non-blocking: the 2-core cells (abi.zig:11022–11051) do not force the two processes onto different cores. When both share a core, the red at base is certain. When they are on different cores, one narrow interleaving would have passed at base: the monitor pops DOWN between 5b and the old 5c, then reads the count after the reclaim. The green is deterministic either way.
+   - Non-blocking: the kill case has no ordering cell (abi.zig:10999 `.killed => unreachable`). It runs the same code path.
+
+2. **The CD-05 gap is closed for copied payloads. Verified.**
+   - runtime.zig:7474 and 9767 now go to `copiedPayloadShapeFault` (7583), then `classifiedFault`, then `zap_proc_fault_exit`, which exits abnormally.
+   - Custody: `zap_proc_receive_park` holds the envelope (scheduler.zig:1423). The sink never returns, so the caller's deferred envelope free never runs and step 4e reclaims the envelope.
+   - Links and monitors are told once, because 5b runs once.
+   - Only the envelope header is reclaimed. The payload's ledger block is not (see defect 1).
+   - Non-blocking: the new cells (process_fault_test.zap:103, 119) check one DOWN `:runtime_error` from the child. They do not check that the child never continued (`:continued_after_size_fault` is never asserted absent). The sink never returns, so this is a test nit, not a defect.
+
+3. **NEW, non-blocking: a third whole-image receive `@panic` remains.**
+   - Where: runtime.zig:7518, the region VALIDATE step (the moved cell's header does not match the receive layout).
+   - A `Pid.of`-retyped `send_move` reaches it the same way P10 does, for example a `[i32]` region sent to a `[i64]` receive in the same relocation domain, which passes step 1.
+   - At that point the region still belongs to the envelope (runtime.zig:7495), so `classifiedFault` plus the 4e witness reclaim would be leak-free.
+   - Fix: route it through `classifiedFault`, or record it as a P0-02 residual with an owner (runtime.zig:7485 says P0-02 replaces step 2). The prior critic missed this one too.
+
+4. **T8 is correct for every root category. Verified** (runtime.zig:9836, `!= normal`).
+
+   | Root category | Image exit |
+   |---|---|
+   | normal | the user's status |
+   | abnormal | 1 |
+   | unjoined, seeded simulator (any simulator error becomes `catch null`, abi.zig:995) | 1 |
+   | unjoined, pool with `ZAP_DEADLOCK_ACTION=stop` (`root_exit_status` stays null) | 1 |
+   | root fault | 1, through the crash path, before this check runs |
+   | `ZAP_DEADLOCK_ACTION=panic` | the panic's non-zero status |
+   | default `continue` (abi.zig:1071) | keeps waiting by design, so harnesses need timeouts |
+
+   - The R1–R4 proof passes 4/4.
+   - Non-blocking: no kernel cell checks the unjoined category. The fixture covers it end to end.
+
+5. **Trace pool. Verified** (process.zig `RaiseTrace`; abi.zig `zap_proc_raise_stash` and `zap_proc_raise_trace_unavailable`; runtime.zig:18062, 18074).
+   - Non-blocking: no end-to-end test renders the "(unavailable …)" text.
+   - Non-blocking: the JSON report still emits `[]` for an unavailable trace (runtime.zig:18263). That is the schema-v1 owner's decision and needs a ledger entry.
+
+6. **Presence shims are deleted. Verified.** There is no `@hasDecl` left in abi.zig, panic_guards.zig, process.zig or scheduler.zig, and `abi_self` is gone.
+
+7. **The R3 deletion is fine.** The ledger must assign the behavioral red to CP6.
+
+8. **B2 is still blocked.**
+   - `ImageRaiseRecord` is still there (runtime.zig:1840), and 0aa11545 added `traceUnavailable` to it (1885). There is no `raise_record.zig`. build.zig holds the user's uncommitted changes.
+   - So far B2 is recorded only in the handoffs. ledger.json has no entry for it.
+   - The landing ledger commit must record B2 as blocked on the user's build.zig decision. With that record it does not block.
+
+9. **B3 (outside this brief) is still open.**
+   - All four logs in tmp/analysis/gates-2026-11-28 fail.
+   - The failures shown are compile-time diagnostics: `argument 1 expects callable fn() -> Nil, got Function` (handoff defect 3) and `struct 'IndexError'`. They say nothing about CP2 either way.
+
+## D1
+
+1. **Every ledger block producer is converted. Verified.**
+   - All six producers allocate through `runtime_state.ledger.allocate`:
+     - the signal seam (abi.zig:1199)
+     - spawn closures (1760)
+     - dead-letter forwards (1899)
+     - `zap_proc_send` (1962)
+     - socket flight cells (3672)
+     - `send_correlated` (5619)
+   - All three init sites (1253, 1398, 1471) pass `payload_block_allocator = c_allocator` (147).
+   - No page-allocator path remains for ledger blocks. The remaining page-allocator uses are either not ledger blocks (pid table, envelope pool, bindings, blob domain) or test harness seams (panic_guards.zig:359, signal_stress.zig:78). The blob domain must stay page-aligned for blob.zig:759.
+
+2. **Thread safety. Verified.**
+   - libc malloc is thread-safe and supports cross-thread free on every target that runs concurrency. The kernel always links libc.
+   - The ledger list stays under its lock.
+   - The allocator field is written only at init, and in tests only on a single core.
+   - No signal-handler context allocates ledger blocks. Process-local exits come only from `classifiedFault` (runtime.zig:19162), on the fiber, and signal-handler crashes end the image. So moving from mmap to malloc adds no async-signal hazard.
+   - Body alignment is unchanged (offset ≡ 8 mod 16 before and after).
+
+3. **OOM injection is meaningful for copied sends.** It fails the ledger-block allocation and checks:
+   - the send returns `out_of_memory`;
+   - the ledger count is unchanged;
+   - the mailbox is empty;
+   - the next send delivers.
+
+   Non-blocking: the OOM legs for spawn closures, signal payloads, dead-letter forwards and flight cells are not injected. Their handlers predate D1.
+
+4. **No semantic change. Verified.**
+   - Free, sweep, lock and custody are untouched. No memory manager ever sees a ledger block.
+   - The walker deep-copies into the receiver's heap (`deserializeMessage`), so no payload view outlives the envelope free. Use-after-free used to fault after munmap and would now be silent under malloc, but no such reads exist.
+   - Tracking, ARC and ORC are unaffected.
+   - Non-blocking: the timings are macOS only. glibc and musl were not measured, and musl's allocator takes one global lock.
+
+## Lane defect 1: confirmed. HIGH severity, pre-existing, not blocking either verdict
+
+- **The bug:** `reclaimUndeliveredEnvelope` (scheduler.zig:5187–5202) frees moved payloads and signal payloads. For a copied user payload it only returns the envelope header. The block stays on the ledger until `Ledger.sweep` runs at runtime deinit (abi.zig:310, called at 1590).
+- **Where it applies:**
+  - the teardown drain (scheduler.zig:5204);
+  - the held envelope at step 4e (5074), so every new shape fault from 7f1293ea also keeps its payload;
+  - the same class: the spawn closure of a process killed before its first quantum (abi.zig:813–818).
+- **Pinned by** abi.zig:8097–8112, which expects 1 live block after quiescence.
+- **Severity:** memory grows without bound in long-running programs, by the copied mail queued at each process death. Examples:
+  - a supervised worker killed with a backlog;
+  - a Task timeout;
+  - a socket handler that exits on disconnect while broadcasts are queued for it. A client can trigger this remotely by connecting and disconnecting repeatedly.
+- **Status:** it dates from P2-J1 and is not a regression. D1 shrinks each retained block from at least one page to its own size. It needs its own ledger item with an owner before any release.
+- **Fix shape:** the P2-J1 invariant (abi.zig:2207) makes every non-null copied payload with a null origin page a ledger block. So the reclaim can free it through the payload seam it already uses for signals. Scheduler-level tests send null payloads and are unaffected. Then flip the pinned cell to 0 and add a held-copied-envelope variant.
+- **Correction to the prior record:** the earlier statement "custody makes this leak-free" holds only for envelope headers, flights and regions. It does not hold for copied payloads.

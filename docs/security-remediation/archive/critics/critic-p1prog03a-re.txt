@@ -1,0 +1,102 @@
+P1-PROG-03a: VERIFY
+P1-05-F-SWEEP: VERIFY
+
+This was a read-only review: no edits, builds or runs. I read all seven commits against both earlier critics and the lane handoff. Each landed commit has the same patch-id as the lane commit that was tested (99535857→1daa5cf8, ecf08a4e→cff5b597, f2d6af68→241ffe27, d9b3d3cb→96574593, 0914550e→2a1e9642, 48a96fa6→d9a6c075, a8d10efc→5cf3ec87), so the lane's red and green evidence applies to what landed. No finding below is blocking.
+
+## Checks
+
+**1. C1 (iteration 39) is closed.**
+- **Pre-check removed everywhere.** `git grep` finds no `region_move_admissible` or `regionMoveAdmissible` in src, lib, test, script_fixtures or tools. Only the historical plan and bench docs and `ledger.json` still mention it.
+- **One dead letter per send, on every path:**
+  - Region, sender admitted: `sendRegionEnvelope` (scheduler.zig:1994) makes the only `pinLiveTarget` lookup, so a dead pid is one count and one hook call. The kernel forwards it once, and the runtime re-adopts, releases and returns false without copying (runtime.zig:7177-7208).
+  - Region, sender not admitted: the publish refuses with `relocation_domain_mismatch` before any lookup (scheduler.zig:2000-2001). The copy fallback then does the only lookup.
+  - Region, live target in another domain: the publish lookup succeeds (no dead letter), then the copy's lookup produces at most one.
+  - Flight (Blob, large String, and Socket through `zap_socket_handoff_send` → `zap_proc_send_flight`): one lookup in `sendEnvelope`.
+  - OOM on every path: no lookup failure, just the panic.
+- **Rollback-then-copy is sound.** The sequence is detach, refused publish (allocates nothing), `adoptRegion` on the sender's own context, return null, `send_message` deep-copy, then `releaseWalkerValue`. There is exactly one owner at each step and no safepoint between detach and re-adopt. The sink forward inside the publish only uses the kernel ledger and envelope pool, never the detached block.
+- **Tests that pin it:**
+  - K13 (admitted sender, dead pid): count +1, hook ×1.
+  - K10: `ok`, then `relocation_domain_mismatch` ×2; the region is enqueued only into A′ and reclaimed once.
+  - K8: generation check.
+  - S2 and S5 fixture counters: `region_detaches=1 region_adopts=1 orphan_reclaims=0`. S2 really discriminates: its receiver is ARC, so ForeignRc's one adopt can only be the sender's re-adopt.
+
+**2. Sink forwarding is confirmed.**
+- `zap_proc_send`, `zap_proc_send_region` and `zap_proc_send_flight` all enter through `enterUserSend` (abi.zig:1788) and forward through the single `forwardDeadLetterToSink` (abi.zig:1806). Each forwards only in its `.dead_lettered` arm, so there is no duplicate.
+- `zap_proc_send_correlated` (abi.zig:5374) still does not forward. Classification is in N4.
+
+**3. S2 is correct.**
+- `receiveScalarMessage` (runtime.zig:9651) refuses any non-`copied` transfer with `movedPayloadKindFault` before the size check.
+- There is no double free: the kind reads are read-only, and `take_flight` and the commit are never reached.
+- Nothing is reclaimed, because the image ends and the `defer zap_proc_envelope_free` is skipped. That matches the reworded §10.7, and the P0-01 duty paragraph names the raw scalar receive explicitly.
+- `receive_raw(T)` reaches only this function (lib/process.zap:438-455).
+
+**4. Docs and code items.**
+- **Accurate:** S3 (§10.7 Abort plus the P0-01 duty), C3 (S1, S2 and S5 run the rollback), and the four-step text, including the not-admitted refusal with no lookup.
+- **P3 done:** the Blob and Socket arms take the flight directly and read the transfer kind only inside the fault function (runtime.zig:7307, 7332). It is read once after them (7345).
+- **P4 done:** `movedPayloadKindFault(receive_type_name: []const u8, envelope)` is one non-generic function.
+- **Nits done:** `RelocationDomainId.isZero` is used at both kernel sites; the mismatch-code mirror is now in `ZapConcurrencyKernel`; `RegionAdoptView` has a layout assert.
+- **Incomplete:** S1 (N1), the C2 wording sweep (N3), and the §8.6 contract (N2).
+
+**5. Sweep doc fix is closed.**
+- `Socket.local_port` now says a closed or stale handle reads as port 0 (lib/socket.zap:248-249). It is in the struct-doc exception list (lib/socket.zap:12-14).
+- `Socket.Listener.local_address` and its struct-doc exception are fixed (listener.zap:63-65, 20-22). `Listener.local_port` and `close` still panic (runtime.zig:8318-8327), so their docs are correctly unchanged.
+- `get_option` now documents that an out-of-range code returns -1.
+- `gateOffOwnedFd` (runtime.zig:8728) is now the only `gateOffDomain().fd(` call, and `gateOffFd` (8735) is that helper plus the panic.
+
+**6. Performance is acceptable.**
+- **Faster:** same-domain large moves and small slab-backed rc==1 moves each save one target resolution (one lookup plus a `beginSend`/`endSend` atomic pair plus `isAlive`). The small case is the common one.
+- **Slightly slower:** large moves to a different domain, and from an unadmitted sender, add a detach, one C-ABI publish and a re-adopt. All three are constant-time and touch only the sender's own heap, ahead of a three-copy deep copy of more than 4 KiB. The cross-domain case still resolves the target twice, as before.
+- **Not worth a new export:** the self-admission query the handoff floats.
+- **Unchanged:** the copy send.
+- **One addition on the hot copy receive path:** see N5.
+
+## Findings (all non-blocking)
+
+**N1. The S1 gap record leaves out a third arm.**
+- Where: runtime.zig:7355-7358 and docs/memory-manager-abi.md:1866.
+- Shape: re-type a `receive String` receiver's pid with `Pid.of(...) :: Pid(Socket)` and `send_move` a Socket to it.
+  - The `[]const u8` arm sees `transfer == flight`, takes it, and calls `zap_blob_adopt` on the socket's 8-byte ledger cell. This is shape 1 again.
+  - It returns the cell bytes as a String, with no panic.
+- Fix: name the String arm in §10.7 and in the P0-02 red list. P0-02's kind-specific take must cover this arm with a Blob-kind take, not only the Blob and Socket arms.
+
+**N2. The §8.6 slot contract does not describe the sender's rollback.**
+- Where: docs/memory-manager-abi.md:1061-1062.
+- With the pre-check gone, every large `send_move` to a receiver outside the sender's domain, and every one from a v1.2 manager without RLOC, calls `detach_region` and then `adopt_region` on the sender's own context. LegacyRc in S5 shows this.
+- The contract says `adopt_region` is "called on the receiver's heap". It lists "dead-lettered because the target exited" under `free_detached_region`, but the runtime re-adopts and releases a dead-lettered publish instead.
+- Fix:
+  - State that `adopt_region` is also called on the detaching context to roll back a refused, dead-lettered or out-of-memory publish.
+  - State that `free_detached_region` runs only for an envelope freed without adoption.
+
+**N3. "Same-model" wording remains outside the sites C2 listed.**
+- Where:
+  - docs/memory-manager-abi.md:125, 796, 1013, 1705, 1735-1744 and 2877. At 1705 and 1744, §10.6 says the copy covers "every cross-model send, and any same-model send of a slab-interleaved buffer". That leaves out same-model sends across domains, such as ARC→ForeignRc in S1 and S2.
+  - lib/runtime_info.zap:338, the public `@doc` of the region-move counter.
+  - runtime.zig:6677 and 9826, plus comments at 2241, 2301-2304, 2635, 3551, 5184, 6342 and 23794.
+- Fix: one wording pass to "a receiver admitted to the sender's relocation domain".
+
+**N4. `zap_proc_send_correlated` still does not forward. This is pre-existing (since P5-J3), not a 03a regression; route it as its own item.**
+- It contradicts three docs: the public `Process.dead_letter_sink` `@doc` (lib/process.zap:902, "every dead-lettered user send"), `Process.reply`'s "a late reply dead-letters", and its own comment "Everything else is `zap_proc_send` exactly" (abi.zig:5372).
+- Fix:
+  - Preferred: write a Zest red ("`Process.reply` to a dead caller forwards DeadLetter"), then enter through `enterUserSend` and forward through `forwardDeadLetterToSink`.
+  - Alternative, if late replies are excluded on purpose: say so in both `@doc`s and correct 5372.
+
+**N5. The hot copy receive path gained a kernel call.**
+- Where: runtime.zig:9651.
+- Every raw scalar receive now makes a third kernel call (`zap_proc_envelope_transfer_kind`), and every such payload is copied.
+- Fix: add a `receive_raw` ping-pong cell to CP5. If it shows up, return the kind through out-parameters of `zap_proc_receive_park` and `zap_proc_take_correlated`. That removes this call and the one at 7345, which also brings a region receive from 3 kernel calls to 2 (the remaining P3 cost).
+
+**N6. Nit: the layout check covers only the runtime side.**
+- The `RegionAdoptView` assert checks the runtime mirror against a formula. The kernel's `ZapRegionAdoptView` (abi.zig:1998) has no matching assert, so a kernel-side change would not be caught.
+- Fix: put the same comptime block next to the kernel struct.
+
+**N7. Noted, no action.** K13 pins the single target resolution through a kernel-side model of the runtime (`relocationMoveSendAsTheRuntimeRunsIt`). The Zest large-List guard counts forwarded DeadLetters, so it would miss a lookup-only probe. Deleting the export makes that regression hard to reintroduce.
+
+## For the orchestrator
+- **User-visible change (CHANGELOG at release):** with a sink installed, a plain `Process.send` of a Blob or a large String to a dead pid now forwards a DeadLetter. Before this change it was silent.
+- **Ledger at landing:**
+  - The P1-PROG-03a `current_state_note` (ledger.json:13459) still describes `zap_proc_pid_is_refcounted`.
+  - P0-02 gains the S1 reds, including N1's String arm.
+  - P0-01 gains the envelope-reclaim duty.
+  - N4 becomes its own item.
+- **Still open:** P2 (envelope 64→88 bytes) waits on the CP5 numbers.
+- **Cleanup:** I created no files.

@@ -1,0 +1,94 @@
+INCREMENTAL-2: CHANGES REQUESTED
+
+This was a read-only review: no edits, builds, test runs or git changes. Line numbers are at cb0e16bf, in `/Users/bcardarella/projects/zap/.claude/worktrees/agent-aaa7403d3a9172e01/src/`. The fork commit is `ab8858c444`, merged as `b255cda13e`.
+
+Every BLOCKING item in critic-incremental.txt is resolved, and the sidecar B1 is fixed. There are three new BLOCKING findings. Two are gaps in the closure dependency edges that the brief asks to check for completeness. The third is a duplicated helper, which CLAUDE.md forbids.
+
+## SECURITY / INTEGRITY
+
+**BLOCKING S1. A closure can be recompiled without its holder, and its closure tier is then computed without the `make_closure` that creates it (Debug, already present before this lane).**
+- **The missing direction.** The new edge only makes a closure follow its holder (closure body → holder body, `compiler.zig:3966-4026`). The reverse edge exists only when `run_contification` is on (`compiler.zig:4109`), and that is off in Debug.
+- **How the closure gets recompiled alone.** Its own edges can make it affected while the holder is not:
+  - a call edge to a callee's signature;
+  - in Debug, an `analysis_summary` edge to a callee with borrowed (ARC) parameters (`compiler.zig:4142-4156`).
+- **What the analysis then sees.** The component holds only affected functions (`buildAffectedPreFinalProgram`, `compiler.zig:7865`). The tier pass always runs (`analysis_pipeline.zig:91`, `:466-492`). It finds no `make_closure` for the closure (`hasMakeClosureForFunction`, `:836`) and assigns `.lambda_lifted`.
+- **What the backend does with it.** The closure is affected, so its tier comes from the component and not from the cache. Its module is the holder's module, so the holder is re-emitted:
+  - The holder still builds an `{call_fn, env}` object (`zir_builder.zig:10838-10937`).
+  - The closure is emitted with no env parameter, its captures prepended as ordinary parameters (`zir_builder.zig:6697`, `:7368-7377`).
+- **Effect.** By my reading this is a Zig type error, so a loud failure rather than a silent one. It recurs on every retry: the frontend is not committed, so the same component and the same tier come back, including in a fresh context.
+- **Trigger.** In a Debug watch, edit the body of a function with String or list parameters that is called only from inside a capturing local closure.
+- **Fix.** Make the edge mutual (holder body → closure body as well), so a closure and its holder are always analysed together. Add a red test with a capturing closure that calls a borrowed-parameter callee whose body is edited.
+
+**BLOCKING S2. Helpers that desugar lifts out of a function have no edge to that function, so a closure nested in a `for` body (and the `for` body itself) is never recompiled.**
+- **Why there is no fingerprint.** Declaration fingerprints are computed from the parsed program (`compiler.zig:1663`). The AST key matches only `name__arity` with clause 0 (`compiler.zig:2516-2533`).
+- **Why there is no edge.** `__for_N` is a private struct helper called by name (`desugar.zig:3271`, `pending_helpers` at about `:3377`). It has no fingerprint, and its only edges point the other way: holder → `__for_N` signature, and holder → `__for_N` body as a summary edge.
+- **What goes stale.**
+  - An edit inside a `for` body leaves `__for_N` with its cached IR, analysis and ARC tables: the same stale binary 53b96efd fixed for closures.
+  - A closure inside a `for` body hangs off `__for_N` (closure → `__for_N` → nothing), so it is stale too.
+- **When it is hidden.** The `for` counter restarts at 0 on a recompile, so helper names shift whenever an earlier struct emitted `for` helpers. That trips `unaffectedFunctionIdentitiesStable` and forces a full rebuild. The stale binary happens when the edited struct is the first one in struct order with a `for`.
+- **Fix.** Root cause: lifted helpers carry no provenance. The right fix is to give every lifted function a "lifted-from" declaration, recorded where desugar mints the helper (`__for_N`) and where IR lifts a closure. The graph then adds holder↔helper edges from that record instead of scanning instructions and reserved names, which also covers S1. Add a red test that edits a `for` body, with and without a closure inside it.
+
+**Non-blocking N1 (HIGH, ledger it). In release builds, the cached facts that come from lambda sets depend on a function's callers, and the graph has no edge from a callee to its callers.**
+- Lambda sets flow from caller arguments into callee parameters (`lambda_sets.zig:617-635`).
+- A call through a parameter with a singleton specialization is emitted as a direct call (`zir_builder.zig:10627-10643`). For a target with captures it goes through `emitCapturedClosureTargetCall` with the runtime closure's env, which is a type-confusion hazard when the target is stale.
+- If a caller changes which closure it passes, the callee keeps its specialization from the cache.
+- Before 29bb053f this was wrong only for callees in unselected modules (old machine code). Callees in selected modules got no facts and used dynamic dispatch, which was correct. It is now wrong in both.
+- It needs a layout-stable swap of existing closures, so it is narrow. Add a red test.
+
+**Reserved `__closure_` name.**
+- **Source code cannot spell it.** Struct names must be a `type_identifier`, i.e. start with an uppercase letter (`lexer.zig:381`).
+- **The collector does not reject it.** It rejects only function and macro names (`collector.zig:283`, `:1355`, `:1456`), so the new comment at `ast.zig:633-638` ("the collector rejects it") is wrong.
+- **A macro can probably inject it.** The macro data decoder's `{:struct, meta, [name, fields]}` form takes any atom as the name (`ast_data.zig:6411-6438`). I did not check end to end that such a struct reaches the collector.
+- **The lane's use fails safe.** A forged or colliding name only adds edges (more recompiles), never removes one.
+- **No CLAUDE.md violation.** This is a namespace the compiler mints itself, like `__anon_fn_`, not a Zap library struct name.
+- Fix the comment, and ledger the macro-injection hole together with the existing note "possible `__closure_N` collisions; unverified".
+
+**N2. A boxed-closure name can collide across a cached struct and a re-expanded one** (`desugar.zig:125-131`, `compiler.zig:6147-6151`). The boxed-closure fix is only exercised in single-closure projects, so this limits what it is proven for. Add a red test with two structs that each hold a boxed closure.
+
+**Verified correct:**
+- **Sidecar names (a2a6bf01).** `EmittingModule.of` takes the module from the qualification alone. Local names never contain `.`, because every one goes through `mangleSymbolForZig` (`ir.zig:22137`, `:22172-22186`). Root names are bare. The entry function is recorded as the root module's.
+- **Check 4 new defect 1.** Both facets are fixed: the duplicate entry and the dropped `main` entry.
+- **B2 tables.** Each function's IR and its facts come from the same compile, because the function layout and ids are required to stay stable. The backend reads only facts that are copied: escape states, call specializations, closure tiers and lambda sets.
+- **eb0e18e0.** The arena-address fix is correct.
+- **Sidecar path.** On a failed update the sidecar goes to the private link path, not the installed binary.
+
+## CORRECTNESS
+
+Each BLOCKING item in critic-incremental.txt:
+- **B1, resolved.** `main.zig:11682-11694` (458ae0a8) discards the context when `injectPreparedSelectedAndUpdate` fails. It landed after the B2 fix, as required.
+- **B2, resolved.** 29bb053f covers the selected path (`compiler.zig:7887-7892`), the no-affected path (`:7799-7814`) and, through complete results, the fresh path. f9937f5d is the suggested red test.
+- **B3, resolved.** `ab8858c444` removes `prepare_update`, `invalidate_file` and `invalidate_root`, their `main.zig` references and tests, and `zir_injected_invalidated` with its PerThread handling. `git grep` finds no remaining caller in Zap or the fork. `force_src_hash_invalidations` and `markFileRootNamespaceDeclsOutdated` still have other users (`PerThread.zig:912`, `:920`), so they are not dead code.
+- **Check 4 defect 1, resolved.** a32a0219 fixes it, a2a6bf01 adds the namespace fix, and 46bacf0d adds the Z9101 diagnostic.
+- **Check 5, resolved.** 19fef2b1 deletes the dead code, and the `Probe_Box` comment is fixed.
+
+Still open from that critic, and not this lane's job: the `zir_builder.zig:4555` exemption (lane defect 4), the stale comment at `zir_builder.zig:~4743`, and ledgering lane defects 2, 4, 6, 7 and 8. The lane did not touch the ledger.
+
+**BLOCKING C1. `testFunctionIdByName` (`compiler.zig:9453`) duplicates `functionIdByName` (`compiler.zig:8256`).** It is the same loop plus a print. CLAUDE.md says "a duplicated helper is exactly as forbidden"; the sidecar critic's B2 is the precedent. Use `functionIdByName(...) orelse return error.TestUnexpectedResult`.
+
+**Merges.**
+- a4be0e02, c87f6b7b and cb0e16bf have no hunks that differ from both parents, so nothing was hand-resolved.
+- What they bring in is runtime, TLS and desugar diagnostics. c87f6b7b's `registerSynthesizedClosureTypes` change came in before the boxed-closure commits, so their tests ran on the merged code. I found no semantic conflict.
+- The branch merged lane B's 65633b39 rather than campaign 7a35dc02. The trees are identical, but the merge base with ad4a3e19 is 1288eec0. Landing therefore has to be a campaign-first merge (no fast-forward), and the ledger difference you will see comes only from that.
+
+**N3. Backend failure path after commit.** An out-of-memory failure in `frontend_prepared.commit()` or `replaceStoredIncrementalHashes` after a successful backend update leaves the context and the stored hashes out of step. This existed before the lane and only happens on OOM.
+
+**N4. Possibly the same class as S2, not verified.** Other IR functions lowered from a declaration whose key does not match its fingerprint: `__try` variants, `__clause_N` entries, specializations. They are worth a red-test sweep.
+
+## PERFORMANCE / COMPILE
+
+- **N5. Repeated deep copies.** `cacheFinalProgram` (`compiler.zig:1184`, called at `:1568`) deep-copies every analysis fact and ARC table on every compile. A no-op rebuild copies them twice (cache → result → new cache), and the daemon keeps a second full copy of the facts in memory. Measure with `ZAP_PROFILE` on a large project, and let the no-affected path reuse the cache.
+- **N6. Extra graph-building work.** `addEnclosingFunctionEdges` walks every instruction once more and calls the linear `functionById` (`compiler.zig:8222`) per closure, which is O(closures × functions). It matches the existing call-edge code, but it could be folded into `addCallEdgesFromInstructions`, which already visits `make_closure`.
+- **Over-invalidation is bounded and needed.** Only closures literally inside an affected holder, plus one module each for boxed closures, are added. Their tiers depend on the holder anyway.
+
+## Lane's new defects, classified
+
+1. **Boxed closure with arguments gives malformed ZIR in `Callable_Tuple_i64_i64VTable.zig`.** HIGH; it was already there before this lane and fails a clean build. It needs its own ledger item and sits outside the lane's files. Because of it, the boxed-closure fix is only verified for zero-argument closures. Suspect the CD-16b typed ProtocolBox/vtable emission and bisect from e4b63ae7.
+2. **The `__closure_` literal is repeated in 5 files.** Non-blocking cleanup with a consistency risk: the copies match differently.
+   - desugar:2097 matches the last segment.
+   - `compiler.zig:3981` and `:7187` match the whole name.
+   - `zir_builder.zig:4555` compares against packed module names, so it fires only for type modules.
+
+   Migrate them to `ast.closure_struct_name_prefix`, starting with the mint at desugar:2384. hir.zig and types.zig are spine files and need approval.
+3. **Stale docs.** Non-blocking: `docs/zig-016-deferred-items.md:117-118`, `docs/zig-016-features-plan.md:8`, and the inaccurate `ast.zig:633-638` comment from this lane.
+
+To land: fix S1, S2 (or at least the closure-inside-`for` shape, with the provenance design) and C1, each with a red test. Ledger N1, N2 and defects 1 to 3.

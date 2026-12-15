@@ -1,0 +1,87 @@
+P1-05-F-SWEEP: CHANGES REQUESTED
+CD-21: VERIFY
+
+This was a read-only review: no edits, no builds, no runs. Line numbers refer to ecf08a4e for item 1 and b07aa037 for item 2.
+
+## Item 1: P1-05-F (1c), 99535857 + ecf08a4e
+
+**What checks out:**
+- **Option code is total over i64, with one shared check.** The extern and export types are i64 at `src/runtime.zig:4535-4536` and `src/runtime/concurrency/abi.zig:4406` and `abi.zig:4426`. Both `@intCast`s are gone. `socket_io.optionFromCode` (`socket_io.zig:1030`) is the only judge, at four call sites (gate-ON at `abi.zig:4411` and `4431`, gate-OFF at `runtime.zig:8248` and `8278`).
+- **Out-of-range option codes follow the documented results.** `set_option` answers `invalid_argument` and `get_option` answers -1. Ownership is still checked first in both gates.
+- **Shutdown `how` is total over i64, with one shared check.** The extern is i64 at `runtime.zig:4565` and the export at `abi.zig:3913`, with no casts. `socket_io.shutdownFd(fd, how: i64)` (`socket_io.zig:1548`) handles 0, 1 and 2 and refuses everything else with `invalid_argument`. It no longer folds unknown values onto `both`. A stale handle panics in both gates before `how` is judged, so the gates agree.
+- **No casts remain on these paths.** The only callers of the three C ABI symbols and of `shutdownFd`/`optionFromCode` are the ones above plus the unit tests.
+- **`gateOffOwnedEndpoint` is a necessary gate-OFF mirror, not a forbidden duplicate.**
+  - `ownedEndpoint` (`abi.zig:4589`) lives in the kernel object, which is linked only gate-ON. It depends on the per-process ledger (`ProcessContext.socketLedger`) and on `runtime_state.socket_domain`. Gate-OFF has neither.
+  - The parts both functions use are already single-sourced: `SocketDomain.fd` and `socket_io.endpointOfKind`.
+  - One function serving both gates would need a new `socket_io` → `socket_table` import (neither module imports the other today) for a two-line composition.
+- **Stale-handle behaviour now agrees across gates for all five leaves.** Gate-OFF returns -1 for `endpoint`, `v6_word`, `port` and `scope`, and an empty path for `unix_path`. These equal what gate-ON returns for a handle the ledger rejects. `word_index` is still judged after ownership in both gates.
+- **The `of_handle` / `address_of` docs are accurate**, and the edited heredocs follow the `@doc` rules.
+
+**BLOCKING**
+
+1. **Two endpoint-derived public docs still promise a panic that can no longer happen in either gate.** The commit changed the sibling docs but missed these:
+   - `lib/socket.zap:243-248`: `Socket.local_port` is "a thin read of `local_address(socket).port`" and says "Panics on a closed or stale handle". A stale handle now gives the `:unavailable` address, so the result is port 0.
+   - `lib/socket/listener.zap:61-62`: `Socket.Listener.local_address` says "Panics on a closed or stale handle". It calls `from_packed(:zig.SocketRuntime.endpoint(h, 0))`, so it now returns `:unavailable` in both gates.
+   - `lib/socket.zap:11-13`: the struct doc's exception list names `local_address`, `peer_address` and `peer_port` but not `local_port`.
+   - `lib/socket/listener.zap:~18-20`: the struct doc says "a stale/foreign handle panics loudly" with no exception for `local_address`.
+   - **Fix:** a doc-only commit with the same wording used for `peer_port` and `Datagram.local_port`. `Listener.local_port` and `Listener.close` really do still panic, so their docs stay as they are.
+
+**Non-blocking**
+
+2. **Small factoring cleanup.** The non-panicking gate-OFF fd lookup `gateOffDomain().fd(SocketHandle.fromBits(h)) orelse ...` is written inline in `set_option` (`runtime.zig:8247`), `get_option` (`8277`) and `gateOffOwnedEndpoint` (`8943`).
+   - **Fix:** add a `gateOffOwnedFd(h) ?Fd` helper. Then `gateOffOwnedEndpoint` becomes that helper plus `endpointOfKind`, and `gateOffFd` becomes `gateOffOwnedFd(h) orelse @panic(...)`.
+3. **Same narrowing shape, but only on 32-bit hosts.** `@intCast(byte_count)` / `@intCast(max_bytes)` from i64 to usize, after only a `> 0` check, at `runtime.zig:8764` and `9271` and `abi.zig:3696`, `3768` and `4964`. This is reachable from the public `Socket.recv(_, byte_count)` and `Datagram.recv_from(_, max_bytes)`. On a 32-bit target a value of 2^32 or more traps in Debug or truncates in ReleaseFast. Both gates fail the same way.
+   - **Fix:** a separate sweep item using `std.math.cast(usize, …)` with a documented refusal.
+4. **Unrelated pre-existing bug, not a narrowing.** In `runtime.zig:~8450`, `tls_upgrade` on gate-ON writes `gate_off_last_error` when the identity kind is out of range. Gate-ON `last_error()` reads the per-process ledger, so that reason is lost. It is only reachable through a direct `:zig` call, because `lib/tls.zap` gets the kind from the typed `kind_code`. The identity-kind range checks (`std.math.cast(u8)` gate-ON, `gateOffIdentity` gate-OFF) are total.
+5. **The public surfaces still fold or understate refusals.**
+   - `Socket.shutdown` maps any unknown atom to 2 (`lib/socket.zap:689`, `_ -> 2`), so `:wrtie` closes both sides. The handoff already records this.
+   - The `Socket.get_option` doc (`lib/socket.zap:920-931`) does not say that a code outside 0..7 returns -1; one sentence would fix it.
+6. **Cosmetic and pre-existing.**
+   - The reflow left short lines at `lib/socket/address.zap:239` and the `lib/socket.zap` `address_of` doc.
+   - `packEndpoint` is a pre-existing duplicate between `runtime.zig:~8705` and `abi.zig:~4602`. It is a pure function of `SocketEndpoint` and belongs in `socket_io`, next to `endpointPortValue`. Not this item's job.
+
+## Item 2: CD-21, 50df4725 + a4e84a22 + b07aa037
+
+**What checks out:**
+- **Single-file `zap test` parses flags on both sides of the path.** `parseSingleFileTestArgs` passes the whole command line to `parseTargetArgs` (`main.zig:15556`).
+  - A second positional after the path, or an unrecognised dash token, hits "unexpected argument" and exits 1.
+  - Only tokens after `--` reach the test binary: the loop stops at `--`, and `manifestLeadingFlagEnd` ends the `-D` scan region there.
+  - `firstPositionalIndex` and `parseTargetArgs` skip exactly the same flags, so `test_path` and `parsed.target` always agree.
+- **`zap run <script>` still forwards everything after the path.** `cmdRunScript` still scans only `args[0..script_arg_index]`. The only change is the new `.with_custom_options` branch, which rejects with the old "unknown build flag key" text.
+- **The shared parser keeps scanning past a custom `-D`**, and the manifest path keeps the recognised overrides beside custom ones (`.with_custom_options => parsed.overrides`). The `leaks-fatal` presence form and the empty-value handling are unchanged. A bare `-Dfeature` is now treated as a custom option.
+- **The behaviour change is correct.** A malformed recognised flag is now fatal in manifest mode.
+  - Before, `isRecognizedBuildFlagError` let through every malformed non-optimize value with a non-empty value (`-Ddebug-info=bogus`, `-Druntime-concurrency=maybe`, `-Derror-format=…`, `-Dleaks-fatal=…`). The manifest path also dropped every override when that happened.
+  - Script mode already treated all of these as fatal, so this fails closed and makes the paths consistent.
+  - No repo caller passes such values to a manifest command.
+  - It is documented in the b07aa037 message and the handoff, but not in the usage text or CHANGELOG (see finding 4).
+- **The CD-21 conclusion is supported by the code.**
+  - The P0-07 harness put the flags after the path (confirmed in `.scratchpad/p0-07-closure-perf/capture.py:97-106`). The pre-fix `cmdTestScript` forwarded `args[test_arg_index+1..]` to the test binary.
+  - Optimize mode enters every build identity once it is parsed:
+    - **Script:** `computeScriptContentKey` gets `config.optimize` after overrides are applied (`:1638` → `:1675`). The tag is hashed at `:9780`.
+    - **Single-file test:** the same, at `:2140` → `:2165`.
+    - **Manifest:** the invocation identity hashes `buildOverrideIdentity(.optimize)` (`:4847`, `:4880`), which keys the snapshot and eval-cache hits. `applyBuildOverrides` runs at `:7731` before `computeManifestCacheKeyHex(.optimize = config.optimize)` at `:7913`.
+  - From there the path reaches code generation: `optimizePolicyForBuildConfig` (`:714`) → `backend_optimize_mode` (`:8557`, `:8613`) → `ZirCompilationOptions.optimize_mode` (`zir_backend.zig:544`) → `builtin.mode` → `Kernel.integer_overflow_traps` (`runtime.zig:20481`). That last point is the trap-versus-wrap behaviour the probe checks.
+- **`isRecognizedBuildFlagError` has no callers left** (`git grep` at b07aa037 is empty). The stale `manifestBuildOptOverridePath` reference in the old doc is gone too.
+
+**Non-blocking**
+
+1. **Single-file test accepts custom `-D` options, while script mode rejects them for a reason that applies equally to both: neither has a manifest.**
+   - The acceptance is pinned by the unit cell with `-Dgreeting=hello` and by harness cell 3, `-Dfeature=on`.
+   - Consequence: a typo such as `-Doptimise=ReleaseSmall` is quietly accepted and the build stays Debug. That is the same CD-21 failure class.
+   - Those `build_opts` also flow into `compileAndLink` (`:2236` → memory-adapter step `:8159-8165`, `SpawnManagerAccumulator` `:8507`) but are not in the single-file content key (`ScriptContentKeyControls`, `:2165`). This is the handoff's unverified defect 5.
+   - It was accepted before the change too, so this is not a regression.
+   - **Fix:** choose one policy and record it in the ledger.
+     - Reject custom options in single-file test like script mode. That needs `ParsedArgs` to carry the first custom flag, and `cmdTestScript` to call `unknownBuildFlagKeyDiagnostic`.
+     - Or fold `build_opts` into the single-file content key.
+2. **An `unreachable` relies on an invariant nothing enforces** (`main.zig:~1277`): every `BUILD_FLAG_KEYS` entry must have an if-branch. All 10 do today. A key added later without a branch would be undefined behaviour in ReleaseFast.
+   - **Fix:** turn the keys into an enum dispatched with `std.meta.stringToEnum` and an exhaustive `switch`, so a missing branch fails to compile.
+3. **The emitted-code discriminator is not a re-runnable gate.** `script_fixtures/run_optimize_propagation_acceptance.sh` is not wired into any `build.zig` step; similar scripts such as `run_custom_manager_proof.sh` are.
+   - **Fix:** wire it in (that is a `build.zig` edit, outside this lane) or record it as manual evidence.
+4. **Missing user-facing note.** Add a CHANGELOG "Changed" entry at release time: malformed recognised `-D` values are now fatal in manifest mode, and single-file `zap test` takes flags after the path.
+5. **Qualifier for the ledger.** "Optimize is in every cache key" is true. However, alternate-optimize evidence taken from the manifest path in one project directory stays suspect until handoff defect 3 is fixed. That defect is the daemon warm-up racing on `zap-out/bin`, plus `ZAP_NO_MANIFEST_DAEMON` not covering `warmManifestDaemon`. The CD-21 conclusion holds for the path that was actually measured, single-file test. Handoff defects 1 (the release-only ARC V1 failure in `struct_test`) and 3 still need routing as their own items.
+
+## For the orchestrator
+- Item 1 needs only the doc fix in finding 1 to move to VERIFY.
+- Item 2 can land as it is.
+- The handoff's one-off kernel-test hang (`abi.zig:6307`, seed 0x707a4ed8) is unrelated to item 1's changes and worth watching as a flake.
+- No scratch files remain from this review.
