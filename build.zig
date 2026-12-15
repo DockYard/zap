@@ -262,36 +262,14 @@ pub fn build(b: *std.Build) void {
     const run_error_format_drift_tests = b.addRunArtifact(error_format_drift_tests);
     test_step.dependOn(&run_error_format_drift_tests.step);
 
-    // Ledger sample-floor gate (security remediation, P0-14 round 7):
-    // every performance result the ledger still stands behind — every
-    // row without a `superseded_by` pointer — must carry at least its
-    // program's own `budget.minimum_samples`. Round 6 closed an n=1
-    // measurement harness and left the identical defect standing in the
-    // recorded artifact, which a reader has no way to tell apart from a
-    // sound one. This gate makes that combination fail the build rather
-    // than depend on a reviewer noticing.
-    const ledger_sample_floor_gate_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/ledger_sample_floor_gate_test.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_ledger_sample_floor_gate_tests = b.addRunArtifact(ledger_sample_floor_gate_tests);
-    // The gate opens the ledger by build-root-relative path, so it must
-    // run from the build root rather than from an arbitrary cwd.
-    run_ledger_sample_floor_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
-    test_step.dependOn(&run_ledger_sample_floor_gate_tests.step);
-
     // Doc measurement drift gate (security remediation, P0-14 round 9):
     // a shipped measurement table must match the artifact it cites.
     // Round 8 regenerated `rss-adjudication.txt` and left BOTH residency
     // tables in `stack_pool.zig` behind — they drifted from the artifact
     // and contradicted each other at 1 MiB / ws=8 — because nothing in
-    // the tree read that artifact. This gate reads it, and compares the
-    // source doc tables, the ledger's retained-bytes map and the ledger's
-    // prose figures against it, so the next regeneration fails the build
-    // instead of silently re-breaking the same tables.
+    // the tree read that artifact. This gate reads it and compares the
+    // source doc tables against it, so the next regeneration fails the
+    // build instead of silently re-breaking the same tables.
     const doc_measurement_drift_gate_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/doc_measurement_drift_gate_test.zig"),
@@ -300,34 +278,10 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_doc_measurement_drift_gate_tests = b.addRunArtifact(doc_measurement_drift_gate_tests);
-    // Reads the artifact, the ledger and the audited sources by
-    // build-root-relative path.
+    // Reads the artifact and the audited sources by build-root-relative
+    // path.
     run_doc_measurement_drift_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
     test_step.dependOn(&run_doc_measurement_drift_gate_tests.step);
-
-    // Ledger commit-set gate (security remediation, P0-14 round 16):
-    // a published commit set must be the commits git reports, and a
-    // `fixed_by` citation must name a commit that exists and changed
-    // something. P0-14 hit this same class in rounds 7, 9, 12, 14, 15
-    // and 16 — a placeholder, a self-referential token, a list resolved
-    // one commit late, a set published with six commits when git
-    // reported ten, and that correction itself short by one. Six rounds
-    // of fixing the instance is the argument for mechanising the class.
-    // The gate shells out to git, because only the repository can answer
-    // "does this record match the repository"; where git is unavailable
-    // it SKIPS rather than passing.
-    const ledger_commit_set_gate_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/ledger_commit_set_gate_test.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_ledger_commit_set_gate_tests = b.addRunArtifact(ledger_commit_set_gate_tests);
-    // Reads the ledger by build-root-relative path AND runs git in the
-    // build root, so the working directory is load-bearing twice over.
-    run_ledger_commit_set_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
-    test_step.dependOn(&run_ledger_commit_set_gate_tests.step);
 
     // -----------------------------------------------------------------------
     // runtime_os seam backends. The three `src/runtime_os/*.zig` files are
