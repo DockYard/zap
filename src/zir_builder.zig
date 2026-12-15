@@ -13032,6 +13032,56 @@ test "CD-16: a vtable instance builds its box header as the runtime header type"
     try std.testing.expectEqual(@as(usize, 2), zirInstructionTagCountForTest(driver.handle, .struct_init));
 }
 
+test "CD-03: a vtable slot's field body emits every tuple type before the fn-pointer type naming it" {
+    // A slot whose function type names a tuple (`Enumerable(i64)`'s reduce
+    // step, `Callable({i64}, i64)`'s call) emitted the tuple_decl untracked
+    // and appended it to the field's type body only after the fn-pointer
+    // type, so Sema met an operand it had not analyzed yet: "malformed ZIR:
+    // an operand references instruction %N (extended tuple_decl), which is
+    // not in scope". The parameter's tuple is wrapped in an optional, whose
+    // type instruction is tracked while the tuple's is not, so the body
+    // must interleave the two in emission order.
+    const allocator = std.testing.allocator;
+    var driver = try ZirDriver.init(allocator);
+    defer driver.deinit();
+
+    const pair_elements = [_]ir.ZigType{ .atom, .i64 };
+    const pair_type: ir.ZigType = .{ .tuple = &pair_elements };
+    const step_method = ir.ProtocolVTableMethod{
+        .name = "step",
+        .arity = 2,
+        .extra_param_types = &.{.{ .optional = &pair_type }},
+        .return_type = pair_type,
+    };
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(driver.handle, "ProbeVTable".ptr, "ProbeVTable".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(driver.handle, "step".ptr, "step".len));
+    const slot_type = try driver.emitVTableSlotFnPtrType(step_method);
+
+    // Read the field body in order: pop it, then track it back unchanged.
+    var field_body: std.ArrayListUnmanaged(u32) = .empty;
+    defer field_body.deinit(allocator);
+    try driver.captureBodyInsts(0, &field_body);
+    for (field_body.items) |instruction_index| {
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_track_body_inst(driver.handle, instruction_index));
+    }
+
+    // Both tuple types are in the body, every instruction follows the
+    // instructions it can name (each precedes it in emission order, and
+    // none repeats), and the body ends in the slot type.
+    var tuple_count: usize = 0;
+    for (field_body.items, 0..) |instruction_index, position| {
+        if (P007ZirInspection.zir_builder_get_inst_tag(driver.handle, instruction_index) == @intFromEnum(Zir.Inst.Tag.extended))
+            tuple_count += 1;
+        if (position > 0) try std.testing.expect(field_body.items[position - 1] < instruction_index);
+    }
+    try std.testing.expectEqual(@as(usize, 2), tuple_count);
+    try std.testing.expectEqual(zir_builder_ref_to_inst_index(driver.handle, slot_type), field_body.items[field_body.items.len - 1]);
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(driver.handle, slot_type));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(driver.handle));
+}
+
 /// How many instructions the builder behind `handle` holds.
 fn zirInstructionCountForTest(handle: ?*ZirBuilderHandle) usize {
     var instruction_index: u32 = 0;
