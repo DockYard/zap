@@ -26,8 +26,9 @@
     * **Concurrency on** (the default on aarch64 and x86_64 macOS and
       Linux): Memory.GC is refused, as the manifest manager and at a
       `Process.spawn(&f/0, Memory.GC)` site alike. A process runs on its own
-      fiber, and the runtime does not yet publish the running fiber's stack
-      segment, so no collector could bound its stack scan.
+      fiber. The runtime publishes the running fiber's stack segment, but
+      the collector does not read it yet, so it cannot bound its stack
+      scan.
     * **Windows, WebAssembly and freestanding targets**: refused. They have
       no thread-stack query and no image-segment walk.
 
