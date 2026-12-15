@@ -12731,6 +12731,98 @@ test "P0-09 execution: the previous context is restored after a quantum and a pa
     try testing.expectEqual(outside_before.binding, outside_after.binding);
 }
 
+// K5, the migration half: a migration changes the core, never the segment.
+// A process another core steals publishes the same context there, and no
+// quantum on either core sees a context left over from another process. The
+// seeded M:N simulator (`deterministic_mn.zig`) runs its cores on one OS
+// thread, so this cell pins the per-quantum publication across a core
+// change; the production pool's cross-thread half is K12's (CP4).
+
+const MigratedExecutionProbe = struct {
+    before_migration: ExecutionObservation = .{},
+    after_migration: ExecutionObservation = .{},
+    pcb: ?*anyopaque = null,
+    migrated: bool = false,
+    finished: bool = false,
+};
+
+/// Set when a busy peer's quantum observes a context that is not its own.
+var migrated_execution_peer_saw_foreign_context = std.atomic.Value(bool).init(false);
+
+/// Whether `observation` is a core quantum of `pcb` owning its own heap, as
+/// the allocation hot path reads it too.
+fn observedOwnCoreQuantum(observation: ExecutionObservation, pcb: *const process_module.ProcessControlBlock) bool {
+    return observation.kind_is_core_quantum and
+        observation.process == @as(?*anyopaque, @constCast(pcb)) and
+        observation.binding == pcb.manager.manager_state and
+        observation.active_arc_context == observation.binding;
+}
+
+fn migratedExecutionProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *MigratedExecutionProbe = @ptrCast(@alignCast(argument.?));
+    const pcb = &contextFromHandle(process).record.pcb;
+    probe.pcb = pcb;
+    observeCurrentExecution(&probe.before_migration);
+    const starting_core = concurrency.Scheduler.currentThreadScheduler();
+    var yields: usize = 0;
+    while (yields < raise_migration_yield_limit) : (yields += 1) {
+        zap_proc_safepoint_slow();
+        if (concurrency.Scheduler.currentThreadScheduler() != starting_core) {
+            probe.migrated = true;
+            break;
+        }
+    }
+    observeCurrentExecution(&probe.after_migration);
+    probe.finished = true;
+}
+
+fn migratedExecutionBusyPeerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = argument;
+    const pcb = &contextFromHandle(process).record.pcb;
+    var yields: usize = 0;
+    while (yields < raise_migration_yield_limit) : (yields += 1) {
+        zap_proc_safepoint_slow();
+        var observation = ExecutionObservation{};
+        observeCurrentExecution(&observation);
+        if (!observedOwnCoreQuantum(observation, pcb)) migrated_execution_peer_saw_foreign_context.store(true, .monotonic);
+    }
+}
+
+test "P0-09 execution: after a migration every core publishes the running process's context, never a stale one" {
+    // A seed sweep on two seeded cores, as the raise-record migration cell
+    // does: at least one run must actually migrate the probe to the other
+    // core, otherwise the cell proves nothing about migration.
+    var migrated_runs: usize = 0;
+    var seed: u64 = 1;
+    while (seed <= 16) : (seed += 1) {
+        try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x0909_0005_0000 + seed, 2));
+        defer zap_proc_runtime_deinit();
+        bindTestManager();
+        migrated_execution_peer_saw_foreign_context.store(false, .monotonic);
+
+        var probe = MigratedExecutionProbe{};
+        try testing.expect(zap_proc_spawn(migratedExecutionProbeEntry, &probe) != concurrency.Pid.invalid.toBits());
+        var peer_index: usize = 0;
+        while (peer_index < raise_migration_busy_peer_count) : (peer_index += 1) {
+            try testing.expect(zap_proc_spawn(migratedExecutionBusyPeerEntry, null) != concurrency.Pid.invalid.toBits());
+        }
+        try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+        try testing.expect(probe.finished);
+        try testing.expect(!migrated_execution_peer_saw_foreign_context.load(.monotonic));
+        const pcb: *const process_module.ProcessControlBlock = @ptrCast(@alignCast(probe.pcb.?));
+        try testing.expect(observedOwnCoreQuantum(probe.before_migration, pcb));
+        try testing.expect(observedOwnCoreQuantum(probe.after_migration, pcb));
+        // The same segment on whichever core runs the process, holding its SP.
+        const after = probe.after_migration;
+        try testing.expectEqual(probe.before_migration.segment_low, after.segment_low);
+        try testing.expectEqual(probe.before_migration.segment_high, after.segment_high);
+        try testing.expect(after.segment_low <= after.stack_pointer and after.stack_pointer < after.segment_high);
+        if (probe.migrated) migrated_runs += 1;
+    }
+    try testing.expect(migrated_runs > 0);
+}
+
 // ---------------------------------------------------------------------------
 // P0-09 CP3 — the root provider's kernel half (spec `p0-09-spec.md` §5.2,
 // §5.3; §7.3 K2, K3, K4's provider half, K6, K7, K10). The runtime installs
