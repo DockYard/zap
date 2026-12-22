@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("ast.zig");
+const directory_listing = @import("directory_listing.zig");
 
 // ============================================================
 // Multi-file project support
@@ -276,8 +277,9 @@ pub fn discoverZapFiles(allocator: std.mem.Allocator, path: []const u8) ![]const
     var candidate_paths_owned = true;
     defer if (candidate_paths_owned) deinitOwnedStringList(allocator, &candidate_paths);
 
-    var iter = dir.iterate();
-    while (try iter.next(pio)) |entry| {
+    const listing = try directory_listing.sorted(allocator, pio, dir);
+    defer listing.deinit();
+    for (listing.entries) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
         const full_path = if (std.mem.eql(u8, dir_path, "."))
@@ -415,6 +417,33 @@ test "discoverZapFiles frees analysis temporaries for non-project mode" {
     defer allocator.free(discovered);
     try std.testing.expectEqual(@as(usize, 1), discovered.len);
     try std.testing.expectEqualStrings(app_path, discovered[0]);
+}
+
+test "discoverZapFiles returns a project's files in name order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    // A file that names a type another one defines makes them a project.
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
+        .sub_path = "Reader.zap",
+        .data = "pub struct Reader {\n  pub fn read(_value :: Alpha) -> i64 {\n    1\n  }\n}\n",
+    });
+    for ([_][]const u8{ "Foxtrot", "Bravo", "Echo", "Alpha", "Delta", "Charlie" }) |union_name| {
+        try tmp_dir.dir.writeFile(std.Options.debug_io, .{
+            .sub_path = try std.fmt.allocPrint(allocator, "{s}.zap", .{union_name}),
+            .data = try std.fmt.allocPrint(allocator, "pub union {s} {{\n  Some :: i64\n  None\n}}\n", .{union_name}),
+        });
+    }
+    const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator);
+
+    const discovered = try discoverZapFiles(allocator, try std.fs.path.join(allocator, &.{ root_path, "Reader.zap" }));
+    const expected_names = [_][]const u8{ "Alpha.zap", "Bravo.zap", "Charlie.zap", "Delta.zap", "Echo.zap", "Foxtrot.zap", "Reader.zap" };
+    try std.testing.expectEqual(expected_names.len, discovered.len);
+    for (expected_names, discovered) |expected_name, path| {
+        try std.testing.expectEqualStrings(expected_name, std.fs.path.basename(path));
+    }
 }
 
 test "discoverZapFiles cleans candidates and parse temporaries on parse failure" {

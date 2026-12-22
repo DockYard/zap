@@ -72,6 +72,7 @@ pub const incremental_graph = @import("incremental_graph.zig");
 pub const progress = @import("progress.zig");
 pub const discovery = @import("discovery.zig");
 pub const glob = @import("glob.zig");
+pub const directory_listing = @import("directory_listing.zig");
 pub const attr_substitute = @import("attr_substitute.zig");
 pub const ctfe = @import("ctfe.zig");
 pub const capability_inference = @import("capability_inference.zig");
@@ -210,6 +211,7 @@ test {
     _ = @import("atomic_publication.zig");
     _ = @import("discovery.zig");
     _ = @import("glob.zig");
+    _ = @import("directory_listing.zig");
     _ = @import("lockfile.zig");
     _ = @import("attr_substitute.zig");
     _ = @import("ctfe.zig");

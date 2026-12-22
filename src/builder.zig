@@ -1377,7 +1377,7 @@ test "P4J2: ManifestEval.deinit preserves transferred config ownership" {
 }
 
 /// Read all .zap files from a directory and its subdirectories recursively,
-/// adding them as source units.
+/// adding them as source units, each directory's entries in name order.
 fn readLibSourceUnits(
     alloc: std.mem.Allocator,
     dir_path: []const u8,
@@ -1385,8 +1385,9 @@ fn readLibSourceUnits(
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, dir_path, .{ .iterate = true });
     defer dir.close(std.Options.debug_io);
-    var iter = dir.iterate();
-    while (try iter.next(std.Options.debug_io)) |entry| {
+    const listing = try zap.directory_listing.sorted(alloc, std.Options.debug_io, dir);
+    defer listing.deinit();
+    for (listing.entries) |entry| {
         if (entry.kind == .directory) {
             const subdir_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
             defer alloc.free(subdir_path);
@@ -1400,29 +1401,6 @@ fn readLibSourceUnits(
         const source = try std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, file_path, alloc, .limited(10 * 1024 * 1024));
         errdefer alloc.free(source);
         try source_units.append(alloc, .{ .file_path = file_path, .source = source });
-    }
-}
-
-fn readLibSourceUnitsUnique(
-    alloc: std.mem.Allocator,
-    dir_path: []const u8,
-    source_units: *std.ArrayListUnmanaged(compiler.SourceUnit),
-) !void {
-    var dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, dir_path, .{ .iterate = true });
-    defer dir.close(std.Options.debug_io);
-    var iter = dir.iterate();
-    while (try iter.next(std.Options.debug_io)) |entry| {
-        if (entry.kind == .directory) {
-            const subdir_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-            defer alloc.free(subdir_path);
-            try readLibSourceUnitsUnique(alloc, subdir_path, source_units);
-            continue;
-        }
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
-        const file_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-        const source = try std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, file_path, alloc, .limited(10 * 1024 * 1024));
-        try appendUniqueSourceUnit(alloc, source_units, .{ .file_path = file_path, .source = source });
     }
 }
 
@@ -1518,6 +1496,27 @@ test "P4J2: readLibSourceUnits frees recursive paths and unappended source units
         exerciseReadLibSourceUnitsAllocationFailures,
         .{root_path},
     );
+}
+
+test "readLibSourceUnits reads each directory's entries in name order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for ([_][]const u8{ "charlie/leaf.zap", "bravo.zap", "delta.zap", "alpha.zap", "charlie/bud.zap", "charlie.zap" }) |sub_path| {
+        if (std.fs.path.dirname(sub_path)) |parent| try tmp_dir.dir.createDirPath(std.Options.debug_io, parent);
+        try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = sub_path, .data = sub_path });
+    }
+    const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
+
+    var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
+    try readLibSourceUnits(alloc, root_path, &source_units);
+    const expected_order = [_][]const u8{ "alpha.zap", "bravo.zap", "charlie/bud.zap", "charlie/leaf.zap", "charlie.zap", "delta.zap" };
+    try testing.expectEqual(expected_order.len, source_units.items.len);
+    for (expected_order, source_units.items) |expected_source, source_unit| {
+        try testing.expectEqualStrings(expected_source, source_unit.source);
+    }
 }
 
 test "readStdlibSourceUnits propagates missing required directory" {
