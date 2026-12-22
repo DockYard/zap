@@ -24,7 +24,7 @@ Zap uses a fork of Zig 0.16.0 which should be at ~/projects/zig
 
 You have full permission to make changes to this fork if necessary to unblock work in Zap. The same code quality rules apply to our Zig fork as does this project.
 
-When you need to compile our Zig fork consider the compilation guide in Zap's README as well as the README in our Zig for to understand how to build our Zig fork to compile Zap.
+To compile our Zig fork for Zap, put its commit in `.zig-fork-commit` and run `scripts/remote.sh toolchain` (see "Building and Testing").
 
 ## Zap is a Language — Implement Features in Zap Code
 
@@ -93,16 +93,27 @@ The backlog is the set of open issues in the `0.1` milestone of [DockYard/zap](h
 
 - Commit messages reference the issue with `Refs #N`. Never use `Fixes #N`, `Closes #N` or `Resolves #N`: GitHub would close the issue on push, before it is verified.
 - Close an issue only when the fix is on `main` and validated: its red test is green, the regression suites show no new failure, and the independent critic returned VERIFY where the work required one. Close with a comment naming the commit SHA(s), the tests and their results, and the critic verdict.
-- If the remaining proof is the user-run full `zig build test` (or `zig build zir-test`, which agents never run), leave the issue open with `status: needs-user-verification` and say exactly what to run.
+- If the remaining proof needs the user (their hardware, an account, a judgement), leave the issue open with `status: needs-user-verification` and say exactly what to do.
 - Implemented but awaiting critic: `status: needs-critic`. Needs a maintainer call: `type: decision` / `status: needs-decision`; only a maintainer answers it, and the answer is recorded as a comment before the decision issue closes.
 - Duplicates and won't-fix items are closed as "not planned" with a one-line reason and a link to the surviving issue.
 - Keep issues current: when new evidence changes the root cause, severity or scope, update the body (not only a comment) so the issue reads correctly on its own.
+
+## Building and Testing: On the Build Machine
+
+Compile and test only through `scripts/remote.sh`. It copies your worktree, committed or not, to the arm64 Linux build machine, runs the command there and returns its exit status. **Never run `zig build`, `zig test`, `zap build`, `zap run` or `zap test` on the machine you edit on**; it is slower and shared with other work. The only binaries that run here are the macOS ones `scripts/remote.sh mac` builds there.
+
+- `scripts/remote.sh help` lists every command. If it reports that no build machine is configured, ask the maintainer for the host; never fall back to building here.
+- While you work: `unit FILTER`, `suites FILE...`, `kernel`. Independent commands can run at the same time.
+- Before landing: `test`, `suites`, `accept` and `zir-test`, plus `mac kernel` when the runtime or the kernel changed.
+- `suites` compares with main's recorded results and fails when a suite newly fails. After landing on main, run `suites --record`.
+- `.zig-fork-commit` names the Zig fork commit this tree builds with. To use a fork change, commit it in the fork, put its full hash in that file, and run `scripts/remote.sh toolchain`. The fork change then lands with the Zap change that needs it.
+- Run `scripts/remote.sh clean` when a worktree is finished.
 
 ## Development Workflow
 
 *NEVER* change old migrations that are already in git history.
 *ALWAYS* run the entire test suite before declaring any work is complete.
-*ALWAYS* TDD: write failing tests first, implement minimum code to pass, run `zig build test` locally, push only when green.
+*ALWAYS* TDD: write failing tests first, implement minimum code to pass, run `scripts/remote.sh test`, push only when green.
 
 **No fallbacks.** When refactoring, fully commit to the new approach. Remove old code entirely. If the new approach fails, that's a bug to surface, not hide.
 
