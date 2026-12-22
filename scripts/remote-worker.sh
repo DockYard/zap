@@ -329,7 +329,12 @@ disown
 exec < /dev/null
 trap end_everything_else EXIT
 mkdir -p "$scratch" "$logs" "$slot_dir" "$tree"
-find "$lane_dir/incoming" -mindepth 1 -maxdepth 1 -cmin +120 -exec rm -rf {} + # left by clients that died while copying
+
+# What commands left behind when their connection broke.
+find "$lane_dir/incoming" -mindepth 1 -maxdepth 1 -cmin +120 -exec rm -rf {} +
+for stale in /dev/shm/zap-*; do
+  systemctl --user is-active --quiet "$(basename "$stale").scope" || remove "$stale"
+done
 
 command=$1
 shift
