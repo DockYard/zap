@@ -4,6 +4,7 @@ const std = @import("std");
 /// the P0-03 guarded-indexing proof cells to discharge a structural
 /// property of the EMITTED code that no behavioral cell can sample.
 const aarch64_cfg = @import("aarch64_cfg.zig");
+const atomic_publication = @import("atomic_publication.zig");
 
 /// Wraps std.c.getenv to return a Zig-native slice (?[]const u8).
 fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
@@ -6513,7 +6514,9 @@ fn copyTreeAbs(
             .file => {
                 if (std.fs.path.dirname(entry.path)) |d|
                     dst.createDirPath(getTestIo(), d) catch {};
-                src.copyFile(entry.path, dst, entry.path, getTestIo(), .{}) catch
+                const copied = src.copyFile(entry.path, dst, entry.path, getTestIo(), .{}) catch
+                    return error.Unexpected;
+                atomic_publication.finishWrite(std.Io.Dir.CopyFileError, getTestIo(), copied) catch
                     return error.Unexpected;
             },
             else => {},

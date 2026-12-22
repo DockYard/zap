@@ -64,6 +64,7 @@ exec 3<> "$stdin_pipe"
 rm -f "$stdin_pipe"
 
 sync_tree() {
+  ssh "${ssh_options[@]}" "$host" "mkdir -p $lane_dir/tree"
   rsync --archive --compress --mkpath --link-dest=../../tree/ -e "ssh ${ssh_options[*]}" \
     --exclude-from=scripts/remote-excludes.txt \
     ./ "$host:$incoming/"
