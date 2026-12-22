@@ -436,12 +436,16 @@ pub fn build(b: *std.Build) void {
     // build without probing would be exercising a weaker binary than the
     // one that ships — and `fiber_context.init` refuses to admit a fiber
     // on an unprobed image, so it would not get far.
+    //
+    // libc is linked for the same reason: every program that carries the
+    // kernel links it. macOS always does; Linux has to be told.
     const kernel_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path(concurrency_kernel_root),
             .target = target,
             .optimize = optimize,
             .stack_check = true,
+            .link_libc = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
@@ -452,6 +456,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = .ReleaseFast,
             .stack_check = true,
+            .link_libc = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
@@ -822,12 +827,19 @@ pub fn build(b: *std.Build) void {
     });
     const main_tests = b.addTest(.{
         .root_module = main_tests_module,
+        .filters = if (test_filter) |f| &.{f} else &.{},
         // GP3: mirror the exe — the CLI unit tests exercise the same
         // `std.debug`/addr2line paths, so they too compile against the fork std.
         .zig_lib_dir = fork_zig_lib_dir_lazy,
     });
     const run_main_tests = b.addRunArtifact(main_tests);
     test_step.dependOn(&run_main_tests.step);
+
+    // The compiler's and CLI's own tests without the gates, kernel suite and
+    // installed-binary tests that `test` adds, for the edit-and-check loop.
+    const unit_test_step = b.step("test-unit", "Run the unit tests of the compiler and the CLI only");
+    unit_test_step.dependOn(&run_mod_tests.step);
+    unit_test_step.dependOn(&run_main_tests.step);
 
     b.installArtifact(exe);
     b.installDirectory(.{
@@ -1340,7 +1352,6 @@ fn applyNativeCompilerLinkage(
 
     root_module.linkSystemLibrary("z", .{});
     root_module.linkSystemLibrary("zstd", .{});
-    root_module.linkSystemLibrary("xml2", .{});
     root_module.linkSystemLibrary("c++", .{ .use_pkg_config = .no });
 }
 

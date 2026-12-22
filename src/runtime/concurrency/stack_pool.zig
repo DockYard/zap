@@ -1363,7 +1363,7 @@ fn readLinuxRegionProtection(address: usize) ?RegionProtection {
     // rather than size-driven helpers.
     const linux = std.os.linux;
     const open_result = linux.open("/proc/self/maps", .{ .ACCMODE = .RDONLY }, 0);
-    if (linux.E.init(open_result) != .SUCCESS) return null;
+    if (linux.errno(open_result) != .SUCCESS) return null;
     const maps_fd: linux.fd_t = @intCast(open_result);
     defer _ = linux.close(maps_fd);
 
@@ -1373,7 +1373,7 @@ fn readLinuxRegionProtection(address: usize) ?RegionProtection {
 
     while (true) {
         const read_result = linux.read(maps_fd, &chunk, chunk.len);
-        if (linux.E.init(read_result) != .SUCCESS) return null;
+        if (linux.errno(read_result) != .SUCCESS) return null;
         if (read_result == 0) break;
 
         for (chunk[0..read_result]) |byte| {
