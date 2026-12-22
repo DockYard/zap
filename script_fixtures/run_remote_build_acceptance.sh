@@ -13,6 +13,7 @@
 #   6) a command over its time limit is ended and returns 124
 #   7) a background process a command leaves behind is ended with it
 #   8) ending the local script ends the remote command
+#   9) two commands started together after an edit run at the same time
 #
 # Usage: script_fixtures/run_remote_build_acceptance.sh
 # Needs `git config zap.buildHost <ssh-host>`; without it the run fails.
@@ -85,6 +86,14 @@ kill "$client" 2>/dev/null
 wait "$client" 2>/dev/null
 check "8a) the remote command was running" 1 "$started"
 check "8b) ending the local script ends it" 0 "$(wait_until_gone $((marker + 2)))"
+
+echo "edited" > "$probe_file"
+start=$SECONDS
+"$remote" run sleep 8 > /dev/null 2>&1 &
+"$remote" run sleep 8 > /dev/null 2>&1 &
+wait
+elapsed=$((SECONDS - start))
+check "9) two commands started together run together" yes "$([ "$elapsed" -lt 15 ] && echo yes || echo "no, $elapsed s")"
 
 if [ "$fail" -eq 0 ]; then
   echo "remote build acceptance: PASS"
