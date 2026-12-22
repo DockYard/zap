@@ -13,7 +13,7 @@ set -euo pipefail
 copy=$(cd "$(dirname "$0")/.." && pwd)
 case $copy in
   */incoming/*) incoming=$copy lane_dir=$(dirname "$(dirname "$copy")") ;;
-  *) incoming="" lane_dir=$(dirname "$copy") ;; # one of our own --suite or --acceptance-script processes
+  *) incoming="" lane_dir=$(dirname "$copy") ;; # one of our own --suite, --acceptance-script or --zir-shard processes
 esac
 build_root=$(dirname "$(dirname "$lane_dir")")
 tree=$lane_dir/tree
@@ -205,6 +205,28 @@ run_build_step() {
   return "$status"
 }
 
+run_zir_shard() { # run_zir_shard <index> <count>
+  private_home
+  cd "$tree"
+  ZAP_BINARY=$zap ZAP_TEST_SHARD=$1/$2 run_logged "zir-test/shard-$1" timeout --kill-after=5 7200 "$lane_dir/install/bin/zir-tests"
+}
+
+run_zir_tests() {
+  local start=$SECONDS status=0
+  rm -rf "$logs/zir-test"
+  cd "$tree"
+  if ! run_logged zir-test/build timeout 1800 "$zig" build zir-test-binary -Doptimize=ReleaseSafe "${linux_flags[@]}" ${1:+"-Dzir-test-filter=$1"}; then
+    report_failure "zir-test build" zir-test/build
+    return 1
+  fi
+  seq 0 $((slot_count - 1)) | xargs -P "$slot_count" -I '{}' bash "$worker" --zir-shard '{}' "$slot_count" || status=1
+  grep -HE '^failed: |^thread .* panic' "$logs"/zir-test/shard-*.log | sed "s#^$logs/zir-test/\(.*\)\.log:#  \1 #" | cut -c1-240 || true
+  echo "zir-test: $(awk '/^[0-9]+ passed; / { finished++; passed += $1; skipped += $3; failed += $5 }
+    END { printf "%d passed, %d skipped, %d failed", passed, skipped, failed
+          if (finished < shards) printf ", %d of %d shards did not finish", shards - finished, shards }' shards="$slot_count" "$logs"/zir-test/shard-*.log) ($((SECONDS - start)) s)"
+  return "$status"
+}
+
 # The scripts build projects inside the tree, so each gets its own copy.
 run_acceptance_script() {
   local name=$1 start=$SECONDS status=0
@@ -315,10 +337,14 @@ show_status() {
 # ---------------------------------------------------------------------------
 
 case $1 in
-  --suite | --acceptance-script)
+  --suite | --acceptance-script | --zir-shard)
     use_toolchain
     trap 'remove "$HOME"' EXIT
-    [ "$1" = --suite ] && run_suite "$2" "$3" || run_acceptance_script "$2"
+    case $1 in
+      --suite) run_suite "$2" "$3" ;;
+      --acceptance-script) run_acceptance_script "$2" ;;
+      --zir-shard) run_zir_shard "$2" "$3" ;;
+    esac
     exit
     ;;
 esac
@@ -368,7 +394,7 @@ case $command in
       kernel) run_build_step kernel test-kernel 1800 ;;
       unit) run_build_step unit test-unit 5400 ${1:+"-Dtest-filter=$1"} ;;
       test) run_build_step test test 7200 ;;
-      zir-test) run_build_step zir-test zir-test 14400 ${1:+"-Dzir-test-filter=$1"} ;;
+      zir-test) run_zir_tests "$@" ;;
       accept) run_acceptance "$@" ;;
       run) run_command "$@" ;;
       mac-zap) build_mac_zap ;;
