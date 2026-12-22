@@ -345,12 +345,20 @@ case $command in
   *)
     # Commands of one worktree may run together. The tree changes only while
     # none runs, and a command runs only in a tree equal to its client's copy.
+    # When another command holds the tree it may be bringing it to that same
+    # state, so look again instead of waiting for that command to end.
     exec 8> "$lane_dir/tree.lock"
     flock --shared 8
     update=(rsync --archive --delete --exclude-from="$incoming/scripts/remote-excludes.txt" "$incoming/" "$tree/")
+    announced=""
     while [ -n "$("${update[@]}" --dry-run --itemize-changes)" ]; do
-      flock --nonblock 8 || { echo "waiting for this worktree's running commands before updating its tree" >&2 && flock 8; }
-      "${update[@]}"
+      if flock --nonblock 8; then
+        "${update[@]}"
+      else
+        [ -n "$announced" ] || echo "waiting for this worktree's running commands before updating its tree" >&2
+        announced=yes
+        sleep 1
+      fi
       flock --shared 8
     done
     use_toolchain
