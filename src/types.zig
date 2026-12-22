@@ -8484,18 +8484,6 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// Check if a binding is shadowed by a later binding with the same name
-    /// that IS referenced. This handles the case where the scope collector creates
-    /// duplicate bindings (e.g., function parameters in :zig bridge call scopes).
-    fn isBindingShadowed(self: *const TypeChecker, binding: scope_mod.Binding, bid: scope_mod.BindingId) bool {
-        for (self.graph.bindings.items[bid + 1 ..], (bid + 1)..) |other, other_i| {
-            if (other.name == binding.name and self.referenced_bindings.contains(@intCast(other_i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     fn isSyntheticSpan(span: ast.SourceSpan) bool {
         return span.start == 0 and span.end == 0 and span.line == 0;
     }
@@ -8779,11 +8767,10 @@ pub const TypeChecker = struct {
             // Skip bindings in case clause scopes (pattern match variables)
             const binding_scope = self.graph.getScope(binding.scope_id);
             if (binding_scope.kind == .case_clause) continue;
-            // Skip bindings that are shadowed by a later binding with the same name
-            // in a child scope. The shadowing binding takes the references, leaving
-            // the original appearing "unused". This happens with function parameters
-            // in :zig bridge calls where the scope collector creates duplicate bindings.
-            if (self.isBindingShadowed(binding, bid)) continue;
+            // Skip bindings of a declaration that a later one replaced: macro
+            // expansion and desugar collect the function again, and references
+            // resolve to the new declaration's bindings.
+            if (self.graph.scopeChainRetired(binding.scope_id)) continue;
 
             try self.addRichError(
                 try std.fmt.allocPrint(self.allocator, "variable `{s}` is unused", .{name}),
@@ -22200,6 +22187,102 @@ test "unused function parameter produces warning" {
         }
     }
     try std.testing.expect(found_unused);
+}
+
+/// Type-checks `source` as one program, then appends each unused-binding
+/// report to `messages` as `<line>: <message>`, in report order.
+fn collectUnusedBindingReports(
+    alloc: std.mem.Allocator,
+    source: []const u8,
+    messages: *std.ArrayListUnmanaged([]const u8),
+) !void {
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+    try checker.checkUnusedBindings();
+
+    for (checker.errors.items) |err| {
+        if (std.mem.find(u8, err.message, "is unused") == null) continue;
+        try messages.append(alloc, try std.fmt.allocPrint(alloc, "{d}: {s}", .{ err.span.line, err.message }));
+    }
+}
+
+test "an unused parameter is reported whatever the functions around it bind" {
+    // The report must not depend on which other functions exist or on which
+    // side of this one they are: a manifest build checks the whole stdlib in
+    // one graph, in the order its files were loaded.
+    const ignoring_function =
+        \\  pub fn ignore(count :: i64) -> i64 {
+        \\    42
+        \\  }
+        \\
+    ;
+    const reading_function =
+        \\  pub fn read(count :: i64) -> i64 {
+        \\    count
+        \\  }
+        \\
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var ignoring_first: std.ArrayListUnmanaged([]const u8) = .empty;
+    try collectUnusedBindingReports(alloc, "pub struct Test {\n" ++ ignoring_function ++ reading_function ++ "}\n", &ignoring_first);
+    try std.testing.expectEqual(@as(usize, 1), ignoring_first.items.len);
+    try std.testing.expectEqualStrings("2: variable `count` is unused", ignoring_first.items[0]);
+
+    var ignoring_last: std.ArrayListUnmanaged([]const u8) = .empty;
+    try collectUnusedBindingReports(alloc, "pub struct Test {\n" ++ reading_function ++ ignoring_function ++ "}\n", &ignoring_last);
+    try std.testing.expectEqual(@as(usize, 1), ignoring_last.items.len);
+    try std.testing.expectEqualStrings("5: variable `count` is unused", ignoring_last.items[0]);
+}
+
+test "bindings of a replaced declaration are not reported as unused" {
+    // Macro expansion and desugar hand the collector new nodes for a function
+    // it already collected. Two parses of one source stand in for that: every
+    // reference then resolves to the second declaration's bindings.
+    const source =
+        \\pub struct Test {
+        \\  pub fn read(count :: i64) -> i64 {
+        \\    count
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var replaced_parser = Parser.initWithSharedInterner(alloc, source, &interner, 0);
+    defer replaced_parser.deinit();
+    const replaced_program = try replaced_parser.parseProgram();
+    var parser = Parser.initWithSharedInterner(alloc, source, &interner, 0);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, &interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&replaced_program);
+    try collector.refreshStructFunctionDeclarations(&program);
+    try std.testing.expectEqual(@as(usize, 2), collector.graph.bindings.items.len);
+
+    var checker = try TypeChecker.init(alloc, &interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+    try checker.checkUnusedBindings();
+    try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
 }
 
 test "zig bridge call parameters not flagged as unused" {

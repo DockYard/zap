@@ -318,9 +318,6 @@ pub fn ctfeManifestDetailedWithProgress(
     zap_lib_dir: ?[]const u8,
     progress: ?*zap.progress.Reporter,
 ) !ManifestEval {
-    const ctfe = zap.ctfe;
-    const show_progress = progress != null;
-
     // Build source units: stdlib lib files + build.zap
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
     var owned_stdlib_source_unit_count: usize = 0;
@@ -339,6 +336,25 @@ pub fn ctfeManifestDetailedWithProgress(
     // Add build.zap as the final source unit
     try source_units.append(alloc, .{ .file_path = "build.zap", .source = build_source });
 
+    return evaluateManifestSourceUnits(alloc, source_units.items, build_source, target_name, cross_target, build_opts, zap_lib_dir, progress);
+}
+
+/// Compile `source_units`, the stdlib's files and `build_source` as
+/// build.zap, and evaluate the manifest function they declare. The result
+/// does not depend on the order of the units.
+fn evaluateManifestSourceUnits(
+    alloc: std.mem.Allocator,
+    source_units: []const compiler.SourceUnit,
+    build_source: []const u8,
+    target_name: []const u8,
+    cross_target: ?[]const u8,
+    build_opts: std.StringHashMapUnmanaged([]const u8),
+    zap_lib_dir: ?[]const u8,
+    progress: ?*zap.progress.Reporter,
+) !ManifestEval {
+    const ctfe = zap.ctfe;
+    const show_progress = progress != null;
+
     // Run discovery so the staged macro pipeline has a topo order. Without
     // this, the legacy expansion path runs without a compiled IR, and any
     // macro `__using__` body that calls a regular Zap function via CTFE
@@ -351,7 +367,7 @@ pub fn ctfeManifestDetailedWithProgress(
     const struct_order_data = computeStructOrder(
         alloc,
         build_source,
-        source_units.items,
+        source_units,
         zap_lib_dir,
         &discovery_err_info,
     ) catch |err| switch (err) {
@@ -374,7 +390,7 @@ pub fn ctfeManifestDetailedWithProgress(
 
     // Compile through the full frontend pipeline to get IR
     if (progress) |reporter| reporter.stage("Manifest: compiling build.zap", .{});
-    var ctx = try collectManifestFrontend(alloc, source_units.items, collect_options);
+    var ctx = try collectManifestFrontend(alloc, source_units, collect_options);
     const result = try compileManifestFrontendForCtfe(alloc, &ctx, .{
         .show_progress = show_progress,
         .progress = progress,
@@ -439,7 +455,7 @@ pub fn ctfeManifestDetailedWithProgress(
     const dependencies = try manifestEvalDependencies(
         alloc,
         struct_order_data.source_files,
-        source_units.items,
+        source_units,
         manifest_result.dependencies,
     );
     var dependencies_transferred = false;
@@ -3404,25 +3420,37 @@ test "ctfe manifest staged discovery permits target-source Type and Function ref
     try testing.expectEqualStrings("ThirdParty.ProjectArena", selected_memory.?.type_name);
 }
 
+const minimal_valid_manifest_source =
+    \\pub struct Zap.Builder {
+    \\  pub fn manifest(_env :: Zap.Env) -> Zap.Manifest {
+    \\    %Zap.Manifest{
+    \\      name: "manifest_daemon_valid",
+    \\      version: "0.1.0",
+    \\      kind: :bin,
+    \\      root: &Main.main/1,
+    \\      paths: ["lib/**/*.zap"],
+    \\      optimize: :debug
+    \\    }
+    \\  }
+    \\}
+;
+
+fn expectMinimalValidManifest(config: BuildConfig) !void {
+    try testing.expectEqualStrings("manifest_daemon_valid", config.name);
+    try testing.expectEqualStrings("0.1.0", config.version);
+    try testing.expectEqual(BuildConfig.Kind.bin, config.kind);
+    try testing.expectEqualStrings("Main.main/1", config.root.?);
+    try testing.expectEqual(BuildConfig.Optimize.debug, config.optimize);
+    try testing.expectEqual(@as(usize, 1), config.paths.len);
+    try testing.expectEqualStrings("lib/**/*.zap", config.paths[0]);
+    try testing.expect(config.memory_manager != null);
+    try testing.expectEqualStrings("Memory.ARC", config.memory_manager.?.type_name);
+}
+
 test "ctfe manifest evaluates minimal valid manifest with real stdlib" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-
-    const source =
-        \\pub struct Zap.Builder {
-        \\  pub fn manifest(_env :: Zap.Env) -> Zap.Manifest {
-        \\    %Zap.Manifest{
-        \\      name: "manifest_daemon_valid",
-        \\      version: "0.1.0",
-        \\      kind: :bin,
-        \\      root: &Main.main/1,
-        \\      paths: ["lib/**/*.zap"],
-        \\      optimize: :debug
-        \\    }
-        \\  }
-        \\}
-    ;
 
     var captured_stderr: std.ArrayListUnmanaged(u8) = .empty;
     defer captured_stderr.deinit(alloc);
@@ -3435,7 +3463,7 @@ test "ctfe manifest evaluates minimal valid manifest with real stdlib" {
     const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
     var manifest_eval = ctfeManifestDetailedWithProgress(
         alloc,
-        source,
+        minimal_valid_manifest_source,
         "default",
         null,
         build_opts,
@@ -3449,16 +3477,48 @@ test "ctfe manifest evaluates minimal valid manifest with real stdlib" {
         return err;
     };
     defer manifest_eval.deinit(alloc);
+    try expectMinimalValidManifest(manifest_eval.config);
+}
 
-    try testing.expectEqualStrings("manifest_daemon_valid", manifest_eval.config.name);
-    try testing.expectEqualStrings("0.1.0", manifest_eval.config.version);
-    try testing.expectEqual(BuildConfig.Kind.bin, manifest_eval.config.kind);
-    try testing.expectEqualStrings("Main.main/1", manifest_eval.config.root.?);
-    try testing.expectEqual(BuildConfig.Optimize.debug, manifest_eval.config.optimize);
-    try testing.expectEqual(@as(usize, 1), manifest_eval.config.paths.len);
-    try testing.expectEqualStrings("lib/**/*.zap", manifest_eval.config.paths[0]);
-    try testing.expect(manifest_eval.config.memory_manager != null);
-    try testing.expectEqualStrings("Memory.ARC", manifest_eval.config.memory_manager.?.type_name);
+test "ctfe manifest evaluates the same with the real stdlib's files in the opposite order" {
+    // The order of the files decides the order names are interned and
+    // declarations are collected in. The test above has them as
+    // `readLibSourceUnits` returns them.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
+    try readLibSourceUnits(alloc, "lib", &source_units);
+    std.mem.reverse(compiler.SourceUnit, source_units.items);
+    try source_units.append(alloc, .{ .file_path = "build.zap", .source = minimal_valid_manifest_source });
+
+    var captured_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    defer captured_stderr.deinit(alloc);
+    const previous_capture = zap.diagnostics.installStderrCapture(.{
+        .list = &captured_stderr,
+        .allocator = alloc,
+    });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+
+    var manifest_eval = evaluateManifestSourceUnits(
+        alloc,
+        source_units.items,
+        minimal_valid_manifest_source,
+        "default",
+        null,
+        .empty,
+        "lib",
+        null,
+    ) catch |err| {
+        std.debug.print(
+            "manifest CTFE failed with {s}\n--- captured stderr ---\n{s}\n--- end captured stderr ---\n",
+            .{ @errorName(err), captured_stderr.items },
+        );
+        return err;
+    };
+    defer manifest_eval.deinit(alloc);
+    try expectMinimalValidManifest(manifest_eval.config);
 }
 
 test "constValueToBuildConfig parses the runtime_tracing gate (P6-J6)" {
