@@ -104,7 +104,7 @@ Compile and test only through `scripts/remote.sh`. It copies your worktree, comm
 
 - `scripts/remote.sh help` lists every command. If it reports that no build machine is configured, ask the maintainer for the host; never fall back to building here.
 - While you work: `unit FILTER`, `suites FILE...`, `kernel`. Independent commands can run at the same time.
-- Before landing: `test`, `suites`, `accept` and `zir-test`, plus `mac kernel` when the runtime or the kernel changed.
+- Before landing: `test`, `suites`, `accept` and `zir-test`, plus `mac kernel` when the runtime or the kernel changed and `mac accept` when code generation, linking or the build daemon did.
 - `suites` compares with main's recorded results and fails when a suite newly fails. After landing on main, run `suites --record`.
 - `.zig-fork-commit` names the Zig fork commit this tree builds with. To use a fork change, commit it in the fork, put its full hash in that file, and run `scripts/remote.sh toolchain`. The fork change then lands with the Zap change that needs it.
 - Run `scripts/remote.sh clean` when a worktree is finished.

@@ -22,6 +22,8 @@
 #   log [NAME]              print a log of the last runs, or list them
 #   mac zap                 build Zap for macOS there, copy it to tmp/mac/
 #   mac kernel              build the kernel tests for macOS there, run them here
+#   mac accept [NAME...]    mac zap, then acceptance scripts here with that zap
+#                           (script_mode_acceptance by default)
 #   toolchain               build the Zig fork that .zig-fork-commit names
 #   status                  load, disk and running commands
 #   clean                   delete this worktree's copy, caches and logs there
@@ -84,6 +86,11 @@ fetch() { # fetch <path under the lane directory> <local directory>
   rsync --archive --compress --delete -e "ssh ${ssh_options[*]}" "$host:$lane_dir/$1" "$2"
 }
 
+fetch_mac_zap() {
+  worker mac-zap
+  fetch mac/zap/ tmp/mac/zap/
+}
+
 command=$1
 shift
 case $command in
@@ -100,11 +107,30 @@ case $command in
     ;;
   mac)
     sync_tree
-    case ${1:-} in
+    target=${1:-}
+    [ $# -eq 0 ] || shift
+    case $target in
       zap)
-        worker mac-zap
-        fetch mac/zap/ tmp/mac/zap/
+        fetch_mac_zap
         echo "tmp/mac/zap/bin/zap"
+        ;;
+      accept)
+        [ $# -gt 0 ] || set -- script_mode_acceptance
+        fetch_mac_zap
+        status=0
+        for name in "$@"; do
+          home=$(mktemp -d /tmp/zap-mac-accept.XXXXXX) # not under the worktree: #169
+          log=tmp/mac/accept-$name.log
+          if HOME=$home XDG_CACHE_HOME=$home/cache TMPDIR=$home ZAP=$PWD/tmp/mac/zap/bin/zap bash "script_fixtures/run_$name.sh" > "$log" 2>&1; then
+            echo "macOS accept $name: ok"
+          else
+            echo "macOS accept $name: FAILED, see $log"
+            status=1
+          fi
+          chmod -R u+w "$home" # extracted Zig libraries are read-only
+          rm -rf "$home"
+        done
+        exit "$status"
         ;;
       kernel)
         worker mac-kernel
@@ -118,7 +144,7 @@ case $command in
         exit "$status"
         ;;
       *)
-        echo "error: use 'mac zap' or 'mac kernel'" >&2
+        echo "error: use 'mac zap', 'mac kernel' or 'mac accept'" >&2
         exit 2
         ;;
     esac
