@@ -203,6 +203,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_fiber_stack_probing_gate_tests = b.addRunArtifact(fiber_stack_probing_gate_tests);
@@ -304,6 +305,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/runtime_os/posix.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_runtime_os_posix_tests = b.addRunArtifact(runtime_os_posix_tests);
@@ -390,6 +392,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/target_capability_audit.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "stdlib_sources", .module = stdlib_sources_module },
             },
@@ -869,6 +872,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/cache_correctness_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_cache_correctness_tests = b.addRunArtifact(cache_correctness_tests);
@@ -885,6 +889,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/zap_addr2line_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_zap_addr2line_tests = b.addRunArtifact(zap_addr2line_tests);
@@ -1046,6 +1051,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/zir_integration_tests.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true, // std.c.getenv; Linux does not link libc on its own
         }),
         .filters = if (zir_test_filter) |f| &.{f} else &.{},
     });
