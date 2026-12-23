@@ -36599,12 +36599,14 @@ test "P0-09 startup: a TRACED manifest without a root provider for its execution
     // A non-TRACED manifest is never refused.
     try std.testing.expect(admission.manifestRefusal(0x1, .process_fibers) == null);
     try std.testing.expect(admission.manifestRefusal(0x0, .process_fibers) == null);
-    // The image thread on a darwin or linux libc host provides every class.
-    const host_has_image_providers = builtin.target.os.tag.isDarwin() or
-        (builtin.target.os.tag == .linux and (builtin.target.abi == .gnu or builtin.target.abi == .musl));
-    if (host_has_image_providers) {
-        try std.testing.expect(admission.manifestRefusal(traced_caps, .image_thread) == null);
-    }
+    // On the image thread the buffers of lists and maps come from the C
+    // allocator, where no collector finds what they hold (#508).
+    const image_refusal = admission.manifestRefusal(traced_caps, .image_thread) orelse
+        return error.TracedManifestAdmittedOnTheImageThread;
+    try std.testing.expect(std.mem.indexOf(u8, image_refusal, "list_and_map_buffers") != null);
+    try std.testing.expect(std.mem.indexOf(u8, image_refusal, "concurrency off") != null);
+    try std.testing.expect(admission.manifestRefusal(0x1, .image_thread) == null);
+    try std.testing.expect(admission.manifestRefusal(0x0, .image_thread) == null);
 }
 
 // ---------------------------------------------------------------------------

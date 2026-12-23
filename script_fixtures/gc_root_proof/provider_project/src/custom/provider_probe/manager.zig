@@ -72,7 +72,7 @@ const ZapRootProviderV1 = extern struct {
 };
 
 /// The bits of `ZapRootSetV1.provided`.
-const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots };
+const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots, list_and_map_buffers };
 
 const ZapCapabilityDescV1 = extern struct {
     id: u32,
@@ -218,7 +218,8 @@ noinline fn resolveAndScan(heap: *Heap) void {
     const no_ranges = [0]ZapRootRangeV1{};
     var roots = ZapRootSetV1{
         .size = @sizeOf(ZapRootSetV1),
-        .provided = 0,
+        // The provider assigns the classes, whatever is in the set.
+        .provided = std.math.maxInt(u32),
         .execution_stack = .{ .low = 0, .high = 0 },
         .image_globals = &no_ranges,
         .image_global_count = 0,
@@ -254,11 +255,12 @@ noinline fn resolveAndScan(heap: *Heap) void {
         return;
     }
     heap.provided = roots.provided;
-    std.debug.print("provider-probe: heap {d}: execution_stack={s} image_globals={s} runtime_roots={d}\n", .{
+    std.debug.print("provider-probe: heap {d}: execution_stack={s} image_globals={s} runtime_roots={d} list_and_map_buffers={s}\n", .{
         heap.number,
         if (has(roots, .execution_stack)) "yes" else "no",
         if (has(roots, .image_globals)) "yes" else "no",
         roots.runtime_root_count,
+        if (has(roots, .list_and_map_buffers)) "yes" else "no",
     });
 }
 

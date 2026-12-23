@@ -11,8 +11,9 @@
 # publishes it since CP3) together with the collector that consumes it,
 # process fibers (concurrency on) have no execution-stack provider, so every
 # TRACED selection with concurrency on is refused: as the manifest manager, at
-# a per-spawn site and through the warm manifest daemon. With concurrency off,
-# Memory.GC stays admitted on darwin and linux.
+# a per-spawn site and through the warm manifest daemon. With concurrency off it
+# is refused too: the buffers of lists and maps come from the C allocator there,
+# and no collector finds what they hold (#508).
 #
 # The root provider itself (CP3) works in both execution models, and no
 # collector asks it yet. `Custom.ProviderProbe` does, at every allocation: it
@@ -25,15 +26,15 @@
 #   Q1   native, concurrency on: manifest Memory.GC refused (explicit gate and
 #        the opt-out default); a per-spawn Memory.GC site refused at its source
 #        location
-#   Q1c  native, concurrency off: Memory.GC admitted; the live-graph stress
-#        keeps every live node (125250)
+#   Q1c  native, concurrency off: manifest Memory.GC refused, and so is a
+#        project's own TRACED manager
 #   S5   daemon incremental: an edit that makes a spawn site select Memory.GC
 #        is refused through the warm daemon, and reverting it builds again
 #   P    the root provider in a real binary: a process gets the roots of its own
-#        heap on a core and in a blocking operation, and the image thread gets
-#        every class the runtime provides. A refused collection ends only the
-#        process; in the root process, in a blocking operation and on the image
-#        thread it ends the program with status 1
+#        heap on a core and in a blocking operation, and the image thread is
+#        promised nothing that startup did not establish. A refused collection
+#        ends only the process; in the root process, in a blocking operation and
+#        on the image thread it ends the program with status 1
 #   V    a manager that declares a newer ABI minor than the compiler knows is
 #        refused at build
 #   S3   a project's own TRACED manager is refused with concurrency on, as the
@@ -205,7 +206,7 @@ echo "== S2: Memory.GC as the manifest manager on targets with no root provider 
 for target in x86_64-windows-gnu x86_64-windows-msvc; do
   run_script -Dmemory=Memory.GC -Dtarget=$target "$repo_root/script_fixtures/custom_manager_alloc.zap"
   expect_refused "Memory.GC refused for $target" \
-    "$(refusal_text Memory.GC $target off "execution_stack, image_globals")"
+    "$(refusal_text Memory.GC $target off "execution_stack, image_globals, list_and_map_buffers")"
 done
 # Freestanding: no first-party manager's source compiles there (std.heap has
 # no page size for freestanding), so the build stops at the manager compile,
@@ -219,13 +220,13 @@ for target in x86_64-freestanding-none aarch64-freestanding-none; do
 done
 run_script -Dmemory=Memory.GC -Dtarget=wasm32-wasi "$repo_root/script_fixtures/custom_manager_alloc.zap"
 expect_refused "Memory.GC refused for wasm32-wasi" \
-  "$(refusal_text Memory.GC wasm32-wasi off "execution_stack, registers, image_globals")"
+  "$(refusal_text Memory.GC wasm32-wasi off "execution_stack, registers, image_globals, list_and_map_buffers")"
 
 echo
 echo "== S2: a per-spawn Memory.GC site on a target with no root provider =="
 run_script -Dtarget=x86_64-windows-gnu per_spawn_gc.zap
 expect_located_refusal "per-spawn Memory.GC refused at its spawn site for x86_64-windows-gnu" \
-  "$(refusal_text Memory.GC x86_64-windows-gnu off "execution_stack, image_globals")" "$PER_SPAWN_SITE"
+  "$(refusal_text Memory.GC x86_64-windows-gnu off "execution_stack, image_globals, list_and_map_buffers")" "$PER_SPAWN_SITE"
 
 echo
 echo "== Q1: concurrency on ($HOST) — process fibers have no execution-stack provider =="
@@ -240,9 +241,10 @@ expect_located_refusal "per-spawn Memory.GC refused at its spawn site with concu
   "$(refusal_text Memory.GC "$HOST" on execution_stack)" "$PER_SPAWN_SITE"
 
 echo
-echo "== Q1 control: concurrency off ($HOST) — Memory.GC admitted =="
-run_script -Dmemory=Memory.GC -Druntime-concurrency=off -Doptimize=ReleaseFast "$repo_root/script_fixtures/gc_live_graph_stress.zap"
-expect_output "Memory.GC keeps every live node across collections with concurrency off" "125250"
+echo "== Q1c: concurrency off ($HOST) — nothing provides the buffers of lists and maps =="
+run_script -Dmemory=Memory.GC -Druntime-concurrency=off "$repo_root/script_fixtures/gc_live_graph_stress.zap"
+expect_refused "manifest Memory.GC refused with concurrency off" \
+  "$(refusal_text Memory.GC "$HOST" off list_and_map_buffers)"
 
 echo
 echo "== S5: daemon incremental — an edit that selects Memory.GC per spawn =="
@@ -289,10 +291,10 @@ build_provider "$provider_dir" provider_processes
 expect_result "a program with probe children builds" 0
 run_provider "$provider_dir" provider_processes
 expect_result "a process gets the roots of its own heap on a core" 0 \
-  "provider-probe: heap 1: execution_stack=yes image_globals=no runtime_roots=1" \
+  "provider-probe: heap 1: execution_stack=yes image_globals=no runtime_roots=1 list_and_map_buffers=yes" \
   "allocating child sum=10" "allocating child ended: normal"
 expect_result "a process gets the roots of its own heap in a blocking operation" 0 \
-  "provider-probe: heap 2: execution_stack=yes image_globals=no runtime_roots=1" \
+  "provider-probe: heap 2: execution_stack=yes image_globals=no runtime_roots=1 list_and_map_buffers=yes" \
   "blocking child sum=10" "blocking child ended: normal"
 run_provider "$provider_dir" provider_processes 1
 expect_result "a refused collection ends only its process" 0 \
@@ -305,20 +307,28 @@ expect_result "a program with a probe manifest builds" 0
 # Heap 1 is the bootstrap heap of the driver thread, heap 2 the root process's.
 run_provider "$provider_dir" provider_processes
 expect_result "the root process gets the roots of its own heap" 0 \
-  "provider-probe: heap 2: execution_stack=yes image_globals=no runtime_roots=1" "root sum=10" \
+  "provider-probe: heap 2: execution_stack=yes image_globals=no runtime_roots=1 list_and_map_buffers=yes" "root sum=10" \
   "blocking child ended: normal"
 run_provider "$provider_dir" provider_processes 2
 expect_result "a refused collection in the root process ends the program" 1 "$REFUSED"
 
 echo
-echo "== P: the root provider with concurrency off, for a TRACED manager ($HOST) =="
-build_provider "$traced_provider_dir" provider_image
-expect_result "a program with a TRACED probe manifest builds" 0
-run_provider "$traced_provider_dir" provider_image
-expect_result "the image thread gets every class the runtime provides" 0 \
-  "provider-probe: heap 1: execution_stack=yes image_globals=yes runtime_roots=1" "image sum=10"
-run_provider "$traced_provider_dir" provider_image 1
+echo "== P: the root provider with concurrency off ($HOST) =="
+# Startup looks for the thread's stack and the image's globals only on behalf of
+# a TRACED manager.
+build_provider "$provider_dir" provider_image
+expect_result "a program with a probe manifest builds" 0
+run_provider "$provider_dir" provider_image
+expect_result "the image thread is promised no class that startup did not establish" 0 \
+  "provider-probe: heap 1: execution_stack=no image_globals=no runtime_roots=1 list_and_map_buffers=no" "image sum=10"
+run_provider "$provider_dir" provider_image 1
 expect_result "a refused collection on the image thread ends the program" 1 "$REFUSED"
+
+echo
+echo "== Q1c: a project's own TRACED manager with concurrency off ($HOST) =="
+build_provider "$traced_provider_dir" provider_image
+expect_refused "a project's TRACED manager refused as the manifest manager" \
+  "$(refusal_text Custom.ProviderProbe "$HOST" off list_and_map_buffers)"
 
 echo
 echo "== V: a manager of a newer ABI minor =="
