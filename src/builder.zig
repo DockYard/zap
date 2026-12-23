@@ -3785,6 +3785,10 @@ const passing_macros_source =
     \\      pub fn describe(subject :: i64) -> String {
     \\        "described"
     \\      }
+    \\
+    \\      pub macro same(expression :: Expr) -> Expr {
+    \\        expression
+    \\      }
     \\    }
     \\  }
     \\}
@@ -3914,22 +3918,22 @@ test "manifest variables: an unused one is reported wherever it is bound" {
         \\  }
         \\}
     , null, &.{
-        "43: in_an_impl",
-        "60: in_a_use_option",
-        "62: in_a_head",
-        "62: with_default",
-        "66: in_a_private_head",
-        "74: in_a_second_clause",
-        "78: in_a_tuple",
-        "78: in_a_struct",
-        "82: in_a_list",
-        "86: in_a_binary",
-        "91: assigned",
-        "92: destructured",
-        "93: overwritten",
-        "99: in_a_local_closure",
-        "100: in_a_closure",
-        "105: in_a_block",
+        "47: in_an_impl",
+        "64: in_a_use_option",
+        "66: in_a_head",
+        "66: with_default",
+        "70: in_a_private_head",
+        "78: in_a_second_clause",
+        "82: in_a_tuple",
+        "82: in_a_struct",
+        "86: in_a_list",
+        "90: in_a_binary",
+        "95: assigned",
+        "96: destructured",
+        "97: overwritten",
+        "103: in_a_local_closure",
+        "104: in_a_closure",
+        "109: in_a_block",
     });
 }
 
