@@ -805,8 +805,10 @@ fn scanNativeTypesInDir(
         return discoveryIoError(err);
     defer dir.close(std.Options.debug_io);
 
-    var iter = dir.iterate();
-    while (iter.next(std.Options.debug_io) catch |err| return discoveryIoError(err)) |entry| {
+    const listing = zap.directory_listing.sorted(alloc, std.Options.debug_io, dir) catch |err|
+        return discoveryIoError(err);
+    defer listing.deinit();
+    for (listing.entries) |entry| {
         if (entry.kind == .directory) {
             const child_path = std.fs.path.join(alloc, &.{ dir_path, entry.name }) catch return error.OutOfMemory;
             defer alloc.free(child_path);
@@ -2269,6 +2271,27 @@ test "P4J2: native-type scan propagates OutOfMemory" {
     defer alloc.free(root_path);
 
     try std.testing.checkAllAllocationFailures(alloc, exerciseNativeTypeScan, .{root_path});
+}
+
+test "native-type scan takes the first declaration in name order" {
+    // Which of several claims on one native type wins must not depend on the
+    // order the filesystem lists the files in.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for ([_][]const u8{ "Foxtrot", "Bravo", "Echo", "Alpha", "Delta", "Charlie" }) |struct_name| {
+        try tmp_dir.dir.writeFile(std.Options.debug_io, .{
+            .sub_path = try std.fmt.allocPrint(alloc, "{s}.zap", .{struct_name}),
+            .data = try std.fmt.allocPrint(alloc, "@native_type = \"list\"\npub struct {s} {{\n}}\n", .{struct_name}),
+        });
+    }
+    const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
+
+    var native_type_structs = NativeTypeStructs.initFill(null);
+    try scanNativeTypesInDir(alloc, root_path, &native_type_structs);
+    try std.testing.expectEqualStrings("Alpha", native_type_structs.get(.list).?);
 }
 
 test "P4J2: native-type scan propagates directory read errors" {

@@ -1,0 +1,60 @@
+CD-16: VERIFY
+STALE-SYMBOLS: VERIFY
+
+I reviewed ec6086f9, 0812a1c8, d8e6a485 and 09f7bb4c against the lane-a-cd16 handoff, the prior critic, ledger CD-16 and P0-05 §4.9. I made no edits and ran no builds or tests, so every reachability claim below comes from reading the code. I created no files. There are no BLOCKING findings.
+
+## 1. CTFE regression (ec6086f9): only the fixtures were wrong
+- **The resolver is consistent with the interpreter.** `resolveCalleeName` (src/ctfe.zig:7648-7670) packs the callee as `[prefix__]name__arity` through `ir.qualifiedFunctionSymbol`, taking the prefix from `StructName.symbolPrefix`. `function_by_name` is keyed on `func.name` (ctfe.zig:2587), and the IR builder packs that name with the same function.
+- **No other fixture uses the old form.** I grepped ctfe, compiler, builder and macro_eval for an IR name without an `__<n>` arity suffix. The only hit is `step__try` (ctfe.zig:19936), a hash test that never resolves a name.
+- **No production path builds the old form.** The only production place that resolves a callee name for an attribute value is the `.call` arm of `evaluateConstExpr` (ctfe.zig:7423). The other `evalByName` callers are macro_eval (fixed in 1d7c5384) and test helpers.
+- **The P4J2 error fires.** `makeP4J2CtfeFailingAttributeFixture` (src/compiler.zig:15208) calls a bare `compute` inside `Foo`. That now resolves to `Foo__compute__0` and reaches the division by zero. The assertions are unchanged.
+
+## 2. Stale-symbols critic items (0812a1c8)
+- **B1: done right.** The lookups use `Crasher.blow__up__0`. A failing `nm` is `error.NmFailed` and an absent symbol is `error.SymbolAbsent`, so neither turns into a skip any more. The no-sidecar case builds Debug, so `Crasher.deeper__0` exists and the stricter lookup is safe there.
+- **N1: done right, and nothing still reads the field.** A `git grep` of the whole tree (docs included) and of the fork's src and lib for `impl_function_name` finds nothing.
+- **The `impl_local_symbol` comparison is enough.** The deleted string was `{target}__{method}__{arity}`, which is fully determined by `target_type_name`, `method_name` and `arity`. The comparison already checks all three (compiler.zig:7766-7775). Comparing `impl_local_symbol` adds the identity of the monomorphized symbol, so the new check is strictly stronger. No serializer touches these types.
+- **N3: done right for the two sites the critic named.**
+  - The packer comparison in `findFunctionByLocalName` (zir_builder.zig:4349-4369) keeps the old first-match, any-arity behaviour, but now matches underscored names.
+  - Deleting the strip-at-first-`__` fallback removes a fail-open path that could bind a root `main__1` to an unrelated `X__main__1`.
+- **N4: done right.** The doc matches `ast.structSymbolPrefix` (ast.zig:2058).
+- **Silent-nil (a): done right.** Both comments now give the real reason.
+- **Silent-nil (b): done right.** `containerStructNameForScope` (hir.zig:5205) keeps the order "structs first, then impls" at both callers, and no third copy of that walk is left in hir.zig.
+
+## 3. CD-16 (d8e6a485): correct and generic, and it covers every instance kind
+- **The mechanism is confirmed in the fork.** Sema coerces one struct type to another only tuple to tuple (~/projects/zig/src/Sema.zig:28235-28242). An anonymous init with named fields therefore can never coerce to `ProtocolBoxVTableHeader`. The typed init is the correct fix.
+- **No Zap names are hardcoded.** The fix names only the runtime type and the compiler-synthesized `__box_header__` field. `emitProtocolBoxVTableHeaderType` emits exactly the same instructions as the declaration did before.
+- **Every instance kind goes through the fixed code.**
+  - Three IR builders produce every `protocol_vtable_instance_def`: `emitProtocolVTableInstance` (concrete and parametric targets), `emitParametricProtocolVTableInstance` (parametric protocols, including `Callable`) and `emitBoxedParametricTargetInstance`.
+  - All of them are emitted by the single caller at zir_builder.zig:3902, which calls `emitVTableInstanceConst`.
+  - End-to-end runs cover only error boxes and user-protocol boxes. The `Callable` and parametric suites are blocked by D3, D4 and D5, so those kinds are covered by the code structure but have not been run.
+- **It is compatible with the P0-05 header v2.**
+  - The layout is unchanged.
+  - When v2 adds fields that have no defaults, the typed init fails with "missing field" until P0-05 extends it, which is what §4.9 asks for.
+  - The CD-16 unit test expects two typed `struct_init` instructions. That count still holds under v2, because the new fields are `u32` and `[2]u64` values, which do not add `struct_init` instructions.
+- **The tests pin the fix.** The two tests are the zir_builder test at zir_builder.zig:13131 and test/protocol_box_header_test.zap. The Zap test builds both instance modules and dispatches through them, without relying on the raise terminus.
+
+## 4. Script-mode crash header (09f7bb4c): matches the documented format
+- `raise "..."` wraps the message in `RuntimeError`, whose kind is `:runtime_error` (lib/error.zap:93-122). Kernel documents the header as `** (<kind>) <message>` (lib/kernel.zap:395), and lib/error.zap:137 shows the same shape. So `** (runtime_error) uncaught from explode` is the documented output.
+- The forbidden fragment `Kernel.do_` catches both `do_raise` and the D1 spelling `do__raise`.
+
+## Non-blocking findings
+
+**CD-16**
+1. **The same defect exists, latent, in two more places in vtable emission.** Both build a `zap_runtime.ProtocolBox` with `struct_init_anon` and then return it where a `ProtocolBox` is declared. By the Sema rule above, each will fail exactly as CD-16 did once Sema analyzes it:
+   - zir_builder.zig:3106 (`emitVTableCloneHelper`). It is analyzed whenever `share` takes its `refcount_v1_active or eager_individual_free` branch.
+   - zir_builder.zig:3460 (the box glue for `reuse_receiver_cell`, wrapped in an `array_init_anon` tuple). Any consuming-receiver protocol whose method returns Self as the protocol reaches it, for example `Enumerable.next` and `Stage.step`.
+   - No passing suite reaches either site that I can find: stage_test and stream_test are stuck at CollectFailed, and framer_test is blocked by the CD-03 spine issue.
+   - Recommendation: ledger this as a new CD with reds, and fix it with a typed init through `emitZapRuntimeField("ProtocolBox")`.
+2. **The unit test counts tags but does not check the header init's type.** A typed init built with the wrong type would still pass. The Zap suite covers this end to end. The ledger asked for a red that "inspects the vtable instance field type".
+3. **D4 in the handoff looks like a duplicate.** It appears to be the CD-03 SPINE REQUEST already in the ledger: `emitVTableSlotFnPtrType` emits the fn-pointer type before the tuple types it refers to.
+
+**STALE-SYMBOLS**
+4. **N3 left two more hand-decoders in the same `call_named` lookup chain.** Both predate this work; ledger them with the escalated items 3 and 4.
+   - The "Root-level impl function" branch (zir_builder.zig:8394-8420). Its comment describes a case the commit says can no longer happen. For an unresolved call it still splits the packed name into a `call_builtin` called `Mod.to__string`, with no arity, which ends in an unlocated Zig error.
+   - `findMonomorphizedImplFor` (zir_builder.zig:4404-4428). It splits at the first `__`, which is wrong for a struct like `Foo_Bar` (packed as `Foo__Bar`), and it expects the old `<Target>_<func>__` layout.
+5. **A stale doc.** The `impl_local_symbol` doc (src/ir.zig:297-302) still gives the old example `List_next__i64__1` and the "`<method>__<arity>` convention". The stale-symbols test expects `List__next____i64__1`.
+6. **`typeDefinitionEqual` ignores several fields.** It skips `raises` on both the vtable definition and the instance, plus `receiver_consuming`, `return_glue`, `target_zig_type` and `impl_module` (compiler.zig:7739-7781). A daemon rebuild that makes an impl start raising would therefore count the type definitions as stable and not force a full rebuild. I did not trace whether the selected backend update re-emits vtable modules anyway. This predates the commits; ledger it.
+7. **`staticAddressOf` skips on any failure to run nm.** Its `catch return null` (tools/zap_addr2line_test.zig:156) turns every error from running `nm` into "nm unavailable", including OOM and output over the 16 MiB limit. Narrow it to spawn failure.
+8. **A possible cost, to measure before acting.** `findFunctionByLocalName` now allocates and frees one packed name per candidate function (zir_builder.zig:4360-4365). Every generic-impl call reaches it before `findMonomorphizedImplFor`. Packing once per distinct arity would remove that.
+
+**Landing condition (ledger):** the `zap_addr2line` ReleaseFast and Debug cases now fail in `zig build test` on D1. These commits make no ledger edit, so the landing must move those cells from "expected red, owner CD-16" to "owner D1". Otherwise a red `zig build test` will hide new failures.

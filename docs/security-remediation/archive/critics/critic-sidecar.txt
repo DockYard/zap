@@ -1,0 +1,56 @@
+SIDECAR: VERIFY
+
+This was a read-only review: I made no edits and ran no builds or tests. Line numbers are at HEAD 764476fd, in `src/main.zig` unless another file is named. B-S and both N-E nits are closed, and nothing blocks. DAEMON-RACE can be recorded as VERIFY.
+
+## Verified
+
+**B-S is closed on every path the re-critic named.**
+- **The helper.** `mirrorSymbolTableSidecar` (:4245-4258) is called from `installCachedManifestArtifact` (:4271) and from `publishManifestArtifactToCache` (:4293).
+  - Both calls sit inside the existing guard that skips the copy when source and destination are the same path, right after the binary copy.
+  - When the source has a sidecar, it is copied with `copyFileCwd`. When it has none, the destination's sidecar is deleted. That matches the backend's own "no symbols, no table" rule (zir_backend.zig:971-987).
+  - There is no mode parameter, and neither function's signature changed.
+- **Watch.** The backend writes the sidecar at `link_output_path` (:11261, :11410; zir_backend.zig:1170 and :1209-1225). It is published from the link directory to the cache (:11791) and installed into `zap-out` (:11811).
+  - The selected-rebuild merge reads its prior sidecar from the private link directory. That directory gets a full sidecar from the first full update of each session, so the merge never starts from a missing or foreign table.
+- **Daemon.** The daemon publishes the same way (:11791). Its client installs only through `tryManifestSnapshotHit` → `installCachedManifestArtifact` (:5206; reached from :7811 and :7849).
+- **Foreground cache hit and snapshot hit.** :8579 and :5206.
+- **Foreground compile publish.** :8856 publishes the sidecar the backend wrote next to `output_path`.
+- **No path copies a binary without its sidecar.**
+  - The only binary copies in `main.zig` are the two `copyFileCwd` calls (:4270, :4292).
+  - The other copy and rename sites are the dSYM tree, the script-mode rename (which already publishes the sidecar, :4707-4736), and store directories.
+- **Old cache entries cannot be hit.** The cache key includes `compiler_identity_digest` (:8086), so entries published before this fix, which have no sidecar, are never served by the fixed compiler.
+
+**The harness check compares what it claims to.** `expect_installed_symbols_match_cache` (script_fixtures/run_manifest_daemon_identity_acceptance.sh:214-248) works in three steps:
+1. It requires `zap-out/bin/optimize_probe.zap-symbols` to exist.
+2. It finds the cache entry whose binary is byte-identical to the installed one, skipping the daemon and watch private directories. In both cells, only one cache entry can hold that Debug binary.
+3. It requires that entry's sidecar to exist and to be byte-identical to the installed one.
+
+It runs in cell 2 (a daemon-served build, :278) and cell 4 (after the watch rebuild, :327).
+
+**N-E is closed.**
+- **errno.** `handleWatchSessionStopSignal` (:15694) saves errno on entry and restores it with a `defer` (:15697-15699), which covers the return after the notice write. The repeat path ends the process, and its re-raised signal stays blocked until the handler returns, so the restore still runs first.
+- **Re-raise after failure.** `finishWatchSession` (:15819-15836) now checks for a received stop signal before anything else. It prints the session error and the cleanup error, restores the dispositions, and re-raises. Errors are returned only when no signal arrived or the raise did not end the process.
+- **Tests.** Both behaviours are tested in forked children (:18946, :18967). Each cell fails against the pre-fix code for the right reason.
+
+**The test Io swap does not leak.** The cells at :4359 and :4385 save `global_io`, set `std.testing.io`, and restore it with a `defer` declared before any other `defer`. It is therefore restored last, after `tmp_dir.cleanup`, and on error paths too. The test runner runs tests one at a time, and nothing keeps a reference to `global_io` beyond the call that uses it. Production still sets `global_io = init.io` (:121).
+
+## Non-blocking
+
+**NB-1. The harness proves the sidecar is present and agrees with its cache entry. It does not prove the sidecar is this build's rather than another build's.**
+- A sidecar's entries come from ZIR emission: mangled name, struct, local name, arity (zap_symbol_table.zig:76-96). They do not depend on optimize mode.
+- So the Debug and ReleaseSmall sidecars of `optimize_probe` are very likely byte-identical. If install mirroring broke while the ReleaseSmall build's sidecar was still sitting in `zap-out`, cell 4 would still pass.
+- The case of replacing another build's sidecar is proven only by the unit cell at :4359, which uses distinct "stale symbols" bytes.
+- The harness header (:25-27, "so it matches the cache entry rather than the foreground build's") overstates what the harness shows. Rewording it, or relying on the unit cell, is enough.
+
+**NB-2. Publish copies the binary (:4292) before the sidecar (:4293).**
+- The cache-hit check (:8562-8575) looks only at the binary and the dSYM. So a cache hit that runs concurrently against the same key, or a process killed between the two copies, sees an entry with no sidecar.
+- Every later hit then installs no table at all. It degrades to mangled names, never to a wrong table. Where no dSYM is required (non-Darwin, or Release builds), this lasts until the key changes.
+- Fix: mirror the sidecar before the binary copy in publish. Then the presence of the binary, which is what the cache-hit check tests, implies the sidecar step finished.
+
+**NB-3. N-A now also covers the sidecar.**
+- The foreground compile writes `zap-out/bin/<file>.zap-symbols` in place. A concurrent install by another build identity can replace it before the publish at :8856.
+- Install is two separate copies into a shared path (:4270-4271). Two installs running at once can leave one build's binary next to the other's sidecar.
+- Fold this into the N-A and N3 ledger items. The stage-and-rename fix must carry the sidecar too.
+
+**NB-4. Naming.** `mirrorSymbolTableSidecar` reuses `deleteManifestDaemonFileIfPresent` (:14208). Reusing it is right, since a new helper would duplicate it, but its daemon-specific name is now misleading. Renaming it to a generic name is a follow-up, as the handoff says.
+
+**Still open from the re-critic:** N-A, N-B, N-C, N-D and N2. N2 means the watch behaviour is proven only by the harness, which `build.zig` still does not run.

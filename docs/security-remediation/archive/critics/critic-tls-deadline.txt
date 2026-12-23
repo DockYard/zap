@@ -1,0 +1,76 @@
+TLS-DEADLINE: VERIFY
+
+Scope: I read `eeded849` and `9e68e463` with `git show` and checked the current tree, which matches `9e68e463` for `src/` and `lib/`. I read the handoff, the escalation decisions and the evidence logs. This was read-only: no edits, builds or runs, and the three scratch diff files I wrote to `/tmp` are deleted. The commit meets every acceptance item in ESCALATION DECISIONS. Nothing it introduces is incorrect code. Every finding below is non-blocking. The ones marked HIGH should become ledgered follow-ups before the TLS server is called production-ready.
+
+## Lens 1: Security
+
+Refcount paths that are correct, checked by reading the code:
+- **listen**: the config is created at refcount 1, and every failure path releases it (`abi.zig:4417-4444`).
+- **transport_accept**: the retain happens while the listener's reference is still held (`abi.zig:4500`), and a failed attach releases it (`:4504`). The gate-OFF twin is the same.
+- **Pending socket closed on any path** (explicit close, sweep `abi.zig:3179-3183`, handoff undo, flight reclaim): all go through `closeResolvedSocket` (`abi.zig:3129`), which releases the reference once.
+- **Handshake success**: `completeServerHandshake` returns the reference and it is released once.
+- **Handshake failure or deadline**: the pool thread frees the session, the socket stays pending, and `Tls.handshake` closes it, which releases the reference.
+- **Listener closed mid-handshake on a pool thread**: only the listener's reference drops. The kernel cell covers this, and the mutation run without the retain segfaults (log checked).
+- **Handler killed mid-handshake**: the kill flag aborts the handshake within one poll quantum, the pool thread frees the session, and the teardown sweep releases the pending reference.
+- **Death after success, before resume**: the reference is still on the pending slot, so the sweep releases it. Only the session leaks (defect 2 below).
+
+Other checks:
+- **No use-after-free.** The config is only read while the slot holds a reference, and only the owner (parked during the handshake) can close that slot.
+- **No plaintext I/O on a pending socket.** recv and send refuse it in both gates.
+- **No double upgrade.** All four attach paths refuse a non-plain socket, and `completeServerHandshake` refuses a socket that is not pending.
+- **Certificate and identity checks are unchanged.** `tlsServerHandshake` only switches from `rearm` to `rearmUntil`.
+
+Findings:
+- **S1, HIGH, non-blocking, pre-existing, not in the lane's list.** `zap_socket_tls_server_upgrade` (`abi.zig:4591-4631`) keeps the one-shot config's only reference in a local on the fiber stack. A kill during the offload is deferred (`scheduler.zig:3306-3316`), and then `runNext` tears the process down without running the continuation (`scheduler.zig:3790-3794`). So `tlsServerConfigRelease` at `abi.zig:4631` never runs.
+  - The result is a config leaked with its private key unscrubbed, and `Tls.server_config_live_count` stuck at +1.
+  - Unlike defect 2, the window is not narrow: any kill during the upgrade's whole handshake triggers it.
+  - The base code had the same shape. But this commit's new docs claim otherwise: the holder rule at `socket_io.zig:4062-4066` ("drops it exactly once … on whichever path ends that holder") and "the long-lived private key never outlives this call" at `abi.zig:4584-4585` and `runtime.zig:8849`.
+  - Fix shape: make the upgrade's reference visible to teardown, for example by binding it to the slot as a pending state before the offload (this redesign's own mechanism) and consuming with a generation bump on completion. It belongs in the same lane as defect 2.
+- **S2, HIGH, non-blocking, pre-existing architecture; the new docs overclaim.** Each pending handshake holds a blocking-pool worker for its whole duration: up to `handshake_timeout_ms`, and with no limit when it is `0`.
+  - That pool is shared (`blocking_pool.zig:88`, default 64 workers). It also runs the acceptor's own accept (`abi.zig:4752`) and every recv/send in the runtime (`abi.zig:3923`, `:4056`). `max_connections` defaults to unlimited.
+  - So 64 or more silent TCP connections make the acceptor's next accept, and all other socket I/O, wait in the FIFO queue for up to 5 s per wave.
+  - Idle handlers blocked in recv already did the same on the base, and the single-silent-client case is now strictly better. So this is not a regression.
+  - But these @doc claims are unconditional and false past pool capacity: "never the acceptor" (`lib/socket/server_options.zap:51`, also for `0` = none), `lib/socket/server.zap:84` and `:662`, `lib/tls.zap:30` and `:553`.
+  - Fix: qualify those docs, and ledger the isolation item. DNS got its own pool for exactly this shape (the Decision-C fix); handshakes and accept need the same, or readiness-based I/O. The red test would be more silent clients than the pool has workers.
+- **S3, non-blocking test gap.** No cell kills a connection process mid-offload, for example `stop` or `drain` with a grace shorter than the deadline while a silent client is handshaking, and then checks that live configs and fds return to baseline. Reading the code says this path is correct.
+
+## Lens 2: Correctness and ownership
+
+What checks out:
+- **Gate-ON and gate-OFF agree.** recv and send refusals use the same status and error slots in both gates (status 18 is positive, so it reads as a failure, not a status code). Both gates refuse non-pending and non-plain sockets with `:einval` and panic on a stale handle.
+- **The close funnels are exhaustive.** `.plain => unreachable` holds, because every attach and every recycle sets or clears the TLS state and the kind together.
+- **The self-handoff uses the generic path.** It goes through `beginHandoff` (generation bump, in flight) and `completeHandoff`. The envelope in the process's own mailbox owns the socket, so the teardown drain reclaims it. Both `socket_handoff_test` cells cover this. `lib/socket/server.zap:742-753` is sound.
+- **`Tls.accept/2` keeps the base's bounds.** The accept waits at most `timeout_ms`, and the handshake gets `timeout_ms` from the accept (the base re-armed `timeout_ms` when the handshake started). It still closes on failure and returns the same reasons.
+- **Use-form deviation:** I agree. One way to establish a connection is better, and `zap_socket_entry`'s contract is unchanged.
+
+Nits:
+- **C1.** `abi.zig:4463-4464` says "(the runtime panics)" for a listener the process does not own. Gate-ON actually returns `Result.Error(:unknown)`, while gate-OFF panics, because `gateOffFd` now runs before the kind check. That gate-OFF behaviour is new (it used to return `:tls_config_invalid`), but it matches gate-OFF `Socket.accept`.
+- **C2.** The doc at `runtime.zig:8483-8489` calls `gateOffCloseResolved` "the one place" a gate-OFF close result is handled, but `runtime.zig:8735` still uses a bare `closeFd`. The slot there is plain, so it is harmless.
+- **C3.** A negative `handshake_timeout_ms` silently means "no deadline". Only `0` is documented.
+- **C4.** `docs/server-design.md:742` is stale. The lane already noted this.
+
+## Lens 3: Performance
+
+- **P0, verified.** The extra in-process move plus the handler-function send cost microseconds; that part is negligible. The acceptor is no longer bound by handshakes: its cost per connection is now one accept offload, a spawn, two sends and the Admit call. How many handshakes run at once is capped by the shared pool (see S2).
+- **P1, HIGH, non-blocking, not measured by the lane.** The real per-connection change is that the handshake frame, about 544 KiB, now lands on every TLS connection's fiber stack. Before, only the acceptor's single fiber ran it.
+  - Where the size comes from: `p014_latency_measure.zig:93-101` and `stack_pool.zig:155-175` record a 557,056-byte `crypto.tls.Server.init` frame, with every page touched by stack probing. The handshake runs on the process's own fiber stack (`scheduler.zig:2341-2366`).
+  - Memory: those pages stay resident for the connection's lifetime. My estimate, inferred and not measured, is about 0.5 MiB of RSS per idle established TLS connection. The handler's TLS record I/O was expected to be much shallower, but that is also unmeasured.
+  - Stack-cycle cost: the project's own table puts it at about 10-20 µs once more than about 4 stacks are in use, against about 0.2 µs for shallow stacks.
+  - Next step: measure idle TLS connection RSS on the base against `9e68e463`. Possible fixes are to trim the fiber stack below SP after a deep offload (a general runtime fix), or to run the handshake in a short-lived process that hands the socket to a shallow handler.
+
+## The lane's three defects
+
+1. **close_notify written after the fd is closed: pre-existing.** The order is the same in both funnels on the base (`abi.zig:3129-3145`, `socket_io.zig:3992-4004`); this commit only changed the switch arms.
+   - Gate-ON severity HIGH. The lowest free fd is exactly what a concurrent accept or connect on another thread receives, so under load about 24 bytes of alert record land in an unrelated new connection. If the reused fd is a full non-blocking socket, the 250 ms `close_notify_budget_ms` poll (`socket_io.zig:3694`) runs on a core thread, because close is on-core.
+   - Gate-OFF severity LOW: only the alert is lost.
+   - Not widened by this commit.
+   - Fix constraint: reordering must not put a 250 ms poll on a core thread. Use one non-blocking attempt or an offload.
+2. **Kill after a successful pool-thread handshake, before resume: pre-existing** in every TLS offload.
+   - Severity MEDIUM-HIGH: about 66 KiB leaked with live traffic secrets. The window is narrow, because earlier kills abort through the kill flag.
+   - Exposure is modestly wider now: N connection processes are force-killed by drain/stop or die through their link when the acceptor exits, instead of one acceptor.
+   - The config refcount is correct on this path.
+   - Fix it with the HIGH-1 pattern, and include S1 in the same lane.
+3. **Unscrubbed copy of the private key on the fiber stack: pre-existing.** `.private_key = config.private_key` at `socket_io.zig:4459-4468` copies the key material by value; `tls.Server.PrivateKey` holds the `KeyPair`/`RsaKey` inline. That copy sits on a pooled fiber stack that is not zeroed on release.
+   - Severity MEDIUM. It contradicts the "lives ONLY in the shared config" claim at `socket_io.zig:4017`.
+   - Exposure is wider now: the copy can be on every connection's pooled stack, not one acceptor's.
+   - Fix it with a fork API that takes `*const PrivateKey`. A scrubbed named Options value would not cover compiler temporaries.

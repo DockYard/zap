@@ -54,6 +54,15 @@ pub const Backend = struct {
 
         /// Windows console primitives address streams by `HANDLE`.
         pub const console_handle: type = std.os.windows.HANDLE;
+
+        /// No thread-stack-segment query is wired (the TIB stack bounds
+        /// are not read), so a traced heap has no execution-stack root
+        /// provider on Windows (P0-09).
+        pub const supports_thread_stack_bounds: bool = false;
+
+        /// No COFF/PE image walk is wired, so a traced heap has no
+        /// image-globals root provider on Windows (P0-09).
+        pub const supports_image_global_ranges: bool = false;
     };
 
     /// The standard-stream handles, read from the PEB process

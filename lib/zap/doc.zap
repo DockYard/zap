@@ -1788,7 +1788,7 @@ pub struct Zap.Doc {
 
   pub fn render_index_page(structs :: [String], protocols :: [String], unions :: [String], guide_slugs :: [String], struct_summaries :: [%{Atom => Term}], project_name :: String, project_version :: String, source_url :: String, landing_md :: String) -> String {
     content = if String.length(landing_md) == 0 {
-      render_default_landing(structs, struct_summaries, project_name, project_version)
+      render_default_landing(struct_summaries, project_name, project_version)
     } else {
       "<div class=\"structdoc\">\n" <> Markdown.to_html(landing_md) <> "</div>\n"
     }
@@ -1804,7 +1804,7 @@ pub struct Zap.Doc {
     legacy `appendDefaultLanding` Zig helper.
     """
 
-  pub fn render_default_landing(structs :: [String], struct_summaries :: [%{Atom => Term}], project_name :: String, project_version :: String) -> String {
+  pub fn render_default_landing(struct_summaries :: [%{Atom => Term}], project_name :: String, project_version :: String) -> String {
     title = "<h1>" <> escape_html(project_name) <> "</h1>\n"
     version_pill = if String.length(project_version) == 0 {
       ""

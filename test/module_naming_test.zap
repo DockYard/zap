@@ -33,6 +33,14 @@ pub struct ModuleNamingTest.Box.Cell(value) {
 }
 
 @doc = """
+  A dotted data struct whose impl methods write capturing closures.
+  """
+
+pub struct ModuleNamingTest.Shift.Amount {
+  amount :: i64
+}
+
+@doc = """
   A value that can name itself.
   """
 
@@ -80,6 +88,51 @@ pub protocol ModuleNamingTest.Holder(value) {
     """
 
   fn held(holder) -> value
+}
+
+@doc = """
+  A value that shifts numbers.
+  """
+
+pub protocol ModuleNamingTest.Shifter {
+  @doc = """
+    `number`, shifted.
+    """
+
+  fn shifted(shifter, number :: i64) -> i64
+
+  @doc = """
+    Every one of `numbers`, shifted.
+    """
+
+  fn all_shifted(shifter, numbers :: [i64]) -> [i64]
+}
+
+@doc = """
+  `ModuleNamingTest.Shifter` for the dotted struct. Each closure captures the
+  struct's amount: one is called where it is written, the other is passed to a
+  function of another struct.
+  """
+
+pub impl ModuleNamingTest.Shifter for ModuleNamingTest.Shift.Amount {
+  @doc = """
+    `number` plus the struct's amount.
+    """
+
+  pub fn shifted(shift :: ModuleNamingTest.Shift.Amount, number :: i64) -> i64 {
+    amount = shift.amount
+    add = fn(value :: i64) -> i64 { value + amount }
+    add(number)
+  }
+
+  @doc = """
+    Every one of `numbers` plus the struct's amount.
+    """
+
+  pub fn all_shifted(shift :: ModuleNamingTest.Shift.Amount, numbers :: [i64]) -> [i64] {
+    amount = shift.amount
+    Enum.map(numbers, fn(value :: i64) -> i64 { value + amount })
+  }
 }
 
 @doc = """
@@ -180,6 +233,18 @@ pub struct ModuleNamingTest {
   describe("a boxed parametric target declared as a dotted struct") {
     test("a parametric protocol's vtable instance reaches the specialized method in the defining struct's module") {
       assert(held_of(%ModuleNamingTest.Box.Cell(i64){item: 7}) == 7)
+    }
+  }
+
+  describe("a capturing closure in a dotted struct") {
+    test("is called where it is written") {
+      assert(ModuleNamingTest.Shifter.shifted(%ModuleNamingTest.Shift.Amount{amount: 3}, 2) == 5)
+    }
+
+    test("is passed to a function of another struct") {
+      shifted = ModuleNamingTest.Shifter.all_shifted(%ModuleNamingTest.Shift.Amount{amount: 3}, [2, 4])
+      assert(List.head(shifted) == 5)
+      assert(List.last(shifted) == 7)
     }
   }
 

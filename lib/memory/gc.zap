@@ -4,12 +4,27 @@
   Declared capability axis: `TRACED` (Axis A = `0b10`). Allocations are
   served from a managed heap that the manager tracks; reclamation happens
   by a periodic stop-the-world conservative mark-sweep collection rather
-  than by reference counting or static free-at-last-use. GC is selectable
-  per spawn (`Process.spawn(&f/0, Memory.GC)`) or as the whole-binary
-  manifest manager; under the concurrency runtime each GC process owns
-  its own collector and private heap, so a collection stops only the
-  owning process (co-scheduled fibers on the same core wait out the
-  pause — see the latency guidance in `docs/guides/concurrency.md`).
+  than by reference counting or static free-at-last-use.
+
+  ## Where Memory.GC can be selected
+
+  A tracing collector frees whatever it cannot reach from its roots, so it
+  is sound only where every root class has a provider for the execution
+  context that owns the heap: the execution stack, the registers, the
+  image globals and the runtime roots. The compiler checks this before any
+  user code exists and refuses every other selection with one diagnostic
+  that names the target, the execution model and the missing classes.
+
+    * **Concurrency off** (`runtime_concurrency: false`, or
+      `-Druntime-concurrency=off`): Memory.GC is the whole-binary manifest
+      manager on macOS and on Linux with glibc or musl.
+    * **Concurrency on** (the default on aarch64 and x86_64 macOS and
+      Linux): Memory.GC is refused, as the manifest manager and at a
+      `Process.spawn(&f/0, Memory.GC)` site alike. A process runs on its own
+      fiber, and the runtime does not yet publish the running fiber's stack
+      segment, so no collector could bound its stack scan.
+    * **Windows, WebAssembly and freestanding targets**: refused. They have
+      no thread-stack query and no image-segment walk.
 
   ## Why TRACED reuses the BULK_OR_NEVER codegen contract
 

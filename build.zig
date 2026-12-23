@@ -203,6 +203,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_fiber_stack_probing_gate_tests = b.addRunArtifact(fiber_stack_probing_gate_tests);
@@ -262,36 +263,14 @@ pub fn build(b: *std.Build) void {
     const run_error_format_drift_tests = b.addRunArtifact(error_format_drift_tests);
     test_step.dependOn(&run_error_format_drift_tests.step);
 
-    // Ledger sample-floor gate (security remediation, P0-14 round 7):
-    // every performance result the ledger still stands behind — every
-    // row without a `superseded_by` pointer — must carry at least its
-    // program's own `budget.minimum_samples`. Round 6 closed an n=1
-    // measurement harness and left the identical defect standing in the
-    // recorded artifact, which a reader has no way to tell apart from a
-    // sound one. This gate makes that combination fail the build rather
-    // than depend on a reviewer noticing.
-    const ledger_sample_floor_gate_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/ledger_sample_floor_gate_test.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_ledger_sample_floor_gate_tests = b.addRunArtifact(ledger_sample_floor_gate_tests);
-    // The gate opens the ledger by build-root-relative path, so it must
-    // run from the build root rather than from an arbitrary cwd.
-    run_ledger_sample_floor_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
-    test_step.dependOn(&run_ledger_sample_floor_gate_tests.step);
-
     // Doc measurement drift gate (security remediation, P0-14 round 9):
     // a shipped measurement table must match the artifact it cites.
     // Round 8 regenerated `rss-adjudication.txt` and left BOTH residency
     // tables in `stack_pool.zig` behind — they drifted from the artifact
     // and contradicted each other at 1 MiB / ws=8 — because nothing in
-    // the tree read that artifact. This gate reads it, and compares the
-    // source doc tables, the ledger's retained-bytes map and the ledger's
-    // prose figures against it, so the next regeneration fails the build
-    // instead of silently re-breaking the same tables.
+    // the tree read that artifact. This gate reads it and compares the
+    // source doc tables against it, so the next regeneration fails the
+    // build instead of silently re-breaking the same tables.
     const doc_measurement_drift_gate_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/doc_measurement_drift_gate_test.zig"),
@@ -300,34 +279,44 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_doc_measurement_drift_gate_tests = b.addRunArtifact(doc_measurement_drift_gate_tests);
-    // Reads the artifact, the ledger and the audited sources by
-    // build-root-relative path.
+    // Reads the artifact and the audited sources by build-root-relative
+    // path.
     run_doc_measurement_drift_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
     test_step.dependOn(&run_doc_measurement_drift_gate_tests.step);
 
-    // Ledger commit-set gate (security remediation, P0-14 round 16):
-    // a published commit set must be the commits git reports, and a
-    // `fixed_by` citation must name a commit that exists and changed
-    // something. P0-14 hit this same class in rounds 7, 9, 12, 14, 15
-    // and 16 — a placeholder, a self-referential token, a list resolved
-    // one commit late, a set published with six commits when git
-    // reported ten, and that correction itself short by one. Six rounds
-    // of fixing the instance is the argument for mechanising the class.
-    // The gate shells out to git, because only the repository can answer
-    // "does this record match the repository"; where git is unavailable
-    // it SKIPS rather than passing.
-    const ledger_commit_set_gate_tests = b.addTest(.{
+    // The runner behind the ZIR integration tests, whose callers go by its test
+    // list and by the exit status of a single test.
+    const selectable_runner_fixture = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/ledger_commit_set_gate_test.zig"),
+            .root_source_file = b.path("tools/selectable_test_runner_fixture.zig"),
             .target = target,
             .optimize = optimize,
         }),
+        .test_runner = .{ .path = b.path("tools/selectable_test_runner.zig"), .mode = .simple },
     });
-    const run_ledger_commit_set_gate_tests = b.addRunArtifact(ledger_commit_set_gate_tests);
-    // Reads the ledger by build-root-relative path AND runs git in the
-    // build root, so the working directory is load-bearing twice over.
-    run_ledger_commit_set_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
-    test_step.dependOn(&run_ledger_commit_set_gate_tests.step);
+    const run_fixture_list = b.addRunArtifact(selectable_runner_fixture);
+    run_fixture_list.addArg("--list");
+    run_fixture_list.expectStdOutEqual(
+        \\selectable_test_runner_fixture.test.passes
+        \\selectable_test_runner_fixture.test.is skipped
+        \\selectable_test_runner_fixture.test.fails
+        \\
+    );
+    test_step.dependOn(&run_fixture_list.step);
+    const FixtureRun = struct { test_number: ?[]const u8, message: []const u8, exit_code: u8 };
+    for ([_]FixtureRun{
+        .{ .test_number = "1", .message = "test.passes...OK", .exit_code = 0 },
+        .{ .test_number = "2", .message = "test.is skipped...SKIP", .exit_code = 77 },
+        .{ .test_number = "3", .message = "failed: selectable_test_runner_fixture.test.fails (TestUnexpectedResult)", .exit_code = 1 },
+        .{ .test_number = "4", .message = "a number from 1 to 3", .exit_code = 2 },
+        .{ .test_number = null, .message = "1 passed; 1 skipped; 1 failed.", .exit_code = 1 },
+    }) |fixture_run| {
+        const run_fixture = b.addRunArtifact(selectable_runner_fixture);
+        if (fixture_run.test_number) |test_number| run_fixture.addArg(test_number);
+        run_fixture.expectStdErrMatch(fixture_run.message);
+        run_fixture.expectExitCode(fixture_run.exit_code);
+        test_step.dependOn(&run_fixture.step);
+    }
 
     // -----------------------------------------------------------------------
     // runtime_os seam backends. The three `src/runtime_os/*.zig` files are
@@ -350,6 +339,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/runtime_os/posix.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_runtime_os_posix_tests = b.addRunArtifact(runtime_os_posix_tests);
@@ -436,6 +426,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/target_capability_audit.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "stdlib_sources", .module = stdlib_sources_module },
             },
@@ -482,12 +473,16 @@ pub fn build(b: *std.Build) void {
     // build without probing would be exercising a weaker binary than the
     // one that ships — and `fiber_context.init` refuses to admit a fiber
     // on an unprobed image, so it would not get far.
+    //
+    // libc is linked for the same reason: every program that carries the
+    // kernel links it. macOS always does; Linux has to be told.
     const kernel_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path(concurrency_kernel_root),
             .target = target,
             .optimize = optimize,
             .stack_check = true,
+            .link_libc = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
@@ -498,6 +493,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = .ReleaseFast,
             .stack_check = true,
+            .link_libc = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
@@ -868,12 +864,19 @@ pub fn build(b: *std.Build) void {
     });
     const main_tests = b.addTest(.{
         .root_module = main_tests_module,
+        .filters = if (test_filter) |f| &.{f} else &.{},
         // GP3: mirror the exe — the CLI unit tests exercise the same
         // `std.debug`/addr2line paths, so they too compile against the fork std.
         .zig_lib_dir = fork_zig_lib_dir_lazy,
     });
     const run_main_tests = b.addRunArtifact(main_tests);
     test_step.dependOn(&run_main_tests.step);
+
+    // The compiler's and CLI's own tests without the gates, kernel suite and
+    // installed-binary tests that `test` adds, for the edit-and-check loop.
+    const unit_test_step = b.step("test-unit", "Run the unit tests of the compiler and the CLI only");
+    unit_test_step.dependOn(&run_mod_tests.step);
+    unit_test_step.dependOn(&run_main_tests.step);
 
     b.installArtifact(exe);
     b.installDirectory(.{
@@ -903,7 +906,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/cache_correctness_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
+    });
+    // Reads the symbol table that a build installs beside its binary.
+    cache_correctness_tests.root_module.addAnonymousImport("zap_symbol_table", .{
+        .root_source_file = b.path("src/zap_symbol_table.zig"),
     });
     const run_cache_correctness_tests = b.addRunArtifact(cache_correctness_tests);
     run_cache_correctness_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));
@@ -919,6 +927,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/zap_addr2line_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_zap_addr2line_tests = b.addRunArtifact(zap_addr2line_tests);
@@ -1080,10 +1089,20 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/zir_integration_tests.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true, // std.c.getenv; Linux does not link libc on its own
         }),
         .filters = if (zir_test_filter) |f| &.{f} else &.{},
+        .test_runner = .{ .path = b.path("tools/selectable_test_runner.zig"), .mode = .simple },
     });
+    // The tests run zap one after another and mostly wait for it. This step
+    // gives a caller the binary, to run several of them at once.
+    const install_zir_tests = b.addInstallArtifact(zir_tests, .{ .dest_sub_path = "zir-tests" });
+    const zir_test_binary_step = b.step("zir-test-binary", "Build the ZIR integration tests and zap without running the tests");
+    zir_test_binary_step.dependOn(&install_zir_tests.step);
+    zir_test_binary_step.dependOn(b.getInstallStep());
+
     const run_zir_tests = b.addRunArtifact(zir_tests);
+    run_zir_tests.has_side_effects = true; // it tests the installed zap, which Zig does not track
     run_zir_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));
     run_zir_tests.step.dependOn(b.getInstallStep());
     const zir_test_step = b.step("zir-test", "Run ZIR integration tests");
@@ -1386,7 +1405,6 @@ fn applyNativeCompilerLinkage(
 
     root_module.linkSystemLibrary("z", .{});
     root_module.linkSystemLibrary("zstd", .{});
-    root_module.linkSystemLibrary("xml2", .{});
     root_module.linkSystemLibrary("c++", .{ .use_pkg_config = .no });
 }
 

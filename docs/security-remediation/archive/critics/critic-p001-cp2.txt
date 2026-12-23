@@ -1,0 +1,83 @@
+P0-01-CP2: CHANGES REQUESTED
+
+This was a read-only review: I made no edits and ran no builds. I read the brief, the spec (§4.2, §5, §6, §7.3, §8), the handoff, and the diffs of f4de457d, 13b9c5af, c511172a and ad0493ce. On this branch the zig fmt commit is **ad0493ce**; the brief's 354a3ab6 exists as an object but is not on this branch.
+
+**Cherry-pick resolution (src/runtime.zig): correct.** `git diff 9b142d3d HEAD` around 17724–17748 adds only the CP2 doc note. The packer-derived `raise_plumbing_linkage_names` and `isRaisePlumbingSymbol` from 9b142d3d are unchanged, and the ir.zig:22183 drift test still holds them together. The three adjacent tests are each present once: "ERT plumbing-symbol…" (35138), "stale-symbols…" (35148) and R3 (35162). There are no conflict markers. F3 is right: `match_fail`, `panic` and `nil_access` are runtime Zig sinks that zir_builder.zig:10503 calls directly. One nit: 13b9c5af's message says CP2 "dropped" the F3 names, but after the cherry-pick the drop belongs to 9b142d3d.
+
+## Lens 1 — Security
+
+- **Cross-process record access (V361/T5): fixed.** `currentRaiseRecord` (abi.zig:5341) only resolves the core's current process, or else `blocking_phase_process`. No caller can name another process's record.
+  - `blocking_phase_process` is set and restored around `resumeFiber` (scheduler.zig:4129/4142). Pool threads have no `current_scheduler` and run one phase at a time, so the publication cannot leak to another process.
+  - Teardown runs with `current_process = null` (scheduler.zig:3958), so a fault there cannot reach `exitFaulted`.
+  - Non-blocking: the origin check in `take` cannot fire in production, because the origin comes from the same PCB as the record. R1 proves the check at unit level only. That is acceptable as defense in depth.
+- **Double raise is the K1 fault, never an overwrite: yes.** Non-blocking, conditional:
+  - Until CP3, the T1/T2 continuation still runs code after a raise. So a try body with two failing raising calls, a lexical raise followed by another, or two direct `Kernel.recoverable_raise` calls (T4) now aborts the whole image from any process. Before CP2 it silently overwrote.
+  - This is what the spec asks for at CP2. The condition: no release or tag between CP2 and CP3, and record it in the ledger as an interim residual.
+- **Root, concurrency-off and blocking-pool faults still end the image: yes, as the spec intends** (S5 last paragraph, Q6, §4.5 P0-04). The off-core case is a P0-04 residual.
+- **Non-blocking (CD-05 scope gap):** two copied-payload receive type faults are still whole-image `@panic`:
+  - `deserializeMessage … error.CorruptMessage => @panic` (runtime.zig:7457);
+  - the `receive_raw` size mismatch (runtime.zig:9734).
+  - A `Pid.of`-retyped send reaches both, exactly as P10 does. That is the same "one process's error ends the program" DoS as T6.
+  - Fix: route both through `classifiedFault(.panic, "runtime_error", …)`. Custody already makes this leak-free. Otherwise, record them as a residual with an owner.
+- **Envelope custody:**
+  - Both pop paths take custody: `receiveUser` (scheduler.zig:1420) and `awaitCorrelated` (1770).
+  - Every free goes through `releaseHeldEnvelope`, and the flush path correctly bypasses custody.
+  - Teardown reclaims the held envelope exactly once on exit, kill mid-decode and fault. Region faults fire before any adopt.
+  - There is no multi-core teardown race on the slot itself, because only the owner touches it and the process is not running during teardown. The one problem is the ordering in B1 below.
+
+## Lens 2 — Correctness, ownership, failure atomicity
+
+- **B1 — BLOCKING (ordering):**
+  - Where: scheduler.zig:5079 sends EXIT/DOWN in step 5b, but the held envelope is only reclaimed after it, at 5089 (step 5c).
+  - Why it matters: on the multi-core pool, a monitor can wake on another core and read `Blob.live_count()` before the dying core reaches 5c.
+  - Three committed cells assert the opposite order and are therefore racy: P10 (test/concurrency/process_fault_test.zap:100), S6 (wrong_kind_receive.zap:34, "blobs live after=0") and S7 (raw_receive_flight.zap:31).
+  - The existing kernel already promises "fully dead ⇒ reclaimed" for owned blobs: step 4b drains the ledger before signals, and abi.zig:8246 relies on that. Custody breaks the promise.
+  - Fix: move the held-envelope reclaim before 5b, right after 4d. It does not depend on `closeAndQuiesce`, because the envelope is not in the mailbox and the reclaim goes back to the sender's origin page. Then add a kernel cell on the production pool with 2 or more cores in which the monitor reads the flight reclaim count when DOWN arrives; it must be 1.
+- **Thread-local slots fully deleted, no fallback: yes** (runtime.zig:1777–1873). The new `blocking_phase_process` thread-local records which process a pool thread is running, not raise state.
+- **Exit reason = kind atom: yes.** The Q2 reserved-reason mapping does not apply to faults, since the three kinds are runtime constants and cannot collide with a reserved reason. CP6 needs the mapping for raise kinds.
+- **Links and monitors:** `exitFaulted` calls `exitSelf(.abnormal, atom)`, so step 5b notifies each link and monitor once with the right reason.
+- **`ExitReason.faulted` plumbing is consistent:** teardown classification, trace kind, counters, pool totals, the stress tally and the recycle reset.
+- **S6/S7 rewrites still prove what they claimed:** the located kind-fault text, the receive type, "nothing adopted", and that the child never continues. They now also show that only the child dies, apart from the B1 race on the blob count.
+- **Non-blocking (T8 residual):**
+  - Where: abi.zig:962 turns a seeded-simulator deadlock (`AllProcessesWaiting`) into `catch null`, which becomes `unjoined`. `runRootProcessMain` (runtime.zig:9800) only exits non-zero for `abnormal`.
+  - Effect: a deadlocked seed exits 0, which blinds the P7 and S-SEED sweeps.
+  - Fix: after a join, treat any category other than `normal` as exit 1.
+- **Non-blocking (spec §4.2 and §7.8 deviation):** an exhausted trace pool is silent, because `emitErrorReturnTraceSection` (runtime.zig:18020) just returns. The spec says the report must say the trace is unavailable. Fix: record a dropped-trace bit and print it, and add the §7.8 fault-injection cell.
+- **Non-blocking (no fallbacks):** CP1a's `@hasDecl` presence shims are still there after CP2: abi.zig:10159–10162, 10506–10510 (which falls back to `zap_proc_exit` in place of a fault exit), 10583, 10715, 10755, and panic_guards.zig:260. Delete them.
+- **R3 as a named expected-red until CP6: acceptable only in a weak sense.** Non-blocking:
+  - It returns an error unconditionally and asserts nothing, so it is a TODO rather than a behavioral red. It cannot go green without being rewritten.
+  - It also lives in the gate-off host tests, where the process-level V361 property cannot be shown.
+  - It keeps root `zig build test` red from CP2 through CP6, so every lane will have to explain this failure.
+  - Fix: ledger it as an expected-red, or better, delete it and write the real red in the CP6 set (or now, through a child harness).
+- **Non-blocking:** a process-local fault render calls `flushStdoutBuf` on the process-wide stdout buffer (runtime.zig:457–467, documented as single-threaded) while other cores keep writing. `report_lock` (runtime.zig:19124) also does not serialize with the image-ending path (`enterCrashReport`). This is cold-path only; record it.
+- **Audit item for the CP5 I14 source audit:** a process-local exit is only safe if no compiled Zap callback ever runs while the runtime holds a lock shared across processes, or mid-way through changing shared state. I found no such caller of the three sinks.
+- **CP7 carry:** docs/memory-manager-abi.md:1822–1837 still describes the old interim behavior (a whole-image panic that reclaims nothing).
+- **B3 — BLOCKING (missing evidence):**
+  - CP2 changes every compiled `try`/`rescue` and every crash report (the render was split in two). It adds new fatal contracts: K1, K2, peek-on-empty, and "raise transport outside a process".
+  - The handoff shows none of the §7.6 gates that would catch a regression: `golden-corpus` (phase_2a_*, phase_4a_ert_chain_display, phase_2f_gp1_match_fail), `abort-json-acceptance`, `crash-portability-acceptance`, `tracking-leak-freedom`, or the raise/rescue Zest suites in both gates using the per-suite base-versus-change recipe.
+  - A static scan found no lexical double-raise try bodies. Back-to-back raising callees can't be ruled out statically.
+  - These must run before CP2 is marked verified.
+
+## Lens 3 — Performance
+
+- **Hot send/receive path with no raise: negligible.**
+  - Custody adds one load/compare/store at the pop and one at the free, plus one extra argument.
+  - Teardown adds the record discard and three resets on recycle.
+  - The PCB grows by about 48 bytes.
+- **Non-blocking — the `try` happy path got slower until CP3:** every non-raising `try` still polls `Kernel.raise_occurred` (runtime.zig:20542). That poll is now an extern call to `zap_proc_raise_pending` (abi.zig:5398), which does a thread-local lookup and three pointer chases. It also computes an origin it does not need. Before CP2 the poll was one thread-local load. CP3 deletes the poll. If CP3 slips, compute the origin only in stash/take.
+- **Non-blocking — the raise path takes one global spin lock twice:** once at stash (process.zig:546) and once at take (574), so raise-heavy code on several cores contends on one cache line.
+  - Stash also takes a buffer for a zero-length capture (runtime.zig:1801 always passes the address array). Skip the pool when `trace_len == 0`.
+  - Consider a per-core free list or a lock-free Treiber stack (the `pushReattach` pattern).
+  - Measure §10 scenarios (a), (b) and (f) at CP7.
+
+## Duplicated record checks (kernel vs runtime.zig) — BLOCKING (B2), and the lane's request is right
+
+- `ImageRaiseRecord` (runtime.zig:1830) repeats the `RaiseRecord` contract, and repeats its diagnostics as string literals. CLAUDE.md forbids this, and nothing tests the gate-off copy's K1/K2.
+- No duplicate-free alternative exists without a build change. runtime.zig is compiled standalone for user binaries, so it can only import named sibling modules.
+- The established precedent is `zap_socket_table`, `zap_socket_io` and `zap_atom_interner`: a std-only file under src/runtime/concurrency/ that `stageTrustedModule` stages (zir_backend.zig:598–613) and that build.zig:1353–1358 adds as an anonymous import for host tests.
+- Grant it:
+  1. Split `RaisedBox`, `RaiseOrigin`, `RaiseTraceBuffer`, `RaiseTracePool`, `RaiseRecord` and the diagnostics into a std-only `raise_record.zig`.
+  2. Register it as `zap_raise_record`.
+  3. Make the gate-off record `var image_record: RaiseRecord = .empty` with its own page-backed pool.
+  4. Delete `ImageRaiseRecord`.
+- Land this before CP3's `RaiseTransport` rename touches the same code.

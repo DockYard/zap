@@ -265,6 +265,14 @@ pub struct StructTest {
       assert(updated.y == 20)
     }
 
+    test("an annotated update keeps the fields it does not set") {
+      config = %Config{name: "first", count: 5, enabled: false}
+      renamed = (%{config | name: "second"} :: Config)
+      assert(renamed.name == "second")
+      assert(renamed.count == 5)
+      assert(renamed.enabled == false)
+    }
+
     test("original is unchanged after update") {
       original = make_point(5, 6)
       _updated = update_x(original, 99)

@@ -1,0 +1,80 @@
+CD-10: VERIFY
+CD-11: VERIFY
+CD-12: CHANGES REQUESTED
+
+This was a read-only review at HEAD 227476d0. I made no edits and ran no builds or tests. Everything below comes from reading the code, the ledger and `git show`.
+
+## CD-10 (function-head `in` guard fails to emit)
+
+**The root cause is the one CS-45 claims, with one wording fix.**
+- `value in collection` becomes the protocol call `Membership.member?(collection, value)` (src/desugar.zig:1276-1295).
+- For a list, that call goes to the List implementation, `pub fn member?(list :: List(element), value :: element)` (lib/list/membership.zap:10). That function is generic, so each call to it has to be specialized.
+- Before ba6f79ad, the specializer (src/monomorphize.zig) never looked inside guards. At `ba6f79ad^`, `clause.refinement` (the guard) appears only in clone, callee-collection, fold and spawn-site code, never in the scan or rewrite passes. So the call in the guard was never specialized, and it stayed a call to a function that did not exist. That matches the recorded `call_named: EmitFailed` at `GuardTest__classify__day__1`.
+- At HEAD, `scanClause` (src/monomorphize.zig:2683-2689) and `rewriteClause` (:4012-4015) both handle the guard before the body.
+
+**Test.** test/guard_test.zap, describe "in operator", has 4 tests on function-head guards:
+- "in operator in guard" (:204) and "in operator guard fallthrough" (:208), both on `fn classify_day(n :: i64) -> String if n in [1, 2, 3, 4, 5]` (:225).
+- "not in operator in guard" (:212) and "not in operator guard fallthrough" (:216), both on `classify_non_primary(...) if n not in [1, 2, 3]` (:233).
+- The file has 44 tests, matching the ledger's "44 tests, 0 failures".
+
+**Other function-head guard shapes.** I found none still failing by reading:
+- A local function's guard (P0-07-REPRO-LOCAL-FUNCTION-GUARD) is fixed in fa338da5. test/where_bound_call_sites_test.zap:29-32 now asserts both of its clauses.
+- A guard calling a generic function is also pinned by `label/1` in the same file.
+
+**Findings (non-blocking):**
+- F1, ledger wording. The resolution calls this "a bounded generic call". `List.member?` has no `where` bound; it is an ordinary generic function. The CS-45 commit message itself says "Guard scanning also compiles guards that call generic functions." Fix: say "a generic (Membership/List impl) call in a guard, never scanned by the specializer", and drop the caveat that the attribution was "not from a fresh reading".
+- F2, optional coverage. No function-head guard test covers `in` against a Map, which is also generic, or a Range. Add one only if a use case comes up.
+
+## CD-11 (union dispatch hoisted a refutable field test)
+
+**The defect is fixed: a field test on the dispatch parameter now runs only inside its own variant's branch.**
+- `groupDispatch` (src/ir.zig:10726) admits union dispatch only through `unionDispatchTypeNames` (:10992). That function looks only at parameter types and admits any patterns or guards on purpose.
+- The fix is in the lowering, not the admission check. `lowerGroupDispatch`, union branch (:10492-10519), builds one case per variant. Each case contains only the clauses whose parameter type is that variant (`sumDispatchBranchClauses`).
+- Each case then goes through `lowerSumDispatchBranch` (:10616). That narrows the parameter to the variant's payload with `param_get` and runs `lowerClauseDecisionTree` (:10673) over that case's clauses with their full patterns and guards.
+- So a field sub-pattern like `%Leaf{weight: 0}` can only be compiled inside the Leaf case, and every case ends in the no-match. There is no longer any path that hoists it.
+- The old checker that read only `type_name` is gone.
+
+**What pins it:**
+- Suite test (test/sum_parameter_dispatch_test.zap):
+  - "checks a literal field inside a struct pattern" (:49) on `zero_leaf_or_node(%Leaf{weight: 0} :: Leaf)` beside `(%Node{value: value} :: Node)` (:350-356). This is the `region(%Rect{width: 0})` shape.
+  - "reaches the catch basin when no clause matches" (:55): a Leaf with weight 5 reaches the `~>` catch basin.
+  - "checks a guard and several clauses of one struct type" (:60, `weight_class` :366-380).
+- IR unit tests (src/ir.zig):
+  - "union dispatch binds the variant payload and checks a struct sub-pattern" (:30072) checks the structure directly: the Alpha case holds 1 `guard_block` and 1 `match_fail`, and the Beta case holds no `match_fail`.
+  - "a literal field inside a struct pattern can fail to match" (:29923) uses two structs with the same field name.
+
+**Findings:**
+- F3, ledger state (non-blocking for CD-11 itself). The resolution says it is "awaiting the CS-55 follow-up and its re-critic". Both have happened:
+  - Critic iteration 33 reviewed 2e2d990f, and iteration 35 reviewed 44290933 and 98a30d73.
+  - Iteration 35 left B1 open: a self tail call through union dispatch with a `borrowed` dispatch parameter leaks one reference per loop iteration. It is tracked as P0-07-REPRO-BORROWED-SELF-TAIL-LEAK, and no commit after 44290933 touches it.
+  - B1 is a memory-ownership defect on the path CD-11's fix opened, not the classifier defect.
+  - Fix: mark CD-11's own defect verified, and change the gate text to name P0-07-REPRO-BORROWED-SELF-TAIL-LEAK as the remaining CS-55 item rather than "awaiting re-critic".
+- F4, suggestion. Every runtime suite case pairs structs with different field names (Leaf.weight vs Node.value, Bag.items vs Shelf.counts). If hoisting ever came back, these would fail at compile time (fail-closed), not silently. A suite case with two structs sharing a field name, such as `%A{value: 0}` beside `%B{value: v}`, would also catch a silent wrong-clause regression at runtime. The IR test at :30072 already pins the structure.
+
+## CD-12 (optional dispatch admitted a literal on the optional parameter)
+
+**The classifier part is fixed.**
+- `canOptionalDispatch` (src/ir.zig:10905) now admits any patterns by design. `lowerGroupDispatch`, optional branch (:10520-10538), splits the clauses into a nil branch and a value branch.
+- The value branch narrows the parameter to the unwrapped value and runs the decision tree, which checks the literal 7 against that narrowed value.
+- In the nil branch, only the `nil` literal is treated as matching (:10684).
+- Every clause is kept, in source order within its branch.
+
+**What pins it:**
+- Suite test (test/sum_parameter_dispatch_test.zap):
+  - "checks a literal clause beside the binding clause" (:18) on `seven_or_other(nil)` / `(7 :: i64)` / `(_other :: i64)` (:302-312).
+  - "checks a guarded clause" (:24) and "reaches the catch basin when no clause matches" (:36), on `seven_or_positive` (:314-324).
+- IR unit tests (src/ir.zig): "optional dispatch keeps every payload clause and checks its pattern" (:29997) and "a nil clause beside a literal and a binding payload clause dispatches on the optional" (:29863).
+
+**F5, BLOCKING (ledger correctness).** The entry is marked closed, but the compile error it records still happens at HEAD, from a different cause.
+- The recorded fixture `.scratchpad/r2-critic/f06a9_optional_dispatch_param.zap` calls `describe_count(7)` with a bare integer literal.
+- The error `expected optional type, found 'comptime_int'` comes from `emitOptionalParam` (src/zir_builder.zig:5458-5462). It still turns any optional parameter whose payload is not a struct into `anytype`, so a literal 7 reaches the nil check as a `comptime_int`.
+- That cause is P0-07-REPRO-INT-LITERAL-TO-OPTIONAL-PARAM, which is still `reproduced_open`.
+- The suite test deliberately avoids it by passing `maybe_number(7)`. Its own comment at :12-16 says a bare literal "fails to compile for a separate reason".
+- That error was never the classifier's to begin with: a rejected group sent to the decision tree fails the same way ("comparison of 'comptime_int' with null", per the CS-54 repro note).
+- So "Closed by P0-07-CS-60" is true for the admission defect but false for the recorded symptom.
+- Fix (ledger only):
+  - Split the entry: the admission/miscompile part is closed by CS-60 at 5e3b3f60, pinned by the tests above.
+  - Move the recorded compile error to P0-07-REPRO-INT-LITERAL-TO-OPTIONAL-PARAM, and add that ID to `relates_to`.
+  - Either keep CD-12 open until that repro is fixed, or say explicitly that the original fixture is still red at HEAD.
+  - When the repro is fixed, add a suite case calling `seven_or_other(7)` with a bare literal.
+- F3 (the B1 gate wording) applies here too, though B1 itself is union-only. Critic iteration 33 found the optional-dispatch tail-call path sound.

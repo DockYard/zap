@@ -2367,6 +2367,21 @@ test "snapshot validation rejects same-size file content edits" {
     try std.testing.expectEqualStrings(file_path, changed_stats.miss_path);
 }
 
+/// Returns once a file written in `dir` gets a later time than the file at
+/// `sub_path` has. File times advance in steps (a scheduler tick on Linux), so
+/// files written in a row can share one, and an identity manifest that is not
+/// newer than every file it describes is not trusted.
+fn waitForLaterFileTime(dir: std.Io.Dir, sub_path: []const u8) !void {
+    const written = try dir.statFile(std.testing.io, sub_path, .{});
+    while (true) {
+        try dir.writeFile(std.testing.io, .{ .sub_path = "file-time-probe", .data = "" });
+        const probe = try dir.statFile(std.testing.io, "file-time-probe", .{});
+        if (probe.mtime.nanoseconds > written.mtime.nanoseconds and
+            probe.mtime.nanoseconds > written.ctime.nanoseconds) return;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
 test "Zig lib identity manifest reuses file hashes on unchanged second call" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
@@ -2375,6 +2390,7 @@ test "Zig lib identity manifest reuses file hashes on unchanged second call" {
     tmp_dir.dir.createDirPath(std.Options.debug_io, "zig-lib/std") catch return error.Unexpected;
     tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zig-lib/std/start.zig", .data = "pub const start = true;" }) catch return error.Unexpected;
     tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zig-lib/build_runner.zig", .data = "pub fn main() void {}" }) catch return error.Unexpected;
+    try waitForLaterFileTime(tmp_dir.dir, "zig-lib/build_runner.zig");
 
     const root = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
     defer allocator.free(root);
@@ -2624,6 +2640,7 @@ test "compiler identity manifest reuses executable hash on unchanged second call
     defer tmp_dir.cleanup();
 
     tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap", .data = "compiler bytes" }) catch return error.Unexpected;
+    try waitForLaterFileTime(tmp_dir.dir, "zap");
     const root = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
     defer allocator.free(root);
     const compiler_path = try std.fs.path.join(allocator, &.{ root, "zap" });
@@ -3193,6 +3210,10 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
         .zig_lib_dir = "/lib/zig",
         .zig_lib_identity_digest = [_]u8{1} ** 32,
         .compiler_identity_digest = [_]u8{2} ** 32,
+        // These default to the machine the test runs on, which must not
+        // equal one of the deltas below.
+        .host_arch = "aarch64",
+        .host_os = "macos",
     };
 
     // Order invariance: the same opt list reversed keys identically.

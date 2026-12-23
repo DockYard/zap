@@ -1,0 +1,129 @@
+===== 2026-09-25T10:47:19.922Z 5975
+<result>**Round-3 critic report: error-pipe step names**
+
+**Verdict:** one BLOCKING finding, with a one-line fix. The rest of the redesign reads as sound.
+
+**1. BLOCKING: a closure-valued parameter or binding at a step position is silently rebound to a function.**
+- `pipeStepAtPipedArity` (src/hir.zig:9713-9731) retargets any `.call`. If `buildExpr` returned a `.closure` target (the callee is a parameter or bound variable, src/hir.zig:7990-8019) and a same-named family exists at the piped arity, the step becomes `.direct` to that function.
+- Example: `fn run(v, check) { v |&gt; validate() |&gt; check() ~&gt; … }` next to a struct `check/1`.
+- Ordinary calls let bindings win, and so does the type checker (src/types.zig:11152+, a synthetic call).
+- At HEAD this compiled to "unknown", a loud failure. It now calls a different function, the same lexical-scope class as round 2.
+- Fix: retarget only when `built_expr.kind.call.target` is `.direct` or `.named`, and add a Zest red test.
+
+**2. NON-BLOCKING: a shared local's `struct_prefix` is last-writer-wins.**
+- Locals are shared, not cloned, into specializations (src/monomorphize.zig:3621), and cross-struct specializations go into the calling struct (src/monomorphize.zig:391-406).
+- In the whole-program builder (src/compiler.zig:15437) the recorded prefix can be the generic's struct, which is never built. The result is a compile failure.
+- The per-struct pipeline (src/compiler.zig:7147) is correct because each builder scans only its own struct.
+
+**3. NON-BLOCKING: `.direct` steps can name symbols that are never emitted.** All of these fail to compile, and all failed at HEAD. None is silent, so CS-45's "every escape fails to compile" still holds.
+- Type-only overload groups, which are emitted only as `__clause_N` (src/ir.zig:8306-8330).
+- Generic or bounded groups (src/ir.zig:22203). Steps are never specialized, and the comment at src/monomorphize.zig:3207-3210 ("IR calls it by name") is now stale.
+- Capturing locals: captures are prepended only on the ordinary `.direct` path (src/hir.zig:8114-8136).
+- Now that the IR has the group, it could report a located diagnostic (e.g. `reportCallToUnjudgedBounds`, src/ir.zig:6284) instead of the zap_runtime fallback.
+
+**4. NON-BLOCKING: two id-to-group lookups with different coverage.**
+- `callTargetReturnType` and `errorPipeStepResultType` resolve `.direct` through `hirFunctionGroupById` (src/ir.zig:6510, top-level groups of the current program only).
+- So local, cross-struct and top-level step results stay unstamped and `.trivial` (the V11/leak risk). Locals were unstamped at HEAD too.
+- `function_groups_by_id` already covers these, which makes the pair a duplication smell under CLAUDE.md.
+
+**5. NON-BLOCKING: step 0 can build an unused `__try`.** Registration now accepts `.direct` for step 0 (src/ir.zig:18452-18458). Its `is_dispatched` is judged at args+1 (src/hir.zig:9766-9776), but it is lowered with `lowerExpr` (src/ir.zig:20978). The cost is code size only.
+
+**6. NON-BLOCKING: `UnknownFunctionGroup` has no span or diagnostic.** It surfaces as "Error during IR lowering" (src/compiler.zig:5398-5402). I found no reachable path.
+
+**7. NON-BLOCKING (performance):**
+- Each per-struct build puts every group in the program into `function_groups_by_id`. That is S×G integer-keyed puts, the same order as the existing `known_function_names` pass.
+- `groupSymbolName` adds one alloc and free per group per build; formatting once would avoid it.
+
+**Checked and sound:**
+- **Scope:** steps use the same scope choice as ordinary calls (src/hir.zig:8020), through nested blocks, local bodies and closures. A local that shadows a struct function wins exact-arity first (src/scope.zig:1382). A family missing from `family_to_group` falls back the same way ordinary calls do. Per-struct HIR builders never alias ids for imported families.
+- **`is_dispatched`:** consistent whenever an exact family exists. It diverges only for families reached through defaults, which was recorded earlier.
+- **Map coverage:** `known_name_program` is the post-monomorphization `combined_hir`, so struct, top-level, specialization and model-clone ids are recorded. Pointers are stable. Locals are never cloned on their own. The scan records a block's locals before visiting anything nested. Closures are `.block` expressions and get scanned. The scan switch is exhaustive.
+- **Naming:** `groupSymbolName` equals `name_str` for regular groups, the "anonymous" fallback, `__mm_` model clones and `__try`.
+- **Ownership:** `buildFunctionGroup` and `buildTypedClauseEntrypoint` keep their structure exactly. `local_name` is still a fresh owned allocation stored in `Function.local_name`, and the errdefers are unchanged.
+- **Resolvers:** the `resolveBareCall` defer is safe because it returns `name`, never `mangled_name`. `resolveQualifiedCall` is equivalent to the code it replaced. Freeing unused candidates is safe.
+- **Pre-scan:** `current_struct_prefix` is saved and restored correctly.
+===== 2026-09-25T14:38:19.754Z 5502
+<result>**Verdict: one BLOCKING regression.** The HIR half now marks some qualified steps as dispatched even though the callee's IR build will never create a `__try` for them. Programs that compiled before this change now fail to compile. The IR and compiler halves are sound.
+
+## Findings
+
+1. **BLOCKING: cross-struct steps into exhaustive families now fail to compile.** `familyCanFailToMatchInScope` returns true for any family with more than one clause (src/hir.zig:4697-4699). IR builds a variant only when `uses_decision_tree` is set, which happens only on the fallback branch (src/ir.zig:9057, 9285-9286). Integer-switch dispatch with a total last clause (8831) and optional dispatch (8928) take earlier branches, so no variant is built.
+   - Before: `x |&gt; Foo.node_value() ~&gt; {...}` with `fn node_value(nil)` + `fn node_value(n :: Node)` failed to resolve in the caller's scope. It became a plain call, compiled, and ran correctly because the family is exhaustive.
+   - Now: it emits `try_call_named Foo__node__value__1__try`, and compilation fails with "undeclared identifier".
+   - This is the same defect as notes item 1, which until now only affected same-struct steps. The change extends it to every qualified call.
+   - Fix: land item 1 in this checkpoint, so that HIR's "can fail to match" decision and IR's variant decision come from one source of truth. Add a test for the cross-struct optional case.
+
+2. **NON-BLOCKING: the dispatch decision can use a different scope from the call it describes.** hir.zig:9823-9826 decides using the name as written. The call's actual `.named.struct_name` is `dispatched_mod`, which may already have been rewritten to the protocol impl (7960-7966).
+   - For a protocol-qualified step like `Error.x()`, `ambiguousBareStructReference` returns null because the name exactly matches a protocol (4011-4016).
+   - `callQualifierScope` then takes the first struct whose leaf name matches, e.g. `Framer.Error` (4981-4984, 10586-10587). The decision is made in an unrelated struct's scope.
+   - Fix: decide from the built step's own target (`hir_expr.kind.call.target`), so the decision and the IR resolution agree by construction.
+
+3. **NON-BLOCKING: an ambiguous qualifier reports its error twice.** The new `callQualifierScope` call at 9825 repeats the error the step's own `buildExpr` already raised at 7966. `reportHirBuilderErrors` does not deduplicate.
+
+4. **NON-BLOCKING: two gaps in the new scan's error handling** (compiler.zig:7151-7157).
+   - `UnknownFunctionGroup` adds no diagnostic, so the build returns `IrFailed` silently. The per-struct wrapper falls back to "Error during IR lowering" (5402-5405); mirror that `hasNewErrors` / `failWith` fallback here.
+   - A budget failure now stops IR lowering before any struct is built. The old loop recorded the failure and kept going, collecting every struct's diagnostics. There is no duplication: the scan returns before any per-struct build runs.
+
+5. **NON-BLOCKING: test gaps.** Untested: a top-level function called from inside a struct, a single-clause callee with a pattern, a bare imported step (`.direct`, now fixed as a side effect), and the finding-1 shapes.
+
+## Checked and found sound
+
+- **Name agreement:** the scan and each build use the same prefix per struct (`structNameToPrefix(mod.name)`) and the same known names over the monomorphized `combined_hir`.
+  - `.direct` steps: `groupSymbolName(group, null, emitted.struct_prefix)` produces the same string as `name_str` (ir.zig:9106-9109).
+  - Nested local groups: registered during the scan with their enclosing struct's prefix; their `__local_&lt;id&gt;` names match.
+  - Monomorphized clones: the scan runs after monomorphization.
+  - Top-level functions: prefix null in both.
+  - Impl functions: they are struct groups (`ImplInfo` holds ids only).
+- **The assert (ir.zig:9349) cannot fire:** the optional/union parameter indices are only set when there is more than one clause, and `uses_decision_tree` is only reached after both are null.
+- **No duplicate variant symbols:** each group is built by exactly one builder. The whole-program path passes null and is unchanged.
+- **No dangling reference:** `requested_try_variants` is only read during `compileHirToIr`, and the scan builder's `defer deinit` comes after all builders finish.
+- **Scan builder state:** it needs no `current_hir_program` or `known_name_program`.
+- **Performance:** one extra O(program) registration and scan, plus one hash lookup per group. Each per-struct builder already registers names over the whole program, an existing O(structs × groups) cost that dwarfs the addition. The per-struct scans are now redundant for try names but still record local groups, so they must stay.
+
+I only read code; nothing was modified or run.</result>
+<usage><subagent_tokens>144581</subagent_tokens><tool_uses>37</tool_uses><duration_ms>317299</duration_ms></usage>
+</task-notification>
+===== 2026-09-25T15:18:17.302Z 10953
+<result>The checkpoint has three BLOCKING problems. One is a regression the change introduces. One sends a no-match in some optional-dispatch callees to a panic instead of the basin. One makes some steps silently run the wrong clause. A fourth BLOCKING item is a duplication issue under CLAUDE.md, which is a judgement call. The cross-struct fix itself (the program-wide scan plus `requested_try_variants`) looks right.
+
+The working tree changed while I was reviewing. The unit test became "one struct-pattern clause per struct type", and the `tree_weighed` union case was dropped from `catch_basin_exhaustive_step_test.zap`. Findings are against the latest state. This was read-only: I built and ran nothing.
+
+## BLOCKING
+
+**B1. Regression (introduced): a step that leaves out a trailing defaulted parameter now fails to compile when the callee can fail to match.**
+- **Shape:** `fn scale(v :: i64, factor :: i64 = 2) -&gt; i64 if v &gt; 0 { v * factor }` with `x |&gt; scale() ~&gt; { _ -&gt; 0 }`.
+- **At HEAD:** HIR's `is_dispatched` resolved at the exact piped arity (1), found nothing, and emitted a plain `call_named`. The ZIR filled the default, so it compiled.
+- **Now:**
+  - `pipeStepAtPipedArity` (hir.zig:9679) resolves allowing defaults to the `scale/2` group, and `errorPipeStepCallCanFail` says it can fail.
+  - That step becomes a `try_call_named S__scale__2__try` with one argument.
+  - The ZIR `try_call_named` path (zir_builder.zig:8448-8475) never calls `appendDefaultArguments`; only `call_named` does (zir_builder.zig:8352).
+  - The `__try` `Function` record (ir.zig:9399-9422) carries no `.defaults`, so Zig reports an argument-count error.
+  - The ledger already recorded this gap ("try_call_named fills no defaults"). The HIR exact-arity check was what kept it hidden.
+- **Fix:** copy `defaults` onto the `__try` variant and have ZIR `try_call_named` call `appendDefaultArguments` the way `call_named` does. Add a Zap test covering both a match and a no-match.
+
+**B2. Soundness: the predicate says optional dispatch cannot fail, but its lowering can (ir.zig:10596-10599 vs 8963-8999).**
+- `canOptionalDispatch` (ir.zig:10717-10780) checks guards and patterns on *other* parameters. It never checks the dispatch parameter's own pattern in the payload clause.
+- **Shape:** `fn route(nil) -&gt; ...` plus `fn route(&lt;&lt;"GET ", rest :: binary&gt;&gt;) -&gt; ...`, with `line |&gt; route() ~&gt; { _ -&gt; :not_found }` given `"POST /"`.
+  - The lowering emits a binary guard plus `match_fail`, so the call panics instead of reaching the basin.
+  - At HEAD this was a compile error (undeclared `__try`). It now compiles and panics, which is exactly the class of bug P0-07 is fixing.
+- The predicate cannot simply return true here: the variant build asserts there is no optional dispatch (ir.zig:9321).
+- **Fix (root cause):** `canOptionalDispatch` should return null when the payload clause's dispatch-parameter pattern can reject its argument (`patternCanFailToMatch`, excluding the nil literal). That sends the group to the decision tree, where the predicate and the variant already agree.
+
+**B3. Soundness (pre-existing miscompile, newly reachable through `~&gt;`): union and optional dispatch silently pick the wrong clause.**
+- **Optional dispatch:**
+  - The lowering loop (ir.zig:9014-9020) overwrites `struct_instrs_result` for each non-nil clause, and literal payload patterns are never checked.
+  - Example: `fn f(nil)`, `fn f(0 :: i64)`, `fn f(n :: i64)`. The `f(0)` clause is dropped. With only `f(nil)` and `f(0 :: i64)`, calling `f(5)` runs the `0` clause.
+- **Union dispatch:**
+  - `unionDispatchTypeNames` (ir.zig:10858-10890) accepts `%Alpha{value: 0}`, or any pattern at all on a struct-typed dispatch parameter, including pins. The `union_switch_return` lowering (ir.zig:8871-8918) only binds fields.
+  - So `f(%Alpha{value: 5})` runs the `%Alpha{value: 0}` clause.
+- For `~&gt;` steps these shapes were compile errors at HEAD. Now the predicate calls them "cannot fail", so they become plain calls that silently run the wrong clause instead of reaching the basin.
+- **Fix:**
+  - In `unionDispatchTypeNames`, require `!patternCanFailToMatch(dispatch-parameter pattern)`.
+  - In `canOptionalDispatch`, require the same, plus exactly one nil clause and one payload clause.
+- The same fix closes B2.
+
+**B4. Duplication under CLAUDE.md's rule (judgement call).**
+- `groupCallCanFailToMatch` (ir.zig:10579-10602) re-derives `buildFunctionGroup`'s dispatch chain instead of sharing it.
+- Its single-clause branch is a near-copy of `singleClauseMatchesEveryArgument` (ir.zig:11454-11462), differing only by the binary skip.
+- It also doesn't model `buildFunctionGroup`'s early returns for generic groups and type-only overloads (ir.zig:8666-8687); see N1.
+- **Fix:** extract one classifier, for example `functionGroupDispatch(group)` returning inline / inline-with-binary-gate / switch / union(i) / optional(i) / decision_tree. Have `buildFunctionGroup` switch on i

@@ -244,6 +244,7 @@ pub const ScopeKind = enum {
     prelude,
     struct_scope,
     function,
+    macro_clause,
     block,
     case_clause,
     macro_expansion,
@@ -472,7 +473,22 @@ pub const Binding = struct {
     pub fn deinit(self: *Binding, allocator: std.mem.Allocator) void {
         self.scopes.deinit(allocator);
     }
+
+    pub fn position(self: *const Binding) VariablePosition {
+        return .{ .name = self.name, .source_id = self.span.source_id, .start = self.span.start };
+    }
 };
+
+/// Where the source binds a variable. A node keeps its span through macro
+/// expansion and desugar, so the position finds a variable again in every later
+/// collection of the program, each of which gives it a new `BindingId`.
+pub const VariablePosition = struct {
+    name: ast.StringId,
+    source_id: ?u32,
+    start: u32,
+};
+
+pub const VariableSet = std.AutoArrayHashMapUnmanaged(VariablePosition, void);
 
 pub const BindingKind = enum {
     variable,
@@ -1026,6 +1042,48 @@ pub const ScopeGraph = struct {
         segment: *const ast.BinarySegment,
     ) ?BindingId {
         return self.binary_size_occurrences.get(segment);
+    }
+
+    /// The variables that the collected program uses: a reference that the
+    /// collector resolved names them. That is a read, a lexical pin, a repeat of
+    /// the name in its pattern, or the size of a binary segment. The caller owns
+    /// the set.
+    pub fn usedVariables(self: *const ScopeGraph, allocator: std.mem.Allocator) std.mem.Allocator.Error!VariableSet {
+        var used: VariableSet = .empty;
+        errdefer used.deinit(allocator);
+        var reads = self.reference_occurrences.valueIterator();
+        while (reads.next()) |binding_id| try used.put(allocator, self.bindings.items[binding_id.*].position(), {});
+        var patterns = self.pattern_occurrences.valueIterator();
+        while (patterns.next()) |occurrence| switch (occurrence.*) {
+            .lexical_pin, .repeated_bind => |binding_id| try used.put(allocator, self.bindings.items[binding_id].position(), {}),
+            .fresh_bind, .discard => {},
+        };
+        var sizes = self.binary_size_occurrences.valueIterator();
+        while (sizes.next()) |binding_id| try used.put(allocator, self.bindings.items[binding_id.*].position(), {});
+        return used;
+    }
+
+    /// The variables that the collected program binds and never uses, in the
+    /// order it binds them. Those of a macro are left out: a macro uses them
+    /// through `unquote`, which is not collected. The caller owns the set.
+    pub fn unusedVariables(self: *const ScopeGraph, allocator: std.mem.Allocator) std.mem.Allocator.Error!VariableSet {
+        var used = try self.usedVariables(allocator);
+        defer used.deinit(allocator);
+        var unused: VariableSet = .empty;
+        errdefer unused.deinit(allocator);
+        for (self.bindings.items) |*binding| {
+            if (used.contains(binding.position()) or self.isInMacro(binding.scope_id)) continue;
+            try unused.put(allocator, binding.position(), {});
+        }
+        return unused;
+    }
+
+    fn isInMacro(self: *const ScopeGraph, scope_id: ScopeId) bool {
+        var current: ?ScopeId = scope_id;
+        while (current) |id| : (current = self.getScope(id).parent) {
+            if (self.getScope(id).kind == .macro_clause) return true;
+        }
+        return false;
     }
 
     /// Drop a pattern's recorded occurrence. Only staged refresh

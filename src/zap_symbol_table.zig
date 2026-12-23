@@ -19,10 +19,11 @@
 //!
 //! 2. **De-symbolize.** Given a Zap-qualified name (e.g. for a
 //!    `where breakpoint` request from a debugger plugin), the
-//!    consumer must recover the mangled name. We persist the
-//!    Zap → mangled direction in the same table so a single load
-//!    serves both queries — there is no second source of truth to
-//!    drift.
+//!    consumer must recover its mangled names: every specialization
+//!    of a generic function has the generic's Zap name and a symbol
+//!    of its own. We persist the Zap → mangled direction in the same
+//!    table so a single load serves both queries — there is no second
+//!    source of truth to drift.
 //!
 //! The persisted format is a small, fixed-layout binary blob so it
 //! can be (a) written to a sidecar file alongside the artifact and
@@ -89,9 +90,11 @@ pub const Entry = struct {
     /// `<struct_path>.<local_name>` (e.g. `IO.puts__1`,
     /// `Zest_Runtime.run__0`). Always non-empty.
     mangled: []const u8,
-    /// The native module the function is emitted in
-    /// (`ir.Function.struct_name`: the packed symbol prefix
-    /// `Tool.Entry__Point`), or `null` for a top-level function. This is
+    /// The native module the function is emitted in (the packed symbol
+    /// prefix `Tool.Entry__Point` its mangled name is built from), or
+    /// `null` for a function emitted in the root module: a top-level
+    /// function, or the entry function (`App.main`), which keeps a
+    /// declaring struct but is emitted in the root. This is
     /// the name incremental selection keys on, so
     /// `Builder.adoptFromSidecar` decides by it which baseline entries a
     /// selected rebuild re-emitted. It differs from `zap_struct` for a
@@ -290,6 +293,21 @@ pub const Builder = struct {
             zap_module_length: u32,
         };
 
+        // The on-disk entry layout `Reader.entry` and the runtime crash
+        // printer (`ZapSymbolReader.entry`) decode field by field.
+        comptime {
+            std.debug.assert(@sizeOf(PackedEntry) == Reader.packed_entry_size);
+            std.debug.assert(@offsetOf(PackedEntry, "mangled_offset") == 0);
+            std.debug.assert(@offsetOf(PackedEntry, "mangled_length") == 4);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_struct_offset") == 8);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_struct_length") == 12);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_local_offset") == 16);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_local_length") == 20);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_arity") == 24);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_module_offset") == 28);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_module_length") == 32);
+        }
+
         var packed_entries = try gpa.alloc(PackedEntry, self.entries.items.len);
         defer gpa.free(packed_entries);
 
@@ -372,9 +390,12 @@ pub const Reader = struct {
         if (version != format_version) return error.UnsupportedVersion;
         const entry_count = std.mem.readInt(u32, bytes[magic.len + 4 ..][0..4], .little);
         const blob_size = std.mem.readInt(u32, bytes[magic.len + 8 ..][0..4], .little);
-        const entries_offset = header_size + blob_size;
-        const entries_bytes: usize = @as(usize, entry_count) * packed_entry_size;
-        if (bytes.len < entries_offset + entries_bytes) return error.TruncatedBlob;
+        // Checked: on a 32-bit host (`wasm32`) untrusted header counts
+        // could otherwise wrap `usize` past the bounds check.
+        const entries_offset = std.math.add(usize, header_size, blob_size) catch return error.TruncatedBlob;
+        const entries_bytes = std.math.mul(usize, entry_count, packed_entry_size) catch return error.TruncatedBlob;
+        const entries_end = std.math.add(usize, entries_offset, entries_bytes) catch return error.TruncatedBlob;
+        if (bytes.len < entries_end) return error.TruncatedBlob;
         return .{
             .bytes = bytes,
             .entry_count = entry_count,
@@ -463,7 +484,8 @@ pub const Reader = struct {
 
     /// Find an entry by Zap-qualified name `struct + "." + local + "/" + arity`.
     /// Linear scan — used by tooling, not by the hot crash printer.
-    /// Returns the first matching entry.
+    /// Returns the first matching entry; a generic function has one for
+    /// each of its specializations.
     pub fn findByZap(
         self: Reader,
         zap_struct: ?[]const u8,
@@ -780,9 +802,9 @@ test "Reader decodes from a byte-aligned buffer regardless of alignment" {
 // then degrade to mangled symbols for every previously-built struct.
 //
 // `Builder.adoptFromSidecar` reads the prior sidecar and adopts every
-// entry whose `zap_struct` (or, for the root entry-point case, `null`)
-// is NOT in the just-rebuilt selection — those entries are unchanged
-// and remain authoritative. The selected build's freshly-recorded
+// entry of a module (`zap_module`, null for the root's) that is NOT in
+// the just-rebuilt selection — those entries are unchanged and remain
+// authoritative. The selected build's freshly-recorded
 // entries are kept in place. After this call, `encode()` produces a
 // merged sidecar that is byte-deterministic and complete with respect
 // to the unchanged baseline plus the selected rebuild.
@@ -794,7 +816,7 @@ test "Builder.adoptFromSidecar carries forward unchanged-struct entries" {
     try baseline.record(.{ .mangled = "Alpha.do__1", .zap_module = "Alpha", .zap_struct = "Alpha", .zap_local = "do", .zap_arity = 1 });
     try baseline.record(.{ .mangled = "Beta.run__0", .zap_module = "Beta", .zap_struct = "Beta", .zap_local = "run", .zap_arity = 0 });
     try baseline.record(.{ .mangled = "Gamma.work__2", .zap_module = "Gamma", .zap_struct = "Gamma", .zap_local = "work", .zap_arity = 2 });
-    try baseline.record(.{ .mangled = "main", .zap_module = null, .zap_struct = null, .zap_local = "main", .zap_arity = 1 });
+    try baseline.record(.{ .mangled = "main", .zap_module = null, .zap_struct = "Gamma", .zap_local = "main", .zap_arity = 1 });
     const baseline_blob = try baseline.encode();
     defer std.testing.allocator.free(baseline_blob);
 
@@ -854,13 +876,14 @@ test "Builder.adoptFromSidecar drops every entry from selected structs" {
 
 test "Builder.adoptFromSidecar honors include_root flag for entry-point entries" {
     // When the synthetic root was part of the selected rebuild, the
-    // baseline's root entries (those with a null `zap_struct`) must be
-    // dropped — the rebuild speaks authoritatively for them. When the
-    // root was NOT in the rebuild, they must be adopted.
+    // baseline's root entries (those with a null `zap_module`, like the
+    // entry function `Alpha.main`) must be dropped — the rebuild speaks
+    // authoritatively for them. When the root was NOT in the rebuild,
+    // they must be adopted, even if the struct that declares them was.
     var baseline = Builder.init(std.testing.allocator);
     defer baseline.deinit();
     try baseline.record(.{ .mangled = "Alpha.fn__0", .zap_module = "Alpha", .zap_struct = "Alpha", .zap_local = "fn", .zap_arity = 0 });
-    try baseline.record(.{ .mangled = "main", .zap_module = null, .zap_struct = null, .zap_local = "main", .zap_arity = 1 });
+    try baseline.record(.{ .mangled = "main", .zap_module = null, .zap_struct = "Alpha", .zap_local = "main", .zap_arity = 1 });
     const baseline_blob = try baseline.encode();
     defer std.testing.allocator.free(baseline_blob);
 
@@ -868,7 +891,7 @@ test "Builder.adoptFromSidecar honors include_root flag for entry-point entries"
     {
         var rebuilt = Builder.init(std.testing.allocator);
         defer rebuilt.deinit();
-        try rebuilt.record(.{ .mangled = "main", .zap_module = null, .zap_struct = null, .zap_local = "main", .zap_arity = 1 });
+        try rebuilt.record(.{ .mangled = "main", .zap_module = null, .zap_struct = "Alpha", .zap_local = "main", .zap_arity = 1 });
 
         const selected_structs = [_][]const u8{};
         try rebuilt.adoptFromSidecar(baseline_blob, &selected_structs, true);
@@ -910,7 +933,10 @@ test "an entry round-trips the module it is emitted in apart from the struct tha
     defer builder.deinit();
     try builder.record(.{ .mangled = "UseSite.Mapper__pick__first__i64__2", .zap_module = "UseSite", .zap_struct = "Mapper", .zap_local = "pick_first", .zap_arity = 2 });
     try builder.record(.{ .mangled = "Tool.Entry__Point.run__all__2", .zap_module = "Tool.Entry__Point", .zap_struct = "Tool.Entry_Point", .zap_local = "run_all", .zap_arity = 2 });
-    try builder.record(.{ .mangled = "main", .zap_module = null, .zap_struct = null, .zap_local = "main", .zap_arity = 1 });
+    // The program's entry function: a struct declares it, the root module
+    // emits it.
+    try builder.record(.{ .mangled = "main", .zap_module = null, .zap_struct = "Tool.Entry_Point", .zap_local = "main", .zap_arity = 1 });
+    try builder.record(.{ .mangled = "run__script__0", .zap_module = null, .zap_struct = null, .zap_local = "run_script", .zap_arity = 0 });
 
     const blob = try builder.encode();
     defer std.testing.allocator.free(blob);
@@ -925,7 +951,11 @@ test "an entry round-trips the module it is emitted in apart from the struct tha
     try std.testing.expectEqualStrings("Tool.Entry__Point", underscored.zap_module orelse return error.TestUnexpectedResult);
     try std.testing.expectEqualStrings("Tool.Entry_Point", underscored.zap_struct orelse return error.TestUnexpectedResult);
 
-    const top_level = reader.findByMangled("main") orelse return error.TestUnexpectedResult;
+    const entry_function = reader.findByMangled("main") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(entry_function.zap_module == null);
+    try std.testing.expectEqualStrings("Tool.Entry_Point", entry_function.zap_struct orelse return error.TestUnexpectedResult);
+
+    const top_level = reader.findByMangled("run__script__0") orelse return error.TestUnexpectedResult;
     try std.testing.expect(top_level.zap_module == null);
     try std.testing.expect(top_level.zap_struct == null);
 }

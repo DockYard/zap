@@ -1,0 +1,76 @@
+INCREMENTAL: CHANGES REQUESTED
+
+This was a read-only review of the 8 commits `09f7bb4c..d3cb2a03`, the lane C handoff and Check 4 of the earlier critic report. I made no edits, ran no builds or code, and created no files. Every finding below comes from tracing the code.
+
+## BLOCKING
+
+**B1. A failed selected update does not discard the context, so the invariant the commit documents is false. The daemon can then publish the wrong binary without any error.**
+- The invariant is written at `/Users/bcardarella/projects/zap/src/main.zig:10744-10749`. It says the context is non-null only while it holds the program the stored hashes describe.
+- The fresh-context arm keeps it: it discards on failure (`main.zig:11615-11622`). The selected arm does not (`main.zig:11600-11607`).
+- `injectPreparedSelectedAndUpdate` can fail after the Zig update has already succeeded (`/Users/bcardarella/projects/zap/src/zir_backend.zig:1206-1218`). Failures there include the sidecar merge, which is where new defect 1's `DuplicateMangledName` happens, and the sidecar file I/O.
+- By then `publishIncrementalOutput` (`zir_backend.zig:1109-1111`) has already written the new binary to `link_output_path`. The stored hashes and the frontend state still describe the old program.
+- The daemon keeps the session after a `BackendError` (`main.zig:15215`, `else => return err`).
+- The silent wrong binary, step by step:
+  1. Edit `main` only. New defect 1 makes the build fail.
+  2. Revert the edit. The hashes now equal the stored baseline, so the plan is `.selected` with nothing selected and `backend_updated` is false.
+  3. `main.zig:11685` publishes `link_output_path`, which still holds the edited binary, under the cache key of the reverted sources. It overwrites the correct cache entry, and the client installs the wrong binary.
+- If the Zig update itself fails, the abort cannot undo it, because `updateZirRefs` has already consumed `prev_zir` (fork `/Users/bcardarella/projects/zig/src/zir_api.zig:1442-1470`). The failed ZIR stays in the context and later builds report errors for code that has been reverted.
+- Fix: discard the context when `injectPreparedSelectedAndUpdate` fails. The path where prepare fails and the abort succeeds can keep it.
+- This fix must land together with B2. On its own it makes B2 happen every time.
+
+**B2. A fresh context can be given analysis that covers only some of the functions, which is memory-unsafe.**
+- When the frontend rebuilds only the affected functions (`scope=selected`), it returns `analysis_context` and `arc_ownership` for those functions only (`/Users/bcardarella/projects/zap/src/compiler.zig:7644`, `:7669-7670`).
+- `rebuild` takes `fresh_context` whenever there is no context (`main.zig:11522-11526`). Since `86965d0b` that includes the rebuild right after a failed update was discarded. The frontend was not committed, so it still compiles incrementally against its last good state.
+- `injectAndUpdate` then emits every function using that partial analysis.
+- `/Users/bcardarella/projects/zap/src/zir_builder.zig:6519-6530` reads `return_source_locals` from `arc_ownership.get(func.id)`, and those drive release suppression (`zir_builder.zig:1304-1307`, `:11510-11547`). A function with no entry releases the value it returns, which is an over-release and a use-after-free under refcounting managers.
+- Closure tier also falls back to `.escaping` (`zir_builder.zig:7377-7380`), and lambda-set direct calls and stack eligibility are lost.
+- With B1's fix and new defect 1 this becomes deterministic: edit `main`, get the duplicate error, the context is discarded, edit `main` again, and the whole program is emitted with analysis for `main` alone.
+- The same root cause already existed on the selected path, before these commits. A selected module re-emits all of its functions (`zir_builder.zig:4686-4716`), so the unaffected neighbours of an edited function lose their ownership data on every selected rebuild.
+- Fix: every function the backend emits needs whole-program analysis. The frontend should keep the cached per-function analysis and ownership for unaffected functions and merge them with the newly computed ones, next to `mergeCachedAndAffectedFinalProgram`. That fixes both paths.
+- Suggested red test: after a body edit, `result.arc_ownership` must contain an entry for an unaffected function in the same struct that returns a refcounted local.
+
+**B3 (for closing the item, not for landing the 8 Zap commits). `86965d0b` removed the only callers of fork machinery that is still in the fork.** CLAUDE.md says to remove old code entirely, so a fork commit should remove:
+- the exports `zir_compilation_invalidate_file` and `zir_compilation_invalidate_root` (`/Users/bcardarella/projects/zig/src/zir_api.zig:1478-1525`);
+- their references at `/Users/bcardarella/projects/zig/src/main.zig:28-29`;
+- their tests at `zir_api.zig:7561`, `:7667`, `:7771` and `:7875`;
+- the force-invalidation state that only they set: `Zcu.zig:1012` (`zir_injected_invalidated`), `Zcu/PerThread.zig:932-936` and `:1121`, and `zir_api.zig:1005` and `:1461`.
+
+## Check 1: module names (verified)
+- Selection, filtering and hash keys all use `struct_name` exactly as the backend emits it (`main.zig:6084-6137`, `:6187-6223`, `:6600-6630`).
+- No `.`→`_` rewrite or fuzzy name match is left in `main.zig`, `zir_backend.zig` or `compiler.zig`. The incremental session is the only caller of selective emission.
+- `type_definitions_hash` is correct. It is one order-sensitive hash over all `program.type_defs` (`main.zig:6625-6627`), which covers every input of backend Steps 3.5 to 3.7. It is stored at `main.zig:11215` and compared at `main.zig:6147`.
+- Non-blocking: the `__closure_` check at `zir_builder.zig:4577` compares the source-name prefix against packed module names (`____closure__N`), so it never fires for closure function modules. It only fires for the closure's type module, which is re-injected without preparation on every selected update (this is lane defect 4).
+- Non-blocking: the comment at `zir_builder.zig:4770-4772` is stale. Dotted and underscored structs get both a function module and a separate type module.
+
+## Check 2: fresh-context triggers
+- The triggers are complete: frontend force-full, a changed type definition, a change in the module set (count or names), the root disappearing, and no context (`main.zig:6143-6156`, `:6233-6234`).
+- `backendContextOptions` (`main.zig:11233-11295`) matches the old creation in `init` field by field. The kernel object path is now pinned.
+- The fresh path discards the context on failure. The selected path does not, and the fresh path's input can be partial; see B1 and B2.
+
+## Check 3: owner key (verified)
+- `ast.structSourceNameFromSymbolPrefix` (`/Users/bcardarella/projects/zap/src/ast.zig:2077`) is the exact inverse of the encoder: segments never contain `.`, and the encoder only doubles underscores.
+- `ir.Function.struct_name` is only ever produced through `structNameToPrefix` (`/Users/bcardarella/projects/zap/src/ir.zig:7895`, `:21911`; `ir.zig:29759` is a test helper). Closures and `__ZapScriptMain` go through it too.
+- The Foo_Bar silent miss is closed at all three places the IR meets the graph (`compiler.zig:3572-3611`, `:3844`, `:7816-7830`).
+- No graph key is left in the packed form.
+- The graph copies its keys (`/Users/bcardarella/projects/zap/src/incremental_graph.zig:1049`), so decoded names in the build arena are safe.
+- Non-blocking: the decoder quietly halves an even run of underscores. A name that skipped the encoder would decode to the wrong name rather than fail. Today nothing produces such a name.
+
+## Check 4: new defect 1 (confirmed by reading, HIGH severity, its own ledger item, existed before these commits)
+- How it happens:
+  1. `zir_builder.zig:6608-6614` records the entry function (`main` or the root-process name, emitted in the root module) with `zap_struct` set to the function's own struct.
+  2. The sidecar merge drops old entries only when their struct was selected, or when they have no struct and the root was rebuilt (`/Users/bcardarella/projects/zap/src/zap_symbol_table.zig:187-195`). The comment at `:192`, which says entry-point entries have no struct, is false.
+  3. The old `main` entry is kept and recorded again, which produces `DuplicateMangledName` (`zir_backend.zig:929`).
+  4. That surfaces only as a bare `BackendError` (`main.zig:11607`) with no diagnostic.
+- Trigger: any edit that changes `main` but no other function in `main`'s struct. That includes the common one-function `App { main }` shape.
+- Impact: it ends a watch session (`BackendError` is treated as fatal) and fails daemon builds. Combined with B1 it gives the silent wrong binary.
+- A second facet that fails silently: edit a helper next to `main`. `main`'s struct is selected but the root is not rebuilt, so the old `main` entry is dropped and never recorded again. The sidecar loses `main`, and whether the next edit to `main` fails depends on this history.
+- Fix direction: the merge should split entries by the module that emitted them (root or struct module), not by `zap_struct`. The lane's suggested rule, keeping an old entry only when its name is absent from the rebuilt set, fixes the duplicate but not the dropped entry.
+
+## Check 5: dead code (non-blocking unless noted)
+- `zir_backend.prepareUpdate` (`zir_backend.zig:1016`) and `injectPreparedAndUpdate` (`zir_backend.zig:1117`) had no callers before these commits either. They are exactly the in-place full-prepare path that `86965d0b` says cannot be correct, so delete them now. Fork `zir_compilation_prepare_update` (`zir_api.zig:1379`) then has no Zap caller and goes in B3's fork commit.
+- `emittedIncrementalGraphChanged` (`main.zig:6019`) is only used by tests (`main.zig:17826-17829`), and was before as well. It nearly duplicates the new `incrementalEmittedLayoutChanged` and ignores `type_definitions_hash`, which makes it a trap. Delete it with its test.
+- The fork exports orphaned by `86965d0b` are B3 above.
+
+## Other (non-blocking)
+- The test comment at `main.zig:18222` names the module `Probe_Box`. The function module is `Probe.Box`; `Probe_Box` is the separate type module.
+- I agree with lane defects 2, 4, 6, 7 and 8; ledger them. Lane defect 3 is covered by B1.

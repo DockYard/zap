@@ -2722,10 +2722,6 @@ pub const TypeChecker = struct {
     // Current scope tracking for var_ref resolution
     current_scope: ?scope_mod.ScopeId,
 
-    // Track which bindings are referenced (for unused variable warnings)
-    referenced_bindings: std.AutoHashMap(scope_mod.BindingId, void),
-
-
     /// Each `where` bound's resolved struct name (null when it names no
     /// struct), by bound. A bounded clause is resolved again for every call
     /// site that considers it, so the struct-scope search runs once per bound
@@ -2973,7 +2969,6 @@ pub const TypeChecker = struct {
             .errors = .empty,
             .expr_types = std.AutoHashMap(usize, TypeId).init(allocator),
             .current_scope = null,
-            .referenced_bindings = std.AutoHashMap(scope_mod.BindingId, void).init(allocator),
             .ownership_bindings = std.AutoHashMap(scope_mod.BindingId, BindingOwnershipInfo).init(allocator),
             .analysis_context = null,
             .analysis_program = null,
@@ -2993,7 +2988,6 @@ pub const TypeChecker = struct {
             .errors = .empty,
             .expr_types = std.AutoHashMap(usize, TypeId).init(allocator),
             .current_scope = null,
-            .referenced_bindings = std.AutoHashMap(scope_mod.BindingId, void).init(allocator),
             .ownership_bindings = std.AutoHashMap(scope_mod.BindingId, BindingOwnershipInfo).init(allocator),
             .analysis_context = null,
             .analysis_program = null,
@@ -3012,7 +3006,6 @@ pub const TypeChecker = struct {
         self.owned_error_messages.deinit(self.allocator);
         self.errors.deinit(self.allocator);
         self.expr_types.deinit();
-        self.referenced_bindings.deinit();
         self.bound_struct_names.deinit(self.allocator);
         self.ownership_bindings.deinit();
         self.catch_basin_piped_values.deinit(self.allocator);
@@ -8461,18 +8454,6 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// Check if a binding is shadowed by a later binding with the same name
-    /// that IS referenced. This handles the case where the scope collector creates
-    /// duplicate bindings (e.g., function parameters in :zig bridge call scopes).
-    fn isBindingShadowed(self: *const TypeChecker, binding: scope_mod.Binding, bid: scope_mod.BindingId) bool {
-        for (self.graph.bindings.items[bid + 1 ..], (bid + 1)..) |other, other_i| {
-            if (other.name == binding.name and self.referenced_bindings.contains(@intCast(other_i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     fn isSyntheticSpan(span: ast.SourceSpan) bool {
         return span.start == 0 and span.end == 0 and span.line == 0;
     }
@@ -8740,10 +8721,19 @@ pub const TypeChecker = struct {
         }
     }
 
-    pub fn checkUnusedBindings(self: *TypeChecker) !void {
-        for (self.graph.bindings.items, 0..) |binding, i| {
-            const bid: scope_mod.BindingId = @intCast(i);
-            if (self.referenced_bindings.contains(bid)) continue;
+    /// Reports, in source order, the variables of `unused_in_source` that are
+    /// still there once macros have run, unless a macro uses them. What the
+    /// author bound and used is decided by the source alone: a later program has
+    /// lost uses (a macro can drop its argument, desugar drops the base of a
+    /// struct update that sets every field) and has variables nobody wrote.
+    pub fn checkUnusedBindings(self: *TypeChecker, unused_in_source: *const scope_mod.VariableSet) !void {
+        var used = try self.graph.usedVariables(self.allocator);
+        defer used.deinit(self.allocator);
+        var bound: std.AutoHashMapUnmanaged(scope_mod.VariablePosition, ast.SourceSpan) = .empty;
+        defer bound.deinit(self.allocator);
+        for (self.graph.bindings.items) |*binding| {
+            const variable = binding.position();
+            if (!unused_in_source.contains(variable) or used.contains(variable)) continue;
 
             const name = self.interner.get(binding.name);
             if (name.len > 0 and name[0] == '_') continue; // _-prefix convention
@@ -8756,15 +8746,18 @@ pub const TypeChecker = struct {
             // Skip bindings in case clause scopes (pattern match variables)
             const binding_scope = self.graph.getScope(binding.scope_id);
             if (binding_scope.kind == .case_clause) continue;
-            // Skip bindings that are shadowed by a later binding with the same name
-            // in a child scope. The shadowing binding takes the references, leaving
-            // the original appearing "unused". This happens with function parameters
-            // in :zig bridge calls where the scope collector creates duplicate bindings.
-            if (self.isBindingShadowed(binding, bid)) continue;
+            // Skip bindings of a declaration that a later one replaced.
+            if (self.graph.scopeChainRetired(binding.scope_id)) continue;
 
+            try bound.put(self.allocator, variable, binding.span);
+        }
+
+        for (unused_in_source.keys()) |variable| {
+            const span = bound.get(variable) orelse continue;
+            const name = self.interner.get(variable.name);
             try self.addRichError(
                 try std.fmt.allocPrint(self.allocator, "variable `{s}` is unused", .{name}),
-                binding.span,
+                span,
                 "defined here but never used",
                 try std.fmt.allocPrint(self.allocator, "if this is intentional, prefix with underscore: `_{s}`", .{name}),
             );
@@ -8930,34 +8923,7 @@ pub const TypeChecker = struct {
                     try self.checkFunctionDecl(func);
                     if (self.current_scope) |cs| try self.checkDebugAttribute(func, cs);
                 },
-                .macro, .priv_macro => |mac| {
-                    try self.validateMacroBodyDoesNotCallUnderscoreFunctions(mac);
-                    // Macro bodies are compile-time templates that the
-                    // macro engine evaluates at expansion time, not
-                    // code the type checker analyses. Every binding
-                    // introduced inside a macro clause — parameters,
-                    // top-level let-bindings, and let-bindings inside
-                    // any nested construct (if/case/cond/for branches,
-                    // blocks, anonymous functions) — is consumed by
-                    // the macro engine and is typically referenced via
-                    // `unquote(name)` inside a `quote { ... }` template
-                    // rather than the var_ref path the unused-binding
-                    // check tracks.
-                    //
-                    // Mark every binding registered in the macro
-                    // clause's scope or any descendant scope as
-                    // referenced. We walk the scope graph rather than
-                    // the AST because not every scope-creating
-                    // construct (e.g. `if` then/else branches) is
-                    // registered in `node_scope_map`, which would make
-                    // an AST-driven walk unable to locate the right
-                    // binding scope. Bindings are far cheaper to
-                    // enumerate than to retrace through the AST.
-                    for (mac.clauses) |clause| {
-                        const macro_scope = self.graph.node_scope_map.get(scope_mod.ScopeGraph.spanKey(clause.meta.span)) orelse clause.meta.scope_id;
-                        try self.markBindingsInScopeSubtree(macro_scope);
-                    }
-                },
+                .macro, .priv_macro => |mac| try self.validateMacroBodyDoesNotCallUnderscoreFunctions(mac),
                 .attribute => |attr| {
                     try self.checkAttributeDecl(attr);
                 },
@@ -8965,49 +8931,6 @@ pub const TypeChecker = struct {
                     _ = try self.inferExpr(expr);
                 },
                 else => {},
-            }
-        }
-    }
-
-    /// Insert every binding registered in `root_scope` or any
-    /// descendant scope into `referenced_bindings`. Used when handling
-    /// macro declarations so that compile-time-only bindings inside
-    /// macro bodies aren't reported as unused (see the `.macro` /
-    /// `.priv_macro` arm in `checkStruct`).
-    ///
-    /// The scope graph stores parent links but no children list, so
-    /// descendant detection walks each scope's parent chain upward
-    /// looking for `root_scope`. Scope IDs are dense u32 indices into
-    /// `graph.scopes`, so this is a single linear pass over scopes
-    /// followed by a linear pass over bindings — cheap relative to the
-    /// surrounding type-check work.
-    fn markBindingsInScopeSubtree(self: *TypeChecker, root_scope: scope_mod.ScopeId) !void {
-        var in_subtree = std.AutoHashMap(scope_mod.ScopeId, void).init(self.allocator);
-        defer in_subtree.deinit();
-
-        try in_subtree.put(root_scope, {});
-        // Multiple sweeps so a child whose parent has not yet been
-        // marked still gets included. Scopes are appended in
-        // creation order, and a scope's parent is always created
-        // before it, so a single forward pass suffices — but we run
-        // until a sweep adds nothing to be robust to any future
-        // ordering change in the collector.
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (self.graph.scopes.items) |s| {
-                if (in_subtree.contains(s.id)) continue;
-                const parent = s.parent orelse continue;
-                if (in_subtree.contains(parent)) {
-                    try in_subtree.put(s.id, {});
-                    changed = true;
-                }
-            }
-        }
-
-        for (self.graph.bindings.items) |binding| {
-            if (in_subtree.contains(binding.scope_id)) {
-                try self.referenced_bindings.put(binding.id, {});
             }
         }
     }
@@ -10199,7 +10122,6 @@ pub const TypeChecker = struct {
                     // pattern and never reaches this branch.
                     try self.rejectUnderscoreVarRead(vr.name, vr.meta.span);
                     _ = try self.ensureBindingAvailable(bid, vr.meta.span);
-                    try self.referenced_bindings.put(bid, {});
                     const binding = self.graph.bindings.items[bid];
                     if (binding.type_id) |prov| {
                         return prov.type_id;
@@ -11100,8 +11022,7 @@ pub const TypeChecker = struct {
                 // prepended routes resolution through `inferCall`, which
                 // resolves the family at the correct arity (rhs.args.len + 1)
                 // instead of mis-reporting the rhs as a zero-arg call.
-                // For non-call rhs forms we fall back to walking children
-                // so var_refs are still marked as referenced.
+                // For non-call rhs forms we fall back to walking children.
                 if (pipe.rhs.* == .call) {
                     const inner = pipe.rhs.call;
                     var new_args = try self.allocator.alloc(*const ast.Expr, inner.args.len + 1);
@@ -11148,7 +11069,6 @@ pub const TypeChecker = struct {
             .cond_expr => TypeStore.UNKNOWN, // desugared before type checking
             .receive_expr => TypeStore.UNKNOWN, // desugared before type checking
             .intrinsic => |intr| {
-                // Recurse into intrinsic args so var_refs mark bindings as used
                 for (intr.args) |arg| {
                     _ = try self.inferExpr(arg);
                 }
@@ -11566,7 +11486,6 @@ pub const TypeChecker = struct {
             if (self.current_scope) |scope_id| {
                 // First check if it's a variable holding a function
                 if (self.graph.resolveBindingHygienic(scope_id, vr.name, vr.meta.scopes)) |bid| {
-                    try self.referenced_bindings.put(bid, {});
                     const binding = self.graph.bindings.items[bid];
                     if (binding.type_id) |prov| {
                         const t = self.store.getType(prov.type_id);
@@ -11911,21 +11830,11 @@ pub const TypeChecker = struct {
                 return TypeStore.UNKNOWN;
             }
 
-            // :zig.func(args) or :zig.Struct.func(args) — bridge call;
-            // infer args to mark bindings as used. Traverse field access chain
-            // to find the root object (handles :zig.A.B.func nested chains).
+            // :zig.func(args) or :zig.Struct.func(args) — bridge call.
+            // Traverse field access chain to find the root object (handles
+            // :zig.A.B.func nested chains).
             if (isZigBridgeCall(fa)) {
-                for (call.args) |arg| {
-                    _ = try self.inferExpr(arg);
-                    // Mark any var_ref args as referenced directly
-                    if (arg.* == .var_ref) {
-                        if (self.current_scope) |scope_id| {
-                            if (self.graph.resolveBindingHygienic(scope_id, arg.var_ref.name, arg.var_ref.meta.scopes)) |bid| {
-                                try self.referenced_bindings.put(bid, {});
-                            }
-                        }
-                    }
-                }
+                for (call.args) |arg| _ = try self.inferExpr(arg);
                 return TypeStore.UNKNOWN;
             }
             if (fa.object.* == .struct_ref) {
@@ -15372,36 +15281,6 @@ test "inferExpr propagates memo insertion OutOfMemory and clears scoped cache" {
     try std.testing.expectError(error.OutOfMemory, checker.inferExpr(&expr));
     try std.testing.expectEqual(@as(u32, 0), checker.infer_depth);
     try std.testing.expectEqual(@as(usize, 0), checker.expr_types.count());
-}
-
-test "var_ref inference propagates referenced binding OutOfMemory" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    const value_name = try interner.intern("value");
-
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
-    defer graph.deinit();
-    const binding_scope = try createBindingInferenceTestScope(&graph, value_name);
-
-    var checker = TypeChecker.initWithSharedStore(std.testing.allocator, &store, &interner, &graph);
-    defer checker.deinit();
-    checker.current_scope = binding_scope.scope_id;
-
-    var failing_referenced_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    checker.referenced_bindings.deinit();
-    checker.referenced_bindings = std.AutoHashMap(scope_mod.BindingId, void).init(failing_referenced_allocator.allocator());
-
-    const expr = ast.Expr{ .var_ref = .{
-        .meta = testNodeMeta(),
-        .name = value_name,
-    } };
-    try graph.recordReferenceOccurrence(&expr, binding_scope.binding_id);
-
-    try std.testing.expectError(error.OutOfMemory, checker.inferExpr(&expr));
-    try std.testing.expectEqual(@as(u32, 0), checker.infer_depth);
-    try std.testing.expect(!checker.referenced_bindings.contains(binding_scope.binding_id));
 }
 
 test "undefined variable diagnostic propagates visible binding collection OutOfMemory" {
@@ -21817,7 +21696,7 @@ test "unused variable produces warning" {
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&program);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     var found_unused = false;
     for (checker.errors.items) |err| {
@@ -21855,7 +21734,7 @@ test "underscore-prefixed variable no unused warning" {
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&program);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     for (checker.errors.items) |err| {
         try std.testing.expect(std.mem.find(u8, err.message, "_x") == null);
@@ -22071,7 +21950,7 @@ test "used variable no unused warning" {
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&program);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     for (checker.errors.items) |err| {
         try std.testing.expect(std.mem.find(u8, err.message, "variable `x` is unused") == null);
@@ -22105,7 +21984,7 @@ test "variable used in zig intrinsic call is not unused" {
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&desugared);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     for (checker.errors.items) |err| {
         try std.testing.expect(std.mem.find(u8, err.message, "variable `name` is unused") == null);
@@ -22170,7 +22049,7 @@ test "unused function parameter produces warning" {
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&program);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     var found_unused = false;
     for (checker.errors.items) |err| {
@@ -22179,6 +22058,118 @@ test "unused function parameter produces warning" {
         }
     }
     try std.testing.expect(found_unused);
+}
+
+/// The unused-variable check of a program that is type-checked as written.
+fn checkUnusedInOwnSource(checker: *TypeChecker) !void {
+    var unused_in_source = try checker.graph.unusedVariables(checker.allocator);
+    defer unused_in_source.deinit(checker.allocator);
+    try checker.checkUnusedBindings(&unused_in_source);
+}
+
+/// Type-checks `source` as one program, then appends each unused-binding
+/// report to `messages` as `<line>: <message>`, in report order.
+fn collectUnusedBindingReports(
+    alloc: std.mem.Allocator,
+    source: []const u8,
+    messages: *std.ArrayListUnmanaged([]const u8),
+) !void {
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+    try checkUnusedInOwnSource(&checker);
+
+    for (checker.errors.items) |err| {
+        if (std.mem.find(u8, err.message, "is unused") == null) continue;
+        try messages.append(alloc, try std.fmt.allocPrint(alloc, "{d}: {s}", .{ err.span.line, err.message }));
+    }
+}
+
+test "an unused parameter is reported whatever the functions around it bind" {
+    // The report must not depend on which other functions exist or on which
+    // side of this one they are: a manifest build checks the whole stdlib in
+    // one graph, in the order its files were loaded.
+    const ignoring_function =
+        \\  pub fn ignore(count :: i64) -> i64 {
+        \\    42
+        \\  }
+        \\
+    ;
+    const reading_function =
+        \\  pub fn read(count :: i64) -> i64 {
+        \\    count
+        \\  }
+        \\
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var ignoring_first: std.ArrayListUnmanaged([]const u8) = .empty;
+    try collectUnusedBindingReports(alloc, "pub struct Test {\n" ++ ignoring_function ++ reading_function ++ "}\n", &ignoring_first);
+    try std.testing.expectEqual(@as(usize, 1), ignoring_first.items.len);
+    try std.testing.expectEqualStrings("2: variable `count` is unused", ignoring_first.items[0]);
+
+    var ignoring_last: std.ArrayListUnmanaged([]const u8) = .empty;
+    try collectUnusedBindingReports(alloc, "pub struct Test {\n" ++ reading_function ++ ignoring_function ++ "}\n", &ignoring_last);
+    try std.testing.expectEqual(@as(usize, 1), ignoring_last.items.len);
+    try std.testing.expectEqualStrings("5: variable `count` is unused", ignoring_last.items[0]);
+}
+
+test "a variable that macro expansion took away is not reported as unused" {
+    // A macro may take an assignment in its argument for something else than a
+    // variable, such as a setting. Its expansion then replaces the function.
+    const source =
+        \\pub struct Test {
+        \\  pub fn read() -> i64 {
+        \\    timeout = 5
+        \\    6
+        \\  }
+        \\}
+    ;
+    const expanded_source =
+        \\pub struct Test {
+        \\  pub fn read() -> i64 {
+        \\    6
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var parser = Parser.initWithSharedInterner(alloc, source, &interner, 0);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    var expanded_parser = Parser.initWithSharedInterner(alloc, expanded_source, &interner, 0);
+    defer expanded_parser.deinit();
+    const expanded_program = try expanded_parser.parseProgram();
+
+    var collector = try Collector.init(alloc, &interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+    var unused_in_source = try collector.graph.unusedVariables(alloc);
+    defer unused_in_source.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), unused_in_source.count());
+    try collector.refreshStructFunctionDeclarations(&expanded_program);
+
+    var checker = try TypeChecker.init(alloc, &interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&expanded_program);
+    try checker.checkUnusedBindings(&unused_in_source);
+    try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
 }
 
 test "zig bridge call parameters not flagged as unused" {
@@ -22209,7 +22200,7 @@ test "zig bridge call parameters not flagged as unused" {
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&program);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     // No unused variable warnings should be emitted for map or key
     for (checker.errors.items) |err| {
@@ -22245,7 +22236,7 @@ test "nested zig bridge call parameters not flagged as unused" {
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&program);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     for (checker.errors.items) |err| {
         if (std.mem.find(u8, err.message, "is unused") != null) {
@@ -22291,7 +22282,7 @@ test "macro body let-binding referenced via unquote is not unused" {
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&program);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     for (checker.errors.items) |err| {
         if (std.mem.find(u8, err.message, "variable `fn_name` is unused") != null) {
@@ -22337,7 +22328,7 @@ test "macro body nested-block let-binding referenced via unquote is not unused" 
     var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
     defer checker.deinit();
     try checker.checkProgram(&program);
-    try checker.checkUnusedBindings();
+    try checkUnusedInOwnSource(&checker);
 
     for (checker.errors.items) |err| {
         if (std.mem.find(u8, err.message, "variable `fn_name` is unused") != null) {

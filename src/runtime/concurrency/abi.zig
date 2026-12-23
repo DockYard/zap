@@ -106,6 +106,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const concurrency = @import("concurrency.zig");
+const traced_root_admission = @import("traced_root_admission.zig");
 
 const process_module = @import("process.zig");
 const envelope_pool_module = @import("envelope_pool.zig");
@@ -210,6 +211,14 @@ pub const ZapProcStatus = struct {
     /// discipline), never a silent no-op. Distinct from the positive
     /// `socket_io.Reason` codes `zap_socket_connect`/`listen` return.
     pub const socket_not_owned: i32 = -7;
+    /// `zap_proc_register_manager` / `zap_proc_bind_manager` was handed a core
+    /// that declares the TRACED reclamation model while some root class has
+    /// no provider for process fibers on this target
+    /// (`traced_root_admission.processFiberRootSupport`, P0-09). The slot is
+    /// left unchanged, so no process can ever get a heap from the core.
+    /// Registration runs at startup, before user code, so the runtime stops
+    /// the image there.
+    pub const manager_root_classes_missing: i32 = -8;
 };
 
 /// The C-ABI process entry shape `zap_proc_spawn` accepts. `process` is
@@ -603,8 +612,9 @@ fn processBinding(manager_state: ?*anyopaque) *ProcessManagerBinding {
 
 /// Mint a FRESH private per-process binding for `core` — the SINGLE mint point
 /// for the per-process manager facts. Decode the reclamation model from the
-/// manager's `declared_caps` and refuse a model unsound on this target (the
-/// plan item 3.5 capability matrix) before any heap exists; then call the
+/// manager's `declared_caps` and refuse a model the process's execution
+/// context cannot run soundly (`processHeapAdmitted`, P0-09) before any heap
+/// exists; then call the
 /// core vtable's `init` to create this process's private heap, wrap
 /// `{core, context}` in a `ProcessManagerBinding` from
 /// `message_and_process_block_allocator` (no OS mapping per spawn), and mint the
@@ -619,11 +629,10 @@ fn createProcessBinding(core: *const ZapMemoryManagerCoreV1) ?process_module.Man
     // Pid model bits (plan §2.4, J3): the reclamation model of the process's
     // OWN manager, decoded from its declared capabilities.
     const model = reclamationModelForCaps(core.declared_caps);
-    // Capability matrix (plan item 3.5): a manager whose model is unsound on
-    // this target (e.g. TRACED on Windows / wasm) never gets a heap. The
-    // backend stays linkable — this is a spawn error, not a compile-time
-    // exclusion — so a DIFFERENT manager can still be selected on the target.
-    if (!managerModelSoundOnTarget(model)) return null;
+    // P0-09 traced-heap admission: a TRACED manager without a provider for
+    // every root class of a process fiber never gets a heap — refused here,
+    // before its `init` runs. Registration refuses the same core first.
+    if (!processHeapAdmitted(model)) return null;
     const context = core.init(null) orelse return null;
     const binding = message_and_process_block_allocator.create(ProcessManagerBinding) catch {
         core.deinit(context);
@@ -795,25 +804,23 @@ fn reclamationModelForCaps(declared_caps: u64) pid_table.ReclamationModel {
     };
 }
 
-/// Capability matrix (plan item 3.5): whether reclamation `model` is SOUND to
-/// run on THIS build's target. Comptime on `builtin.target` — the kernel object
-/// is compiled per user-binary target, so this reflects the final binary's OS.
-///
-/// TRACED (conservative stop-the-world mark-sweep) has no COFF/PE global/stack
-/// scanner on Windows and is architecturally impossible on WebAssembly's
-/// linear-memory model (no raw machine stack to scan). Per the cross-compile
-/// requirement EVERY manager backend must stay PRESENT/linkable in EVERY target
-/// binary (a process might spawn any), so an impossible combo is a RUNTIME
-/// spawn error here — NOT a compile-time exclusion of the backend. Every other
-/// model is sound on every target. The build-time driver
-/// (`enforceManagerTargetSupport`) applies the SAME predicate to reject the
-/// statically-known MANIFEST default early; this is its per-process twin.
-fn managerModelSoundOnTarget(model: pid_table.ReclamationModel) bool {
+/// Traced-heap admission for process heaps (P0-09): whether a manager of
+/// reclamation `model` may own a process heap on THIS build's target.
+/// Comptime on `builtin.target` — the kernel object is compiled per
+/// user-binary target. Every non-TRACED model is admitted. A TRACED one is
+/// admitted only when every root class has a provider for a process fiber
+/// (`traced_root_admission.tracedHeapAdmittedForProcessFibers`, the mirror of
+/// the canonical table); until the running fiber's stack segment is
+/// published, none is. The build-time driver refuses the same selections
+/// before a binary exists, and the runtime's startup refuses a TRACED
+/// manifest; this is the kernel's half.
+fn processHeapAdmitted(model: pid_table.ReclamationModel) bool {
     if (model != .traced) return true;
-    return switch (builtin.target.os.tag) {
-        .windows, .wasi => false,
-        else => true,
-    };
+    return comptime traced_root_admission.tracedHeapAdmittedForProcessFibers(
+        builtin.target.cpu.arch,
+        builtin.target.os.tag,
+        builtin.target.abi,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,9 +1575,10 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
 /// idempotent-friendly (last wins); the runtime binds exactly once. Driver
 /// thread only.
 ///
-/// Returns `ZapProcStatus.ok`, `not_initialized`, or
-/// `manager_abi_unsupported` (the core declares a non-1 ABI major or a
-/// sub-v1.0 `size`).
+/// Returns `ZapProcStatus.ok`, `not_initialized`, `manager_abi_unsupported`
+/// (the core declares a non-1 ABI major or a sub-v1.0 `size`), or
+/// `manager_root_classes_missing` (the core declares TRACED and process
+/// fibers lack a root provider; P0-09).
 export fn zap_proc_bind_manager(core_vtable: *const anyopaque) callconv(.c) i32 {
     return zap_proc_register_manager(0, core_vtable);
 }
@@ -1585,14 +1593,20 @@ export fn zap_proc_bind_manager(core_vtable: *const anyopaque) callconv(.c) i32 
 /// registers each slot exactly once. Driver thread only.
 ///
 /// Returns `ZapProcStatus.ok`, `not_initialized`, `manager_index_out_of_range`
-/// (`manager_index >= MAX_MANAGER_SLOTS`), or `manager_abi_unsupported` (the
-/// core declares a non-1 ABI major or a sub-v1.0 `size`).
+/// (`manager_index >= MAX_MANAGER_SLOTS`), `manager_abi_unsupported` (the
+/// core declares a non-1 ABI major or a sub-v1.0 `size`), or
+/// `manager_root_classes_missing` (the core declares TRACED and process
+/// fibers lack a root provider on this target — `processHeapAdmitted`,
+/// P0-09). A refused core leaves the slot unchanged.
 export fn zap_proc_register_manager(manager_index: u32, core_vtable: *const anyopaque) callconv(.c) i32 {
     if (!runtime_initialized) return ZapProcStatus.not_initialized;
     if (manager_index >= MAX_MANAGER_SLOTS) return ZapProcStatus.manager_index_out_of_range;
     const core: *const ZapMemoryManagerCoreV1 = @ptrCast(@alignCast(core_vtable));
     if (core.abi_major != 1 or core.size < @sizeOf(ZapMemoryManagerCoreV1)) {
         return ZapProcStatus.manager_abi_unsupported;
+    }
+    if (!processHeapAdmitted(reclamationModelForCaps(core.declared_caps))) {
+        return ZapProcStatus.manager_root_classes_missing;
     }
     runtime_state.manager_registry[manager_index] = core;
     return ZapProcStatus.ok;
@@ -4188,6 +4202,12 @@ fn runTlsHandshake(
         .reason = .ok,
     };
     _ = context.blocking(socketTlsHandshakeBlockingTrampoline, request);
+    // The handshake was the deepest call this process makes, and its frames
+    // hold key-derived values: discard them now that it has returned, on
+    // success and failure alike, rather than leave them resident for the
+    // connection's whole life. An established session stays in the
+    // teardown-visible slot across this yield.
+    context.discardDeadStack();
     return true;
 }
 
@@ -4442,6 +4462,12 @@ export fn zap_socket_tls_listen(
     alpn_len: usize,
 ) callconv(.c) u64 {
     const context = contextFromHandle(process);
+    // The key is parsed ON-CORE, on this process's stack, and the parse leaves
+    // copies of it in frames that are dead once it returns: discard them on
+    // every exit. Each exit has already put the config where teardown finds
+    // it (attached to the ledgered listener) or released it, so a kill at
+    // this yield leaks nothing.
+    defer context.discardDeadStack();
     // Parse + own the config FIRST, so a bad cert/key fails at listen time with
     // no fd allocated.
     const config_outcome = concurrency.socket_io.tlsServerConfigCreate(
@@ -4588,6 +4614,13 @@ fn runPendingServerHandshake(
         .reason = .ok,
     };
     _ = context.blocking(socketTlsServerHandshakeBlockingTrampoline, &request);
+    // `tls.Server.init`'s ~544 KiB of probed frames, with whatever
+    // std.crypto's signing left in them, are dead stack now: discard them,
+    // on success and failure alike, rather than keep them resident for the
+    // connection's whole life. An established session stays in the
+    // teardown-visible slot across this yield, and the socket's slot still
+    // holds the configuration reference.
+    context.discardDeadStack();
     if (request.reason != .ok) return .{ .failed = request.reason };
     return .{ .established = takeEstablishedSession(request.established_session_slot) };
 }
@@ -4681,12 +4714,19 @@ export fn zap_socket_tls_server_upgrade(
     const handle = concurrency.SocketHandle.fromBits(handle_bits);
     if (runtime_state.socket_domain.kind(handle) != .plain) return socketConnectFailed(context, .invalid_argument);
     const fd = runtime_state.socket_domain.fd(handle) orelse return socketConnectFailed(context, .invalid_argument);
+    // The key is parsed ON-CORE, on this process's stack: whenever no
+    // handshake follows to discard the dead stack (`runPendingServerHandshake`
+    // does), discard it here before returning, so the parse's copies of the
+    // key do not outlive the call.
     const config_outcome = concurrency.socket_io.tlsServerConfigCreate(
         cert_ptr[0..cert_len],
         key_ptr[0..key_len],
         alpn_ptr[0..alpn_len],
     );
-    if (config_outcome.reason != .ok) return socketConnectFailed(context, config_outcome.reason);
+    if (config_outcome.reason != .ok) {
+        context.discardDeadStack();
+        return socketConnectFailed(context, config_outcome.reason);
+    }
     const config = config_outcome.config.?;
     // The handshake budget starts now, and from here every close path owns
     // the reference together with the socket.
@@ -4695,6 +4735,7 @@ export fn zap_socket_tls_server_upgrade(
         // An owned plaintext socket refusing the attach is a kernel invariant
         // breach (nothing parked since the kind check): drop the reference.
         concurrency.socket_io.tlsServerConfigRelease(config);
+        context.discardDeadStack();
         return socketConnectFailed(context, .other);
     }
     const session = switch (runPendingServerHandshake(context, fd, config, handshake_deadline_ms)) {
@@ -7014,6 +7055,187 @@ test "abi: a pending TLS server connection whose owner dies without completing i
     try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
     try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
     try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+// ---------------------------------------------------------------------------
+// What a TLS handshake leaves on its process's fiber stack. The server
+// handshake is the deepest call a process makes (`tls.Server.init`'s frame is
+// ~544 KiB, every page of it touched by stack probing) and std.crypto's
+// signing routines leave key-derived values in their frames. Once the
+// handshake returns, all of that is dead stack below the process's stack
+// pointer: it must neither stay resident for the connection's whole life nor
+// keep a copy of the private key.
+// ---------------------------------------------------------------------------
+
+/// Observations of the handshake-residue cells, shared by the TLS server
+/// process and the plain TLS client thread.
+const HandshakeStackResidueProbe = struct {
+    listener_port: std.atomic.Value(u16) = .init(0),
+    handshake_status: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    client_reason: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    /// How many bytes of dead stack the server process scanned below its
+    /// stack pointer after its handshake.
+    scanned_bytes: std.atomic.Value(usize) = .init(0),
+    /// How many of those bytes were resident.
+    resident_bytes: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    /// How many copies of the private key's secret scalar they held.
+    key_copies: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+};
+
+/// The P-256 secret scalar of the fixture key (`socket_io.test_ec_key_pem`;
+/// bytes 7..39 of its SEC1 DER): the bytes a scan of dead stack looks for.
+const fixture_private_key_scalar = [32]u8{
+    0xb1, 0x4e, 0x79, 0x23, 0x4f, 0x2b, 0x35, 0x06, 0x1a, 0xd6, 0x41, 0xd7, 0x10, 0x61, 0xc2, 0x22,
+    0x9d, 0x8f, 0x9a, 0x1f, 0x59, 0x9f, 0x1e, 0xaa, 0x9a, 0x2e, 0xcb, 0xed, 0xc8, 0xfe, 0x1e, 0xb4,
+};
+
+/// How far below the measuring frame the RESIDENCY check stops: the pages the
+/// discard keeps mapped (the SP page and a cushion page) plus the shallow
+/// frames the handshake's caller and the measurement itself still use — far
+/// less than the handshake's depth. The key scan needs no such margin: the
+/// discard zeroes the cushion's dead bytes too, so it searches right up to
+/// its own frame (`countKeyCopiesBelowOwnFrame`).
+const dead_stack_scan_margin: usize = 128 * 1024;
+
+/// Count the copies of the fixture key's secret scalar in the calling
+/// process's dead stack, from the bottom of its usable range up to just
+/// below this function's own (tiny) frame — every byte no live frame holds.
+/// The comparison is an explicit loop against the global scalar, calling
+/// nothing: a search routine's frame would sit inside the region being
+/// searched, and a Debug build's routine spills the needle into it, so the
+/// scan would find its own copy.
+noinline fn countKeyCopiesBelowOwnFrame(usable_start: usize) usize {
+    const own_frame_allowance: usize = 1024;
+    const region_end = @frameAddress() - own_frame_allowance;
+    if (region_end <= usable_start) return 0;
+    const region_start: [*]const u8 = @ptrFromInt(usable_start);
+    const region = region_start[0 .. region_end - usable_start];
+    const needle_length = fixture_private_key_scalar.len;
+    var copies: usize = 0;
+    var offset: usize = 0;
+    while (offset + needle_length <= region.len) : (offset += 1) {
+        var matched: usize = 0;
+        while (matched < needle_length and region[offset + matched] == fixture_private_key_scalar[matched]) : (matched += 1) {}
+        if (matched == needle_length) copies += 1;
+    }
+    return copies;
+}
+
+/// Measure the dead stack below the CALLING process's current frame, as the
+/// process itself sees it right after a key operation returned: first how
+/// much of it is resident (`mincore`, which faults nothing in), then how many
+/// copies of the fixture key's secret scalar it holds (the read faults
+/// untouched pages in as zero pages, so it runs second).
+noinline fn measureDeadStackForTest(process: *anyopaque, probe: *HandshakeStackResidueProbe) void {
+    const usable = contextFromHandle(process).record.pcb.fiber.stack.usable();
+    const page = std.heap.pageSize();
+    const usable_start = @intFromPtr(usable.ptr);
+    const region_end = std.mem.alignBackward(usize, @frameAddress(), page) - dead_stack_scan_margin;
+    if (region_end <= usable_start) return;
+    const region = usable[0 .. region_end - usable_start];
+    probe.scanned_bytes.store(region.len, .release);
+
+    var residency: [1024]u8 = undefined;
+    const page_count = region.len / page;
+    if (page_count > residency.len) return;
+    const mincore_status = switch (builtin.os.tag) {
+        .linux => std.os.linux.mincore(@ptrCast(@alignCast(region.ptr)), region.len, &residency),
+        else => @as(usize, @bitCast(@as(isize, std.c.mincore(@ptrCast(@alignCast(region.ptr)), region.len, &residency)))),
+    };
+    if (mincore_status != 0) return;
+    var resident_pages: usize = 0;
+    for (residency[0..page_count]) |page_state| resident_pages += page_state & 1;
+    probe.resident_bytes.store(resident_pages * page, .release);
+    probe.key_copies.store(countKeyCopiesBelowOwnFrame(usable_start), .release);
+}
+
+/// The listener process: bind the fixture TLS listener — its private key is
+/// parsed on-core, on this process's stack — then measure the dead stack the
+/// parse left, and close.
+fn listenKeyResidueEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HandshakeStackResidueProbe = @ptrCast(@alignCast(argument.?));
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.handshake_status.store(0, .release);
+    measureDeadStackForTest(process, probe);
+    _ = zap_socket_close(process, listener_bits);
+}
+
+test "abi: Tls.listen's on-core key parse leaves no copy of the private key in its process's dead stack" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = HandshakeStackResidueProbe{};
+    const listener_bits = zap_proc_spawn(listenKeyResidueEntry, &probe);
+    try testing.expect(listener_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(@as(i32, 0), probe.handshake_status.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), probe.key_copies.load(.acquire));
+}
+
+/// The server process: bind the fixture TLS listener, accept one connection
+/// pending, complete its handshake HERE, then measure the dead stack it left.
+fn handshakeStackResidueServerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HandshakeStackResidueProbe = @ptrCast(@alignCast(argument.?));
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.listener_port.store(@intCast(zap_socket_local_port(process, listener_bits)), .release);
+    const pending_bits = zap_socket_tls_transport_accept(process, listener_bits, 5000, 5000);
+    if (pending_bits != concurrency.SocketHandle.invalid.toBits()) {
+        probe.handshake_status.store(zap_socket_tls_server_handshake(process, pending_bits), .release);
+        measureDeadStackForTest(process, probe);
+        _ = zap_socket_close(process, pending_bits);
+    }
+    _ = zap_socket_close(process, listener_bits);
+}
+
+/// The client (a plain thread): connect and complete a TLS handshake
+/// (verification off — the self-signed fixture), then close.
+fn handshakeStackResidueClient(probe: *HandshakeStackResidueProbe) void {
+    var port = probe.listener_port.load(.acquire);
+    while (port == 0) : (port = probe.listener_port.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
+    const connected = concurrency.socket_io.connectIp4(.{ 127, 0, 0, 1 }, port, 5000, null);
+    if (connected.reason != .ok) {
+        probe.client_reason.store(@intFromEnum(connected.reason), .release);
+        return;
+    }
+    defer concurrency.socket_io.closeFd(connected.fd);
+    const session = concurrency.socket_io.tlsSessionCreate(connected.fd, 5000, null) orelse {
+        probe.client_reason.store(@intFromEnum(concurrency.socket_io.Reason.out_of_memory), .release);
+        return;
+    };
+    defer concurrency.socket_io.tlsFreeSession(session);
+    probe.client_reason.store(@intFromEnum(concurrency.socket_io.tlsHandshake(session, .{ .dns = "localhost" }, null, 5000, null, true)), .release);
+}
+
+test "abi: a TLS server handshake leaves its process's dead stack neither resident nor holding a copy of the private key" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = HandshakeStackResidueProbe{};
+    const server_bits = zap_proc_spawn(handshakeStackResidueServerEntry, &probe);
+    try testing.expect(server_bits != concurrency.Pid.invalid.toBits());
+    const client = try std.Thread.spawn(.{}, handshakeStackResidueClient, .{&probe});
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    client.join();
+
+    try testing.expectEqual(@as(i32, 0), probe.handshake_status.load(.acquire));
+    try testing.expectEqual(@as(i32, @intFromEnum(concurrency.socket_io.Reason.ok)), probe.client_reason.load(.acquire));
+    // The scan reached well into the handshake's ~544 KiB of frames.
+    try testing.expect(probe.scanned_bytes.load(.acquire) >= 256 * 1024);
+    try testing.expectEqual(@as(usize, 0), probe.resident_bytes.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), probe.key_copies.load(.acquire));
 }
 
 // ---------------------------------------------------------------------------
@@ -12390,4 +12612,64 @@ fn expectAbnormalRootReportsAbnormalCategory() !void {
 
 test "root: an abnormally ended root yields a non-zero image status" {
     return expectAbnormalRootReportsAbnormalCategory();
+}
+
+// ---------------------------------------------------------------------------
+// P0-09 — traced-heap admission in the kernel (spec `p0-09-spec.md` §5.1,
+// §7.3 K8/K9; user decision Q1).
+//
+// A traced heap is sound only when every root class has a provider for the
+// process's execution context. Until CP3 publishes the running fiber's
+// segment, process fibers have no execution-stack provider, so the kernel
+// refuses every TRACED core: at registration (which runs at startup, before
+// user code) and when minting a process binding.
+// ---------------------------------------------------------------------------
+
+/// A TRACED (`declared_caps` Axis A = `0b10`) core at core ABI 1.0, reusing
+/// `TestManagerCore`'s factory thunks so `init_total` observes every heap the
+/// kernel would create for it.
+const p009_traced_core = ZapMemoryManagerCoreV1{
+    .abi_major = 1,
+    .abi_minor = 0,
+    .size = @sizeOf(ZapMemoryManagerCoreV1),
+    .declared_caps = 0x4,
+    .init = TestManagerCore.initThunk,
+    .deinit = TestManagerCore.deinitThunk,
+    .allocate = TestManagerCore.allocateThunk,
+    .deallocate = TestManagerCore.deallocateThunk,
+    .get_capability_desc = TestManagerCore.nullCapabilityLookup,
+};
+
+test "P0-09 admission: a TRACED core never gets a heap and its registration fails while process fibers have no execution-stack provider" {
+    const refused_status = ZapProcStatus.manager_root_classes_missing;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    TestManagerCore.resetAccounting();
+
+    // Registration runs at startup, before user code: a refused slot stops the
+    // image there. Slot 0 (the manifest default) and a per-spawn slot alike.
+    try testing.expectEqual(refused_status, zap_proc_bind_manager(@ptrCast(&p009_traced_core)));
+    try testing.expectEqual(refused_status, zap_proc_register_manager(1, @ptrCast(&p009_traced_core)));
+
+    // Neither slot holds the core, so a spawn under it fails without a heap.
+    try testing.expectEqual(concurrency.Pid.invalid.toBits(), zap_proc_spawn_at(smokeReceiverEntry, null, 0));
+    try testing.expectEqual(concurrency.Pid.invalid.toBits(), zap_proc_spawn_at(smokeReceiverEntry, null, 1));
+
+    // The single binding mint point refuses the core too, before `init`.
+    try testing.expect(createProcessBinding(&p009_traced_core) == null);
+    try testing.expectEqual(@as(usize, 0), TestManagerCore.init_total.load(.monotonic));
+}
+
+test "P0-09 admission: the kernel's class set for process_fibers equals the canonical table" {
+    const admission = traced_root_admission;
+    // The kernel is built only for its supported targets (aarch64/x86_64 on
+    // darwin/linux). There the canonical `process_fibers` row provides the
+    // registers (the manager's spill), the image globals and the runtime
+    // roots, and no execution stack until CP3 lands the fiber publication.
+    const classes = admission.processFiberRootSupport(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi);
+    try testing.expect(!classes.contains(.execution_stack));
+    try testing.expect(classes.contains(.registers));
+    try testing.expect(classes.contains(.image_globals));
+    try testing.expect(classes.contains(.runtime_roots));
+    try testing.expect(!admission.tracedHeapAdmittedForProcessFibers(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi));
 }

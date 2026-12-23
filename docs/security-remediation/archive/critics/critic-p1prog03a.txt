@@ -1,0 +1,82 @@
+P1-PROG-03a: CHANGES REQUESTED
+
+Scope: `git diff 0fb7be27..76ad500a` and every commit in it, read against the spec, the CP2-CP4 handoffs and the ledger. I made no edits and ran no builds or tests; every claim here comes from reading the code.
+
+## Lens 1: Security
+
+All five questions in the brief come out sound. There is no blocking security finding.
+
+- **(a) Cross-domain adoption.** The only code that creates a region fragment is `sendRegionEnvelope` (scheduler.zig:2004). It takes the domain from the sender's admission, and compares it with the target's admission after the target is pinned and confirmed live. `begin_region_adopt` runs the same comparison again, through the one helper `relocationAdmissible`, before the obligation is touched. No export lets a caller build a region fragment. The hand-built envelope at abi.zig:9404 is inside the K6 test.
+- **(b) Forging or replaying a domain id.**
+  - The mint requires REFC declared, a REFC descriptor of version 1 with `size >= 9*ptr`, and RLOC version 1 with `size >= 16` and a non-zero domain (abi.zig:625). A zero witness never matches (process.zig:352).
+  - The domain is copied at mint, so a manager that changes its descriptor memory later has no effect.
+  - The admission is written only by `PCB.init`, which runs before the pid is published with a release store (pid_table.zig:619-620). `lookup` reads it back with acquire loads.
+  - The witness is erased on commit, and `pushEnvelope` overwrites the whole fragment, so a witness cannot be replayed.
+  - The runtime's test-only domain cannot reach production: the test core is only bound when `builtin.is_test`, and its `init` returns null otherwise.
+- **(c) Double reclaim or leak.** Every path reclaims exactly once:
+  - `envelope_free` and the teardown drain go through `reclaimUntakenMove`, which calls the detaching manager's static free.
+  - A refused publish allocates nothing; the sender re-adopts and copies.
+  - Dead-letter and OOM: re-adopt, then release.
+  - A refused adopt and a wrong-kind receive both panic with the obligation still in place.
+  - There is no safepoint between begin and commit.
+- **(d) Pin and liveness race on multi-core.** The protocol is the existing one: lookup, then `beginSend`, then `isAlive`, then read the admission under the pin, then push. Teardown's `closeAndQuiesce` waits for the pin to drop.
+- **(e) Begin succeeds and commit never runs.** This only happens on a validation or adopt panic, and today that panic aborts the whole image.
+
+Non-blocking findings:
+
+- **S1 — a Blob and a Socket can still be confused for each other (reachable from safe Zap; not new; owned by P0-02).**
+  - The Blob and Socket receive arms (runtime.zig:7281 and 7329) take *any* flight.
+  - Shape 1: re-type a pid with `Pid.of` to `Pid(Socket)` and `send_move` a Socket to a `receive Blob`. `zap_blob_adopt` (abi.zig:2734) then reads a BlobHeader that sits in front of the socket's ledger cell, and the socket's reclaim obligation is dropped.
+  - Shape 2: send a Blob to a Socket receive. `zap_socket_adopt` (abi.zig:3597) reads the Blob's bytes as socket handle bits, runs `socket_domain.close(successor)` on attacker-chosen bits, calls `ledger.free` on a Blob payload, and only then panics.
+  - Fix (P0-02): add the resource kind to `Transfer.flight` and make the take kind-specific. Now: name this gap explicitly in §10.7 and as a red in the P0-02 ledger entry.
+- **S2 — `receive_raw` ignores the transfer kind.** `receiveScalarMessage` (runtime.zig:9577) never checks it. An 8-byte Socket flight sent to `Process.receive_raw(u64)` passes the size check and returns the handle bits; the deferred `envelope_free` then closes the socket. This is not memory-unsafe, but §10.7's claim that a wrong-kind payload always reaches a located fault only holds for `decodeReceivedEnvelope`. Fix: refuse anything that is not `copied` here with `movedPayloadKindFault`.
+- **S3 — the §10.7 abort wording does not hold yet, which matters for P0-01.** docs/memory-manager-abi.md:1816 says "Either way the envelope free still reclaims through the witness". But `receiveMessage` and `takeCorrelatedMessage` free the envelope in a `defer`, which does not run on a panic, and the envelope has already left the mailbox, so the teardown drain cannot see it. That is harmless while a fault aborts the image. Once P0-01 makes faults process-local, the region or flight leaks. Fix: reword the paragraph, and add an explicit P0-01 duty: the fault path must free the envelope it is holding, or park it on the PCB so teardown reclaims it.
+
+## Lens 2: Correctness, ownership, failure atomicity
+
+- **C1 — BLOCKING: the advisory pre-check counts dead letters a second time.**
+  - Mechanism: `regionMoveAdmissible` (scheduler.zig:1969) calls `pinLiveTarget`, which calls `pid_table.lookup` (scheduler.zig:2045). On a stale pid, `lookup` adds 1 to `dead_letter_count` and fires the dead-letter hook (pid_table.zig:818-826). When the pre-check says no, `attemptRegionMoveSend` (runtime.zig:7157) returns null and `send_message_moved` copies (runtime.zig:7124). The copy runs `zap_proc_send`, which looks the pid up again and counts again.
+  - Shape: from any ARC or ORC process, `Process.send_move(dead_pid, list)` with an rc==1 flat List or Map. Size does not matter, because the pre-check runs before `detachRegion`.
+  - Effect: `KernelCounters.dead_letter_count` (introspection.zig:158) rises by 2 where it used to rise by 1, and the hook and debug log fire twice. Z4 hits the same thing (two `model_mismatch` dead letters). An advisory query is not a send.
+  - Fix: split `pinLiveTarget` into a resolve half and a pin half. `regionMoveAdmissible` resolves with `pid_table.lookupSilent` and then uses the shared pin half; `sendEnvelope` and `sendRegionEnvelope` keep `lookup`. Alternatively, drop the pre-check entirely (see P1).
+  - Red test first: a kernel test asserting that `zap_proc_region_move_admissible` on a dead pid leaves `pid_table.statistics().dead_letter_count` unchanged, and that a move-eligible send to a dead pid raises it by exactly 1.
+- **Checked and correct:**
+  - The runtime reads the transfer kind once to pick the decode arm (runtime.zig:7273). The kernel re-checks it in `begin` and `take_flight`, so the kernel is the authority.
+  - None of the deleted APIs survive in src, lib, test or script_fixtures, as callers or as aliases. The only mentions are historical records in docs/concurrency-implementation-plan.md:605/608/991 and docs/concurrency-bench-results.md:1551/1603.
+  - Rollback-then-copy is right: the sender re-adopts first, returns null, the caller copies and then calls `releaseWalkerValue`, so there is exactly one owner at every step.
+  - The receive order is begin, then validate, then adopt, then commit, with adopt and commit adjacent.
+  - ARC and ORC are both PageBlock members, and an orphan is freed by the manager that detached it.
+- **C2 — non-blocking: "same-model" wording now contradicts the domain rule.** It appears at runtime.zig:7014-7029 (the `send_message_moved` doc says "SAME-MODEL (refcounted) receiver" and "cross-model receiver"), runtime.zig:7092, 7129 and 10973, and ABI doc §8.6 (lines 1052 and 1064). Fix: say "a receiver admitted to the sender's relocation domain".
+- **C3 — non-blocking: the rollback-then-copy branch (runtime.zig:7181-7183) is checked only by review.** It cannot be reached from safe Zap. Accept that, and record it in §10.7.
+
+## Lens 3: Performance and compile cost
+
+The copy path gains no allocation and no lock. Spawn adds two descriptor probes, and only for managers that declare REFC. All four findings are non-blocking; P1 and P2 need CP5 numbers against the W0 baseline, which is still pending (F6).
+
+- **P1 — extra target resolution on every move-eligible send.**
+  - A move now resolves the target twice: the pre-check does a lookup, a `beginSend`/`endSend` atomic pair and `isAlive`, and the publish does the same again. Before, it was once.
+  - Because the pre-check runs before detach, every `send_move` of a small, slab-backed rc==1 flat List or Map to a live ARC/ORC target pays one extra lookup and two atomic operations on the target's `in_flight_send_count` cache line, and then copies anyway.
+  - Option: drop the pre-check. The publish is already authoritative and allocates nothing when it refuses; on a mismatch the sender re-adopts (constant time, local to its own heap) and copies. That is cheaper for same-domain moves and small lists, costs a detach plus re-adopt only for large cross-domain sends, and also removes C1. Decide with the CP5 numbers.
+- **P2 — every envelope grew from 64 to 88 bytes.** The inline `Transfer` is 32 bytes (a 24-byte witness plus the tag), so `Fragment` goes from 48 to 72 bytes (mailbox.zig:201 and 267). This hits every envelope, copy sends included: each send stores 72 bytes instead of 48, and a 128-envelope page grows from about 8 KiB to about 11 KiB. So I7's "copy sends are unchanged" is not literally true. Fix if CP5 shows a copy-path regression: compact the witness, for example a small interned domain index in the padding next to `signal_kind`, plus one reclaim pointer sharing storage with `payload_origin_page` (always null for moved payloads). Otherwise amend I7 to state the size cost.
+- **P3 — more kernel calls on receive than the spec stated.** A region receive now makes 3 kernel calls (`transfer_kind`, `begin`, `commit`) where it made 1; a flight receive makes 2 where it made 1; a copied receive is unchanged at 1. The spec said one extra (commit). The Blob and Socket arms need `transfer_kind` only to build the fault message, so it can be fetched on the cold path instead.
+- **P4 — code size.** `movedPayloadKindFault(comptime MessageType, …)` (runtime.zig:7435) is instantiated once per receive type. Its `bufPrint` argument tuple contains a comptime field, so `std.fmt.bufPrint` is also instantiated once per receive type. Fix: pass the type name as a runtime `[]const u8` to one non-generic cold function, as `regionReceiveFault` already does.
+
+## CLAUDE.md rules
+
+- **Holding:**
+  - No feature flags or fallbacks: copying on refusal is the documented `send_move` contract, not a fallback.
+  - `@doc` is present on `lib/process.zap`, `lib/memory/arc.zap`, `lib/memory/orc.zap`, the fixture and the test helpers.
+  - Names are descriptive.
+- **Red first:** holds for K1-K12, A1-A3 and the renderer test. The redefined S6 test (907da3d1) was committed after the implementation (b7049428). Its red was shown by checking CP3 out of tree, and its `[i64]` check is red at 907da3d1 until 76ad500a. Acceptable; noted for the record.
+- **Nit, non-blocking:** the zero-domain test is written three times (process.zig:352, abi.zig:625, runtime.zig:5272). Add an `isZero` helper on `RelocationDomainId` for the kernel; the runtime mirror is a separate module and needs its own.
+- **Nit, non-blocking:**
+  - `region_send_relocation_domain_mismatch` (runtime.zig:7189) sits in `ProcessRuntime`, while every other kernel code mirror is in `ZapConcurrencyKernel`. Move it there.
+  - The `RegionAdoptView` mirror (runtime.zig:4416) has no layout assert. Add one: 40 bytes, with offsets 0, 8 and 24.
+
+## For the orchestrator
+
+- **Already broken before 03a, outside its scope:** `zap_proc_send_region` and `zap_proc_send_flight` never forward dead letters to the sink; only `zap_proc_send` does (abi.zig:1881).
+- **Ledger, at landing:** the P1-PROG-03a `current_state_note` still describes `zap_proc_pid_is_refcounted`. P0-02's "consume the witness" sub-task should be re-scoped as delivered by 03a (spec finding F5).
+- **Still open for CP5:** multi-core runs with TSan for S3/S4, the ORC manifest run of S1-S5, the fixture in all four optimize modes, and capturing the W0 baseline.
+
+I removed my one temporary file, `/tmp/claude_runtime_diff.txt`. Nothing else was created.

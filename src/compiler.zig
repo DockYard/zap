@@ -527,7 +527,9 @@ fn runTypeCheckerProgramPass(
     error_baseline: usize,
     phase_name: []const u8,
     program: *const ast.Program,
-    check_unused: bool,
+    /// Also reports these variables where they are still unused
+    /// (`TypeChecker.checkUnusedBindings`).
+    unused_in_source: ?*const zap.scope.VariableSet,
 ) TypeCheckPassError!void {
     type_checker.checkProgram(program) catch |err| {
         return handleTypeCheckerPassError(
@@ -539,8 +541,8 @@ fn runTypeCheckerProgramPass(
             err,
         );
     };
-    if (check_unused) {
-        type_checker.checkUnusedBindings() catch |err| {
+    if (unused_in_source) |unused| {
+        type_checker.checkUnusedBindings(unused) catch |err| {
             return handleTypeCheckerPassError(
                 allocator,
                 diag_engine,
@@ -1058,6 +1060,10 @@ pub const CompilationContext = struct {
     /// impls. The scope graph and `struct_programs` always stay in
     /// sync — same structs, different views.
     collector: zap.Collector,
+
+    /// The variables that the parsed source binds and never uses, taken
+    /// before macro expansion for `TypeChecker.checkUnusedBindings`.
+    unused_in_source: zap.scope.VariableSet = .empty,
 
     /// Diagnostic engine — collects errors and warnings emitted across
     /// every phase before they're rendered to the user.
@@ -4451,6 +4457,8 @@ pub fn collectAllFromUnits(
         return err;
     };
 
+    const unused_in_source = try collector.graph.unusedVariables(alloc);
+
     // Run macro expansion and desugaring. When the discovery graph supplies a
     // struct order, expand one struct at a time and compile each completed
     // dependency level to IR so later macros can call already compiled Zap
@@ -4594,6 +4602,7 @@ pub fn collectAllFromUnits(
         .source_units = all_source_units,
         .interner = interner,
         .collector = final_collector,
+        .unused_in_source = unused_in_source,
         .diag_engine = diag_engine,
     };
 }
@@ -4714,6 +4723,8 @@ fn collectAllFromParsedPrograms(
         try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return err;
     };
+
+    const unused_in_source = try collector.graph.unusedVariables(alloc);
 
     step += 1;
     progressStage(options, "[{d}/{d}] Macro expand", .{ step, total_steps });
@@ -4853,6 +4864,7 @@ fn collectAllFromParsedPrograms(
         .source_units = all_source_units,
         .interner = interner,
         .collector = final_collector,
+        .unused_in_source = unused_in_source,
         .diag_engine = diag_engine,
     };
 }
@@ -4892,7 +4904,7 @@ pub fn compileForCtfe(
     try pipeline.runReCollectFunctions(&desugared);
     try updateImplDeclsInProgram(&ctx.collector, &desugared);
 
-    var type_checker = try pipeline.runTypeCheck(&desugared, null, true);
+    var type_checker = try pipeline.runTypeCheck(&desugared, null, &ctx.unused_in_source);
     defer type_checker.deinit();
 
     const hir_result = try pipeline.runHirBuild(&desugared, type_checker.store, 0);
@@ -4927,7 +4939,7 @@ pub fn compileForCtfe(
         second_pass_error_baseline,
         "CTFE second-pass type check",
         &desugared,
-        true,
+        &ctx.unused_in_source,
     ) catch |err| switch (err) {
         error.SemanticTypeCheckFailed,
         error.InfrastructureTypeCheckFailed,
@@ -4966,8 +4978,8 @@ pub fn compileForCtfe(
 // them, including divergent steps. The intentional differences
 // (compileForCtfe re-checks types after escape analysis to catch
 // borrow diagnostics; the per-struct path skips
-// `checkUnusedBindings` because the shared scope graph would
-// produce false positives across structs) live at the call site,
+// `checkUnusedBindings` because it covers the whole program, not
+// one struct) live at the call site,
 // not inside the phase methods.
 // ============================================================
 
@@ -5140,7 +5152,7 @@ const Pipeline = struct {
         self: *Pipeline,
         desugared: *const ast.Program,
         shared_store: ?*zap.types.TypeStore,
-        check_unused: bool,
+        unused_in_source: ?*const zap.scope.VariableSet,
     ) CompileError!zap.types.TypeChecker {
         self.progress("Type check");
         var type_checker = if (shared_store) |store| blk: {
@@ -5165,7 +5177,7 @@ const Pipeline = struct {
             self.error_baseline,
             "type check",
             desugared,
-            check_unused,
+            unused_in_source,
         ) catch |err| switch (err) {
             error.SemanticTypeCheckFailed => {
                 self.last_type_check_failure_kind = .semantic;
@@ -5709,11 +5721,9 @@ fn compileSingleStructHir(
     pipeline.defer_render = true;
     const desugared = try pipeline.runSubstitute(mod_program);
 
-    // checkUnusedBindings is intentionally skipped — the type checker
-    // shares the scope graph across structs but only visits the
-    // current struct's bindings, so checking all bindings here would
-    // emit false "unused" warnings for bindings declared elsewhere.
-    var type_checker = pipeline.runTypeCheck(&desugared, shared_store, false) catch |err| switch (err) {
+    // checkUnusedBindings is intentionally skipped: it covers the whole
+    // program, so running it here would repeat it for every struct.
+    var type_checker = pipeline.runTypeCheck(&desugared, shared_store, null) catch |err| switch (err) {
         error.TypeCheckFailed => {
             if (pipeline.last_type_check_failure_kind == .semantic and pipeline.hasNewErrors()) return null;
             return err;
@@ -6674,7 +6684,7 @@ fn compileStagedStructHir(
         error_baseline,
         "staged struct type check",
         desugared,
-        false,
+        null,
     ) catch |err| switch (err) {
         error.SemanticTypeCheckFailed,
         error.InfrastructureTypeCheckFailed,
@@ -16269,7 +16279,7 @@ test "P4J2: main program type-check OOM propagates instead of continuing" {
     failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(
         error.OutOfMemory,
-        pipeline.runTypeCheck(&ctx.merged_program, &shared_store, false),
+        pipeline.runTypeCheck(&ctx.merged_program, &shared_store, null),
     );
     try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
 }

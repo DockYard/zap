@@ -1,0 +1,123 @@
+OPTREL-FU: VERIFY
+SILENT-NIL: CHANGES REQUESTED
+
+This was a read-only review of a683230d and 20417270, the lane handoff, and the two earlier critic reports. I made no edits and ran no builds or tests. Every finding comes from reading the code. Where I say a shape is reachable, I traced it by reading; I did not run it.
+
+## OPTREL-FU (a683230d)
+
+**B1: closed, and no order dependence remains.**
+- `markSelfTailBorrowedChainsBorrowed` (arc_ownership.zig:236-263) runs inside `collectSelfTailBorrowThroughInfo`, before `rewriteStream` (:430-446).
+- Every move rule requires both the destination and the source to be `.owned`:
+  - `shouldMoveIntoMoveSource`, `shouldMoveIntoResultTransfer`, `shouldMoveThroughOwnedAlias`, `shouldMove` (:2071), `shouldMoveIntoAggregate` (:2217) and `shouldMoveIntoOwnedConsume`.
+  - So once a chain link is pre-marked `.borrowed`, no move rule can take it as a source.
+  - Each chain alias therefore reaches `shouldBorrow` or `shouldBorrowThroughSelfTailArg`, and both produce a `borrow_value`.
+- The `field_get` arm still strips the extraction retain. The `union_init` arm is gone.
+
+**Nothing on the chain can escape.**
+- Every marked local has `total_use_count == 1`, and that one use is the next link (:296-307).
+- The union's only use is the self-tail argument in a `.borrowed` slot.
+- `recordInstructionUses` is an exhaustive switch. It counts `make_closure` captures, every call operand, `ret`, aggregate stores and `dbg_var`. So a local that is stored, returned, captured or sent has at least two uses, and the chain does not root.
+
+**The lane's local_set claim: confirmed.**
+- `right = fork.right` lowers to `local_set` plus a `dbg_var` (ir.zig:16144-16192).
+- The collector only treats `local_get` and `borrow_value` as aliases (arc_ownership.zig:199-208). So the walk stops at the `local_set` destination and the chain is not rooted.
+
+**The unit test is a faithful red.**
+- The test passes an empty ArcOwnership. On the old code, `%4 = local_get %3` in the arm hits the flat fallback of `shouldMoveIntoAggregate`, which emits `move_value` and leaves `%4` owned.
+- So the assertion `local_ownership[4] == .borrowed` fails, matching the lane's "expected .borrowed, found .owned".
+
+**B2: V3 is now exact.**
+- A `.borrowed` union rejects an owned operand (arc_verifier.zig:1044-1050, 1092-1112).
+- A non-borrowed union keeps `checkAggregateOperand`, which rejects a borrowed operand.
+- A trivial operand is also accepted into a borrowed union. That is harmless, because it carries no reference.
+- The new test is a faithful red: the HEAD verifier skipped this case entirely.
+
+**Dead-code removal: complete and safe.**
+- No `.shallow`, `fd.kind`, `ReleaseKind.free` or `.free => "freeAny"` remains.
+- `freeAny` survives only in the vtable adapter (zir_builder.zig:3571) and the runtime. The V10 count of 6 matches.
+
+Non-blocking:
+- **O1. The suite test does not cover the fix, and the cross-stream chain is probably reachable from source another way.**
+  - A struct pattern in a clause head or a `case` arm binds the field through `field_get` plus `emitLocalGet`, with no `local_set` and no `dbg_var`:
+    - `emitStructBindings`, ir.zig:13047-13083;
+    - dispatch `.bind`, :15850-15880;
+    - case `extract_struct` and `bind`, :15196-15270 and :7187-7213.
+  - A head binding such as `%Fork{right: right}`, read once inside an `if` or `case` arm that tail-calls `last(right)`, should give exactly the B1 shape.
+  - Fix: add that as the suite case. I did not run it, so it is unverified.
+- **O2. Stale doc.** The `ReleaseKind` doc at ir.zig:3685 still mentions "analysis-driven `releaseAny` / `freeAny` emissions". Reword it.
+
+## SILENT-NIL (20417270)
+
+**BLOCKING**
+
+**S1. The fn-ref nil fallback is reachable from any user impl method, so the lane's "not reachable today" is wrong.**
+- **Shape:**
+  ```
+  pub impl Doubling for Pair {
+    pub fn doubled(pair :: Pair) -> [i64] { Enum.map(pair.values, &double/1) }
+    pub fn double(value :: i64) -> i64 { value * 2 }
+  }
+  ```
+  The same happens with `ref = &double/1`.
+- **Path:**
+  1. `desugarImplDecl` (desugar.zig:1097) leaves `current_struct_scope` null.
+  2. So `etaExpandFunctionRefArg` (:1363) gets null from `resolveFunctionRefClause` (:3664) and leaves the `function_ref` untouched.
+  3. In struct methods, the same reference is eta-expanded.
+  4. The type checker accepts the reference, because it resolves a bare reference through `current_scope` (types.zig:3852).
+  5. In HIR, impl bodies are lowered with `current_struct_scope = impl_entry.scope_id` (hir.zig:5626).
+  6. `currentStructName` (hir.zig:5190-5197) only matches the scope ids in `graph.structs`, so it returns null.
+  7. `buildFunctionReferenceValueExpr` (hir.zig:5318-5324) then fabricates a `nil_lit` typed as the Function struct, with no diagnostic.
+- What happens after HIR (a later loud failure or a runtime nil) is unverified.
+- **Fix:**
+  - In HIR, name the struct the impl's groups are spliced onto (`current_impl.target_type`), or the owner of the resolved family. When nothing resolves, record a located error instead of returning nil.
+  - In desugar, give `desugarImplDecl` the impl's scope (the `node_scope_map` entry `collectImpl` records, collector.zig:1062). Make the resolvers walk from it, so bare references eta-expand exactly as they do in structs.
+  - Add a Zap test with a bare `&f/n` in an impl method.
+
+**S2. Regression on the manifest path: `pub error` overrides are no longer desugared where HIR reads them.**
+- Before this commit, `desugarErrorDecl` desugared override bodies before collection. Now the body is kept raw (`.body = user_clause.body.?`, desugar.zig:694).
+- The staged and legacy pipelines then re-collect from the desugared AST, so they are fine.
+- `compileForCtfe`, which compiles build.zap for manifest evaluation (compiler.zig:4859-4874, builder.zig:473), does not:
+  - it only calls `runReCollectFunctions`, and `refreshStructFunctionDeclarations` (collector.zig:1145) refreshes struct functions, not impls;
+  - HIR lowers impl bodies from `graph.impls[].decl` (hir.zig:5616-5656), and those still hold the raw, pre-desugar, pre-expansion bodies.
+- **Shape:** a `pub error` in build.zap whose `message` override uses `"#{...}"` or a `for`. It used to compile; it now stops with the new "internal compiler error: a `string_interpolation` expression reached HIR lowering" (or the same for `for_expr`).
+- **Fix:** in `compileForCtfe`, refresh impl declarations from the expanded and desugared programs, using the existing `updateImplDeclsInProgram`, and register synthesized closure types. Add a `compileForCtfe` unit test with an interpolating and a `for` override.
+
+**S3. A new helper duplicates an existing one, which CLAUDE.md strictly forbids.**
+- `SynthesizedClosureItems` and `concatSlices` (compiler.zig:6486-6510) rebuild `ast.Program` and `mergePrograms` (compiler.zig:11725).
+- Fix: accumulate the closures into an `ast.Program` and build `with_closures` with `mergePrograms`.
+
+**Checked and confirmed**
+- **Impl helper container: correct.** `desugarImplDecl` opens and closes its own helper container. The helpers become private impl functions, and `refreshImplDeclaration` re-collects them into the impl scope.
+- **The struct pass desugars each impl exactly once.** The graph pass's identity skip holds, because `updateImplDeclsInProgram` (:7058-7075) sets `entry.decl` to the program's own desugared pointer before `programDeclaresImpl` runs. The top-level pass desugars residual impls once.
+- **Error bodies are desugared once, after expansion,** in the staged and legacy pipelines.
+- **`top_items[0]` / `unreachable` is justified.** Both `expandProgram` and `desugarTopItem` map items one to one.
+- **Shared counters reach every staged Desugarer.** `applyErrorDeclDesugar` uses its own counters, but it is purely structural now and mints no names. All four counter uses are in body desugaring.
+- **Closure structs from the struct pass are registered.**
+- **The HIR switch is exhaustive.** `poison` comes only from the parser, which has already reported the error.
+- **The unresolved-`struct_ref` error cannot be reached by a valid program.** HIR's `resolveTypeReferenceName` (hir.zig:5199) mirrors the type checker's `resolveTypeReferenceTarget` (types.zig:3777), and the type checker reports a hard error on failure.
+- **The IR `.match` arm records an error that is reported** (compiler.zig:5160). No HIR path produces `match`.
+- **No other `else =>` arm in hir.zig or ir.zig fabricates a value.** The remaining `nil_lit` / `const_nil` sites follow a recorded error or are real representations, as the lane audited.
+
+**Non-blocking**
+- **N1. A second closure registration re-collects the first pass's closure impls.**
+  - `registerSynthesizedClosureTypes(collector, &with_closures)` (compiler.zig:6490) re-collects every `__closure_` impl in `top_items`, including those the struct pass already registered. `collectImpl` (collector.zig:1060) does not deduplicate.
+  - So when both the struct pass and the graph pass synthesize closures, the result is a duplicate impl entry or an occurrence conflict, which surfaces as a silent CollectFailed.
+  - This is rare: the graph pass only runs for impls that are not in their target's program.
+  - Fix: collect only impls whose target is in `new_structs`.
+- **N2. A graph-only impl can be desugared twice.**
+  - If its declaring program ran first, the graph pass re-desugars a body that is already desugared.
+  - This is harmless (desugar is idempotent on these forms; anonymous-function renames just get another suffix) and only affects the staged CTFE copy.
+  - The `programDeclaresImpl` comment's reason ("lift its helpers a second time") is inaccurate.
+- **N3. The counters are not unique across daemon or incremental recompiles.**
+  - They restart at 0, while cache-hit programs keep names baked by an earlier compilation (compiler.zig:5966-5970).
+  - That matters for global `__closure_N` names, and it predates this commit. Container-scoped names are safe, because a struct and its claimed impls are cached together.
+  - The `SharedCounters` doc overclaims "unique program-wide". Ledger it.
+- **N4. User code can collide with synthesized names.**
+  - The collector allows double-underscore function names (collector.zig:245-262). A user-defined `__for_K/1` in the same container as a lifted helper would merge into one function.
+  - This predates the commit and shared counters do not change it. Ledger reserving the synthesized prefixes when a function is defined.
+- **N5. Some valid-looking programs now get the "this is a compiler bug" error instead of a silent nil.**
+  - The cases: `@attr` in an impl method (the lane's defect 5); binary-literal construction `<<…>>` in expression position (desugar passes it through, desugar.zig:1974); and `@name(args)` intrinsics in expression position.
+  - Failing closed is correct, and nothing that used to work breaks. They should get user-facing diagnostics; ledger them.
+- **N6. `desugarGeneratedErrorItem` (desugar.zig:330) is a minor special case.** It could instead be `desugarTopItem` handling `struct_decl`.
+
+There is nothing to clean up: I created no files, builds or worktrees.

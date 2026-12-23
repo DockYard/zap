@@ -766,6 +766,7 @@ pub const Collector = struct {
                         .filter = null, // import all
                     };
                     try self.collectImport(import_decl, mod_scope);
+                    if (ud.opts) |options| try self.collectExprScopes(options, mod_scope);
                 },
                 .struct_level_expr => |expr| {
                     try self.collectExprScopes(expr, mod_scope);
@@ -1471,7 +1472,7 @@ pub const Collector = struct {
                 .clause_index = @intCast(clause_idx),
             });
 
-            const fn_scope = try self.graph.createScope(parent_scope, .function);
+            const fn_scope = try self.graph.createScope(parent_scope, .macro_clause);
             try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(clause.meta.span), fn_scope);
             @constCast(&clause.meta).scope_id = fn_scope;
 
@@ -2360,6 +2361,9 @@ pub const Collector = struct {
                 }
             },
             .struct_expr => |se| {
+                if (se.update_source) |update_source| {
+                    try self.collectExprScopesBudgeted(update_source, parent_scope, budget);
+                }
                 for (se.fields) |field| {
                     try self.collectExprScopesBudgeted(field.value, parent_scope, budget);
                 }

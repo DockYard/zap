@@ -94,13 +94,13 @@ pub struct Task(result_type) {
     Completes an `async` spawn: binds the receive-mark to the freshly
     minted monitor `ref`, hands the worker its reply address (the
     `Task.Handshake`), and builds the typed handle. INTERNAL — the
-    expansion target of the `Task.async` macro; `entry` is the spawned
+    expansion target of the `Task.async` macro; `_entry` is the spawned
     function reference, present to type the task (`result_type` is its
     return type), and `spawned` is `Process.spawn_monitor`'s
     `{pid, ref}`.
     """
 
-  pub fn async_start(entry :: fn() -> result_type, spawned :: {Pid, Process.Ref}) -> Task(result_type) {
+  pub fn async_start(_entry :: fn() -> result_type, spawned :: {Pid, Process.Ref}) -> Task(result_type) {
     {worker, ref} = spawned
     _mark_bound = :zig.ProcessRuntime.receive_mark_bind(ref.raw)
     handshake = %Task.Handshake{owner: Process.self(), ref: ref}

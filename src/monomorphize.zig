@@ -4870,6 +4870,16 @@ pub const ResolvedSpawnManager = struct {
 
 pub const SpawnManagerResolveError = error{ ManagerResolutionFailed, OutOfMemory };
 
+/// What a resolver reports when it cannot resolve a `.manager = X` option:
+/// the diagnostic the spawn site's located error carries, so the user sees
+/// one message at the spawn site (for example the driver's traced-heap
+/// admission refusal).
+pub const SpawnManagerResolveFailure = struct {
+    /// The resolver's diagnostic, or null when it has nothing beyond the
+    /// error name to report. Copied into the pass's allocator.
+    message: ?[]const u8 = null,
+};
+
 /// Injected by the compiler pipeline: resolve a `.manager = X` manager type
 /// name (a `Memory.X`) to its reclamation model + per-spawn registry index,
 /// recording the manager for the registry plan + linking. The pipeline wires
@@ -4877,10 +4887,10 @@ pub const SpawnManagerResolveError = error{ ManagerResolutionFailed, OutOfMemory
 /// (`declared_caps` → `elision.reclamationModel`); unit tests inject a double.
 pub const SpawnManagerResolver = struct {
     context: *anyopaque,
-    resolveFn: *const fn (context: *anyopaque, manager_type_name: []const u8) SpawnManagerResolveError!ResolvedSpawnManager,
+    resolveFn: *const fn (context: *anyopaque, manager_type_name: []const u8, failure: *SpawnManagerResolveFailure) SpawnManagerResolveError!ResolvedSpawnManager,
 
-    pub fn resolve(self: SpawnManagerResolver, manager_type_name: []const u8) SpawnManagerResolveError!ResolvedSpawnManager {
-        return self.resolveFn(self.context, manager_type_name);
+    pub fn resolve(self: SpawnManagerResolver, manager_type_name: []const u8, failure: *SpawnManagerResolveFailure) SpawnManagerResolveError!ResolvedSpawnManager {
+        return self.resolveFn(self.context, manager_type_name, failure);
     }
 };
 
@@ -5129,14 +5139,18 @@ fn recordManagedSpawnSite(
         return;
     };
 
-    const resolved = active_resolver.resolve(manager_type_name) catch |err| {
+    // A refusal is located at the manager option the user wrote: the call
+    // itself is the intrinsic a `Process.spawn` macro quotes, so its span is
+    // the macro body's, while the unquoted option keeps the user's span.
+    var failure: SpawnManagerResolveFailure = .{};
+    const resolved = active_resolver.resolve(manager_type_name, &failure) catch |err| {
         try errors.append(allocator, .{
-            .message = try std.fmt.allocPrint(
+            .message = if (failure.message) |message| try allocator.dupe(u8, message) else try std.fmt.allocPrint(
                 allocator,
                 "could not resolve per-spawn memory manager '{s}': {s}",
                 .{ manager_type_name, @errorName(err) },
             ),
-            .span = call_expr.span,
+            .span = options_arg.span,
         });
         return;
     };
@@ -7960,7 +7974,8 @@ const MockSpawnResolver = struct {
     seen_name_buf: [64]u8 = undefined,
     seen_name_len: usize = 0,
 
-    fn resolve(context: *anyopaque, manager_type_name: []const u8) SpawnManagerResolveError!ResolvedSpawnManager {
+    fn resolve(context: *anyopaque, manager_type_name: []const u8, failure: *SpawnManagerResolveFailure) SpawnManagerResolveError!ResolvedSpawnManager {
+        _ = failure;
         const self: *MockSpawnResolver = @ptrCast(@alignCast(context));
         const n = @min(manager_type_name.len, self.seen_name_buf.len);
         @memcpy(self.seen_name_buf[0..n], manager_type_name[0..n]);
@@ -7972,6 +7987,61 @@ const MockSpawnResolver = struct {
         return self.seen_name_buf[0..self.seen_name_len];
     }
 };
+
+/// Test double for a resolver that refuses its manager with a diagnostic, as
+/// the driver does for a TRACED manager with no root provider (P0-09).
+const RefusingSpawnResolver = struct {
+    message: []const u8,
+
+    fn resolve(context: *anyopaque, manager_type_name: []const u8, failure: *SpawnManagerResolveFailure) SpawnManagerResolveError!ResolvedSpawnManager {
+        const self: *RefusingSpawnResolver = @ptrCast(@alignCast(context));
+        _ = manager_type_name;
+        failure.message = self.message;
+        return error.ManagerResolutionFailed;
+    }
+};
+
+test "P0-09 spawn site: a refused per-spawn manager is reported at its manager option with the resolver's diagnostic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    var store = try TypeStore.init(allocator, &interner);
+
+    // The intrinsic call carries the quoting macro's span; the manager option
+    // carries the span of the `Memory.GC` the user wrote.
+    const macro_body_span: ast.SourceSpan = .{ .start = 40, .end = 88 };
+    const manager_option_span: ast.SourceSpan = .{ .start = 120, .end = 129 };
+    const entry = try spawnTestGroup(allocator, &interner, 1, "worker", try emptyBlock(allocator));
+    const name_field = try interner.intern("name");
+    const type_fields = try allocator.alloc(hir.StructFieldInit, 1);
+    type_fields[0] = .{ .name = name_field, .value = try testExpr(allocator, .{ .atom_lit = try interner.intern("Memory.GC") }, TypeStore.UNKNOWN, manager_option_span) };
+    const options = try testExpr(allocator, .{ .struct_init = .{ .type_id = TypeStore.UNKNOWN, .fields = type_fields } }, TypeStore.UNKNOWN, manager_option_span);
+    const entry_closure = try testExpr(allocator, .{ .closure_create = .{ .function_group_id = 1, .captures = &.{} } }, TypeStore.NIL, zero_span);
+    const args = try allocator.alloc(hir.CallArg, 2);
+    args[0] = .{ .expr = entry_closure };
+    args[1] = .{ .expr = options };
+    const call = try testExpr(allocator, .{ .call = .{ .target = .{ .builtin = MANAGED_SPAWN_BUILTIN }, .args = args } }, TypeStore.UNKNOWN, macro_body_span);
+    const main = try spawnTestGroup(allocator, &interner, 2, "main", try blockWithExpr(allocator, call));
+
+    const groups = try allocator.alloc(hir.FunctionGroup, 2);
+    groups[0] = entry;
+    groups[1] = main;
+    const program = hir.Program{ .structs = &.{}, .top_functions = groups };
+
+    const refusal = "Memory.GC cannot be selected for aarch64-macos-none with concurrency on: no root provider for execution_stack; select a manager whose reclamation model is not TRACED";
+    var refusing = RefusingSpawnResolver{ .message = refusal };
+    const resolver = SpawnManagerResolver{ .context = &refusing, .resolveFn = RefusingSpawnResolver.resolve };
+
+    var next_group_id: u32 = 3;
+    const result = try collectAndSpecializeSpawnManagers(allocator, &program, &store, &next_group_id, &interner, resolver, .refcounted);
+
+    // One diagnostic: the resolver's own text, located at the manager option.
+    try std.testing.expectEqual(@as(usize, 1), result.errors.len);
+    try std.testing.expectEqualStrings(refusal, result.errors[0].message);
+    try std.testing.expectEqual(manager_option_span.start, result.errors[0].span.start);
+    try std.testing.expectEqual(manager_option_span.end, result.errors[0].span.end);
+}
 
 const zero_span: ast.SourceSpan = .{ .start = 0, .end = 0 };
 

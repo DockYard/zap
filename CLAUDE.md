@@ -1,5 +1,8 @@
 ## No Workarounds, Hacks, or Shortcuts
 
+- **No feature flags or implementation switches.** Solve root causes and ship the correct behavior unconditionally. Optimizer backends, edge-evaluation engines, old/new implementations, and correctness behavior must never be config-selectable.
+- **Stay focused on the stated goal.** Do not expand the task into speculative edge cases, cleanup, refactors, hardening, pre-optimization, or unrelated side quests. Address an issue only when it is required by the current concrete use case, acceptance criterion, or a failing test that directly blocks the requested goal. Record unrelated findings and move on; they will be handled when a real use case requires them. Never do extra work merely because it was discovered "while we are here."
+
 **STRICTLY FORBIDDEN.** Never duplicate APIs or supporting functions as a first resort. Before writing any new function, struct, protocol, or module:
 
 1. Search the codebase for functionality that already does this, or something close — by name, by responsibility, and by the underlying helper functions it would need, not just by public API surface.
@@ -21,7 +24,7 @@ Zap uses a fork of Zig 0.16.0 which should be at ~/projects/zig
 
 You have full permission to make changes to this fork if necessary to unblock work in Zap. The same code quality rules apply to our Zig fork as does this project.
 
-When you need to compile our Zig fork consider the compilation guide in Zap's README as well as the README in our Zig for to understand how to build our Zig fork to compile Zap.
+To compile our Zig fork for Zap, put its commit in `.zig-fork-commit` and run `scripts/remote.sh toolchain` (see "Building and Testing").
 
 ## Zap is a Language — Implement Features in Zap Code
 
@@ -66,11 +69,87 @@ Zap is a general-purpose programming language. Features, behaviors, library func
 - **Escape `#{` in doc examples** as `\#{` to prevent interpolation inside heredocs.
 - **Always use descriptive names.** Never use short or cryptic variable names, parameter names, or helper names when writing new code. Prefer explicit names that make the code readable without extra context.
 
+## Backlog: GitHub Issues Are the Source of Truth
+
+The backlog is the open issues of the `0.1` milestone of [DockYard/zap](https://github.com/DockYard/zap/issues), and of any later milestone the maintainers create. There is no other backlog: the security-remediation ledger is retired and must not be recreated.
+
+Work with the `gh` CLI. Load the `github-issues` skill for anything the commands below do not cover, such as advanced searches and bulk edits. Where it differs from this section, this section wins: `gh issue create` and `gh issue edit` accept `--type`, `--parent` and `--blocked-by` directly, no GitHub MCP server is connected, and this project has its own labels and body sections.
+
+### What goes where
+
+Each fact has one place, chosen so that `gh` can filter on it:
+
+- **Type** (always): `Bug` for wrong behavior, `Feature` for new behavior, `Task` for everything else.
+- **`kind:` label** (at most one): `security`, `miscompile`, `performance`, `test`, `docs`, `tooling`, `tech-debt`, `program` or `decision`.
+- **`priority:` label** (exactly one): `P0`, `P1` or `P2`. `P0` includes every critical or high security problem or miscompile, and anything that stops people from building or testing. Do not use the organization's Priority field; `gh` cannot filter on it reliably.
+- **`area:` label** (at least one).
+- **Parent**: the program or tracking issue it belongs to. Do not list it in the parent's body as well.
+- **Blocked by**: the issues that must be finished first. The body says why.
+- **`status:` label** (at most one):
+  - none: free to take, unless something blocks it
+  - `in-progress`: someone is working on it now, on the branch a comment names
+  - `paused`: unfinished work is on the branch a comment names, and nobody is on it
+  - `needs-critic`: finished on a branch, waiting for the independent review
+  - `needs-decision`: waiting for an answer only a maintainer can give
+  - `needs-user-verification`: waiting for something only the user can do; a comment says exactly what
+
+### Choosing work
+
+```sh
+gh issue list --milestone 0.1 --limit 200 --label "priority: P0" \
+  --search '-is:blocked -label:"status: in-progress" -label:"status: needs-critic" -label:"status: needs-decision"'
+```
+
+- Take `P0` before `P1` before `P2`. An issue that blocks a `P0` counts as `P0`; `--search 'is:blocking'` lists what others wait for.
+- At equal priority, finish `paused` work first, then take what blocks the most.
+- Before you start, comment with the branch and set `in-progress`. If you stop before it is finished, comment what is done and what comes next, and set `paused`.
+- When a session starts, set every `in-progress` issue that nobody is working on to `paused`.
+
+### Recording what you find
+
+"Record unrelated findings and move on" means: record them as issues, never only in a scratch file, memory or a chat reply.
+
+1. Search open and closed issues right before you write one, with the most specific word you have (an error text, a symbol, a file name): `gh issue list --state all --search "dsymutil"`.
+2. An open issue covers it: comment with the new evidence. If the cause, severity or scope changed, correct the body too, so that it reads right on its own.
+3. A closed issue covers it and the problem is back: reopen it, add `regression`, and comment with the evidence and the commit where it came back.
+4. Otherwise create one:
+
+```sh
+gh issue create --milestone 0.1 --type Bug --label "priority: P1" --label "area: compiler" \
+  --title "..." --body-file issue.md    # as needed: --label "kind: miscompile" --parent 4 --blocked-by 123
+```
+
+The title states the wrong behavior or the wanted result in at most 72 characters. A bug's body has **Summary**, **Repro** (a command or fixture path), **Expected / Actual**, **Root cause** (file:line, or "not known") and **Acceptance** (what proves it fixed). A feature or task has **Summary**, **Why** and **Acceptance**.
+
+Issues are public and outlive your worktree. Paste the evidence, or link a committed file at a commit SHA; never cite `tmp/`, `.scratchpad/` or a worktree. Never publish host names, addresses, home directories or credentials.
+
+### Decisions and programs
+
+- A `kind: decision` issue states the question, the options and the default that work uses meanwhile. Only a maintainer answers it. When one blocks the work at hand, ask in the conversation instead of waiting for someone to read the issue. Record the answer as a comment, then close it.
+- A `kind: program` issue tracks a large piece of work. Its body lists the checkpoints: tick one when it is on `main` and verified. Its defects are sub-issues. Close it when every checkpoint is ticked and every sub-issue is closed.
+
+### Commits and closing
+
+- Commit messages say `Refs #N`, never `Fixes`, `Closes` or `Resolves`. GitHub would close the issue on push, before the fix is verified.
+- Close an issue only when the fix is on `main` and verified: its red test is green, no suite newly fails, and the independent critic returned VERIFY where the work needed one. The closing comment names the commits, the tests with their results, and the verdict.
+- Close a duplicate with `gh issue close N --duplicate-of M`, after moving its facts to the issue that stays. Close work that will not be done with `--reason "not planned"` and one line saying why.
+
+## Building and Testing: On the Build Machine
+
+Compile and test only through `scripts/remote.sh`. It copies your worktree, committed or not, to the arm64 Linux build machine, runs the command there and returns its exit status. **Never run `zig build`, `zig test`, `zap build`, `zap run` or `zap test` on the machine you edit on**; it is slower and shared with other work. The only binaries that run here are the macOS ones `scripts/remote.sh mac` builds there.
+
+- `scripts/remote.sh help` lists every command. If it reports that no build machine is configured, ask the maintainer for the host; never fall back to building here.
+- While you work: `unit FILTER`, `suites FILE...`, `kernel`. Independent commands can run at the same time.
+- Before landing: `test`, `suites`, `accept` and `zir-test`, plus `mac kernel` when the runtime or the kernel changed and `mac accept` when code generation, linking or the build daemon did.
+- `suites` compares with main's recorded results and fails when a suite newly fails. After landing on main, run `suites --record`.
+- `.zig-fork-commit` names the Zig fork commit this tree builds with. To use a fork change, commit it in the fork, put its full hash in that file, and run `scripts/remote.sh toolchain`. The fork change then lands with the Zap change that needs it.
+- Run `scripts/remote.sh clean` when a worktree is finished.
+
 ## Development Workflow
 
 *NEVER* change old migrations that are already in git history.
 *ALWAYS* run the entire test suite before declaring any work is complete.
-*ALWAYS* TDD: write failing tests first, implement minimum code to pass, run `zig build test` locally, push only when green.
+*ALWAYS* TDD: write failing tests first, implement minimum code to pass, run `scripts/remote.sh test`, push only when green.
 
 **No fallbacks.** When refactoring, fully commit to the new approach. Remove old code entirely. If the new approach fails, that's a bug to surface, not hide.
 
@@ -146,152 +225,3 @@ git push && git push origin vX.Y.Z
 ```
 
 The GitHub Actions release workflow handles the rest: building binaries, creating the GitHub Release, and updating the Homebrew tap.
-
-<cog>
-# Cog
-
-Code intelligence, persistent memory, and interactive debugging.
-
-**Truth hierarchy:** Current code > User statements > Cog knowledge.
-
-## Code Intelligence
-
-For any request to explore, analyze, understand, map, or explain code, use `cog_code_explore` or `cog_code_query`.
-Do NOT use Grep, Glob, or shell search commands like `grep`, `rg`, `find`, or `git grep` for code exploration when the Cog index is available.
-
-- `cog_code_explore` — find symbols by name, return full definition bodies, file TOC, and optional architecture summaries. ALWAYS put all symbols into a single `queries` array — never split across multiple calls.
-- `cog_code_query` — `find` (locate definitions), `refs` (find references), `symbols` (list file symbols), `imports` (struct/file dependencies), `contains` (parent-child containment), `calls`/`callers` (approximate call graph), `overview` (symbol/file/repo architecture summary). ALWAYS use the `queries` array to combine multiple queries into one call — never make sequential code_query calls that could be batched.
-- Include synonyms with `|`: `banner|header|splash`
-- Wildcard symbol patterns: `*init*`, `get*`, `Handle?`
-
-Only fall back to Grep, Glob, or shell search commands when the Cog index is unavailable, incomplete for the target code, or the task is about raw string literals, log messages, or other non-symbol text patterns.
-
-### Batching Rules
-
-Both `cog_code_explore` and `cog_code_query` accept a `queries` array.
-Making sequential calls to the same tool when a single batched call would
-work is an error. Combine them.
-
-- `cog_code_explore`: put ALL symbols into one `queries` array.
-  Do not call `cog_code_explore` twice when both calls could be one.
-- `cog_code_query`: put ALL queries into one `queries` array. Each entry
-  specifies its own `mode`, `name`, `file`, `kind`, `direction`, `scope`.
-  Example: symbols for 3 files = one call with 3 entries, not 3 calls.
-- For repository-understanding tasks: one initial `cog_code_explore`
-  with `include_architecture=true` and `overview_scope="repo"`, then at
-  most one targeted follow-up.
-- Before making follow-up calls, check whether the answer is already
-  present in prior output.
-- Prefer `cog_code_query` over raw file reads for architectural questions.
-- Budget: 2-3 code-intelligence calls before responding.
-
-## Debugging
-
-**Always delegate debugging to the `cog-debug` sub-agent.** Do NOT call `cog_debug_*` tools directly from the primary agent.
-
-When you need to investigate runtime behavior — wrong output, unexpected state, crashes, or variable inspection — delegate to the `cog-debug` sub-agent with a prompt containing:
-- **QUESTION**: what you want to understand about runtime behavior
-- **HYPOTHESIS**: your theory about what's happening
-- **TEST**: the command or binary to run
-
-The sub-agent handles all debugger operations: launching, breakpoints, stepping, inspection, and cleanup. It returns a concise report with observed values and a verdict.
-
-Prefer the debugger when:
-- you need to inspect runtime values, control flow, crash state, stack frames, or thread state
-- a failing test or wrong output cannot be explained from code inspection alone
-- you feel tempted to add logging just to see what happened at runtime
-
-Prefer static reasoning instead when the issue is clearly a syntax, type, import, config, or other non-runtime problem.
-
-Fast-stack exception: if the language stack recompiles or hot-reloads so quickly that a one-bit edit-run check is cheaper than opening a debug session, a quick edit-run is acceptable. Otherwise, delegate to `cog-debug`.
-
-Do NOT fall back to shell debuggers (lldb, gdb, dlv) — the `cog-debug` sub-agent handles all debugging.
-
-## Memory
-
-`cog_mem_*` tools are MCP tools — call them directly, never via the Skill tool.
-
-When you do not already know how to do something and prior knowledge may help,
-delegate to the `cog-mem` sub-agent first. That specialist should attempt
-memory recall, decide whether memory is sufficient, and only then escalate to
-Cog code exploration if memory is insufficient. Do not launch a separate
-Explore/code-research sub-agent alongside `cog-mem` for the same question.
-
-Use memory as a deterministic workflow, not an optional hint:
-
-1. When you do not know how to do something, delegate to `cog-mem` first so it
-   can query long-term memory.
-2. If long-term memory does not answer it, let `cog-mem` escalate to code
-   exploration.
-3. If exploration plus reasoning teaches a durable fact, workflow, constraint,
-   or design reason, call `cog_mem_learn` with an `items` array.
-4. During regular work, if you figure out a durable fact, call `cog_mem_learn`
-   with an `items` array.
-5. Before you finish, if this task created short-term memory or you explored
-   code and learned something durable, delegate to `cog-mem-validate` to
-   learn and consolidate in one call. Do NOT call `cog_mem_learn`,
-   `cog_mem_list_short_term`, `cog_mem_reinforce`, or `cog_mem_flush` directly
-   from the primary agent — always delegate to `cog-mem-validate`.
-6. Mention Cog memory in the final response only if you directly used `cog_mem_*`
-   tools or the `cog-mem` sub-agent during this task. Otherwise omit any memory
-   note entirely.
-
-Memory quality guardrails:
-- when prior knowledge may help, do recall before broad code-intel exploration; only lightweight orientation is acceptable first
-- store non-obvious, durable knowledge that would save future reasoning
-- do not store generic repo summaries or facts that are obvious from a quick README or file read unless they capture durable workflow or architectural conventions
-- when learning implementation details, prefer storing why plus what so recall preserves the design reason, not just the surface behavior
-- when the user explains a design decision, treat it as durable architectural context instead of collapsing it into a generic summary
-- when a constraint or invariant is given, store it explicitly as a constraint, invariant, or workflow rule
-- when something changes or is deprecated, preserve the old-to-new relationship when the available tools can express it
-
-**All memory tools require arrays** — `items` for learn/associate, `queries` for
-recall, `engram_ids` for get/connections/reinforce/flush. Always pass an array,
-even for a single entry. Gather related operations into one batched call.
-
-Record knowledge as you work - use IF-THEN rules:
-
-- IF you completed analysis that required reasoning across multiple symbols
-  or files, THEN call `cog_mem_learn` with an `items` array immediately,
-  before writing response text.
-- IF you do not know how to do something and prior knowledge may help, THEN
-  delegate to `cog-mem` before broad exploration.
-- IF A relates to B, THEN call `cog_mem_associate` with an `items` array
-  using a strong predicate.
-- IF you discovered a sequence A -> B -> C, THEN call `cog_mem_learn` with
-  `chain_to` in the items entry.
-- IF a concept connects to multiple others, THEN call `cog_mem_learn` with
-  `associations` in the items entry.
-- IF you changed code for a known concept, THEN call `cog_mem_refactor`.
-- IF a feature was deleted, THEN call `cog_mem_deprecate`.
-- IF a term or definition is wrong, THEN call `cog_mem_update`.
-
-**Concept quality** — what you store determines what agents can recall later:
-- **term**: 2-5 words, specific and qualified. Bad: "Configuration". Good: "CLI Settings Loader".
-- **definition**: 1-3 sentences explaining WHY, not just WHAT. Include function names,
-  patterns, and technical terms — these drive keyword search during recall.
-
-**Predicate choice** matters for recall quality. Prefer strong predicates:
-`requires`, `implies`, `is_component_of`, `enables`, `contains`.
-Avoid `related_to` and `similar_to` — these weaken graph traversal signal.
-Every concept should have at least one association; orphans are nearly invisible during recall.
-
-After completing work, delegate to `cog-mem-validate` to learn and consolidate.
-New memories are short-term (24h decay) unless reinforced.
-Never store secrets, credentials, or PII.
-
-## BEFORE Responding - Memory Gate
-
-Before writing your response to the user, verify:
-
-1. IF prior knowledge might have helped and you never delegated to `cog-mem`
-   -> do that first, then continue
-2. IF you used `cog_code_explore` and learned something durable, OR this task
-   created short-term memory -> delegate to `cog-mem-validate` once to learn
-   and consolidate. One subagent call handles both — do not call memory
-   tools directly.
-3. IF you modified code for a concept that exists in memory -> call
-   `cog_mem_refactor` first, then respond
-
-If none apply, respond directly. Do not mention this checklist to the user.
-</cog>

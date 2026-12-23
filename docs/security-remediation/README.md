@@ -1,10 +1,12 @@
 # Security Remediation Campaign
 
-This directory is the repository-tracked control plane for Zap's whole-language security remediation campaign. It is the durable source of truth for status, dependencies, reviewed commits, evidence, critic decisions, and restart instructions.
+This directory is the repository-tracked record of Zap's whole-language security remediation campaign: its roadmap, wave records, evidence, critic decisions, and archived specifications.
+
+> **The ledger is retired (2026-12-15).** `ledger.json` and its gates are no longer maintained and have been removed from the tree. Its final state is at commit `eb443e74`: [`ledger.json` at `eb443e74`](https://github.com/DockYard/zap/blob/eb443e74/docs/security-remediation/ledger.json). The live backlog is the GitHub issue tracker, milestone `0.1`, in `DockYard/zap`. Wherever this directory says to read, update, or regenerate from the ledger, that instruction is historical: track status and remaining work in the GitHub milestone instead. The P0 index and CD-NN tables below are a frozen snapshot, not live status.
 
 ## Current release posture
 
-Eight of the 17 P0 programs are `verified` in [`ledger.json`](ledger.json): P0-03, P0-08, P0-11, P0-12, P0-13, P0-14, P0-16, and P0-17. P0-07 is `implementing`, and the remaining eight are still `planned`. The P1-02-A prerequisite is also `verified`, but it is a P1 and is not counted among the 17. Every P0 that is not `verified` remains a release blocker. Historical audit judgments establish the backlog and its initial severity; they are not remediation approval, and a `verified` program is closed only for the exact commit set recorded against it.
+As of the ledger's final state (`eb443e74`, [`ledger.json`](https://github.com/DockYard/zap/blob/eb443e74/docs/security-remediation/ledger.json)), eight of the 17 P0 programs were `verified`: P0-03, P0-08, P0-11, P0-12, P0-13, P0-14, P0-16, and P0-17. P0-07 was `implementing`, and the remaining eight were still `planned`. The P1-02-A prerequisite was also `verified`, but it is a P1 and is not counted among the 17. Every P0 that is not `verified` remains a release blocker. Historical audit judgments establish the backlog and its initial severity; they are not remediation approval, and a `verified` program is closed only for the exact commit set recorded against it.
 
 Until the applicable programs are `verified`, do not claim that Zap provides any of the following without a narrow qualification backed by current evidence:
 
@@ -21,11 +23,11 @@ Zap's intended process isolation is same-address-space language/runtime fault co
 
 Use these artifacts in order:
 
-1. [`ledger.json`](ledger.json) — canonical machine-readable state for the 17 P0 programs.
+1. The GitHub `0.1` milestone in `DockYard/zap` — the live backlog. The retired ledger's final state is preserved at [`eb443e74`](https://github.com/DockYard/zap/blob/eb443e74/docs/security-remediation/ledger.json).
 2. [`roadmap.md`](roadmap.md) — campaign wave order and architecture dependencies.
 3. [`waves/`](waves/) — immutable design/completion record for each executed wave.
 4. [`evidence/`](evidence/) — commit-bound closure packages and evidence-handling rules.
-5. The ignored audit artifact named by `ledger.json.audit_source` — detailed findings, roadmap items, verification packets, and panel judgments.
+5. The ignored audit artifact named by the retired ledger's `audit_source` field — detailed findings, roadmap items, verification packets, and panel judgments.
 
 The audit normalized 331 roadmap obligations into 187 implementation programs. This directory does not duplicate that raw detail. Program records reference stable roadmap, candidate, verification, campaign, and critic-job IDs plus the SHA-256 digest of each source artifact. The local audit tree is ignored by Git; it must be published or retained as a retrievable immutable artifact before a program can close.
 
@@ -46,7 +48,7 @@ The campaign forbids generated-Zig fallback, Zap-controlled source-text interpol
 
 ## P0 index
 
-`—` means no hard dependency has been accepted yet; coordination edges still appear in the ledger.
+Frozen snapshot of the retired ledger; it is not maintained and does not reflect the final ledger state or the GitHub milestone. `—` means no hard dependency had been accepted when it was written.
 
 | ID | Planned wave | Status | Hard dependencies | Checkpoint | Critic gate | Next action |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -68,19 +70,18 @@ The campaign forbids generated-Zig fallback, Zap-controlled source-text interpol
 | P0-16 | 1 | verified | — | P0-16-CS-03 | approved | Closed. Evidence: `evidence/P0-16.md`. |
 | P0-17 | 1 | verified | — | P0-17-CS-02 | approved | Closed. Evidence: `evidence/P0-17.md`. |
 
-This table is derived from `ledger.json` and had drifted: it previously showed all seventeen programs as `planned` with no checkpoint, while the ledger recorded eight as `verified` and one as `implementing`. The ledger is authoritative whenever the two disagree; regenerate the Status, Checkpoint, and Critic gate columns from it rather than editing them by hand.
+This table was derived from the ledger and is no longer updated. For current status use the GitHub `0.1` milestone; for the last recorded ledger state use the ledger at `eb443e74`.
 
 ## Campaign-discovered findings (`CD-NN`)
 
-Not every defect this campaign must fix came from the audit. Findings discovered while implementing a program are recorded in the same `ledger.json` `programs` array under a separate `CD-NN` namespace, chosen so they can never be confused with the audit's normalized `P0-NN`, `P1-NN-X`, and `P1-PROG-NN` identifiers.
+Not every defect this campaign must fix came from the audit. Findings discovered while implementing a program were recorded in the ledger's `programs` array under a separate `CD-NN` namespace, chosen so they can never be confused with the audit's normalized `P0-NN`, `P1-NN-X`, and `P1-PROG-NN` identifiers.
 
-A `CD-NN` entry differs from an audit program in three deliberate ways:
+A `CD-NN` ledger entry differs from an audit program in three deliberate ways:
 
 - **It carries no `audit_refs`.** The audit artifact is not tracked in this repository (`audit_source.repository_tracked` is `false`), and an audit identifier is never invented to fill a schema slot. An entry with no audit provenance says so by omitting the field.
 - **It records a `verification_state`** that separates what was re-read from source on the stated date from what is carried forward from an earlier session and has not been re-executed. A finding recorded from memory is labelled as such.
 - **It names a `relates_to` set** rather than claiming independence. Several `CD-NN` findings are expected to fold into an audit program once the overlap is confirmed; folding one in and retiring the `CD` entry is the preferred outcome, because the campaign tracks work once or not at all.
 
-`CD-NN` entries omit `branch_checkpoint` until work starts on them, and the commit-set gate skips programs that have none, so seeding a finding costs nothing at the gate.
 
 | ID | Relates to | Priority | Summary |
 | --- | --- | --- | --- |
@@ -95,7 +96,7 @@ A `CD-NN` entry differs from an audit program in three deliberate ways:
 
 ## Status vocabulary
 
-Programs move only through the states recorded in the ledger:
+Programs moved through the following states in the ledger; the vocabulary remains the reference for status wording in issues and evidence:
 
 `planned` → `specifying` → `test-red` → `implementing` → `critic-review` → `verified`
 
@@ -105,12 +106,12 @@ Programs move only through the states recorded in the ledger:
 
 Every implementation program uses a named Zap branch. Programs with fork work use a paired named branch in `/Users/bcardarella/projects/zig`.
 
-1. Read the ledger entry and active wave document; verify both repositories' status and recorded heads.
+1. Read the program's GitHub issue and the active wave document; verify both repositories' status and recorded heads.
 2. Commit the failing Zap/Zest, compiler-harness, or fork unit test before behavior changes.
 3. Commit coherent implementation milestones frequently. Do not carry an active security change uncommitted across a context or subscription boundary.
 4. Represent coordinated work as a named commit set containing arrays of Zap commits, fork commits, dependency commits, atomicity, and compatibility state. A commit set is not inferred from timestamps.
-5. For a fork seam, land the generic fork primitive/ABI first, the Zap consumer second, and the ledger/evidence checkpoint with the reviewed set. Public policy remains in Zap.
-6. Update the ledger and program evidence in the same repository checkpoint as the state they describe.
+5. For a fork seam, land the generic fork primitive/ABI first, the Zap consumer second, and the evidence checkpoint with the reviewed set. Public policy remains in Zap.
+6. Update program evidence in the same repository checkpoint as the state it describes, and the GitHub milestone issue for the program.
 7. If interrupted, commit the coherent partial state, record `blocked` or the precise active state, and persist the next exact command. Never leave a silent or uncommitted handoff.
 
 No legacy fallback may remain beside the replacement. If the new path fails, surface and fix the defect rather than restoring a weaker compatibility path.
@@ -143,17 +144,17 @@ The loop stops immediately when:
 - a required baseline or matrix cell is unavailable;
 - three iterations have been consumed.
 
-A stopped loop is not retried silently. Persist the blocker, last command, evidence URI/digest, and next action in the ledger and wave record. Any relevant code or matrix change makes prior critic approval stale.
+A stopped loop is not retried silently. Persist the blocker, last command, evidence URI/digest, and next action in the program's GitHub issue and the evidence record. Any relevant code or matrix change makes prior critic approval stale.
 
 ## Resume procedure
 
 At the start of every new session:
 
-1. Read `docs/security-remediation/ledger.json` and the active `waves/NN-*.md` file.
+1. Read the GitHub `0.1` milestone and the active `waves/NN-*.md` file.
 2. Run `git status --short` and `git rev-parse HEAD` in both `/Users/bcardarella/projects/zap` and `/Users/bcardarella/projects/zig` when the entry has fork scope.
-3. Compare those heads with the active commit set. Stop if the worktree or branch does not match the ledger.
-4. Resume only entries in `test-red`, `implementing`, or `critic-review`; use the entry's `restart.exact_commands` and expected observation.
+3. Compare those heads with the active commit set recorded in the program's issue and evidence. Stop if the worktree or branch does not match.
+4. Resume only programs in `test-red`, `implementing`, or `critic-review`; use the exact commands and expected observation recorded in the issue or evidence file.
 5. If the checkpoint predates the current commit, rerun the exact reproducer and matching baseline before editing code.
-6. Commit ledger/evidence changes atomically with the implementation or critic checkpoint.
+6. Commit evidence changes atomically with the implementation or critic checkpoint.
 
 Completion is finite and auditable: every program must pass its explicit security, correctness, performance, compile-time, matrix, and independent-critic gates. No blanket claim of perfection substitutes for those records.

@@ -1,0 +1,12 @@
+# What scripts/remote.sh does not copy: git data, scratch and build output.
+/.git
+/tmp
+/.claude
+/.cog
+/.scratchpad
+zap-deps
+zig-out
+zap-out
+.zap-cache
+.zig-cache*
+.zig-global-cache*
