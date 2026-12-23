@@ -2217,57 +2217,120 @@ pub fn liveAllocationStats() LiveAllocationStats {
 /// from its Zig type name, evaluated at comptime so the result is a
 /// `.rodata` string the leak record can borrow for the process lifetime.
 ///
-/// `@typeName(T)` is the compiler-chosen, module-qualified Zig name
-/// (`user_module.User`, `zap_runtime.ProtocolBox(user_module.Inner)`,
-/// `*user_module.Node`). This is NOT a hardcoded type table — the name
-/// flows from the type the compiler actually instantiated; we only
-/// normalize its presentation:
-///
-///   * strip a leading `*` (the heap slot's pointer-to-T name);
-///   * unwrap one `ProtocolBox(<Inner>)` layer to the boxed inner type —
-///     a leaked `cause: Option(Error)` box should read as the concrete
-///     error it carries, not as the transport shape;
-///   * drop the module-qualifier prefix (everything up to and including
-///     the last `.` of the relevant segment), leaving the bare Zap type
-///     identifier the user wrote.
+/// The name flows from the type the compiler actually instantiated, never from
+/// a table of types. For a type declared in Zap it is the source name
+/// (`Net.Error_Case`). For any other it is the Zig name (`zap_runtime.List(i64)`)
+/// without what the type is declared in (`List(i64)`), and the Zap types among
+/// its arguments keep their source names (`List(Net.Error_Case)`). A pointer
+/// (the heap slot is named `*T`), an optional and one `ProtocolBox(<Inner>)`
+/// are named by what they hold: a leaked `cause: Option(Error)` box should read
+/// as the concrete error it carries, not as the transport shape.
 ///
 /// The renderer wraps the result as `` `%Name{}` `` (Zap struct-literal
 /// notation) so the report reads "Leaked 1 `%Inner{}` (40 B), …".
 fn zapTypeDisplayName(comptime T: type) []const u8 {
     comptime {
-        // The std string scans below (`indexOf`, `lastIndexOfScalar`,
-        // `startsWith`) iterate per byte of the type name; a long module-
-        // qualified name plus the `ProtocolBox(` search can exceed the
-        // default 1000-branch comptime budget. Lift it — this runs once
-        // per distinct `T` at comptime and emits no runtime code.
-        @setEvalBranchQuota(10_000);
-        var name: []const u8 = @typeName(T);
-        // Strip pointer prefixes (`*`, `*const `, `?*`, etc.) — the heap
-        // slot is named `*T`, but we want the pointee's type.
-        while (name.len > 0 and (name[0] == '*' or name[0] == '?')) {
-            name = name[1..];
-            if (std.mem.startsWith(u8, name, "const ")) name = name["const ".len..];
+        var Held = T;
+        while (true) switch (@typeInfo(Held)) {
+            .pointer => |pointer| if (pointer.size == .one) {
+                Held = pointer.child;
+            } else break,
+            .optional => |optional| Held = optional.child,
+            else => break,
+        };
+        const zig_name = @typeName(Held);
+        // The scans below visit each byte of the name a few times; this runs
+        // once per distinct `T` and emits no runtime code.
+        @setEvalBranchQuota(10_000 + 100 * zig_name.len);
+        // A struct is named by its module alone, so a struct `Net.Net` is not
+        // the union `Net` in the module `Net`.
+        if (@typeInfo(Held) == .@"struct") {
+            if (sourceNameOfModule(zig_name)) |source_name| return source_name;
         }
-        // Unwrap a single `ProtocolBox(<Inner>)` layer to the inner type.
-        // `@typeName` renders the parametric box as
-        // `…ProtocolBox(<inner-type-name>)`; find the `ProtocolBox(`
-        // opener anywhere in the (possibly module-qualified) head and
-        // take the parenthesized inner, dropping the trailing `)`.
         const box_marker = "ProtocolBox(";
-        if (std.mem.indexOf(u8, name, box_marker)) |idx| {
-            const inner_start = idx + box_marker.len;
-            if (name.len > inner_start and name[name.len - 1] == ')') {
-                name = name[inner_start .. name.len - 1];
+        if (std.mem.indexOf(u8, zig_name, box_marker)) |index| {
+            if (zig_name[zig_name.len - 1] == ')') {
+                return displayNameOfZigName(zig_name[index + box_marker.len .. zig_name.len - 1]);
             }
         }
-        // Drop the module qualifier: keep the segment after the last '.'.
-        if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
-            name = name[dot + 1 ..];
+        return displayNameOfZigName(zig_name);
+    }
+}
+
+/// `zapTypeDisplayName` of a type of which only the Zig name is at hand.
+fn displayNameOfZigName(comptime zig_name: []const u8) []const u8 {
+    comptime {
+        if (declaredTypeSourceName(zig_name)) |source_name| return source_name;
+        // Leave out what the type is declared in: everything up to the last
+        // `.` outside its arguments.
+        var name_start: usize = 0;
+        var depth: usize = 0;
+        for (zig_name, 0..) |byte, index| switch (byte) {
+            '(', '{', '[' => depth += 1,
+            ')', '}', ']' => depth -= 1,
+            '.' => if (depth == 0) {
+                name_start = index + 1;
+            },
+            else => {},
+        };
+        var display_name: []const u8 = "";
+        var position = name_start;
+        while (position < zig_name.len) {
+            const start = position;
+            while (position < zig_name.len and isQualifiedNameByte(zig_name[position])) position += 1;
+            if (position == start) {
+                position += 1;
+                display_name = display_name ++ zig_name[start..position];
+            } else {
+                const argument_name = zig_name[start..position];
+                display_name = display_name ++ (declaredTypeSourceName(argument_name) orelse
+                    argument_name[if (std.mem.lastIndexOfScalar(u8, argument_name, '.')) |dot| dot + 1 else 0..]);
+            }
         }
-        // Defensive: an empty result (pathological type name) degrades to
-        // the raw Zig type name so the report is never blank.
-        if (name.len == 0) return @typeName(T);
-        return name;
+        // A name is never blank, whatever the type is called.
+        return if (display_name.len == 0) zig_name else display_name;
+    }
+}
+
+fn isQualifiedNameByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '.';
+}
+
+/// The source name of the type declared in Zap whose Zig name is `zig_name`,
+/// or null when that names no such type. The compiler gives each declared type
+/// a module (`ast.nativeModuleName`): a struct is the module's root type and has
+/// the module's name (`Net.Error__Case`), a union is a declaration of the
+/// module's name inside it (`Net.Recv.Net.Recv`).
+fn declaredTypeSourceName(comptime zig_name: []const u8) ?[]const u8 {
+    comptime {
+        const half = zig_name.len / 2;
+        const is_declaration_in_module = zig_name.len % 2 == 1 and zig_name[half] == '.' and
+            std.mem.eql(u8, zig_name[0..half], zig_name[half + 1 ..]);
+        return sourceNameOfModule(if (is_declaration_in_module) zig_name[0..half] else zig_name);
+    }
+}
+
+/// The source name (`Net.Error_Case`) that the compiler encodes to the module
+/// name `module_name` (`Net.Error__Case`), or null when it encodes none to it:
+/// it doubles every `_` (`ast.nativeModuleName`), and each part of a declared
+/// type's name starts with a capital letter or an underscore.
+fn sourceNameOfModule(comptime module_name: []const u8) ?[]const u8 {
+    comptime {
+        var source_name: []const u8 = "";
+        var at_part_start = true;
+        var position: usize = 0;
+        while (position < module_name.len) : (position += 1) {
+            const byte = module_name[position];
+            if (at_part_start and byte != '_' and !std.ascii.isUpper(byte)) return null;
+            if (!isQualifiedNameByte(byte)) return null;
+            if (byte == '_') {
+                position += 1;
+                if (position == module_name.len or module_name[position] != '_') return null;
+            }
+            at_part_start = byte == '.';
+            source_name = source_name ++ module_name[position .. position + 1];
+        }
+        return if (at_part_start) null else source_name;
     }
 }
 
@@ -5204,7 +5267,7 @@ fn requireCurrentProcessHandle() *anyopaque {
 /// silently truncated.
 fn unsendableMessageTypeError(comptime MessageType: type) noreturn {
     @compileError(
-        "Process.send: message type `" ++ @typeName(MessageType) ++ "` is not sendable. " ++
+        "Process.send: message type `" ++ zapTypeDisplayName(MessageType) ++ "` is not sendable. " ++
             "Sendable message types are scalars (i64, u64, f64, Bool, Atom), String, List/Map of sendable " ++
             "elements, by-value structs of those, bare function values (`fn(..) -> R` — a code address, " ++
             "identical in every process of this binary), and Blob as the TOP-LEVEL message (a Blob is shared by " ++
@@ -5594,7 +5657,7 @@ fn isSocketHandleStruct(comptime T: type) bool {
 /// transfer; it consumes the sender's handle.
 fn socketMoveOnlyCopySendError(comptime MessageType: type) noreturn {
     @compileError(
-        "Process.send: `" ++ @typeName(MessageType) ++ "` is a MOVE-ONLY socket handle and cannot be COPY-sent " ++
+        "Process.send: `" ++ zapTypeDisplayName(MessageType) ++ "` is a MOVE-ONLY socket handle and cannot be COPY-sent " ++
             "(two processes owning one fd is a data race). Transfer it with Process.send_move — the single-owner " ++
             "move that hands the socket to the receiver.",
     );
@@ -35265,6 +35328,43 @@ test "zapTypeDisplayName derives a clean Zap type name from @typeName" {
     try std.testing.expectEqualStrings("Node", comptime zapTypeDisplayName(ProtocolBoxTestNs.ProtocolBox(Node)));
     // Optional-pointer: strip `?*`, keep the bare name.
     try std.testing.expectEqualStrings("User", comptime zapTypeDisplayName(?*User));
+    try std.testing.expectEqualStrings("[]const u8", comptime zapTypeDisplayName([]const u8));
+}
+
+test "module-naming: a type declared in Zap is shown by its source name" {
+    // The Zig names the compiler gives declared types (`ast.nativeModuleName`):
+    // a struct's is its module's, a union's its module's twice. Reports showed
+    // the encoded name, without the parts before the last `.`: two types named
+    // `Error_Case` in different namespaces were both `%Error__Case{}`.
+    @setEvalBranchQuota(100_000);
+    const cases = .{
+        .{ "Inner", "Inner" },
+        .{ "Net__Inner", "Net_Inner" },
+        .{ "Net.Inner", "Net.Inner" },
+        .{ "Net.Error__Case", "Net.Error_Case" },
+        .{ "Disk.Error__Case", "Disk.Error_Case" },
+        .{ "Double____Underscore", "Double__Underscore" },
+        .{ "____closure__0", "__closure_0" },
+        .{ "Option__Net.Error__Case", "Option_Net.Error_Case" },
+        .{ "Recv.Recv", "Recv" },
+        .{ "Net.Recv.Net.Recv", "Net.Recv" },
+        .{ "Net.Recv__Closed.Net.Recv__Closed", "Net.Recv_Closed" },
+        // Zap types among the arguments of a runtime type, in a tuple and
+        // behind a pointer.
+        .{ "zap_runtime.List(Net.Error__Case)", "List(Net.Error_Case)" },
+        .{ "zap_runtime.Map([]const u8,Net.Recv.Net.Recv)", "Map([]const u8,Net.Recv)" },
+        .{ "zap_runtime.List(?*const Room__Message)", "List(?*const Room_Message)" },
+        .{ "struct { u32, Room.Message__Kind }", "struct { u32, Room.Message_Kind }" },
+        // Types that Zap does not declare.
+        .{ "zap_runtime.ProtocolBox", "ProtocolBox" },
+        .{ "zap_runtime.List(i64)", "List(i64)" },
+        .{ "zap_runtime.List(i64).Cell", "Cell" },
+        .{ "Net.Error__Case.__ClosureEnv_3", "__ClosureEnv_3" },
+        .{ "[]const u8", "[]const u8" },
+    };
+    inline for (cases) |case| {
+        try std.testing.expectEqualStrings(case[1], comptime displayNameOfZigName(case[0]));
+    }
 }
 
 /// Test-only namespace holding a GENERIC `ProtocolBox` so its `@typeName`
