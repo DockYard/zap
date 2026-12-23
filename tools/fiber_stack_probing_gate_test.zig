@@ -77,3 +77,46 @@ test "a function that skips the guard is found" {
         try std.testing.expectEqual([2]i64{ 96 * 1024, 1024 * 1024 }, lengths);
     }
 }
+
+/// The problems in functions of a fixture, by the names of the functions.
+fn expectProblems(name: []const u8, listing: []const u8, expected: []const struct { []const u8, stack_depth.Problem }) !void {
+    var report = try analyze(name, listing);
+    defer report.deinit(std.testing.allocator);
+    errdefer {
+        std.debug.print("\n{s}:\n", .{name});
+        for (report.findings.items) |finding| std.debug.print("  {f}\n", .{finding});
+    }
+    for (expected) |entry| {
+        const function, const problem = entry;
+        for (report.findings.items) |finding| {
+            if (std.mem.endsWith(u8, finding.function, function) and std.meta.eql(finding.problem, problem)) break;
+        } else return error.ProblemNotFound;
+    }
+    try std.testing.expectEqual(expected.len, report.findings.items.len);
+}
+
+test "functions with jump tables and probes are accepted" {
+    try expectProblems("jump-tables-linux", @embedFile("jump-tables-linux"), &.{});
+}
+
+test "functions with jump tables and probes are accepted on macOS" {
+    try expectProblems("jump-tables-macos", @embedFile("jump-tables-macos"), &.{});
+}
+
+test "without probes each function with a jump table is found" {
+    try expectProblems("jump-tables-without-probes-linux", @embedFile("jump-tables-without-probes-linux"), &.{
+        .{ "p014SwitchesAroundFrame", .{ .too_deep_at_call = 2000 } },
+        .{ "p014LabeledSwitchBeforeFrame", .{ .too_deep_at_call = 1504 } },
+        .{ "p014LabeledSwitchInFrame", .{ .too_deep_at_call = 3008 } },
+        .{ "p014FrameInOwnSection", .{ .beyond_guard = 64 * 1024 } },
+    });
+}
+
+test "without probes each function with a jump table is found on macOS" {
+    try expectProblems("jump-tables-without-probes-macos", @embedFile("jump-tables-without-probes-macos"), &.{
+        .{ "p014SwitchesAroundFrame", .{ .too_deep_at_call = 2000 } },
+        .{ "p014LabeledSwitchBeforeFrame", .{ .too_deep_at_call = 1504 } },
+        .{ "p014LabeledSwitchInFrame", .{ .too_deep_at_call = 3008 } },
+        .{ "p014FrameInOwnSection", .{ .beyond_guard = 64 * 1024 } },
+    });
+}

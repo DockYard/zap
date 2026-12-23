@@ -1330,6 +1330,56 @@ test "a jump table leads to blocks with the stack pointer of its jump" {
     );
 }
 
+test "a jump table may lead to any instruction" {
+    // The table leads to 0x10, which comes behind other code.
+    try expectProblems(&.{.{ .beyond_guard = 1024 + 64 * 1024 }},
+        \\adr x9, 0x10
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\add sp, sp, #0x10, lsl #12
+        \\sub sp, sp, #0x10, lsl #12
+        \\str xzr, [sp]
+        \\cbnz x0, 0xc
+        \\brk #0x1
+    );
+}
+
+test "a second jump table does not hide where the first may lead" {
+    // The first table leads to 0x1c and the second to 0x38.
+    try expectProblems(&.{.{ .beyond_guard = 64 * 1024 }},
+        \\stp x29, x30, [sp, #-0x10]!
+        \\mov x29, sp
+        \\cbnz x1, 0x38
+        \\adr x9, 0x1c
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\add sp, sp, #0x10, lsl #12
+        \\sub sp, sp, #0x10, lsl #12
+        \\str xzr, [sp]
+        \\cbnz x0, 0x18
+        \\add sp, sp, #0x10, lsl #12
+        \\adr x9, 0x38
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\ldp x29, x30, [sp], #0x10
+        \\ret
+    );
+}
+
+test "a jump table leads to a case that another case falls into" {
+    // The table leads to 0x10 and to 0x14, where the buffer is untouched.
+    try expectProblems(&.{.{ .too_deep_at_call = 0xbc0 }},
+        \\stp x29, x30, [sp, #-0x20]!
+        \\sub sp, sp, #0xbc0
+        \\ldr x9, [x8, x0, lsl #3]
+        \\br x9
+        \\strb w10, [sp, #0x8]
+        \\add x0, sp, #0x8
+        \\bl 0x18
+        \\brk #0x1
+    );
+}
+
 test "every write to the stack pointer is judged" {
     // Not written by LLVM, all of them.
     for ([_][]const u8{

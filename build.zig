@@ -1120,13 +1120,18 @@ fn addStackProbingGate(b: *std.Build, target: std.Build.ResolvedTarget, optimize
 
     // Functions with deep frames, of which the gate has to accept those with
     // probes and to find those without.
-    for ([_]struct { []const u8, bool }{ .{ "frames", true }, .{ "frames-without-probes", false } }) |frames_kind| {
-        const kind, const has_probes = frames_kind;
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "frames", "tools/p014_frame_fixture.zig", true },
+        .{ "frames-without-probes", "tools/p014_frame_fixture.zig", false },
+        .{ "jump-tables", "tools/p014_jump_table_fixture.zig", true },
+        .{ "jump-tables-without-probes", "tools/p014_jump_table_fixture.zig", false },
+    }) |frames_kind| {
+        const kind, const source, const has_probes = frames_kind;
         for ([_]std.Target.Query{ linux, macos }) |query| {
             const frames = b.addObject(.{
                 .name = b.fmt("{s}-{t}", .{ kind, query.os_tag.? }),
                 .root_module = b.createModule(.{
-                    .root_source_file = b.path("tools/p014_frame_fixture.zig"),
+                    .root_source_file = b.path(source),
                     .target = b.resolveTargetQuery(query),
                     .optimize = .ReleaseFast,
                     .stack_check = has_probes,
