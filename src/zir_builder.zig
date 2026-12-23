@@ -702,6 +702,12 @@ fn vtableReturnGlueReusesCell(glue: ir.VTableReturnGlue) bool {
     };
 }
 
+/// The type of the values of a union without payloads (an `enum_def`): the
+/// atom of the variant's name. Variant values, `case` dispatch and the
+/// `:zig.` bridges all use the atom, and no value of the declared Zig enum
+/// ever exists, so whatever names the union's type names this one.
+const enum_value_type: u32 = @intFromEnum(Zir.Inst.Ref.u32_type);
+
 /// Map a primitive Zap type to a well-known ZIR type Ref.
 /// Returns 0 for complex types that need instruction emission (use
 /// ZirDriver.emitReturnTypeRef for full coverage).
@@ -1721,9 +1727,6 @@ pub const ZirDriver = struct {
     ///
     ///   - `Nil`, the result of a function that returns nothing: Zig's
     ///     `void`.
-    ///   - An enum (a union without payloads): its variant's atom, a `u32`.
-    ///     Variant values, `case` dispatch and the `:zig.` bridges all use
-    ///     the atom; no value ever has the declared enum type.
     ///   - A recursive struct: a pointer to it (`boxRecursiveZigType`).
     ///
     /// Any support instructions land in the active body.
@@ -1736,7 +1739,7 @@ pub const ZirDriver = struct {
     /// for the others.
     fn wellKnownSignatureTypeRef(self: *const ZirDriver, zig_type: ir.ZigType) ?u32 {
         if (zig_type == .void or zig_type == .nil) return @intFromEnum(Zir.Inst.Ref.void_type);
-        if (self.zigTypeIsEnum(zig_type)) return @intFromEnum(Zir.Inst.Ref.u32_type);
+        if (self.zigTypeIsEnum(zig_type)) return enum_value_type;
         const simple = mapReturnType(zig_type);
         return if (simple != 0) simple else null;
     }
@@ -3969,42 +3972,44 @@ pub const ZirDriver = struct {
         return null;
     }
 
-    /// Emit a ZIR ref to a struct type by name. Every type_def is a
-    /// top-level module named by `ast.nativeModuleName`, so the dispatch
-    /// is two-way:
+    /// Emit a ZIR ref to the type of the values of the named struct or
+    /// union. A union without payloads has `enum_value_type`'s. Every other
+    /// type_def is a top-level module named by `ast.nativeModuleName`, so
+    /// the dispatch is two-way:
     ///
     /// - **Primary** (the file IS this struct): `@This()` — self
     ///   imports are rejected by Zig's module system, and `@This()`
     ///   is the canonical root struct type inside the current
     ///   emission.
     /// - **Foreign**: `@import(module)` — the foreign emission's file
-    ///   IS that struct for struct emissions; union/enum decls sit one
+    ///   IS that struct for struct emissions; union decls sit one
     ///   `pub const` deeper (`@import(module).module`, Step 3.6 layout).
     fn emitStructTypeRef(self: *const ZirDriver, name: []const u8) BuildError!u32 {
+        if (self.findEnumDef(name)) return enum_value_type;
+
         // A DOTTED (namespaced) declaration follows the SAME layout rules as
         // a flat one, under its own module name — a standalone module
         // (never a member of the namespace prefix's module; the prefix may
         // be a protocol like `Stage` with no module at all). Encode once up
         // front and apply the layout logic uniformly: file-IS-struct for
-        // struct emissions, `pub const` one-deeper for union/enum decls
+        // struct emissions, `pub const` one-deeper for union decls
         // (Step 3.6 layout).
         const module_name = try ast.nativeModuleName(self.allocator, name);
         defer self.allocator.free(module_name);
 
-        // Union/enum decls (parametric specializations AND namespaced
+        // Union decls (parametric specializations AND namespaced
         // declarations) live as `pub const <SanitizedName> = union(enum)
         // {...};` inside their synthetic module, so the type is one
         // field-access deeper than the import. Detection keys on the
         // ORIGINAL name — the def tables index `type_def.name` verbatim.
-        const is_union_or_enum_decl =
-            self.findUnionDef(name) != null or self.findEnumDef(name);
+        const is_union_decl = self.findUnionDef(name) != null;
 
         const current_struct = self.current_emit_struct orelse {
             // No current emission context (e.g. top-level program
             // header) — fall back to import-by-module-name.
             const import_ref = zir_builder_emit_import(self.handle, module_name.ptr, @intCast(module_name.len));
             if (import_ref == error_ref) return error.EmitFailed;
-            if (is_union_or_enum_decl) {
+            if (is_union_decl) {
                 const ref = zir_builder_emit_field_val(self.handle, import_ref, module_name.ptr, @intCast(module_name.len));
                 if (ref == error_ref) return error.EmitFailed;
                 return ref;
@@ -4021,10 +4026,10 @@ pub const ZirDriver = struct {
         }
 
         // Foreign: `@import(module)` — plus the one-deeper field access
-        // for union/enum decls (see above).
+        // for union decls (see above).
         const import_ref = zir_builder_emit_import(self.handle, module_name.ptr, @intCast(module_name.len));
         if (import_ref == error_ref) return error.EmitFailed;
-        if (is_union_or_enum_decl) {
+        if (is_union_decl) {
             const ref = zir_builder_emit_field_val(self.handle, import_ref, module_name.ptr, @intCast(module_name.len));
             if (ref == error_ref) return error.EmitFailed;
             return ref;
@@ -4824,7 +4829,7 @@ pub const ZirDriver = struct {
                 else
                     name;
                 if (self.findEnumDef(name) or self.findEnumDef(short_name)) {
-                    return @intFromEnum(Zir.Inst.Ref.u32_type);
+                    return enum_value_type;
                 }
                 if (self.findStructDef(name) != null or self.findStructDef(short_name) != null) {
                     return try self.emitStructTypeRef(name);
@@ -5977,8 +5982,7 @@ pub const ZirDriver = struct {
         // Functions where a callback param's return type matches the
         // function's return type: use generic return so Zig infers from
         // the callCallableN result. This handles ( -> T) -> T patterns.
-        // An enum is returned as its variant's atom (`emitSignatureTypeRef`).
-        if (self.zigTypeIsEnum(func.return_type)) ret_type = @intFromEnum(Zir.Inst.Ref.u32_type);
+        if (self.zigTypeIsEnum(func.return_type)) ret_type = enum_value_type;
 
         self.current_ret_type = ret_type;
 
