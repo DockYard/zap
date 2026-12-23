@@ -4365,33 +4365,7 @@ fn ctValueToExprBudgeted(
             defer params.deinit();
             if (arg_elems[1] == .list) {
                 for (arg_elems[1].list.elems) |param_ct| {
-                    // Handle typed params {:::, meta, [pattern, type]}
-                    if (param_ct == .tuple and param_ct.tuple.elems.len == 3 and
-                        param_ct.tuple.elems[0] == .atom and
-                        std.mem.eql(u8, param_ct.tuple.elems[0].atom, "::"))
-                    {
-                        const param_args = param_ct.tuple.elems[2];
-                        if (param_args == .list and param_args.list.elems.len == 2) {
-                            const pat_ct = param_args.list.elems[0];
-                            const type_ct = param_args.list.elems[1];
-                            const name_str = if (pat_ct == .atom)
-                                pat_ct.atom
-                            else if (pat_ct == .tuple and pat_ct.tuple.elems.len >= 1 and pat_ct.tuple.elems[0] == .atom)
-                                pat_ct.tuple.elems[0].atom
-                            else
-                                continue;
-                            try params.append(try decodedBindParamBudgeted(alloc, interner_mut, node_meta, name_str, type_ct, budget));
-                            continue;
-                        }
-                    }
-                    // Handle untyped params: atoms or tuples
-                    const param_name = if (param_ct == .atom)
-                        param_ct.atom
-                    else if (param_ct == .tuple and param_ct.tuple.elems.len >= 1 and param_ct.tuple.elems[0] == .atom)
-                        param_ct.tuple.elems[0].atom
-                    else
-                        continue;
-                    try params.append(try decodedBindParamBudgeted(alloc, interner_mut, node_meta, param_name, null, budget));
+                    try params.append(try ctValueToAnonymousFunctionParamBudgeted(alloc, interner_mut, node_meta, param_ct, budget));
                 }
             }
 
@@ -6653,6 +6627,31 @@ fn ctValueToParamBudgeted(
     return .{ .meta = meta, .pattern = pat, .type_annotation = null };
 }
 
+/// Convert a CtValue back to a parameter of the anonymous function that has
+/// `function_meta`. Macro code may give a parameter as a bare name, which has no
+/// metadata of its own and takes the function's.
+fn ctValueToAnonymousFunctionParamBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    function_meta: ast.NodeMeta,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!ast.Param {
+    if (value == .atom) return decodedBindParamBudgeted(alloc, interner, function_meta, value.atom, null, budget);
+    if (value == .tuple and value.tuple.elems.len == 3 and value.tuple.elems[2] == .list and
+        value.tuple.elems[0] == .atom and std.mem.eql(u8, value.tuple.elems[0].atom, "::"))
+    {
+        const typed = value.tuple.elems[2].list.elems;
+        if (typed.len == 2 and typed[0] == .atom) {
+            return decodedBindParamBudgeted(alloc, interner, function_meta, typed[0].atom, typed[1], budget);
+        }
+    }
+    var param = try ctValueToParamBudgeted(alloc, interner, value, budget);
+    errdefer deinitDecodedParam(alloc, param);
+    param.meta = try cloneDecodedMeta(alloc, function_meta);
+    return param;
+}
+
 // ============================================================
 // Tests
 // ============================================================
@@ -8263,6 +8262,44 @@ test "round-trip: bind pattern hygiene scopes survive CtValue conversion" {
         &.{ 7, 11 },
         back.bind.meta.scopes.slice(),
     );
+}
+
+test "round-trip: an anonymous function's parameters keep pattern, position and hygiene scopes" {
+    // A macro receives and returns closures as data. A parameter rebuilt from
+    // its name alone could not be destructured, was placed where the closure
+    // starts, and lost the marks that tell a macro's variable from its caller's.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try @import("parser.zig").Parser.init(alloc,
+        \\pub struct Probe {
+        \\  pub fn run() -> fn(i64, {i64, i64}) -> i64 {
+        \\    fn(value :: i64, {left, right} :: {i64, i64}) -> i64 { value }
+        \\  }
+        \\}
+    );
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    const closure = program.structs[0].items[0].function.clauses[0].body.?[0].expr;
+    const params = closure.anonymous_function.decl.clauses[0].params;
+
+    var store = AllocationStore{};
+    const encoded = try exprToCtValue(alloc, parser.interner, &store, closure);
+    const marked = try addScopeToIdentifiers(alloc, &store, encoded, 7);
+    const decoded = try ctValueToExpr(alloc, parser.interner, marked);
+    const decoded_params = decoded.anonymous_function.decl.clauses[0].params;
+
+    try std.testing.expectEqual(@as(usize, 2), decoded_params.len);
+    try std.testing.expect(decoded_params[0].pattern.* == .bind);
+    try std.testing.expectEqual(params[0].pattern.bind.name, decoded_params[0].pattern.bind.name);
+    try std.testing.expectEqual(params[0].pattern.bind.meta.span, decoded_params[0].pattern.bind.meta.span);
+    try std.testing.expectEqualSlices(scope_mod.ScopeId, &.{7}, decoded_params[0].pattern.bind.meta.scopes.slice());
+    try std.testing.expect(decoded_params[1].pattern.* == .tuple);
+    const right = params[1].pattern.tuple.elements[1].bind;
+    const decoded_right = decoded_params[1].pattern.tuple.elements[1].bind;
+    try std.testing.expectEqual(right.name, decoded_right.name);
+    try std.testing.expectEqual(right.meta.span, decoded_right.meta.span);
 }
 
 test "P0-07 R4-F3 binary pattern codec preserves segment and size identity" {
