@@ -505,9 +505,7 @@ const Effect = union(enum) {
     /// A fiber switch begins, after which the function goes on at this label.
     switch_stack: usize,
     /// `bl foo` or `blr x3`
-    call: ?Register,
-    /// A call to a function that never returns.
-    last_call,
+    call: struct { register: ?Register = null, returns: bool = true },
     system_call,
     jump: Jump,
     /// `br x3`
@@ -677,9 +675,8 @@ fn isJump(mnemonic: []const u8) bool {
 fn decodeControlFlow(function: *const Function, mnemonic: []const u8, operands: []const []const u8) ?Effect {
     if (std.mem.eql(u8, mnemonic, "bl")) {
         if (operands.len != 1 or function.destination(operands[0]) != .elsewhere) return .unknown_target;
-        const label = function.assembly.find(operands[0]) orelse return .{ .call = null };
-        const returns = label != .function or function.assembly.functions.items[label.function].returns;
-        return if (returns) .{ .call = null } else .last_call;
+        const label = function.assembly.find(operands[0]) orelse return .{ .call = .{} };
+        return .{ .call = .{ .returns = label != .function or function.assembly.functions.items[label.function].returns } };
     }
     if (std.mem.eql(u8, mnemonic, "svc")) return .system_call;
     if (std.mem.eql(u8, mnemonic, "brk")) return .trap;
@@ -688,7 +685,7 @@ fn decodeControlFlow(function: *const Function, mnemonic: []const u8, operands: 
         if (operands.len != 1) return .unknown_target;
         const register = namedRegister(operands[0]) orelse return .unknown_target;
         if (mnemonic[0] == 'r') return .{ .leave = register };
-        return if (std.mem.eql(u8, mnemonic, "br")) .{ .jump_to_register = register } else .{ .call = register };
+        return if (std.mem.eql(u8, mnemonic, "br")) .{ .jump_to_register = register } else .{ .call = .{ .register = register } };
     }
     if (!isJump(mnemonic)) {
         // Branches with pointer authentication and those of newer processors,
@@ -854,6 +851,9 @@ const Value = struct {
 /// What holds at an instruction, whichever path leads there.
 const State = struct {
     values: [register_count]Value,
+    /// Whether it is behind a call to a function that never returns. Then it
+    /// never comes to pass, and does not count where something else leads.
+    is_dead: bool = false,
 
     const at_function_entry: State = state: {
         var state: State = .{ .values = @splat(.{}) };
@@ -1061,7 +1061,12 @@ const Function = struct {
     /// Records that `state` can hold at a target.
     fn enter(function: *Function, index: usize, state: *const State) !void {
         const target = function.targets[index].?;
-        if (target.state) |*known| {
+        if (target.state == null or (target.state.?.is_dead and !state.is_dead)) {
+            target.state = state.*;
+        } else if (state.is_dead and !target.state.?.is_dead) {
+            return;
+        } else {
+            const known = &target.state.?;
             const before = known.*;
             for (&known.values, &state.values, 0..) |*value, other, register| {
                 if (other.depth > value.depth) {
@@ -1073,8 +1078,6 @@ const Function = struct {
             }
             if (std.meta.eql(before, known.*)) return;
             target.changes = @min(target.changes + 1, patience);
-        } else {
-            target.state = state.*;
         }
         try function.pending.append(function.arena, index);
     }
@@ -1192,15 +1195,15 @@ const Function = struct {
                 },
                 .compare_with => |register| compared = register,
                 .take_address => |taken| values[taken.target] = .{ .source = .{ .label = taken.label } },
-                .call => |called| {
-                    if (called) |register| if (values[register].source != .other) {
+                .call => |call| {
+                    if (call.register) |register| if (values[register].source != .other) {
                         return function.find(index, .unknown_target, report);
                     };
                     try function.checkCall(index, &state, report);
                     values[stack_pointer].depth = @min(values[stack_pointer].depth, greatest_depth_at_call);
                     state.overwrite(changed_by_call, .{});
+                    if (!call.returns) state.is_dead = true;
                 },
-                .last_call => return function.checkCall(index, &state, report),
                 .system_call => state.overwrite(changed_by_system_call, .{}),
                 .jump => |jump| {
                     var taken = state;
@@ -2293,6 +2296,42 @@ test "nothing goes on behind a call to a function that never returns" {
     // One that jumps into the middle of another function is a finding itself.
     try expectProblems(&.{ .unknown_target, .unknown_target }, std.fmt.comptimePrint(code, .{"b goes_on"}));
     try expectProblems(&.{ .unknown_target, .unknown_target, .unreachable_code }, std.fmt.comptimePrint(code, .{"b\nbl abort"}));
+    // In Debug, code may still stand there, and only it may lead to some label. It
+    // is judged like other code, but does not count where something else leads.
+    try expectProblems(&.{},
+        \\cbz x0, end
+        \\stp x29, x30, [sp, #-16]!
+        \\bl fail
+        \\b only
+        \\end:
+        \\ret
+        \\only:
+        \\ldp x29, x30, [sp], #16
+        \\b end
+        \\.cfi_endproc
+        \\fail:
+        \\.cfi_startproc
+        \\brk #1
+        \\.cfi_endproc
+    );
+    for ([_][]const u8{ "cbz", "cbnz" }) |condition| for ([_][]const Problem{ &.{}, &.{.{ .beyond_guard = 65536 }} }, [_][]const u8{ "#16", "#16, lsl #12" }) |problems, length| {
+        const dead = try std.fmt.allocPrint(std.testing.allocator,
+            \\stp x29, x30, [sp, #-16]!
+            \\{s} x0, end
+            \\bl fail
+            \\sub sp, sp, {s}
+            \\end:
+            \\ldp x29, x30, [sp], #16
+            \\ret
+            \\.cfi_endproc
+            \\fail:
+            \\.cfi_startproc
+            \\brk #1
+            \\.cfi_endproc
+        , .{ condition, length });
+        defer std.testing.allocator.free(dead);
+        try expectProblems(problems, dead);
+    };
     // It still needs the stack.
     try expectProblems(&.{.{ .too_deep_at_call = 1040 }},
         \\stp x29, x30, [sp, #-16]!
