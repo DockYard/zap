@@ -3097,10 +3097,6 @@ fn synthesizeNoOpCoff(buffer: []u8) usize {
 /// Mock `ForkCompileFn` used by the ELF integration test. Writes a
 /// NoOp-style ELF object to the requested output path and returns `.Ok`.
 var mock_noop_compile_count: usize = 0;
-/// Records the libc decision the driver threaded into the most recent
-/// mock compile, so tests can assert manager validation objects keep
-/// passing `.default` (unchanged behavior under the libc parameter).
-var mock_noop_last_link_libc: ?ZapForkLinkLibc = null;
 
 fn mockForkCompileNoOp(
     source_path: [*:0]const u8,
@@ -3125,10 +3121,10 @@ fn mockForkCompileNoOp(
     _ = local_cache_dir_opt;
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
+    _ = link_libc;
     _ = stack_check;
 
     mock_noop_compile_count += 1;
-    mock_noop_last_link_libc = link_libc;
 
     var buffer: [4096]u8 = undefined;
     const written = synthesizeNoOpElf(&buffer);
@@ -4225,9 +4221,7 @@ var captured_target_state: struct {
     local_cache_len: usize = 0,
     global_cache_buf: [256]u8 = undefined,
     global_cache_len: usize = 0,
-    /// The libc decision the driver threaded through — manager
-    /// validation compiles must always pass `.default` (the fork's
-    /// internal heuristic; unchanged behavior).
+    /// The libc decision the driver threaded through.
     link_libc: ?ZapForkLinkLibc = null,
     invoked: bool = false,
 } = .{};
@@ -4380,13 +4374,12 @@ test "resolve threads compile_target through to fork_compile_fn" {
         @as(u16, @intCast(@intFromEnum(std.Target.Abi.gnu))),
         captured_target_state.target.abi_tag,
     );
-    // Manager validation objects must keep the fork's INTERNAL libc
-    // decision (`.default`) — the libc parameter exists for callers
-    // whose object is linked into the final binary (the concurrency
-    // kernel); the validation `.o` is never linked, so its behavior is
-    // unchanged (7.1a call-site audit).
+    // The final binary compiles the same source with libc linked, so the
+    // validation object must too. With the fork's per-target default, which
+    // leaves libc out on Linux, a manager that declares a libc `extern`
+    // (Memory.GC) compiled for macOS only (#136).
     try std.testing.expectEqual(
-        @as(?ZapForkLinkLibc, .default),
+        @as(?ZapForkLinkLibc, .on),
         captured_target_state.link_libc,
     );
 }
