@@ -3,9 +3,9 @@
 //! A fiber's stack ends in one guard page, and the stack of another fiber may
 //! begin right below it. The guard is all that keeps the two apart, and it does
 //! so only while no function moves the stack pointer past it without touching
-//! it. `zap` therefore has code for fiber stacks compiled with probes. The source
-//! and the compiler's flags would not show a compiler that drops them, so this
-//! gate looks for them in the code that comes out.
+//! it. A function with a large frame therefore needs probes, which touch the
+//! stack page by page. The source and the compiler's flags would not show a
+//! compiler that drops them, so this gate reads the code that comes out.
 //!
 //! It reads the concurrency kernel: src/runtime/concurrency and what that uses of
 //! Zig's standard library, in ReleaseFast. build.zig compiles it for each system
