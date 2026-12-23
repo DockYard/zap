@@ -13028,77 +13028,86 @@ test "D1: a cross-struct specialization's symbol row names its declaring struct 
     }
 }
 
-/// Record `functions` the way `emitFunction` does, each with the module it is
-/// emitted in, and return the encoded symbol table.
-fn encodeSymbolRowsForTest(
-    rows: []const struct { emit_module: ?[]const u8, mangled: []const u8, function: ir.Function },
-) ![]u8 {
+/// A program whose entry is `App.main`, beside another function of `App`.
+const entry_beside_helper_program = ir.Program{
+    .functions = &.{
+        .{ .id = 1, .name = "App__main__1", .struct_name = "App", .local_name = "main__1", .source_name = "main", .scope_id = 0, .arity = 1, .params = &.{.{ .name = "_args", .type_expr = .{ .list = &.string } }}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+        .{ .id = 2, .name = "App__helper__0", .struct_name = "App", .local_name = "helper__0", .source_name = "helper", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+    },
+    .type_defs = &.{},
+    .entry = 1,
+};
+
+/// The symbol table of a build that emits these modules of
+/// `entry_beside_helper_program`. The functions go through the driver's own
+/// emission, so the rows are those a build writes.
+fn encodeEmittedSymbolTableForTest(emits: struct { app: bool, root: bool, runtime_concurrency: bool = false }) ![]u8 {
+    const program = entry_beside_helper_program;
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
-    for (rows) |row| {
-        driver.current_emit_struct = row.emit_module;
-        try driver.recordSymbolMapping(row.mangled, row.function);
+    driver.runtime_concurrency = emits.runtime_concurrency;
+    driver.program = program;
+    if (emits.app) {
+        const app_handle = zir_builder_create() orelse return error.ZirCreateFailed;
+        var app_scope = StructEmissionScope.enter(&driver, app_handle, "App");
+        defer app_scope.deinit();
+        try driver.emitFunction(program.functions[1]);
     }
+    // With no compilation context to inject struct modules into, this emits
+    // the root module only.
+    if (emits.root) try driver.buildProgram(program);
     return (try driver.encodeSymbolTable()) orelse error.TestUnexpectedResult;
 }
 
-test "D1: the entry function is emitted in the root module, so its row records no module and a selected rebuild keeps exactly one" {
-    // `App.main` is emitted in the root module (`root_funcs`, with no
-    // current emit struct) under the linker name `main`, and incremental
-    // selection treats it as the root, never as part of `App`. Its row
-    // recorded module `App`, so a rebuild of the root alone adopted the
-    // baseline `main` row beside the rebuilt one (DuplicateMangledName), and
-    // a rebuild of `App` alone dropped it.
-    const entry_function = ir.Function{ .id = 1, .name = "App__main__1", .struct_name = "App", .local_name = "main__1", .source_name = "main", .scope_id = 0, .arity = 1, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} };
-    const helper_function = ir.Function{ .id = 2, .name = "App__helper__0", .struct_name = "App", .local_name = "helper__0", .source_name = "helper", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} };
+/// Rebuilds these modules of `entry_beside_helper_program`, none of whose
+/// functions changed, and merges their rows into a whole build's as
+/// `zir_backend.mergeAndWriteSelectedSidecar` does. That must give the whole
+/// build's table again.
+fn expectSelectedRebuildKeepsSymbolTable(rebuilt_modules: struct { app: bool, root: bool }) !void {
+    const whole = try encodeEmittedSymbolTableForTest(.{ .app = true, .root = true });
+    defer std.testing.allocator.free(whole);
+    const rebuilt = try encodeEmittedSymbolTableForTest(.{ .app = rebuilt_modules.app, .root = rebuilt_modules.root });
+    defer std.testing.allocator.free(rebuilt);
 
-    const baseline = try encodeSymbolRowsForTest(&.{
-        .{ .emit_module = "App", .mangled = "App.helper__0", .function = helper_function },
-        .{ .emit_module = null, .mangled = "main", .function = entry_function },
-    });
-    defer std.testing.allocator.free(baseline);
-    {
-        const reader = try zap_symbol_table.Reader.init(baseline);
-        const entry_row = reader.findByMangled("main") orelse return error.TestUnexpectedResult;
-        try std.testing.expect(entry_row.zap_module == null);
-        try std.testing.expectEqualStrings("App", entry_row.zap_struct orelse return error.TestUnexpectedResult);
-    }
+    var builder = zap_symbol_table.Builder.init(std.testing.allocator);
+    defer builder.deinit();
+    try builder.adoptFromSidecar(rebuilt, &.{}, false);
+    try builder.adoptFromSidecar(whole, if (rebuilt_modules.app) &.{"App"} else &.{}, rebuilt_modules.root);
+    const merged = try builder.encode();
+    defer std.testing.allocator.free(merged);
 
-    // (a) Only `App.main` changed: the selection is the root alone.
-    {
-        const rebuilt = try encodeSymbolRowsForTest(&.{
-            .{ .emit_module = null, .mangled = "main", .function = entry_function },
-        });
-        defer std.testing.allocator.free(rebuilt);
-        var merged = zap_symbol_table.Builder.init(std.testing.allocator);
-        defer merged.deinit();
-        try merged.adoptFromSidecar(rebuilt, &.{}, false);
-        try merged.adoptFromSidecar(baseline, &.{}, true);
-        const merged_blob = try merged.encode();
-        defer std.testing.allocator.free(merged_blob);
-        const reader = try zap_symbol_table.Reader.init(merged_blob);
-        try std.testing.expectEqual(@as(u32, 2), reader.entry_count);
-        try std.testing.expect(reader.findByMangled("main") != null);
-        try std.testing.expect(reader.findByMangled("App.helper__0") != null);
-    }
+    const reader = try zap_symbol_table.Reader.init(merged);
+    if (reader.findByMangled("main") == null) return error.EntryFunctionRowLost;
+    if (reader.findByMangled("App.helper__0") == null) return error.HelperFunctionRowLost;
+    try std.testing.expectEqualSlices(u8, whole, merged);
+}
 
-    // (b) Only `App.helper` changed: the selection is `App` without the root.
-    {
-        const rebuilt = try encodeSymbolRowsForTest(&.{
-            .{ .emit_module = "App", .mangled = "App.helper__0", .function = helper_function },
-        });
-        defer std.testing.allocator.free(rebuilt);
-        var merged = zap_symbol_table.Builder.init(std.testing.allocator);
-        defer merged.deinit();
-        try merged.adoptFromSidecar(rebuilt, &.{}, false);
-        try merged.adoptFromSidecar(baseline, &.{"App"}, false);
-        const merged_blob = try merged.encode();
-        defer std.testing.allocator.free(merged_blob);
-        const reader = try zap_symbol_table.Reader.init(merged_blob);
-        try std.testing.expectEqual(@as(u32, 2), reader.entry_count);
-        try std.testing.expect(reader.findByMangled("main") != null);
-        try std.testing.expect(reader.findByMangled("App.helper__0") != null);
+test "D1: the entry function's symbol row names the struct that declares it and no module, for the root module emits it" {
+    for ([_]bool{ false, true }) |runtime_concurrency| {
+        const encoded = try encodeEmittedSymbolTableForTest(.{ .app = false, .root = true, .runtime_concurrency = runtime_concurrency });
+        defer std.testing.allocator.free(encoded);
+        const reader = try zap_symbol_table.Reader.init(encoded);
+        try std.testing.expectEqual(@as(u32, 1), reader.entry_count);
+        const row = reader.entry(0);
+        try std.testing.expectEqualStrings(if (runtime_concurrency) root_process_main_decl_name else "main", row.mangled);
+        try std.testing.expectEqual(@as(?[]const u8, null), row.zap_module);
+        try std.testing.expectEqualStrings("App", row.zap_struct orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqualStrings("main", row.zap_local);
+        try std.testing.expectEqual(@as(u32, 1), row.zap_arity);
     }
+}
+
+test "D1: a rebuild of the root alone, for an edit of the entry function only, replaces the entry function's symbol row" {
+    // The row named `App` as its module, so the merge kept it beside the
+    // rebuilt one: `DuplicateMangledName`, which failed every daemon rebuild
+    // of such an edit.
+    try expectSelectedRebuildKeepsSymbolTable(.{ .app = false, .root = true });
+}
+
+test "D1: a rebuild of the entry function's struct without the root keeps the entry function's symbol row" {
+    // The row named `App` as its module, so the merge dropped it with the
+    // rebuilt module's rows, and no rebuilt row took its place.
+    try expectSelectedRebuildKeepsSymbolTable(.{ .app = true, .root = false });
 }
 
 test "CD-16: a vtable instance builds its box header as the runtime header type" {

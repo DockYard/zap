@@ -909,6 +909,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    // Reads the symbol table that a build installs beside its binary.
+    cache_correctness_tests.root_module.addAnonymousImport("zap_symbol_table", .{
+        .root_source_file = b.path("src/zap_symbol_table.zig"),
+    });
     const run_cache_correctness_tests = b.addRunArtifact(cache_correctness_tests);
     run_cache_correctness_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));
     run_cache_correctness_tests.step.dependOn(b.getInstallStep());

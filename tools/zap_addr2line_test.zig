@@ -209,7 +209,7 @@ fn expectResolves(result: RunResult, must_contain: []const []const u8) !void {
     for (must_contain) |needle| {
         if (!result.combinedContains(needle)) {
             std.debug.print(
-                \\zap addr2line output missing expected fragment:
+                \\output missing expected fragment:
                 \\  {s}
                 \\exit code: {d}
                 \\stdout:
@@ -370,4 +370,57 @@ test "zap addr2line falls back to mangled names when the sidecar is absent" {
     // knows its file and line.
     const source_location = if (builtin.object_format == .macho) "??:0" else "crasher.zap:";
     try expectResolves(result, &.{ "reporting mangled linker names", "Crasher.deeper__0", source_location });
+}
+
+const specialization_source =
+    \\pub struct Mapper {
+    \\  pub fn refuse_first(_first :: member, _second :: member) -> Never {
+    \\    raise "kaboom from refuse_first"
+    \\  }
+    \\}
+    \\
+    \\pub struct UseSite {
+    \\  pub fn run() -> Never {
+    \\    Mapper.refuse_first(1, 2)
+    \\  }
+    \\}
+    \\
+    \\fn main(_args :: [String]) -> u8 {
+    \\  UseSite.run()
+    \\  0
+    \\}
+    \\
+;
+
+test "a crash trace and zap addr2line name the struct that declares a generic function, not its caller's" {
+    // The specialization of `Mapper.refuse_first` for `i64` is emitted in
+    // `UseSite`, its only caller, which declares no such function.
+    const allocator = std.testing.allocator;
+
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+    const repo_lib = try resolveRepoStdlibDir(allocator);
+    defer allocator.free(repo_lib);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(getTestIo(), .{ .sub_path = "specialization.zap", .data = specialization_source });
+    const script_path = try tmp.dir.realPathFileAlloc(getTestIo(), "specialization.zap", allocator);
+    defer allocator.free(script_path);
+
+    const binary = try buildCrasherAndGetBinary(allocator, zap_binary, script_path, "Debug", repo_lib);
+    defer allocator.free(binary);
+
+    var crash = try run(allocator, &.{binary}, null);
+    defer crash.deinit();
+    try expectResolves(crash, &.{ "Mapper.refuse_first/2 at ", "UseSite.run/0 at " });
+
+    const addr = (try staticAddressOf(allocator, binary, "UseSite.Mapper__refuse__first____i64__2")) orelse {
+        std.debug.print("skip: nm unavailable (binary={s})\n", .{binary});
+        return error.SkipZigTest;
+    };
+    defer allocator.free(addr);
+    var result = try run(allocator, &.{ zap_binary, "addr2line", binary, addr }, null);
+    defer result.deinit();
+    try expectResolves(result, &.{ "Mapper.refuse_first/2", "specialization.zap:" });
 }
