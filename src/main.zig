@@ -16237,8 +16237,8 @@ const EmbeddedZigLibSyncRecorder = struct {
     mutex: std.Io.Mutex = .init,
     syncs: std.ArrayListUnmanaged(Sync) = .empty,
     fault_injected: bool = false,
-    /// The first failure of the recorder itself. It fails the flush it was
-    /// recording, and tests check it is null.
+    /// The first failure of a real flush or of the recorder itself, injected
+    /// faults aside. It fails that flush, and tests check it is null.
     recorder_failure: ?anyerror = null,
 
     const Sync = struct {
@@ -16298,7 +16298,7 @@ const EmbeddedZigLibSyncRecorder = struct {
                 return error.InputOutput;
             },
         }
-        return file.sync(io);
+        file.sync(io) catch |err| return recorder.fail(err);
     }
 
     fn fail(recorder: *EmbeddedZigLibSyncRecorder, err: anyerror) std.Io.File.SyncError {
@@ -22242,8 +22242,20 @@ const EmbeddedZigLibDurability = struct {
         };
     }
 
+    /// Flushes the file or directory at `sub_path` under `directory`; syncing
+    /// a directory makes the entries in it durable. Both are opened as files:
+    /// a `std.Io.Dir` cannot always be flushed, because on Linux one not
+    /// opened for iteration is an `O_PATH` descriptor, which `fsync` rejects.
+    fn syncPath(durability: EmbeddedZigLibDurability, io: Io, directory: std.Io.Dir, sub_path: []const u8) EmbeddedZigLibError!void {
+        const file = directory.openFile(io, sub_path, .{}) catch |err| {
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
+        };
+        defer file.close(io);
+        return durability.sync(io, file);
+    }
+
     fn syncDirectory(durability: EmbeddedZigLibDurability, io: Io, directory: std.Io.Dir) EmbeddedZigLibError!void {
-        return durability.sync(io, embeddedZigLibDirectoryAsFile(directory));
+        return durability.syncPath(io, directory, ".");
     }
 
     fn syncToStableStorage(context: ?*anyopaque, io: Io, file: std.Io.File) std.Io.File.SyncError!void {
@@ -22251,13 +22263,6 @@ const EmbeddedZigLibDurability = struct {
         return file.sync(io);
     }
 };
-
-/// `directory` viewed as a file, so it can be flushed: syncing a directory
-/// makes the entries in it durable. `std.Io.Threaded` stats a directory
-/// through the same view.
-fn embeddedZigLibDirectoryAsFile(directory: std.Io.Dir) std.Io.File {
-    return .{ .handle = directory.handle, .flags = .{ .nonblocking = false } };
-}
 
 /// A published embedded Zig lib generation and the shared lease that keeps it
 /// from being reclaimed while held.
@@ -22800,7 +22805,7 @@ fn syncEmbeddedZigLibTreeContents(
     }
     const directories = inventory.directories.items;
 
-    try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .file, inventory.file_paths.items);
+    try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, inventory.file_paths.items);
 
     // One depth at a time, deepest first: a directory is flushed only after
     // every directory beneath it.
@@ -22812,7 +22817,7 @@ fn syncEmbeddedZigLibTreeContents(
         const level_depth = directories[level_start].depth;
         var level_end = level_start + 1;
         while (level_end < directories.len and directories[level_end].depth == level_depth) level_end += 1;
-        try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .directory, directory_paths[level_start..level_end]);
+        try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, directory_paths[level_start..level_end]);
         level_start = level_end;
     }
 }
@@ -22855,23 +22860,19 @@ const EmbeddedZigLibTreeInventory = struct {
     }
 };
 
-const EmbeddedZigLibTreeEntryKind = enum { file, directory };
-
-/// Flushes the entries of `kind` at `entry_paths` under `tree_dir`, with up
+/// Flushes the files or directories at `entry_paths` under `tree_dir`, with up
 /// to `max_embedded_zig_lib_concurrent_syncs` flushes in flight through
 /// `io`, and returns once every one is durable or with the first failure.
 fn syncEmbeddedZigLibTreeEntries(
     io: Io,
     tree_dir: std.Io.Dir,
     durability: EmbeddedZigLibDurability,
-    kind: EmbeddedZigLibTreeEntryKind,
     entry_paths: []const []const u8,
 ) EmbeddedZigLibError!void {
     var batch: EmbeddedZigLibSyncBatch = .{
         .io = io,
         .tree_dir = tree_dir,
         .durability = durability,
-        .kind = kind,
         .entry_paths = entry_paths,
     };
     var workers: [max_embedded_zig_lib_concurrent_syncs]EmbeddedZigLibSyncBatch.Worker = undefined;
@@ -22893,7 +22894,6 @@ const EmbeddedZigLibSyncBatch = struct {
     io: Io,
     tree_dir: std.Io.Dir,
     durability: EmbeddedZigLibDurability,
-    kind: EmbeddedZigLibTreeEntryKind,
     entry_paths: []const []const u8,
     next_entry: std.atomic.Value(usize) = .init(0),
     failed: std.atomic.Value(bool) = .init(false),
@@ -22907,7 +22907,7 @@ const EmbeddedZigLibSyncBatch = struct {
             while (!batch.failed.load(.acquire)) {
                 const entry_index = batch.next_entry.fetchAdd(1, .monotonic);
                 if (entry_index >= batch.entry_paths.len) return;
-                batch.syncEntry(batch.entry_paths[entry_index]) catch |err| {
+                batch.durability.syncPath(batch.io, batch.tree_dir, batch.entry_paths[entry_index]) catch |err| {
                     worker.failure = err;
                     batch.failed.store(true, .release);
                     return;
@@ -22915,25 +22915,6 @@ const EmbeddedZigLibSyncBatch = struct {
             }
         }
     };
-
-    fn syncEntry(batch: *const EmbeddedZigLibSyncBatch, entry_path: []const u8) EmbeddedZigLibError!void {
-        switch (batch.kind) {
-            .file => {
-                const file = batch.tree_dir.openFile(batch.io, entry_path, .{}) catch |err| {
-                    return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
-                };
-                defer file.close(batch.io);
-                try batch.durability.sync(batch.io, file);
-            },
-            .directory => {
-                var directory = batch.tree_dir.openDir(batch.io, entry_path, .{}) catch |err| {
-                    return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
-                };
-                defer directory.close(batch.io);
-                try batch.durability.syncDirectory(batch.io, directory);
-            },
-        }
-    }
 };
 
 /// Reclaims what no live process owns: private trees abandoned by crashed
