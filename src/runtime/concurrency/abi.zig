@@ -12970,7 +12970,7 @@ test "P0-09 execution: the previous context is restored after a quantum and a pa
 // quantum on either core sees a context left over from another process. The
 // seeded M:N simulator (`deterministic_mn.zig`) runs its cores on one OS
 // thread, so this cell pins the per-quantum publication across a core
-// change; the production pool's cross-thread half is K12's (CP4).
+// change; the next cell moves a process between two threads.
 
 const MigratedExecutionProbe = struct {
     before_migration: ExecutionObservation = .{},
@@ -13055,6 +13055,106 @@ test "P0-09 execution: after a migration every core publishes the running proces
         if (probe.migrated) migrated_runs += 1;
     }
     try testing.expect(migrated_runs > 0);
+}
+
+// K5 on the production pool, where each core is an OS thread of its own. The
+// execution context is a thread-local, so after a move only the new thread's
+// instance is right. The mover reads it directly before and after the switch,
+// in one function. A pointer kept across the switch, or a compiler which
+// computes the address of a thread-local only once (#445), leads the second
+// read to the first thread's instance, and that one names the holder by then.
+
+const ThreadMoveProbe = struct {
+    /// When the mover and the holders stop trying (`abiNowMillis`).
+    give_up_at_millis: i64,
+    /// The thread the mover runs on until it moves; 0 until it runs.
+    first_thread: std.atomic.Value(usize) = .init(0),
+    /// Set by the mover after its last read.
+    mover_done: std.atomic.Value(bool) = .init(false),
+    /// Set by a holder that found another process's context published on the
+    /// thread it runs on.
+    holder_saw_foreign_context: std.atomic.Value(bool) = .init(false),
+    second_thread: usize = 0,
+    pcb: ?*process_module.ProcessControlBlock = null,
+    binding: ?*anyopaque = null,
+    fiber: root_provider_abi.ZapRootRangeV1 = .empty,
+    before_move: process_module.ExecutionContext = .none,
+    after_move: process_module.ExecutionContext = .none,
+    active_arc_context_after_move: ?*anyopaque = null,
+    roots_after_move: ExecutionRootsObservation = .{},
+    raise_taken_after_move: ?*anyopaque = null,
+
+    fn expectOwnQuantum(probe: *const ThreadMoveProbe, execution: process_module.ExecutionContext) !void {
+        try testing.expectEqual(process_module.ExecutionKind.core_quantum, execution.kind);
+        try testing.expectEqual(probe.pcb, execution.process);
+        try testing.expectEqual(probe.binding, execution.binding);
+        try testing.expectEqual(probe.fiber, execution.segment);
+    }
+};
+
+/// The calling OS thread, asked of libc each time: the thread id which std
+/// keeps is itself a thread-local.
+fn currentOsThread() usize {
+    return @intFromPtr(std.c.pthread_self());
+}
+
+/// Keeps the mover's first thread busy until the mover has moved, so that only
+/// the other thread can resume the mover. A holder which the other thread took
+/// returns at once and leaves that thread free.
+fn threadHolderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ThreadMoveProbe = @ptrCast(@alignCast(argument.?));
+    if (currentOsThread() != probe.first_thread.load(.acquire)) return;
+    while (!probe.mover_done.load(.acquire) and abiNowMillis() < probe.give_up_at_millis) {
+        abiSleepNanoseconds(50 * std.time.ns_per_us);
+    }
+    if (process_module.current_execution.process != &contextFromHandle(process).record.pcb) {
+        probe.holder_saw_foreign_context.store(true, .release);
+    }
+}
+
+fn threadMoverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ThreadMoveProbe = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    const pcb = &context.record.pcb;
+    probe.pcb = pcb;
+    probe.binding = pcb.manager.manager_state;
+    probe.fiber = .{ .low = @intFromPtr(pcb.fiber.stack.usable().ptr), .high = pcb.fiber.stack.top() };
+    const first_thread = currentOsThread();
+    probe.first_thread.store(first_thread, .release);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+
+    while (currentOsThread() == first_thread and abiNowMillis() < probe.give_up_at_millis) {
+        std.debug.assert(zap_proc_spawn(threadHolderEntry, probe) != concurrency.Pid.invalid.toBits());
+        probe.before_move = process_module.current_execution;
+        context.yieldNow();
+        probe.after_move = process_module.current_execution;
+        probe.active_arc_context_after_move = process_module.zap_proc_active_arc_context;
+    }
+
+    observeExecutionRoots(&probe.roots_after_move, p009OwnHeap(process));
+    probe.raise_taken_after_move = zap_proc_raise_take().data_ptr;
+    probe.second_thread = currentOsThread();
+    probe.mover_done.store(true, .release);
+}
+
+test "P0-09 execution: a process that moved to another thread reads that thread's context" {
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitProductionForTest(.{ .scheduler_count = 2 }));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var probe = ThreadMoveProbe{ .give_up_at_millis = abiNowMillis() + 10_000 };
+    try testing.expect(zap_proc_spawn(threadMoverEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.mover_done.load(.acquire));
+    try testing.expect(probe.second_thread != probe.first_thread.load(.acquire));
+    try probe.expectOwnQuantum(probe.before_move);
+    try probe.expectOwnQuantum(probe.after_move);
+    try testing.expectEqual(probe.binding, probe.active_arc_context_after_move);
+    // The provider and the raise transport resolve the process on the new thread.
+    try expectResolvedOnSegment(probe.roots_after_move, probe.fiber.low, probe.fiber.high);
+    try testing.expectEqual(@as(?*anyopaque, &raise_cell_box_a_data), probe.raise_taken_after_move);
+    // Meanwhile the first thread published the process it ran.
+    try testing.expect(!probe.holder_saw_foreign_context.load(.acquire));
 }
 
 // ---------------------------------------------------------------------------
