@@ -36,10 +36,9 @@ with a cheap manager init/teardown, not the eventual ARC-manager cost.
 
 ## Build
 
-MUST be compiled with the Zap Zig fork (≥ `6a425dbaeb`): stock Zig 0.16.0
-silently drops the aarch64 x30 asm clobber of `std.Io.fiber.contextSwitch`
-and miscompiles every optimized fiber build (E9 FORK BUG,
-`docs/concurrency-bench-results.md`).
+MUST be compiled with the Zap Zig fork, at the commit which
+`.zig-fork-commit` names: stock Zig 0.16.0 miscompiles fibers
+(`src/runtime/concurrency/fiber_context.zig`, "Toolchain requirement").
 
 The image MUST also be built with `-fstack-check`: the kernel's spawn
 admission refuses a fiber stack in an image compiled without stack probes

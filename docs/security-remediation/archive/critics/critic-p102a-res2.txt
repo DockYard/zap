@@ -1,0 +1,93 @@
+P1-02-A-RESIDUALS: CHANGES REQUESTED
+CD-03: VERIFY
+
+This was a read-only review: I made no edits and ran no builds. The verdicts come from reading fdce4d0b, 07e8e068, c412090437 and the code they touch.
+
+## Item 1: P1-02-A residuals (fdce4d0b, 07e8e068)
+
+**Blocking: B1 is still open for protocols vs types (the old N8).** The handoff does not mention N8 at all, neither fixed nor deferred.
+- **Where:**
+  - `collectProtocol` (src/collector.zig:974-994) only compares a new protocol against other protocols.
+  - `ScopeGraph.registerType` (src/scope.zig:1104-1125) only looks at `type_name_to_id`.
+  - So the doc comment there ("the single claim point for every kind of type") and the commit message overstate what the code does.
+- **Shape:**
+  - A union, alias, opaque, data struct or nested struct named like a protocol is accepted without any error.
+  - In `resolveTypeExpr`, named types are looked up at src/types.zig:12557 and aliases at :12607, both before protocols at :12619. So one user or dependency file with `pub union Error { ... }` changes what `:: Error` means in every annotation of the program, stdlib included.
+  - The reverse case is also accepted silently: a protocol that shares a name with an existing type can never be reached from an annotation.
+  - This is the same silent identity replacement B1 was about, on the "protocols vs types" path the brief names.
+- **Fix:**
+  - Put protocol names in the same claim: `collectProtocol` claims the dotted protocol name, and `registerType` refuses a name a protocol already owns. A single owner map at the scope-graph level would do it.
+  - Diagnostic: "first defined here" pointing at the other declaration.
+  - Add two red tests: union then protocol, and protocol then type.
+  - Nothing legitimate breaks. No protocol in lib/ or test/ shares a name with any type or struct, and function-only structs still register no type.
+  - If you would rather defer it, at minimum record an open residual and narrow the "every type kind" claim in the scope.zig doc comment, the commit message and the handoff.
+
+**Q1, other paths: closed.** Every path that registers a type goes through `claimTypeName` → `registerType`, which refuses a second claim without changing anything:
+- data structs (collector.zig:621-623; function-only structs still register no type)
+- named nested structs (:1465)
+- unions at top level and nested (:1478)
+- aliases (:1450) and opaques (:1456), at top level and inside structs
+- both the initial and the final collection (compiler.zig:4379-4399 and 4496-4530; structs first, then leftover top-level items)
+- across programs, through the one global map
+- `registerSynthesizedClosureTypes`
+
+Nothing else writes `type_name_to_id` outside tests.
+
+**Q2, B2: closed.**
+- The decoder takes a fresh name from `internFresh` and sets `.compiler_generated` (ast_data.zig:4361, 4464).
+- The collector no longer admits an anonymous function just because of where it sits (collector.zig:2244, 316-320).
+- I checked every place an `anonymous_function` is built:
+  - the parser, which makes its own `__anon_fn_N`
+  - the decoder
+  - desugar's eta wrapper, which is `.compiler_generated` with a compiler-made name
+  - desugar's rename, which only acts on `__anon_fn_` names
+  - the capture rewrite, macro expansion and attribute substitution, which copy the declaration and keep its name
+- None of them takes a name from the user while marking the declaration compiler-owned.
+- Named functions decoded from data, including the expression-level `{:fn, meta, [{:->...}]}` block, stay `.source` and are checked against the reserved list.
+- The collector is the only reader of `origin`.
+- Macro expansion always goes through `ctValueToExpr`, so quote/unquote has no other route.
+
+**Q3: no legitimate program in the tree is rejected.**
+- lib/option.zap (union plus function-only struct) still composes, and there is a test for it.
+- Nested types in test/ (LoopState, Payload, CrossModelPayload, ProbeMarker) are unique.
+- No lib/, test/ or examples code builds `{:fn,...}` by hand or uses an anonymous nested struct.
+- examples/deps is unaffected.
+
+The exposure is outside the tree:
+- Type aliases inside a struct are registered globally under their bare name. So `Boot`, `Next` and `Response` in lib/server.zap:50-69 now always reject any program compiled alongside Server that declares a type with one of those names, for example `pub struct Response {..}` in an HTTP app.
+- Before this change the same program was either rejected or silently miscompiled, depending on collection order.
+- The fixture renames (`CrossModelPayload`, `TickVerdict`) are symptoms of this.
+- So SPINE REQUEST 3 (qualify nested and struct-local names as `Outer.Inner`) should be scheduled, not treated as optional.
+
+**Q4: N1 and N6 are correct.**
+- **N1:** all four rebuild sites copy the whole declaration, each with a red test: macro.zig:1028, attr_substitute.zig:318, desugar.zig:2708 and 3753. macro.zig also used to drop `name_expr`; keeping it is right.
+- **N6:**
+  - The reserved list and the message now name `__fnref_eta_` (collector.zig:283, 295), and the test is updated.
+  - The eta wrapper is `.compiler_generated` (desugar.zig:3714).
+  - That origin survives `desugarFunctionDecl` (:1127).
+  - The final collection accepts the wrapper, and a test covers it.
+
+**Non-blocking findings:**
+1. **Dead code:** after B1, the union/struct co-naming code in types.zig `registerUserTypes` (:8229-8320) can no longer run. Spine should delete it (SPINE REQUEST 1).
+2. **Duplication (N2):** the `__anon_fn_` spelling now lives in five places: the new private const at collector.zig:305, plus desugar.zig:3743, parser.zig:3590, types.zig:9383 and ast_data.zig:47. Use one shared constant in ast.zig. The spelling check at collector.zig:318 can go once the parser sets `origin` (SPINE REQUEST 2).
+3. **One more field-by-field rebuild:** desugar.zig:1122-1128 (`desugarFunctionDecl`) keeps `origin` but drops `name_expr`. It has the same N1 shape, so make it copy the whole declaration.
+4. **Silent default:** `TypeEntry.declaration_span` defaults to a zero span (scope.zig:495) only so test fixtures compile, which lets future code leave it out without notice. Make it required and update the fixtures (spine work). Also, fdce4d0b on its own does not compile the types.zig tests, which hurts bisecting.
+5. **Leftover scope:** `collectStruct` now creates the scope before claiming the name (collector.zig:621), so a refused claim leaves an unused scope behind. That contradicts the comment at :566. Either claim first or fix the comment.
+6. **Missing note:** the "struct already defined" (:589) and "protocol already defined" (:983) errors still have no "first defined here" note, unlike the type error.
+7. **Already recorded in the handoff:**
+   - A nested `struct Foo.Bar` still claims just `Foo`, which can give a misleading "type 'Foo' already defined". Reject it or qualify it.
+   - hir.zig's `else 0` branch is now unreachable.
+8. **Outside scope, not checked:** the reserved-name check only covers functions and macros (collector.zig:1291, 1392). Source cannot write a struct named `__closure_N`, because struct names must start with an uppercase letter. Whether a macro could inject one through data I did not check.
+
+## Item 2: CD-03 (fork c412090437)
+
+Both requests are done correctly:
+- **Shared helper:**
+  - `cd03InjectSlotsStruct` (src/zir_api.zig:9421) holds the whole common sequence: begin struct, field body, end, the comptime `@offsetOf`, inject.
+  - Both callers now use it: `cd03InjectForwardReferencingSlot` (:9449) and `cd03InjectSlotWithRawFieldBody` (:9553). Behaviour is unchanged.
+  - No copy of the old setup code is left.
+- **Operand-past-end test:**
+  - It now looks for "an operand references instruction %1000000" (:9616).
+  - That matches the message at Sema.zig:2084. The index is right: the ref is `static_len + 1_000_000`, which is instruction 1,000,000.
+  - The body-entry test (:9632) still checks its own, different message.
+- **Optional:** also check for ", but the ZIR has only" in the operand test. That would tell the past-end message apart from the "not in scope" one at Sema.zig:2088. Today they only differ in practice because the test module is far smaller than 1,000,000 instructions.

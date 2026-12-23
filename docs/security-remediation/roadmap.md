@@ -1,6 +1,6 @@
 # Security Remediation Roadmap
 
-This roadmap defines the dependency-ordered execution plan for Zap's whole-language security remediation campaign. It is intentionally a program-level guide. The ignored audit artifact contains the 331 roadmap-item details, source anchors, reproducers, and judgments; [`ledger.json`](ledger.json) records their IDs and digests without copying those narratives here.
+This roadmap defines the dependency-ordered execution plan for Zap's whole-language security remediation campaign. It is intentionally a program-level guide. The ignored audit artifact contains the 331 roadmap-item details, source anchors, reproducers, and judgments; the retired ledger (final state at [`eb443e74`](https://github.com/DockYard/zap/blob/eb443e74/docs/security-remediation/ledger.json)) recorded their IDs and digests without copying those narratives here. The ledger was retired on 2026-12-15; the live backlog is the GitHub `0.1` milestone in `DockYard/zap`.
 
 ## Portfolio model
 
@@ -56,7 +56,7 @@ Wave 0 ledger and baselines
             └─ release qualification
 ```
 
-The explicit typed dependency edges are maintained in `ledger.json`. External P1 prerequisite IDs remain references to the ignored portfolio and are not duplicated as initial program records.
+The explicit typed dependency edges were recorded in the retired ledger (final state at `eb443e74`) and are now tracked in the GitHub `0.1` milestone. External P1 prerequisite IDs remain references to the ignored portfolio and are not duplicated as initial program records.
 
 ## Wave order
 
@@ -174,7 +174,7 @@ Parallel work is allowed only when programs do not edit the same semantic/compil
 - P0-08 uses a dedicated paired Zap/fork worktree;
 - global atom and RuntimeInfo migrations use separate runtime worktrees and merge serially;
 - TLS path authentication and TLS flight capacity may run separately but share no unreviewed API divergence;
-- paired fork changes land as generic primitives first, Zap consumers second, then ledger/evidence checkpoints.
+- paired fork changes land as generic primitives first, Zap consumers second, then evidence checkpoints.
 
 A merge is incomplete while an old path, generated-source fallback, name-based exception, representation authority, or compatibility weakening remains reachable.
 

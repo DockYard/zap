@@ -13,6 +13,10 @@
 #      must link), and its trace must not show the Kernel raise plumbing frame
 #   5) a script that declares its own `use Server` struct (the generated
 #      starters' `&zap_server_entry/0` callable must type-check)
+#   6) the smallest script on a machine that never ran zap: an empty home
+#      directory, a script in a directory below it, and none of the variables
+#      that point zap at a library. zap must unpack its embedded Zig library
+#      into the home directory before it can compile anything
 #
 # Every fixture compiles cleanly: an output line that starts a compiler
 # diagnostic (`error:` or `error[<code>]:`) fails the fixture even when the
@@ -25,11 +29,15 @@ set -u
 cd "$(dirname "$0")/.."
 
 ZAP=${ZAP:-./zig-out/bin/zap}
+case "$ZAP" in
+  /*) ;;
+  *) ZAP="$(pwd)/$ZAP" ;;
+esac
 export ZAP_LIB_DIR="$(pwd)/lib"
 
-script_cache_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-script-mode-acceptance.XXXXXX")
-trap 'rm -rf "$script_cache_dir"' EXIT
-export ZAP_SCRIPT_CACHE_DIR="$script_cache_dir"
+scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-script-mode-acceptance.XXXXXX")
+trap 'rm -rf "$scratch_dir"' EXIT
+export ZAP_SCRIPT_CACHE_DIR="$scratch_dir/script-cache"
 
 fail=0
 
@@ -44,6 +52,32 @@ run_fixture() {
   local description=$1 fixture=$2 expected=$3 output code
   output=$("$ZAP" run "script_fixtures/$fixture" 2>&1)
   code=$?
+  report_run "$description" "$expected" "$output" "$code"
+}
+
+run_fixture_on_new_machine() {
+  # run_fixture_on_new_machine <description> <fixture.zap> <expected stdout line>
+  local description=$1 fixture=$2 expected=$3 output code
+  local home="$scratch_dir/home"
+  # Not in the home directory itself: the library would lie under the working
+  # directory (#169).
+  mkdir -p "$home/project"
+  cp "script_fixtures/$fixture" "$home/project/"
+  output=$(cd "$home/project" && env -u ZAP_ZIG_LIB_DIR -u ZIG_LIB_DIR -u ZAP_LIB_DIR -u ZAP_SCRIPT_CACHE_DIR -u XDG_CACHE_HOME \
+    HOME="$home" "$ZAP" run "$fixture" 2>&1)
+  code=$?
+  report_run "$description" "$expected" "$output" "$code"
+  if ls "$home"/.cache/zap/embedded-zig-lib-v1/*/std/std.zig > /dev/null 2>&1; then
+    echo "  PASS: $description unpacked the embedded Zig library"
+  else
+    echo "  FAIL: $description did not unpack the embedded Zig library"
+    fail=1
+  fi
+}
+
+report_run() {
+  # report_run <description> <expected stdout line> <output> <exit status>
+  local description=$1 expected=$2 output=$3 code=$4
   if has_diagnostic_error_line "$output"; then
     echo "  FAIL: $description (output has a compiler error line)"
     printf '%s\n' "$output" | sed 's/^/    | /'
@@ -89,6 +123,7 @@ run_fixture "for comprehension in main/1"         script_mode_for_in_main.zap   
 run_fixture "stdlib Process call in main/1"       script_mode_process_in_main.zap "process self is stable"
 run_abort_fixture "uncaught raise in main/1"      script_mode_uncaught_raise_in_main.zap "** (runtime_error) uncaught from explode" "Kernel.do_"
 run_fixture "script-declared use Server struct"   script_mode_use_server_struct.zap "use server script runs"
+run_fixture_on_new_machine "first run on a machine" script_mode_trivial_main.zap  "script mode runs"
 
 if [ "$fail" -ne 0 ]; then
   echo "script-mode acceptance: FAIL"

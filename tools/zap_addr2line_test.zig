@@ -17,6 +17,7 @@
 //! is forced to the repo `lib/` so the script compiles against the fork stdlib.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const OUTPUT_LIMIT = 16 * 1024 * 1024;
 
@@ -359,10 +360,14 @@ test "zap addr2line falls back to mangled names when the sidecar is absent" {
     defer result.deinit();
 
     // No sidecar -> the note fires and the mangled linker name is reported
-    // (underscore-stripped) instead of the Zap name. The bare copy carries
-    // neither its OSO `.o` files nor the sibling `.dSYM`, so the source
-    // location degrades to the `??:0` marker — the documented no-DWARF
-    // fallback. (The dSYM-backed file:line path is covered by the ReleaseFast
-    // and Debug tests above, which keep the sibling artifacts in place.)
-    try expectResolves(result, &.{ "reporting mangled linker names", "Crasher.deeper__0", "??:0" });
+    // (underscore-stripped) instead of the Zap name. The source location
+    // depends on where the host's object format keeps the DWARF. A Mach-O
+    // binary leaves it in its OSO `.o` files and the sibling `.dSYM`, and the
+    // bare copy carries neither, so the location degrades to the `??:0`
+    // marker — the documented no-DWARF fallback. (The dSYM-backed file:line
+    // path is covered by the ReleaseFast and Debug tests above, which keep the
+    // sibling artifacts in place.) An ELF binary holds it, so the copy still
+    // knows its file and line.
+    const source_location = if (builtin.object_format == .macho) "??:0" else "crasher.zap:";
+    try expectResolves(result, &.{ "reporting mangled linker names", "Crasher.deeper__0", source_location });
 }

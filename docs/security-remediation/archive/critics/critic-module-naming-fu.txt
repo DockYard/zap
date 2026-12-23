@@ -1,0 +1,135 @@
+MODULE-NAMING-FU: CHANGES REQUESTED
+
+There is one blocking finding, against fb3f878f. The original B1 is fixed: a specialization's own row now names the struct that declares it. Both of the lane's unverified findings are real; I confirmed them by tracing the code, not by running anything. This review was read-only: no edits, builds, tests or git changes, and nothing created on disk. Line numbers refer to the worktree `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172` at 92ef506e.
+
+## BLOCKING
+
+**F1. The new `zap_module` field is wrong for the entry function, so a selected rebuild either duplicates or loses the `main` row.** This confirms lane finding 1.
+
+- **What the field promises.** `Entry.zap_module` (`src/zap_symbol_table.zig:99`, and the `adoptFromSidecar` doc) is "the native module the function is emitted in", null for a top-level function. Rows with a null module belong to `include_root`.
+- **What the producer writes.** `src/zir_builder.zig:1266` writes `zap_module = func.struct_name`.
+  - The entry function always has a struct (`App`, or `____ZapScriptMain` in script mode).
+  - But it is emitted in the root module:
+    - It goes into `root_funcs` (`zir_builder.zig:4420-4422`).
+    - Root emission sets `current_emit_struct = null` (`:4747`).
+    - So its mangled name is `main` or the root-process declaration (`:6412-6433`).
+  - Its row nevertheless records module `App`.
+- **Incremental selection treats the entry as root.** An affected entry sets `include_root` without adding its struct (`src/main.zig:6206-6209`). The entry is hashed into the root hash, not into App's module hash (`:6618-6621`).
+- **Consequences in `mergeAndWriteSelectedSidecar`** (`src/zir_backend.zig:1245-1255`):
+  - **(a) Edit only `App.main`.** The selection is no modules plus the root.
+    - The baseline `main` row has module `App`, which is not selected, so it is adopted (`zap_symbol_table.zig:210-213`) next to the rebuilt `main` row.
+    - `encode` then fails with `DuplicateMangledName` (`:254`), which surfaces as `BackendError` (`main.zig:11613-11620`).
+    - So every daemon rebuild whose only change is in the entry function fails.
+  - **(b) Edit another `App` function and leave `main` alone.** `App` is selected but the root is not.
+    - The baseline `main` row is dropped and the root is not re-emitted, so the row disappears silently.
+    - Crash traces through `main` then show the mangled name.
+- **Why this blocks this item.** The shape existed before (the tip keyed on `zap_struct` = `App`). But this commit added `zap_module` specifically to make this merge exact, and as written the root branch of `adoptFromSidecar` is unreachable for any real program.
+- **Why the tests are green.** Every unit test models the entry row with a null module (`zap_symbol_table.zig:855-904` and `:906-931`; `zir_backend.zig:1863-1868`). The producer never writes that.
+- **Fix.**
+  - Record the module the function is actually emitted in: `self.current_emit_struct`. That is the same value the mangled prefix is built from at `:6429-6432`. It equals `func.struct_name` for every function emitted in a struct module and is null for root emission.
+  - Red test first, at the recordSymbolMapping/emitFunction level: an entry function with `struct_name = "App"` emitted from the root records a null module.
+  - Add merge tests with a real-shaped entry row for both (a) and (b).
+
+## Lane finding 2 (frontend owner key): stale binary — HIGH, pre-existing, not blocking for landing
+
+This lane neither introduces nor worsens it, but it should be queued right away as its own item. I confirmed it by tracing the code.
+
+Scenario: edit only the body of the generic `Mapper.pick_first`, which `UseSite` calls.
+
+1. **No IR function for the edited generic.** A generic group produces no IR function (`src/ir.zig:8885-8900`). Its only IR copy is `UseSite`'s specialization. That node's frontend key has owner `UseSite` and local name `Mapper__pick__first__i64__2` (`src/compiler.zig:3577-3602`, `:3836-3849`).
+2. **The edit's root has no dependents.** The changed fingerprint root is `function_body{owner Mapper, pick__first__2}` (`compiler.zig:2445-2458`).
+   - Nothing in the graph depends on it: there is no edge from a specialization to its origin, and `FunctionKey.specialization` is always null.
+   - The precise path in `prepare` therefore yields `invalidated_structs = {Mapper}` (`:1693-1760`).
+3. **Selection falls back and misses the specialization.**
+   - The root maps to no IR function, so selection returns `.unmapped_function_body_node` (`:7979-7986`).
+   - The fallback seeds functions by the struct they are emitted in (`:7878-7892`), then adds their callers (`:8182`).
+   - The `UseSite` specialization is never seeded.
+4. **The old body is kept.**
+   - If Mapper has no other function, the affected count is 0 and the cached program is returned (`:7642-7651`).
+   - Otherwise `mergeCachedAndAffectedFinalProgram` (`:7717`) keeps the cached final body.
+   - The backend hashes that cached function, so nothing is reselected and the binary keeps the old code.
+5. **Related identity-check gap.** `unaffectedFunctionIdentitiesStable` (`:7745`) compares only name, struct, local name and arity.
+   - So switching a call from `A.Mapper.pick_first` to `B.Mapper.pick_first` keeps A's cached specialization and its stale row. The two specializations get the same symbol because of the critic's HIGH-3 name collision.
+   - The new hash test (`main.zig:18254`) never sees the changed function in that flow.
+6. **Fix direction.**
+   - Specialization nodes should depend on their origin's fingerprint nodes: owner from `declaringStructSourceName`, local name from `qualifiedFunctionSymbol(source_name, arity)`.
+   - Selection should map an origin root to all functions derived from it instead of bailing out.
+   - The identity check should also compare `source_name` and `declaring_struct_name`.
+7. **Red test.** Model it on `compiler.zig:9119`: generic `Mapper.pick_first` plus `UseSite.use_int`, edit the generic's body, then evaluate `UseSite.use_int` and expect the new value.
+
+## SECURITY/INTEGRITY
+
+**Clone and specialization shapes:**
+- **Generic cross-struct specialization:** correct. `source_struct` is the origin's container (`monomorphize.zig:3502-3545`).
+- **Specialization of a specialization:** correct; it inherits `group.source_struct`.
+- **Memory-model clone (`:4760`), boxed-impl specialization (`:1564`), `__try` variant (`ir.zig:9269`), ARC owned variants:** correct. The ARC variants go through `cloneFunctionDeep`, which copies the field (`ir.zig:1168`).
+- **Protocol default:** there is no separate mechanism. Defaults that desugar synthesizes live in the impl struct and print it, as before.
+- **Closure: non-blocking residual, MEDIUM-LOW.**
+  - Closure literals are nested function groups that specializations share rather than clone (`monomorphize.zig:3606`).
+  - The IR lowers them while building the calling struct (`ir.zig:16221-16222`), and their own `source_struct` is null.
+  - So a closure inside a cross-struct specialization prints `UseSite.__anon_fn_N/k`. This is the B1 class, and the lane did not change it.
+  - Fix: a nested group lowered inside a derived function should inherit that function's declaring prefix.
+
+**ZSYM v2 reader:**
+- It rejects v1 and garbled input and fails closed.
+  - Compiler side: the selected merge is a compile-fatal error (`zir_backend.zig:1001-1008`).
+  - Runtime side: the reader returns null (`runtime.zig:17581-17586`).
+- On 64-bit, the bounds checks hold, and the runtime reads only the first seven fields (bytes 0-27) inside the 36-byte entry.
+- Non-blocking, pre-existing: the header arithmetic is unchecked when `usize` is 32 bits (`runtime.zig:17587-17590`, `zap_symbol_table.zig:372-376`).
+  - On wasm32, `16 + blob_size` and `entry_count * 36` can wrap: a panic in safe builds, an out-of-bounds read in ReleaseFast.
+  - Use checked arithmetic.
+
+**Drift gate:**
+- It pins the magic, version 2, the 9-u32 entry size, the header size and `stringAt`.
+- Non-blocking: it pins neither the `PackedEntry` extern struct size against `packed_entry_size` nor the field offsets the runtime reads. A comptime assert in `encode` would close that.
+
+**Hash:**
+- A row prints mangled name, struct, source name, arity and module.
+- `hashStableFunction` covers all of them (`main.zig:6457-6487`), at the backend layer only.
+- The frontend-layer gap is finding 2.
+
+**`Foo_Bar` vs `Foo__Bar`:** fixed for every non-entry row. Both sides now use packed module names (`main.zig:6211-6216`, `:6624-6625`). The entry row is F1.
+
+## CORRECTNESS
+
+**B1 is resolved on every path that prints these rows:**
+- The sidecar, `zap addr2line` and the runtime crash printer all read `zap_struct`.
+- Diagnostics attribution (`zir_builder.zig:687-698`) prints the native `func.name`, never a source name. So it was never B1-shaped and is unchanged.
+
+**Merges:**
+- 67944424 and 92ef506e touch no lane file.
+- 94972312 overlaps only in `src/runtime.zig`, in separate hunks. The merged ZSYM region equals fb3f878f's.
+- No semantic conflict found.
+
+**No duplicated helpers:**
+- `groupDeclaringStructPrefix` uses `structNameToPrefix`.
+- `declaringStructSourceName` uses `structSourceNameFromSymbolPrefix`.
+- `resolveGenericReturnType` now uses `structNameMatchesCallQualifier`.
+- `containsModuleName` is the renamed `containsStructName`.
+
+**Non-blocking:**
+- **Stale docs:** `zir_backend.zig:1161-1166` and `:1249-1252` still say adoption decides by `zap_struct`. `zap_symbol_table.zig:856-858` still says "null zap_struct".
+- **Doc vs value:** `ir.zig:1012-1021` says `declaring_struct_name` is null when the emitting struct declares the function. In practice every derived group sets it, including same-struct specializations and memory-model clones. Harmless; fix the doc or the value.
+- **Error-path leak:** `deinitConstructedFunction` (`ir.zig:1979-1995`) does not free `declaring_struct_name`. It only matters on the error path; production IR uses an arena.
+- **Reverse lookup:** `Reader.findByZap` (`zap_symbol_table.zig:455-475`) is now one-to-many, because N specializations share `Mapper`/`pick_first`/2, and it returns the first. The header's claim that the lookup reverses (`:19-24`) no longer holds. It has no production caller.
+- **Coverage:** the cross-struct row is proven only by unit tests (`ir.zig:28172`, `:28211`; `zir_builder.zig:12953`). There is no compiled-binary cell for it in `tools/zap_addr2line_test.zig`.
+
+## PERFORMANCE/COMPILE
+
+- **Sidecar size:** each entry grows from 28 to 36 bytes, 8 more per function. Module strings dedupe with struct names, except for underscored structs, which add one packed string per module. Negligible.
+- **Hash cost:** two more string hashes per function.
+- **IR cost:** one prefix allocation per derived function at each construction site.
+- **Monomorphizer:** the containing-struct scan is the existing loop.
+
+No concerns here.
+
+Files:
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/src/zir_builder.zig`
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/src/zap_symbol_table.zig`
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/src/zir_backend.zig`
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/src/main.zig`
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/src/compiler.zig`
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/src/ir.zig`
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/src/monomorphize.zig`
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/src/runtime.zig`
+- `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a1cbbe9b5294d1172/tools/zap_symbol_abi_drift_test.zig`

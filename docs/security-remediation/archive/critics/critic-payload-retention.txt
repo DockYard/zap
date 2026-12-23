@@ -1,0 +1,63 @@
+PAYLOAD-RETENTION: VERIFY
+
+This was a read-only review: no edits, builds or runs. I read `git show` for aba05908, 17d1ec5b, f4209c54 and 3c88dd08, the lane-b handoff, the logs in tmp/analysis/payload-retention/ (the full kernel run is 959/964 with 0 failed), and the prior critic. All four commits are correct, and none of the findings below blocks landing them. The TLS issue in item 5 is confirmed and blocking, but it sits in lib/socket, not in these commits.
+
+## 1. Copied payloads are freed exactly once on every death path. Verified.
+
+- **Where the free happens.** `reclaimUndeliveredEnvelope` (scheduler.zig:5230) now frees every copied payload that has a body, through the payload seam. That seam is `signalPayloadFree`, which frees the ledger block under the ledger lock (abi.zig:1219). It serves both the custody slot (4e, scheduler.zig:5094) and the mailbox drain (5a, 5130).
+- **Order.** The free runs after `closeAndQuiesce` (5119), so no push can land behind the drain. It runs before `propagateExitSignals` (5142), so nothing is freed after DOWN is queued.
+- **Moving the drain earlier is safe.** The dying pid left the table at step 2, and exit and DOWN delivery goes through lookup and `beginSend`. So step 5b can never push into the dying process's own mailbox, even with a self-link or self-monitor.
+- **Every death path uses this one teardown.** Exit, fault, kill (including the immediate teardown of a `.waiting` process at 3284), pending kills (3485, 3552, 3773) and shutdown stragglers (3320, 3333, 3846) all go through `teardownProcess`.
+- **Deinit order.** Deinit tears down stragglers (abi.zig:1609) before the ledger sweep (1612), with the seam still wired, so there is no double free.
+- **Every copied payload with a body is a ledger block today.** The producers are `zap_proc_send` (1987), `send_correlated` (5643), dead-letter forwards (1925) and signal payloads (scheduler.zig:4413). Kernel-test sends use a null payload.
+- **One owner per block.** A block is freed by exactly one of:
+  - the receiver's `envelope_free` (custody is released first, with no safepoint in between, abi.zig:2208);
+  - the teardown (custody slot or drain);
+  - the sender undoing a send that was dead-lettered or hit OOM (1994–2005);
+  - the dead-letter forward undoing itself when the sink is dead (1928–1933).
+- **What did not change.** Selective receive leaves skipped envelopes in the single mailbox queue, so `pop()` reaches them. Regions and flights still go through `reclaimUntakenMove`. Signal payloads are freed through the same seam as before.
+- **Tests.** The FailingAllocator cell balances allocations against frees, so a double free would fail it. The DOWN-order allocator pins the ordering for the exit, fault and kill cases.
+
+## 2. The unstarted spawn-closure hook. Verified.
+
+- **Generic.** `UnstartedArgumentReclaimFn` is a plain function pointer on `SpawnOptions` with no Zap names. It is set on every incarnation (scheduler.zig:3147) and cleared at teardown (5110).
+- **Runs only when the process never ran.** The `.ready` check (5107) is exact. `resumeFiber` sets `.running` on the first resume (fiber_context.zig:438) and nothing sets `.ready` again. The trampoline frees the block before any safepoint (abi.zig:831–837, after `processFiberEntry` at scheduler.zig:5858).
+- **Right allocator.** `zap_proc_spawn` (abi.zig:1796–1798) is the only abi spawn site and it passes the hook. The hook frees through the same ledger that allocated the closure. The runtime's spawn argument is null or a function pointer (runtime.zig:9734), so there is nothing else to free.
+- **No double free on spawn failure.** A failed spawn never reaches teardown, and abi frees the block on that path itself (1813).
+
+## 3. Region-validation fault. Verified.
+
+- **Process-local.** `regionShapeFault` (runtime.zig:7556) goes through `classifiedFault` to `zap_proc_fault_exit`. It ends only the receiver; in the root process the image ends, as with the sibling receive faults.
+- **The region is reclaimed.** At that point `begin_region_adopt` has not touched the fragment. Because the fault path never returns, the caller's deferred envelope free never runs, so step 4e reclaims the region through its witness.
+- **Links and monitors are told once.** Step 5b runs once per teardown.
+- **No whole-image receive `@panic` is left** except OOM and runtime/kernel invariant panics (7471, 7513, 7516).
+
+## 4. Binding allocator change. Verified.
+
+- **Thread safe.** libc malloc supports freeing on another thread. Create (abi.zig:624) and destroy (710) both use `message_and_process_block_allocator`.
+- **No page-allocator path is left for bindings.** The remaining `backing_allocator.create` calls (5878, 9407) are test-manager contexts.
+- **Reusing freed addresses is safe.** The only binding-related cache is keyed on the static core pointer, not the binding address (runtime.zig:11030–11045). `zap_proc_active_arc_context` is restored before teardown (scheduler.zig:3977, 4161).
+- **The rename is complete.** `git grep payload_block_allocator` finds nothing outside tmp/.
+
+## 5. TLS finding. Confirmed. BLOCKING for the lib/socket owner; not a defect in these commits. Severity: high (production availability).
+
+- **The chain.** One timeout, the 50 ms accept poll, bounds the whole TLS server handshake:
+  - lib/socket/server.zap:651 calls `Tls.accept(listener, options.accept_poll_ms)`;
+  - lib/tls.zap:456 passes it to `zap_socket_tls_accept`;
+  - abi.zig:4419 uses that same `timeout_ms` for the accept, and abi.zig:4433 for the handshake request;
+  - socket_io.zig:4350 `rearm(timeout_ms, ...)` turns it into the handshake's absolute deadline;
+  - the default is 50 ms (server_options.zap:64).
+- **(a) Remote clients fail every time.** A TLS 1.3 server handshake needs at least one client round trip plus the server's crypto. Any client more than about 50 ms RTT away is reset after it sends Finished, which is most WAN and mobile clients. This also contradicts the documented contract: server_options.zap:24 says the poll "is NOT a connection timeout".
+- **(b) A cheap DoS.** A TLS server runs a single acceptor (server_options.zap:19) and the handshake runs inside the acceptor loop (server.zap:607). Each connection that sends nothing holds the only acceptor for the full poll. About 20 idle connects per second keep it fully busy, and legitimate clients pile up in the backlog. Raising `accept_poll_ms` to fix (a) makes (b) worse in proportion.
+- **Fix.** The handoff's fix shape is right: accept plaintext, then run `Tls.upgrade_server` in the per-connection handler with its own handshake deadline from `ServerOptions`. It is also the likely cause of the `tls_server_test` flake.
+
+## Non-blocking findings
+
+1. **Assert missing on the teardown free.** scheduler.zig:5232–5238 frees any copied payload with a body through the seam without the `payload_origin_page == null` assert that `freeReceivedEnvelope` has (abi.zig:2231). It is sound today because no producer sets an origin page. But the invariant that makes the teardown free safe is asserted on only one of the two free paths.
+2. **Stale sweep docs.** abi.zig:71 and abi.zig:230 still say deinit sweeps the blocks of processes still live at deinit. Stragglers are torn down first and now free their own blocks, so the sweep only meets blocks nothing consumed (handoff defect 3).
+3. **Module doc missing steps.** The scheduler module doc's teardown list (scheduler.zig:181–209) leaves out step 4f and the exit-signal step, yet step 5 says "before the exit signals go out".
+4. **`classifiedFault` doc.** The list of sinks (runtime.zig:19155) does not include the new `regionShapeFault`.
+5. **Test gap.** The Zest cell (test/concurrency/process_fault_test.zap:119) does not check that nothing was adopted: it never asserts `RuntimeInfo.region_move_adopt_count()` is unchanged. The witness reclaim is pinned at kernel level only, with the test manager (abi.zig:11346).
+6. **Brittle test.** The cell "bindings pack densely" (abi.zig:5969) asserts a malloc layout property: 64 bindings within 8 pages.
+
+No temporary files or processes were created.

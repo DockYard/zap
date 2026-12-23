@@ -45,9 +45,10 @@
 //!
 //! ## Toolchain
 //!
-//! MUST be compiled with the Zap Zig fork (≥ `6a425dbaeb`): optimized
-//! builds of fiber code miscompile under stock Zig 0.16.0 (dropped
-//! aarch64 x30 clobber — E9 FORK BUG). See README for the exact command.
+//! MUST be compiled with the Zap Zig fork, at the commit which
+//! `.zig-fork-commit` names: fiber code miscompiles under stock Zig 0.16.0
+//! (`fiber_context.zig`, "Toolchain requirement"). See README for the exact
+//! command.
 
 const std = @import("std");
 const builtin = @import("builtin");

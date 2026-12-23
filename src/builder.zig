@@ -318,9 +318,6 @@ pub fn ctfeManifestDetailedWithProgress(
     zap_lib_dir: ?[]const u8,
     progress: ?*zap.progress.Reporter,
 ) !ManifestEval {
-    const ctfe = zap.ctfe;
-    const show_progress = progress != null;
-
     // Build source units: stdlib lib files + build.zap
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
     var owned_stdlib_source_unit_count: usize = 0;
@@ -339,6 +336,25 @@ pub fn ctfeManifestDetailedWithProgress(
     // Add build.zap as the final source unit
     try source_units.append(alloc, .{ .file_path = "build.zap", .source = build_source });
 
+    return evaluateManifestSourceUnits(alloc, source_units.items, build_source, target_name, cross_target, build_opts, zap_lib_dir, progress);
+}
+
+/// Compile `source_units`, the stdlib's files and `build_source` as
+/// build.zap, and evaluate the manifest function they declare. The result
+/// does not depend on the order of the units.
+fn evaluateManifestSourceUnits(
+    alloc: std.mem.Allocator,
+    source_units: []const compiler.SourceUnit,
+    build_source: []const u8,
+    target_name: []const u8,
+    cross_target: ?[]const u8,
+    build_opts: std.StringHashMapUnmanaged([]const u8),
+    zap_lib_dir: ?[]const u8,
+    progress: ?*zap.progress.Reporter,
+) !ManifestEval {
+    const ctfe = zap.ctfe;
+    const show_progress = progress != null;
+
     // Run discovery so the staged macro pipeline has a topo order. Without
     // this, the legacy expansion path runs without a compiled IR, and any
     // macro `__using__` body that calls a regular Zap function via CTFE
@@ -351,7 +367,7 @@ pub fn ctfeManifestDetailedWithProgress(
     const struct_order_data = computeStructOrder(
         alloc,
         build_source,
-        source_units.items,
+        source_units,
         zap_lib_dir,
         &discovery_err_info,
     ) catch |err| switch (err) {
@@ -374,7 +390,7 @@ pub fn ctfeManifestDetailedWithProgress(
 
     // Compile through the full frontend pipeline to get IR
     if (progress) |reporter| reporter.stage("Manifest: compiling build.zap", .{});
-    var ctx = try collectManifestFrontend(alloc, source_units.items, collect_options);
+    var ctx = try collectManifestFrontend(alloc, source_units, collect_options);
     const result = try compileManifestFrontendForCtfe(alloc, &ctx, .{
         .show_progress = show_progress,
         .progress = progress,
@@ -439,7 +455,7 @@ pub fn ctfeManifestDetailedWithProgress(
     const dependencies = try manifestEvalDependencies(
         alloc,
         struct_order_data.source_files,
-        source_units.items,
+        source_units,
         manifest_result.dependencies,
     );
     var dependencies_transferred = false;
@@ -1361,7 +1377,7 @@ test "P4J2: ManifestEval.deinit preserves transferred config ownership" {
 }
 
 /// Read all .zap files from a directory and its subdirectories recursively,
-/// adding them as source units.
+/// adding them as source units, each directory's entries in name order.
 fn readLibSourceUnits(
     alloc: std.mem.Allocator,
     dir_path: []const u8,
@@ -1369,8 +1385,9 @@ fn readLibSourceUnits(
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, dir_path, .{ .iterate = true });
     defer dir.close(std.Options.debug_io);
-    var iter = dir.iterate();
-    while (try iter.next(std.Options.debug_io)) |entry| {
+    const listing = try zap.directory_listing.sorted(alloc, std.Options.debug_io, dir);
+    defer listing.deinit();
+    for (listing.entries) |entry| {
         if (entry.kind == .directory) {
             const subdir_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
             defer alloc.free(subdir_path);
@@ -1384,29 +1401,6 @@ fn readLibSourceUnits(
         const source = try std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, file_path, alloc, .limited(10 * 1024 * 1024));
         errdefer alloc.free(source);
         try source_units.append(alloc, .{ .file_path = file_path, .source = source });
-    }
-}
-
-fn readLibSourceUnitsUnique(
-    alloc: std.mem.Allocator,
-    dir_path: []const u8,
-    source_units: *std.ArrayListUnmanaged(compiler.SourceUnit),
-) !void {
-    var dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, dir_path, .{ .iterate = true });
-    defer dir.close(std.Options.debug_io);
-    var iter = dir.iterate();
-    while (try iter.next(std.Options.debug_io)) |entry| {
-        if (entry.kind == .directory) {
-            const subdir_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-            defer alloc.free(subdir_path);
-            try readLibSourceUnitsUnique(alloc, subdir_path, source_units);
-            continue;
-        }
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
-        const file_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-        const source = try std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, file_path, alloc, .limited(10 * 1024 * 1024));
-        try appendUniqueSourceUnit(alloc, source_units, .{ .file_path = file_path, .source = source });
     }
 }
 
@@ -1502,6 +1496,27 @@ test "P4J2: readLibSourceUnits frees recursive paths and unappended source units
         exerciseReadLibSourceUnitsAllocationFailures,
         .{root_path},
     );
+}
+
+test "readLibSourceUnits reads each directory's entries in name order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for ([_][]const u8{ "charlie/leaf.zap", "bravo.zap", "delta.zap", "alpha.zap", "charlie/bud.zap", "charlie.zap" }) |sub_path| {
+        if (std.fs.path.dirname(sub_path)) |parent| try tmp_dir.dir.createDirPath(std.Options.debug_io, parent);
+        try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = sub_path, .data = sub_path });
+    }
+    const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
+
+    var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
+    try readLibSourceUnits(alloc, root_path, &source_units);
+    const expected_order = [_][]const u8{ "alpha.zap", "bravo.zap", "charlie/bud.zap", "charlie/leaf.zap", "charlie.zap", "delta.zap" };
+    try testing.expectEqual(expected_order.len, source_units.items.len);
+    for (expected_order, source_units.items) |expected_source, source_unit| {
+        try testing.expectEqualStrings(expected_source, source_unit.source);
+    }
 }
 
 test "readStdlibSourceUnits propagates missing required directory" {
@@ -3404,25 +3419,37 @@ test "ctfe manifest staged discovery permits target-source Type and Function ref
     try testing.expectEqualStrings("ThirdParty.ProjectArena", selected_memory.?.type_name);
 }
 
+const minimal_valid_manifest_source =
+    \\pub struct Zap.Builder {
+    \\  pub fn manifest(_env :: Zap.Env) -> Zap.Manifest {
+    \\    %Zap.Manifest{
+    \\      name: "manifest_daemon_valid",
+    \\      version: "0.1.0",
+    \\      kind: :bin,
+    \\      root: &Main.main/1,
+    \\      paths: ["lib/**/*.zap"],
+    \\      optimize: :debug
+    \\    }
+    \\  }
+    \\}
+;
+
+fn expectMinimalValidManifest(config: BuildConfig) !void {
+    try testing.expectEqualStrings("manifest_daemon_valid", config.name);
+    try testing.expectEqualStrings("0.1.0", config.version);
+    try testing.expectEqual(BuildConfig.Kind.bin, config.kind);
+    try testing.expectEqualStrings("Main.main/1", config.root.?);
+    try testing.expectEqual(BuildConfig.Optimize.debug, config.optimize);
+    try testing.expectEqual(@as(usize, 1), config.paths.len);
+    try testing.expectEqualStrings("lib/**/*.zap", config.paths[0]);
+    try testing.expect(config.memory_manager != null);
+    try testing.expectEqualStrings("Memory.ARC", config.memory_manager.?.type_name);
+}
+
 test "ctfe manifest evaluates minimal valid manifest with real stdlib" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-
-    const source =
-        \\pub struct Zap.Builder {
-        \\  pub fn manifest(_env :: Zap.Env) -> Zap.Manifest {
-        \\    %Zap.Manifest{
-        \\      name: "manifest_daemon_valid",
-        \\      version: "0.1.0",
-        \\      kind: :bin,
-        \\      root: &Main.main/1,
-        \\      paths: ["lib/**/*.zap"],
-        \\      optimize: :debug
-        \\    }
-        \\  }
-        \\}
-    ;
 
     var captured_stderr: std.ArrayListUnmanaged(u8) = .empty;
     defer captured_stderr.deinit(alloc);
@@ -3435,7 +3462,7 @@ test "ctfe manifest evaluates minimal valid manifest with real stdlib" {
     const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
     var manifest_eval = ctfeManifestDetailedWithProgress(
         alloc,
-        source,
+        minimal_valid_manifest_source,
         "default",
         null,
         build_opts,
@@ -3449,16 +3476,465 @@ test "ctfe manifest evaluates minimal valid manifest with real stdlib" {
         return err;
     };
     defer manifest_eval.deinit(alloc);
+    try expectMinimalValidManifest(manifest_eval.config);
+}
 
-    try testing.expectEqualStrings("manifest_daemon_valid", manifest_eval.config.name);
-    try testing.expectEqualStrings("0.1.0", manifest_eval.config.version);
-    try testing.expectEqual(BuildConfig.Kind.bin, manifest_eval.config.kind);
-    try testing.expectEqualStrings("Main.main/1", manifest_eval.config.root.?);
-    try testing.expectEqual(BuildConfig.Optimize.debug, manifest_eval.config.optimize);
-    try testing.expectEqual(@as(usize, 1), manifest_eval.config.paths.len);
-    try testing.expectEqualStrings("lib/**/*.zap", manifest_eval.config.paths[0]);
-    try testing.expect(manifest_eval.config.memory_manager != null);
-    try testing.expectEqualStrings("Memory.ARC", manifest_eval.config.memory_manager.?.type_name);
+test "ctfe manifest evaluates the same with the real stdlib's files in the opposite order" {
+    // The order of the files decides the order names are interned and
+    // declarations are collected in. The test above has them as
+    // `readLibSourceUnits` returns them.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
+    try readLibSourceUnits(alloc, "lib", &source_units);
+    std.mem.reverse(compiler.SourceUnit, source_units.items);
+    try source_units.append(alloc, .{ .file_path = "build.zap", .source = minimal_valid_manifest_source });
+
+    var captured_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    defer captured_stderr.deinit(alloc);
+    const previous_capture = zap.diagnostics.installStderrCapture(.{
+        .list = &captured_stderr,
+        .allocator = alloc,
+    });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+
+    var manifest_eval = evaluateManifestSourceUnits(
+        alloc,
+        source_units.items,
+        minimal_valid_manifest_source,
+        "default",
+        null,
+        .empty,
+        "lib",
+        null,
+    ) catch |err| {
+        std.debug.print(
+            "manifest CTFE failed with {s}\n--- captured stderr ---\n{s}\n--- end captured stderr ---\n",
+            .{ @errorName(err), captured_stderr.items },
+        );
+        return err;
+    };
+    defer manifest_eval.deinit(alloc);
+    try expectMinimalValidManifest(manifest_eval.config);
+}
+
+/// The unused-variable errors of `source`, whose main struct is `Probe`,
+/// compiled as a manifest for `target` (the host when null), each as
+/// "<line>: <variable>". Any other error fails.
+fn unusedVariableErrors(alloc: std.mem.Allocator, source: []const u8, target: ?[]const u8) ![]const []const u8 {
+    var captured_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &captured_stderr, .allocator = alloc });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    errdefer std.debug.print("{s}\n", .{captured_stderr.items});
+
+    const source_units = [_]compiler.SourceUnit{.{ .file_path = "build.zap", .source = source }};
+    const options: compiler.CompileOptions = .{
+        .show_progress = false,
+        .struct_order = &.{"Probe"},
+        .level_boundaries = &.{1},
+        .ctfe_target = target,
+    };
+    var ctx = try compiler.collectAllFromUnits(alloc, &source_units, options);
+    if (compiler.compileForCtfe(alloc, &ctx, options)) |_| {} else |err| if (err != error.TypeCheckFailed) return err;
+
+    var reports: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (ctx.diag_engine.diagnostics.items) |diagnostic| {
+        if (diagnostic.severity != .@"error") continue;
+        var parts = std.mem.splitScalar(u8, diagnostic.message, '`');
+        if (!std.mem.eql(u8, parts.first(), "variable ")) return error.UnexpectedCompileError;
+        const variable = parts.next().?;
+        if (!std.mem.eql(u8, parts.rest(), " is unused")) return error.UnexpectedCompileError;
+        try reports.append(alloc, try std.fmt.allocPrint(alloc, "{d}: {s}", .{ diagnostic.span.line, variable }));
+    }
+    return reports.items;
+}
+
+fn expectUnusedVariables(source: []const u8, target: ?[]const u8, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const found = try unusedVariableErrors(alloc, source, target);
+    try testing.expectEqualStrings(try std.mem.join(alloc, "\n", expected), try std.mem.join(alloc, "\n", found));
+}
+
+test "manifest variables: one read only in a case guard is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn mode(target :: i64, wanted :: Bool) -> Atom {
+        \\    case target {
+        \\      1 if wanted -> :release_safe
+        \\      _ -> :debug
+        \\    }
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one that is only pinned is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn in_an_arm(target :: Atom, release :: Atom) -> Atom {
+        \\    case target {
+        \\      ^release -> :release_safe
+        \\      _ -> :debug
+        \\    }
+        \\  }
+        \\
+        \\  pub fn in_a_head(first :: i64, [^first | _] :: [i64]) -> Bool {
+        \\    true
+        \\  }
+        \\
+        \\  pub fn in_a_head(_ :: i64, _ :: [i64]) -> Bool {
+        \\    false
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one repeated in a function head is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn same({value, value} :: {i64, i64}) -> Bool {
+        \\    true
+        \\  }
+        \\
+        \\  pub fn same(_ :: {i64, i64}) -> Bool {
+        \\    false
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one that only sizes a binary segment in a function head is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn payload(<<length::u8, body::String-size(length), _rest::String>> :: String) -> String {
+        \\    body
+        \\  }
+        \\
+        \\  pub fn payload(_ :: String) -> String {
+        \\    ""
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one read only in a catch basin's handler is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  fn parse("one" :: String) -> i64 {
+        \\    1
+        \\  }
+        \\
+        \\  fn fallback(_ :: String, value :: i64) -> i64 {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn in_a_block(input :: String, default :: i64) -> i64 {
+        \\    input
+        \\    |> parse()
+        \\    ~> {
+        \\      _ -> default
+        \\    }
+        \\  }
+        \\
+        \\  pub fn in_a_call(input :: String, default :: i64) -> i64 {
+        \\    input
+        \\    |> parse()
+        \\    ~> fallback(default)
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one read only in a later parameter's default is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn pad(width :: i64, fill :: i64 = width) -> i64 {
+        \\    fill
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: the base of a struct update is used, even if the update sets every field" {
+    try expectUnusedVariables(
+        \\pub struct Point {
+        \\  x :: i64
+        \\  y :: i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn some(point :: Point) -> Point {
+        \\    %Point{point | x: 1}
+        \\  }
+        \\
+        \\  pub fn all(point :: Point) -> Point {
+        \\    %Point{point | x: 1, y: 2}
+        \\  }
+        \\
+        \\  pub fn annotated(point :: Point) -> Point {
+        \\    %{point | x: 1, y: 2} :: Point
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: those the compiler adds to a closure are not reported" {
+    try expectUnusedVariables(
+        \\pub protocol Callable(args, result) {
+        \\  fn call(self, args) -> result
+        \\}
+        \\
+        \\pub struct Handler {
+        \\  run :: fn(i64) -> i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn listed() -> [fn(i64) -> i64] {
+        \\    [fn(value :: i64) -> i64 { value }]
+        \\  }
+        \\
+        \\  pub fn without_parameters() -> [fn() -> i64] {
+        \\    [fn() -> i64 { 5 }]
+        \\  }
+        \\
+        \\  pub fn stored() -> Handler {
+        \\    %Handler{run: fn(value :: i64) -> i64 { value }}
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: the parameters of two impls of one protocol for one struct are used" {
+    try expectUnusedVariables(
+        \\pub protocol Convert(result) {
+        \\  fn convert(source) -> result
+        \\}
+        \\
+        \\pub struct Celsius {
+        \\  degrees :: i64
+        \\  label :: String
+        \\}
+        \\
+        \\pub struct Probe {
+        \\}
+        \\
+        \\pub impl Convert(i64) for Celsius {
+        \\  pub fn convert(number_source :: Celsius) -> i64 {
+        \\    case number_source.degrees {
+        \\      0 -> 1
+        \\      degrees -> degrees
+        \\    }
+        \\  }
+        \\}
+        \\
+        \\pub impl Convert(String) for Celsius {
+        \\  pub fn convert(text_source :: Celsius) -> String {
+        \\    case text_source.label {
+        \\      "" -> "none"
+        \\      label -> label
+        \\    }
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one read only on another system is used on every system" {
+    const source =
+        \\pub struct Probe {
+        \\  pub fn label(on_macos :: String, on_linux :: String, on_neither :: String) -> String {
+        \\    case @target.os {
+        \\      :macos -> on_macos
+        \\      :linux -> on_linux
+        \\      _ -> "other"
+        \\    }
+        \\  }
+        \\}
+    ;
+    for ([_][]const u8{ "aarch64-macos", "aarch64-linux-gnu" }) |target| {
+        try expectUnusedVariables(source, target, &.{"2: on_neither"});
+    }
+}
+
+const passing_macros_source =
+    \\pub struct ProbeMacros {
+    \\  pub macro timed(body :: Expr) -> Expr {
+    \\    quote {
+    \\      started = 5
+    \\      unquote(body)
+    \\    }
+    \\  }
+    \\
+    \\  pub macro labeled(_label :: Expr, body :: Expr) -> Expr {
+    \\    quote { unquote(body) }
+    \\  }
+    \\
+    \\  pub macro ignore(_expression :: Expr) -> Expr {
+    \\    quote { 0 }
+    \\  }
+    \\
+    \\  pub macro total() -> Expr {
+    \\    quote { sum }
+    \\  }
+    \\
+    \\  pub macro __using__(_options :: Expr) -> Expr {
+    \\    quote {
+    \\      pub fn describe(subject :: i64) -> String {
+    \\        "described"
+    \\      }
+    \\
+    \\      pub macro same(expression :: Expr) -> Expr {
+    \\        expression
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\
+;
+
+test "manifest variables: those a macro adds are not reported" {
+    try expectUnusedVariables(passing_macros_source ++
+        \\pub struct Probe {
+        \\  use ProbeMacros
+        \\
+        \\  pub fn run() -> i64 {
+        \\    timed(7)
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one that only reaches a macro is used" {
+    try expectUnusedVariables(passing_macros_source ++
+        \\pub struct Probe {
+        \\  use ProbeMacros
+        \\
+        \\  pub fn dropped(value :: i64) -> i64 {
+        \\    ignore(value)
+        \\  }
+        \\
+        \\  pub fn read_by_the_macro(sum :: i64) -> i64 {
+        \\    total()
+        \\  }
+        \\
+        \\  pub fn in_a_quoted_guard(value :: i64, wanted :: Bool) -> i64 {
+        \\    labeled("guard", case value {
+        \\      1 if wanted -> 1
+        \\      _ -> 2
+        \\    })
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: an unused one is reported wherever it is bound" {
+    try expectUnusedVariables(passing_macros_source ++
+        \\pub struct Point {
+        \\  x :: i64
+        \\  y :: i64
+        \\}
+        \\
+        \\pub protocol Callable(args, result) {
+        \\  fn call(self, args) -> result
+        \\}
+        \\
+        \\pub protocol Measure {
+        \\  fn measure(source) -> i64
+        \\}
+        \\
+        \\pub impl Measure for Point {
+        \\  pub fn measure(in_an_impl :: Point) -> i64 {
+        \\    1
+        \\  }
+        \\}
+        \\
+        \\pub struct HandlerMacros {
+        \\  pub macro __using__(handler :: Expr) -> Expr {
+        \\    quote {
+        \\      pub fn handler() -> fn(i64) -> i64 {
+        \\        unquote(handler)
+        \\      }
+        \\    }
+        \\  }
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  use ProbeMacros
+        \\  use HandlerMacros, fn(in_a_use_option :: i64) -> i64 { 5 }
+        \\
+        \\  pub fn parameter(in_a_head :: i64, with_default :: i64 = 10) -> i64 {
+        \\    helper(1)
+        \\  }
+        \\
+        \\  fn helper(in_a_private_head :: i64) -> i64 {
+        \\    5
+        \\  }
+        \\
+        \\  pub fn clauses(0 :: i64) -> i64 {
+        \\    5
+        \\  }
+        \\
+        \\  pub fn clauses(in_a_second_clause :: i64) -> i64 {
+        \\    6
+        \\  }
+        \\
+        \\  pub fn patterns({_, in_a_tuple} :: {i64, i64}, %{x: x, y: in_a_struct} :: Point) -> i64 {
+        \\    x
+        \\  }
+        \\
+        \\  pub fn tail([first | in_a_list] :: [i64]) -> i64 {
+        \\    first
+        \\  }
+        \\
+        \\  pub fn segments(<<_::u8, in_a_binary::String>> :: String) -> i64 {
+        \\    5
+        \\  }
+        \\
+        \\  pub fn body(pair :: {i64, i64}) -> i64 {
+        \\    assigned = 5
+        \\    {first, destructured} = pair
+        \\    overwritten = first
+        \\    overwritten = 6
+        \\    overwritten
+        \\  }
+        \\
+        \\  pub fn closures() -> [fn(i64) -> i64] {
+        \\    local = fn(in_a_local_closure :: i64) -> i64 { 5 }
+        \\    [fn(in_a_closure :: i64) -> i64 { local(5) }]
+        \\  }
+        \\
+        \\  pub fn in_a_macro_argument() -> i64 {
+        \\    labeled("block") {
+        \\      in_a_block = 5
+        \\      6
+        \\    }
+        \\  }
+        \\
+        \\  pub fn read_elsewhere(in_a_head :: i64, in_a_tuple :: i64, assigned :: i64) -> i64 {
+        \\    in_a_head + in_a_tuple + assigned
+        \\  }
+        \\}
+    , null, &.{
+        "47: in_an_impl",
+        "64: in_a_use_option",
+        "66: in_a_head",
+        "66: with_default",
+        "70: in_a_private_head",
+        "78: in_a_second_clause",
+        "82: in_a_tuple",
+        "82: in_a_struct",
+        "86: in_a_list",
+        "90: in_a_binary",
+        "95: assigned",
+        "96: destructured",
+        "97: overwritten",
+        "103: in_a_local_closure",
+        "104: in_a_closure",
+        "109: in_a_block",
+    });
 }
 
 test "constValueToBuildConfig parses the runtime_tracing gate (P6-J6)" {

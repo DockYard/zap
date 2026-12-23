@@ -1,5 +1,7 @@
 # Security Remediation Evidence
 
+> **The ledger is retired (2026-12-15).** `ledger.json` is no longer maintained. Its final state is at commit `eb443e74`: [`ledger.json` at `eb443e74`](https://github.com/DockYard/zap/blob/eb443e74/docs/security-remediation/ledger.json). The live backlog is the GitHub `0.1` milestone in `DockYard/zap`. References below to the ledger describe how the campaign recorded state while the ledger existed; do not update a ledger, and record current status in the program's GitHub issue instead.
+
 This directory contains concise, repository-tracked, commit-bound closure packages. Raw logs, corpora, traces, binaries, benchmark JSON, and large test outputs stay in immutable content-addressed or CI artifacts; tracked evidence records preserve exact invocation, outcome, digest, and retrieval location.
 
 No program evidence package is created by the initial documentation checkpoint because no reproducer, fix, matrix, benchmark, or critic run was executed during that work. Do not create a PASS record from design intent or historical audit judgment.
@@ -81,7 +83,7 @@ Use JSON `null` for unavailable data. Never reconstruct an unavailable value, re
 
 ## Matrix rules
 
-Required axes are normalized in `ledger.json`:
+Required axes were normalized in the ledger (final state at `eb443e74`):
 
 - optimization mode;
 - target and architecture;
@@ -157,4 +159,4 @@ Stop on approval, a blocking finding, non-comparable/nondeterministic evidence, 
 ## Restart
 ```
 
-A file is a closure package only after all required sections contain commit-bound evidence. Empty headings or planned commands do not advance the ledger status.
+A file is a closure package only after all required sections contain commit-bound evidence. Empty headings or planned commands do not advance a program's recorded status.

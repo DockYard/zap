@@ -1,0 +1,51 @@
+ZAP-RUN: CHANGES REQUESTED
+
+The root-entry fix is correct and its tests pin it. Two things block: the `pub error` fix still drops one class of helpers, and the root-entry lookup still fails open. This was a read-only review: no builds or runs, so every point below comes from reading the code.
+
+**Check 1: the encoding.** The new `ast.structSymbolPrefix` (src/ast.zig:2033) produces exactly what `IrBuilder.structNameToPrefix` (src/ir.zig:21903) produces, for one segment, dotted names, `_`-containing segments and `__ZapScriptMain`. Function names go through the same `mangleSymbolForZig`, and the `{prefix}__{local}__{arity}` packing matches `groupSymbolName` (src/ir.zig:21819). The entry can no longer disagree with the IR. Whether a crafted name can alias another root's entry depends on the IR encoding itself; see finding 4.
+
+**Check 4: desugar.** Struct functions, top-level functions and a `pub error`'s ordinary methods now each get exactly their own helpers, with no duplicates. Macro bodies never lift helpers (`in_macro_body`), and macro-generated functions are expanded before desugar, so they go through `desugarStruct`. Same-named helpers in different structs do not collide, because the struct prefix makes each symbol distinct. One path is still broken (finding 1).
+
+1. **BLOCKING: a `for` inside a user override of an `Error` method (`message`, `kind`, `source`, `code`) still loses its helper.**
+   - `desugarErrorDecl` adds the collected helpers to the generated struct at step 3 (src/desugar.zig:489).
+   - It builds the impl methods afterwards, at step 4 (src/desugar.zig:515). For a user override, `buildErrorImplMethod` desugars the body with `self.desugarBlock(user_clause.body.?)` (src/desugar.zig:673), which can lift a new `__for_N` into `pending_helpers`.
+   - That helper is then thrown away when the container closes (src/desugar.zig:941), leaving a call to a function that does not exist. This is the same "dropped helper" problem the commit says it fixed for a `pub error`'s own methods.
+   - Fix: build `impl_fns` before step 3 adds the helpers, then add them. Keep the order of the struct and impl in `out` unchanged so `@doc` still attaches to the struct.
+   - Test to add (red today): `pub error E { pub fn message(e :: E) -> String { String.join(for v <- [1] { Integer.to_string(v) }, ",") } }` should leave exactly one `__for_` helper in the generated struct.
+   - Also confirm that a bare `__for_N` call inside the impl resolves against the struct's prefix. I did not trace the impl-to-struct routing.
+
+2. **BLOCKING (check 3): the root-entry lookup still fails silently.**
+   - `resolveRootEntry` (src/main.zig:8824-8836) is documented as leaving `entry` unset when no function matches. Both callers (src/main.zig:8457, 11282) carry on regardless.
+   - So a root spec that names nothing — a typo like `App.mian/1`, a `main` whose clauses are split into `__clause_N` symbols, a non-numeric arity, or a future encoding drift — still surfaces only as the Zig backend error `root source file struct ... has no member named 'main'`. That is exactly how this regression stayed hidden for months.
+   - Fix: return an error from `resolveRootEntry` when nothing matches, and emit a located Zap diagnostic naming the root spec and the symbol it derived, pointing at `build.zap`'s root (or the script). Do this at least for executable and script builds; check whether library manifests rely on an unresolved root before applying it to them. Add a unit test for an unknown function and for an unknown struct.
+
+3. **BLOCKING under CLAUDE.md's no-duplication rule (check 5), unless the spine follow-up lands in the same set.**
+   - The commit adds a third copy of the escape-and-join loop: `ast.structSymbolPrefix`, alongside src/ir.zig:21903-21922 and src/hir.zig:10469-10486.
+   - `rootEntryIrSymbol` (src/main.zig:8842-8860) also re-implements the IR's symbol packing, the same format string `resolveQualifiedCall` uses (src/ir.zig:21831-21839).
+   - The main.zig tests lower through the real IR builder, so drift would now show up red. But keeping two encoders in step by hand is what caused this bug.
+   - Fix: have `IrBuilder.structNameToPrefix` and `HirBuilder.structNameToString` call `ast.structSymbolPrefix`. Export one function from ir.zig that packs a qualified function symbol, and use it in `groupSymbolName`, `resolveQualifiedCall` and `rootEntryIrSymbol`. Alternatively, match the entry on `ir.Function.struct_name` plus `local_name` instead of re-encoding.
+
+4. **Non-blocking, older than these commits (check 1, injectivity): the IR encoding is likely not injective where the struct name meets the function name.**
+   - The collector allows function names starting with `__` (src/collector.zig:250-255).
+   - So struct `A__` with function `b` encodes as `A____` + `__` + `b` = `A______b__N`, and struct `A` with function `__b` encodes as `A` + `__` + `____b` = `A______b__N`. Those are the same symbol.
+   - This assumes a struct name ending in `_` is legal, which I did not confirm. If it is, two roots could share an entry symbol. The backend would probably fail on the duplicate symbol (src/zir_builder.zig:6490) rather than miscompile.
+   - The docs at src/ast.zig:2003-2006 and src/ir.zig:22068 say the decode is unambiguous because "operator mangles never begin with `_`". In fact operator mangles do begin with `_` (`_plus`). Parity is what really keeps them apart, and it does not cover a trailing `__` meeting a leading `__`.
+   - Route this to the P1-02-A owner, for example to reject a trailing `_` in struct segments.
+
+5. **Non-blocking (check 2): other places still use the old encoding.** None of them derives the entry, so `resolveRootEntry` is now the only entry-derivation site. The following are reachable today:
+   - src/zir_builder.zig:1973 calls `"abort_recoverable_raise__0"`, but the IR now names it `abort__recoverable__raise__0`. An uncaught raise in `main` fails to link (the lane's defect 2).
+   - src/ir.zig:22111 compares against `"Kernel__recoverable_raise__1"`, but the IR now emits `Kernel__recoverable__raise__1`. So `callNameIsRecoverableRaiseSink` (src/ir.zig:14033) never fires, and rescue arms are misclassified as noreturn.
+   - src/runtime.zig:17339-17352 (`isRaisePlumbingSymbol`) matches `Kernel.do_raise__1`, `match_fail__1`, `nil_access__1` and `recoverable_raise__1`. These are all stale, so the frames meant to be hidden in crash traces are not.
+   - src/ctfe.zig:7712 joins segments with `_` and does no escaping. It also omits `__arity` and mangling, so `resolveCalleeName` (src/ctfe.zig:7645) can never match `function_by_name` and constant-folding a call is always `NotComputable`. It fails closed, but it is dead.
+   - The `.`→`_` comparison normalizers (src/compiler.zig:7801, src/main.zig:5822, src/types.zig:851/2540, src/zir_builder.zig:709, src/ir.zig:22028) only compare names and do not build symbols, but they treat `Foo.Bar` and `Foo_Bar` as equal.
+   - All of these are older than this work and belong to the SPINE REQUEST.
+
+6. **Non-blocking (check 6): what the tests pin.**
+   - The script-mode and dotted-manifest tests in main.zig are red without the fix (the lane reports 2 failures). They check `local_name == "main__1"` through the real IR builder, which is a good pin. The single-segment test passes either way and is only a guard.
+   - The new desugar tests for the top-level and `pub error` method cases are red before the fix. The two-struct test is only a guard.
+   - script_fixtures/run_script_mode_acceptance.sh exits 1 without commit 1. It uses a fresh `ZAP_SCRIPT_CACHE_DIR`, so a cached binary cannot mask a change. However:
+     - It is not wired into any build step or CI, like its sibling scripts, so it only runs by hand.
+     - `script_mode_for_in_main.zap` passes with or without the desugar commit, so its comment overstates what it pins.
+     - It reads stdout and stderr together and only checks the exit code and the expected line, so the leftover `error: argument 1 expects callable 'fn() -> Nil', got 'Function'` printed on every run (the lane's defect 1) does not fail it.
+
+7. **Non-blocking: a desugar path that is latent today.** Impl methods are not desugared by `desugarTopItem` (src/desugar.zig:1060-1068). If they ever are, the impl desugar caller in src/compiler.zig:6537-6551 keeps only `top_items[0]` and would drop any top-level helpers the new flush emits.

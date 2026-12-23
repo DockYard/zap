@@ -1,0 +1,129 @@
+TLS-HARDENING-2: VERIFY
+
+**Scope:** I read Zap commits `6f25a837`, `63dbb31a`, `c0acb406` and `7b33bc6a`, and fork commit `831b1c072b`, with `git show`. I also read the tree at `7b33bc6a`, the handoff, the prior critic and the lane's logs in `tmp/analysis/tls-hardening-2/`. Read-only: no edits, builds, runs or git changes.
+
+**Verdict:** nothing is blocking. Item 1 and item 3 do what they claim, and the fork's scrubs cover every exit. What remains are follow-ups, plus three things to do at landing (last section).
+
+**Paths:** Zap files are in `/Users/bcardarella/projects/zap/.claude/worktrees/agent-a237ce575e9e2ffd3/src/runtime/concurrency/` unless a path is given. Fork files are in `/Users/bcardarella/projects/zig/lib/std/crypto/`, at `831b1c072b`.
+
+## Lens 1: Security
+
+**SEC-1, verified: a failed send poisons the session, and that closes both retry facets on every write path.**
+- After the handshake only two functions write:
+  - `tlsSend` (`socket_io.zig:4037`), reached gate-ON through `abi.zig:4011` and gate-OFF through `runtime.zig:9131`.
+  - `tlsFreeSession` (`socket_io.zig:4078`), which every close funnel reaches.
+- Both check `write_failure` before touching the socket. The flag lives in `TlsSession`, so it moves with the session on a handoff.
+- The fork's `Client` and `Server` read paths never write; KeyUpdate handling only rotates keys in place.
+- `breakWriteHalf` can never record `.ok`: `tlsWriteReason` (`socket_io.zig:4018`) maps "no transport reason" to `tls_handshake_failed`.
+- Both reds are trustworthy. The pair is an AF_UNIX socketpair, so draining until EAGAIN empties it and the 0-byte assertions cannot flake on data still in flight. This is the same rule Go follows.
+
+**SEC-2, verified: the discard really removes the residue.**
+- Darwin's `MAP_FIXED` re-map and Linux's `MADV_DONTNEED` both drop the page contents. The lane's `MADV_FREE_REUSABLE` measurement matches xnu's known behaviour, and xnu restores the old entries when an overwrite mapping fails.
+- The range starts at `usable()`, so the guard page is never touched.
+- The core zeroes the two kept pages from the cushion up to SP−128 (`stack_pool.zig:640-650`).
+- The 128-byte red zone below SP is zeroed beforehand by `zeroStackBelowCaller` (`scheduler.zig:845`). This works because the yield path's frames (`FiberExecution.yield` plus inline asm) are far smaller than about 1.9 KiB.
+- The live frames above SP hold pointers (config, request, PEM pointer), not key bytes. The PEM string the Zap program passes to `Tls.listen` stays unscrubbed in the Zap heap; that is outside this lane.
+
+**SEC-3, MEDIUM-LOW, non-blocking: if the OS refuses the discard, nothing is scrubbed and nothing says so.**
+- `discardBelowStackPointer` returns 0 before zeroing anything when `discardRange` fails (`stack_pool.zig:642`).
+- On Linux, `MADV_DONTNEED` returns EINVAL on locked pages. A server that calls `mlockall` to keep its key off swap — the deployment that cares most about secrets — therefore gets no scrub at all.
+- Fix: on refusal, `secureZero` the dead range and the cushion (the pages are resident anyway), and count refusals in `Statistics`.
+
+**SEC-4, non-blocking: every RSA handshake still leaves a full little-endian copy of `d` on the stack.**
+- `rsaModExpBlinded` calls `n.pow(blinded, key.d)` (`tls/PrivateKey.zig:299`).
+- `Modulus.pow` (`ff.zig:836-838`) writes `d` in native endian into an unscrubbed `buf`. Those are the same bytes as the `d_le` this commit now scrubs.
+- The full-sign scan comes up clean only because `rsaBlindingInverse` runs next at the same depth and overwrites it.
+- Under M:N the discard removes it; gate-OFF it stays.
+- It can be fixed in fork-owned code with no std change: build the little-endian `d` once in `rsaModExpBlinded`, call `powWithEncodedExponent` on it, derive `ed_le` from it, and scrub it once.
+- The SECURITY note at `socket_io.zig:4136-4150` names only ECDSA as leaving std copies; it should name RSA too.
+
+**SEC-5, verified: the fork's scrubs cover every exit.**
+- Each `defer secureZero` comes right after its variable is declared and before the first operation that can fail. That holds for `d_le` and `ed_le`, `der_buf`, the `d` in `parsePkcs1Rsa`, `fixed`/`secret_key`/`key_pair` in `ecdsaFromScalar`, and the key pair in `ed25519FromSeed`.
+- Zig evaluates the return value before running defers, so the result is copied out before the scrub.
+- `|*kp|` is in all three arms of `publicKeyBytes`. No new copy of the key is introduced.
+- The fork cells search with `indexOfPos` but skip 4 KiB below their own frame, so the scanner gotcha (the search routine spilling its own needle) does not apply there.
+
+**SEC-6, LOW, non-blocking: the discard after the on-core key parse depends on inlining and on gaps in live frames.**
+- `Tls.listen` discards from the export's own frame (`abi.zig:4456`). If the optimizer inlines `tlsServerConfigCreate`, the parse's buffers become part of that live frame, which sits above the discard point. The listen cell (`abi.zig:7153`) scans most of that area, but its own measuring frames cover the top ~2.5 KiB.
+- On success, `upgrade_server` relies on the discard in `runPendingServerHandshake` (`abi.zig:4609`). That cannot reach parse residue left in unused slots of that function's own frame.
+- Fix: make the parse call `@call(.never_inline, ...)` and discard right after it returns, in both exports.
+- No cell covers the client handshake discard (`abi.zig:4196`) or the two `upgrade_server` discards.
+- The phrase "zeroes every dead byte below its stack pointer" (`socket_io.zig:4148`) claims more than holds, given SEC-3 and this finding.
+
+## Lens 2: Correctness and ownership
+
+**COR-1, verified: the discard cannot free memory still in use.**
+- It runs in the `.discarding_dead_stack` arm (`scheduler.zig:4117`), after the `pending_kill` check, while the fiber is suspended and owned by this core, and before `readyEnqueue`. So no thief, waker or pool thread can be on the stack.
+- Everything at or above the saved SP, plus the red zone, is kept. Request structs, kill flags and sessions are above SP or on the heap.
+- The runtime installs no `sigaltstack`, and signals during the discard run on the scheduler stack.
+- Every fiber has its own mapping, and only the owner's live stack is touched, never a cached one, so the free-list node is safe. The later whole-mapping `munmap` covers the split entries, and the guard invariant holds.
+- In effect the discard does to dead stack what any later, deeper call would do anyway.
+
+**COR-2, verified: error-path ordering and custody are right.**
+- Every discard yield happens after the config or session is somewhere teardown will find it:
+  - `listen`'s `defer` runs after the config is attached or released.
+  - `upgrade_server` releases the config before its two early discards (`abi.zig:4713`, `:4724`).
+  - The handshake discard runs while the session is in the process's custody slot and the pending socket still holds its config reference.
+- A kill that lands on the new yield leaks nothing, but it does leave residue (new defect 1).
+
+**COR-3, concurrency off.** `discardDeadStack` is gate-ON only. Gate-OFF never discards; that is new defect 4, and it is documented.
+
+**COR-4, non-blocking: nothing ran on Linux.** The Linux branches of `discardRange` (`stack_pool.zig:716`) and `decommitRange`, and both new Linux `mincore` test branches, are comptime-gated. They have never even been compiled; base had no Linux `mincore` call at all. The risk is low, but Linux is the server target.
+
+**COR-5, `c0acb406` probing gate: approve.** The reclassification is minimal and correct. It now depends on `runPendingServerHandshake` staying out of line, but if it were inlined again the gate would fail loudly, not silently.
+
+## Lens 3: Performance
+
+**PERF-1, non-blocking, not measured: the cost of re-faulting the stack.**
+- The lane measured the re-map syscall (5-7 µs) but not the page faults afterwards.
+- Before, a recycled stack (hot reserve, or Darwin's reusable pages) kept the handshake's depth resident, so the next handshake took no faults. Now every handshake re-faults about 544 KiB:
+  - Darwin arm64: about 34 faults on 16 KiB pages.
+  - Linux: about 136 faults on 4 KiB pages.
+  - Either way, about 100 µs (estimated) of zero-fill and fault cost per handshake, a noticeable share of a P-256 handshake.
+- A client process that calls `Tls.connect` repeatedly pays the same.
+- At high handshake rates every scheduler core also pays: Darwin's overwrite mapping takes the VM map lock exclusively, and Linux `DONTNEED` sends TLB-shootdown interrupts to every core running the process.
+- Ask: measure handshakes per second and p99 handshake latency, before and after, on Darwin and Linux.
+
+**PERF-2, the root cause of the 544 KiB frame (fork, to ledger).**
+- `tls.Server.init` runs `switch (selected_cipher) { inline ... }` over 5 cipher suites (`tls/Server.zig:241-247`). Each arm gets its own copy of every handshake buffer:
+  - the ClientHello and ServerHello record buffers, about 16.6 KiB each;
+  - `flight_buf`, 64 KiB;
+  - the encrypted-flight record and plaintext buffers.
+- Stack probing commits the whole frame on entry. 5 × ~110 KiB is roughly the measured 544 KiB.
+- Hoisting those buffers out of the inline arms, or into the session's heap buffers, should shrink the frame about 5×. That cuts both the P1 RSS cost and the PERF-1 re-fault cost at the source. The discard is still needed for residue.
+- Confirm by comparing frame size before and after.
+
+**PERF-3, the P1 method is sound.**
+- 11 alternated pairs, the same zap binary on both sides, a separate HOME and cache per side, and the kernel chosen through `ZAP_LIB_DIR`. Both std trees are at the stated commits; the main fork checkout is clean at `ddc702b960`. The discarded run was correctly identified, and the spread is under 2%.
+- The −544.8 KiB (−43%) holds for that setup: Darwin, ReleaseFast, a P-256 key, 40 connections. Linux and RSA are not measured.
+- About 713 KiB per idle connection is left; that is the next thing to go after.
+
+**PERF-4, minor.** Each handshake gets one extra voluntary yield, behind the core's run queue. Up to 32 KiB of cushion zeroing can commit an untouched cushion page after a shallow `listen`.
+
+## The lane's new defects
+
+1. **Killed during a key operation:** real, MEDIUM, non-blocking. This is the one residue path left under M:N, and it includes a kill landing on the discard's own yield. I agree with the fix shape. Extend the marker to "ever held a TLS session or parsed a key", and discard (not decommit) the whole usable range before release, hot-reserve stacks included.
+2. **`MADV_FREE_REUSABLE` leaves pages readable:** real, LOW on its own. It makes defect 1 worse, because a stack cached past the hot reserve is fully readable. It also means the P0-14 release decommit and the hibernate "idle shrink" do not lower RSS as `ps` reports it on Darwin. Ledger it as a metric and doc correction; defect 1's fix must use `discardRange`.
+3. **AES key schedules on the stack:** real, LOW. These are traffic keys, not the long-term key, and the residue only weakens forward secrecy for that one connection. The right fix is in the fork: expand each key once when it is installed, and keep the schedule in the heap session where `zeroizeSecrets` scrubs it. That is also cheaper per record than a discard per operation.
+4. **Stack with concurrency off:** real, LOW-MEDIUM. The program's main thread stack is not reused by other processes, but it lives as long as the program. Fix: after the parse and the handshake, zero below the caller's frame over the measured depth.
+5. **ECDSA copies inside std:** real, MEDIUM-LOW, owned by std. Under M:N the discard removes them, except in defect 1's window. Add the RSA `ff.pow` buffer from SEC-4 (fixable in the fork) and the Ed25519 internals.
+6. **The `socket_test` count drop is not a defect.** This lane ran `test/socket_test.zap`, which has 10 tests in every earlier handoff. The 12/23 that tls-secrets recorded is `test/concurrency/socket_test.zap`, the gate-ON suite. That suite was not run in this lane.
+
+## Item 2 (readiness poller)
+
+I agree it is its own item, for a higher rung, and it does not block landing items 1 and 3. The argument against a bounded pool holds. Points for its brief:
+- **(a) Stale wakes.** "Records are pinned for the scheduler's life, so a stale fire is only a spurious wake" is safe only if every park reason tolerates a spurious wake. Key each registration with the record plus a park sequence number, and check it on wake.
+- **(b) On-core CPU time.** "A few hundred µs" holds for P-256. An RSA-2048 to 4096 signature in std's constant-time code takes milliseconds and cannot be preempted. Measure each key type. A sign-only CPU pool sized to the core count is not the rejected hybrid, because its jobs never wait on a peer.
+- **(c) Custody.** Keeping the session in the custody slot for the whole handshake is the same marker defect 1 needs; design them together.
+- **(d) Handoff.** A `send_move` of a pending socket must drop or transfer its poller registration.
+
+**Incidental, pre-existing fork bug:** on KeyUpdate(update_requested), the fork rotates its own write keys but never sends its own KeyUpdate (`tls/Client.zig:1376`, `tls/Server.zig:1814`). RFC 8446 §4.6.3 requires that response, so a conforming peer cannot read our next record. This belongs in the TLS-server test mandate (BoGo covers it).
+
+## What the orchestrator must do
+- Land fork `831b1c072b` together with `6f25a837..7b33bc6a`.
+- Before landing, run `test/concurrency/socket_test.zap` gate-ON and compile `test-kernel` for Linux, then the full suite the landing protocol requires (not zir-test).
+- Ledger:
+  - SEC-3, SEC-4 and SEC-6;
+  - the PERF-1 measurement and the PERF-2 root cause;
+  - defects 1-5 as classified above;
+  - the KeyUpdate bug.
