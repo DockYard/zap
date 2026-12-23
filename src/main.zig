@@ -7,6 +7,7 @@ const ir = zap.ir;
 const build_cache = zap.build_cache;
 const atomic_publication = zap.atomic_publication;
 const file_lease = zap.file_lease;
+const running_executable = zap.running_executable;
 const zir_backend = zap.zir_backend;
 const zir_builder = zap.zir_builder;
 const zig_lib_archive = @import("zig_lib_archive");
@@ -120,6 +121,9 @@ extern "c" fn zap_fork_run_subtool(
 pub fn main(init: std.process.Init) !void {
     // Use Io and allocator from Init — no manual setup needed.
     global_io = init.io;
+    // As early as possible, because zap can be installed again at any time.
+    // If it fails, whoever needs the executable fails too, and says so.
+    _ = running_executable.get(global_io) catch {};
     // Phase 4.c: capture the live env map so `zap run` can thread the
     // leak-report knobs into the child binary it spawns (see
     // `propagateLeakReportEnv` / `runBinary`).
@@ -190,6 +194,15 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("Error: only zap itself starts its incremental daemon\n", .{});
             std.process.exit(2);
         };
+        // The zap that started this daemon knows where it comes from, and
+        // builds with the identity that belongs to that.
+        running_executable.wasStartedFrom(global_io, args[0]) catch |err| {
+            std.debug.print("Error: the incremental daemon cannot find its executable: {t}\n", .{err});
+            std.process.exit(2);
+        };
+        // Linux names a process after the file that it was started from,
+        // which is /proc/self/exe.
+        if (builtin.os.tag == .linux) _ = std.c.pthread_setname_np(std.c.pthread_self(), "zap");
         runManifestIncrementalDaemon(allocator, args[2], start_lock_fd) catch |err| {
             std.debug.print("Error: the incremental daemon failed: {t}\n", .{err});
             std.process.exit(2);
@@ -3493,7 +3506,6 @@ fn cmdInit(allocator: std.mem.Allocator) !void {
 const ZapLibDirError = error{
     InvalidZapLibDir,
     ZapLibDirAccessFailed,
-    ZapLibDirCanonicalizeFailed,
     ZapLibDirResolveFailed,
     OutOfMemory,
 };
@@ -3555,40 +3567,17 @@ fn zapLibDirContainsKernel(allocator: std.mem.Allocator, dir: []const u8) ZapLib
 
 /// Resolve the executable-relative Zap stdlib directory.
 ///
-/// The executable path is first canonicalised through realpath so that
-/// an installed binary symlinked into `PATH` resolves to its real
-/// install prefix (and a dev `zig-out/bin/zap` checkout, whose realpath
-/// is already canonical, is a safe no-op). The resolver then walks up
-/// from the real executable directory looking for a `lib/` directory
-/// that contains `kernel.zap`. Returns null when no such directory is
-/// found. Executable path, realpath, allocation, and access failures are
-/// infrastructure errors and are returned to the caller rather than being
-/// treated as lower-precedence absence.
+/// The path of the running executable has no symbolic links in it, so an
+/// installed binary that is linked into `PATH` leads to its real install
+/// prefix. The resolver walks up from its directory looking for a `lib/`
+/// directory that contains `kernel.zap`. Returns null when no such directory
+/// is found. A failure to find the executable, and allocation and access
+/// failures, are infrastructure errors and are returned to the caller rather
+/// than being treated as lower-precedence absence.
 fn resolveExeRelativeZapLibDir(allocator: std.mem.Allocator) ZapLibDirError!?[]const u8 {
-    const exe_path = std.process.executablePathAlloc(global_io, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ZapLibDirResolveFailed,
-    };
-    defer allocator.free(exe_path);
+    const executable = running_executable.get(global_io) catch return error.ZapLibDirResolveFailed;
 
-    // Canonicalise through realpath so symlinked install locations
-    // resolve to their real prefix. realpath of an already-canonical
-    // dev path is a safe no-op. Failure here is not semantic absence: it
-    // means the executable location could not be trusted as a discovery
-    // root, so the resolver must surface it.
-    //
-    // `realPathFileAlloc` returns a sentinel-terminated `[:0]u8` whose
-    // backing allocation is `len + 1` bytes; it must be freed through
-    // the sentinel slice (freeing a coerced `[]const u8` would
-    // under-count by one byte and trip the testing allocator).
-    const real_exe_path_z = std.Io.Dir.cwd().realPathFileAlloc(global_io, exe_path, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ZapLibDirCanonicalizeFailed,
-    };
-    defer allocator.free(real_exe_path_z);
-    const real_exe_path: []const u8 = real_exe_path_z;
-
-    var dir_path = std.fs.path.dirname(real_exe_path);
+    var dir_path = std.fs.path.dirname(executable.path);
     while (dir_path) |dp| {
         const lib_dir = std.fs.path.join(allocator, &.{ dp, "lib" }) catch return error.OutOfMemory;
         const contains_kernel = zapLibDirContainsKernel(allocator, lib_dir) catch |err| {
@@ -10526,7 +10515,6 @@ fn classifyInteractiveWatchSetupFailure(
         error.ZigLibFileOpenFailed,
         error.ZigLibFileHashUnavailable,
         error.CompilerExecutablePathUnavailable,
-        error.CompilerExecutableCanonicalizationFailed,
         error.CompilerIdentityManifestReadFailed,
         error.CompilerIdentityManifestStatUnavailable,
         error.CompilerIdentityManifestWriteFailed,
@@ -10644,7 +10632,6 @@ test "interactive watch setup classification fails severe infrastructure errors"
         error.ZigLibFileOpenFailed,
         error.ZigLibFileHashUnavailable,
         error.CompilerExecutablePathUnavailable,
-        error.CompilerExecutableCanonicalizationFailed,
         error.CompilerIdentityManifestReadFailed,
         error.CompilerIdentityManifestStatUnavailable,
         error.CompilerIdentityManifestWriteFailed,
@@ -14750,7 +14737,11 @@ fn childDup2(old_fd: std.posix.fd_t, new_fd: std.posix.fd_t) bool {
 
 /// What a daemon process is started with.
 const ManifestDaemonLaunch = struct {
+    /// What is executed.
     exe_path: [:0]const u8,
+    /// Where this zap was started from, which the daemon cannot find out for
+    /// itself once the file has been replaced.
+    zap_path: [:0]const u8,
     endpoint_path: [:0]const u8,
     /// The start lock's open file. The daemon shares it until it is ready.
     start_lock_fd: std.posix.fd_t,
@@ -14789,7 +14780,7 @@ fn launchManifestDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
     var start_lock_text: [16]u8 = undefined;
     const start_lock_argument = std.fmt.bufPrintSentinel(&start_lock_text, "{d}", .{start_lock_fd}, 0) catch unreachable;
     var argv = [_:null]?[*:0]const u8{
-        launch.exe_path.ptr,
+        launch.zap_path.ptr,
         "__manifest-incremental-daemon",
         launch.endpoint_path.ptr,
         start_lock_argument.ptr,
@@ -14857,8 +14848,7 @@ fn startManifestDaemon(
     process_control: ManifestDaemonProcessControl,
 ) !ManifestDaemonStart {
     const daemon_pid = launched: {
-        const exe_path = try std.process.executablePathAlloc(global_io, allocator);
-        defer allocator.free(exe_path);
+        const executable = try running_executable.get(global_io);
         const endpoint_path_z = try allocator.dupeZ(u8, endpoint_path);
         defer allocator.free(endpoint_path_z);
         const log_path = try manifestDaemonLogPath(allocator, start_lock.invocation_identity);
@@ -14871,7 +14861,8 @@ fn startManifestDaemon(
         }, 0);
         defer closeFd(dev_null_fd, false);
         break :launched try process_control.launch(.{
-            .exe_path = exe_path,
+            .exe_path = executable.pathToStartAgain(),
+            .zap_path = executable.path,
             .endpoint_path = endpoint_path_z,
             .start_lock_fd = start_lock.lease.file.handle,
             .log_fd = log_fd,

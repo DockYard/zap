@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const atomic_publication = @import("atomic_publication.zig");
 const env = @import("env.zig");
 const glob = @import("glob.zig");
+const running_executable = @import("running_executable.zig");
 
 const MAGIC: u64 = 0x4e_41_4c_50_42_50_41_5a; // "ZAPBPLAN" little-endian
 const VERSION: u16 = 10;
@@ -157,7 +158,6 @@ pub const ToolchainIdentityError = std.mem.Allocator.Error || error{
     ZigLibFileOpenFailed,
     ZigLibFileHashUnavailable,
     CompilerExecutablePathUnavailable,
-    CompilerExecutableCanonicalizationFailed,
     CompilerIdentityManifestReadFailed,
     CompilerIdentityManifestStatUnavailable,
     CompilerIdentityManifestWriteFailed,
@@ -381,22 +381,6 @@ fn canonicalizeZigLibDir(
     ) catch |err| return toolchainIdentityError(err, error.ZigLibCanonicalizationFailed);
 }
 
-fn resolveCompilerExecutablePath(allocator: std.mem.Allocator) ToolchainIdentityError![]u8 {
-    return std.process.executablePathAlloc(std.Options.debug_io, allocator) catch |err|
-        return toolchainIdentityError(err, error.CompilerExecutablePathUnavailable);
-}
-
-fn canonicalizeCompilerExecutablePath(
-    allocator: std.mem.Allocator,
-    executable_path: []const u8,
-) ToolchainIdentityError![:0]u8 {
-    return std.Io.Dir.cwd().realPathFileAlloc(
-        std.Options.debug_io,
-        executable_path,
-        allocator,
-    ) catch |err| return toolchainIdentityError(err, error.CompilerExecutableCanonicalizationFailed);
-}
-
 pub fn zigLibIdentityDigest(
     allocator: std.mem.Allocator,
     cache_dir: []const u8,
@@ -439,6 +423,8 @@ pub fn zigLibIdentityDigest(
     return rebuilt.identity_digest;
 }
 
+/// The identity of the compiler that this process is. It stays the same when
+/// zap is installed again in the meantime.
 pub fn compilerIdentityDigest(
     allocator: std.mem.Allocator,
     cache_dir: []const u8,
@@ -446,18 +432,18 @@ pub fn compilerIdentityDigest(
 ) ToolchainIdentityError!ToolchainDigest {
     if (maybe_stats) |stats| stats.* = .{};
 
-    const exe_path = try resolveCompilerExecutablePath(allocator);
-    defer allocator.free(exe_path);
-    const canonical_exe_path = try canonicalizeCompilerExecutablePath(allocator, exe_path);
-    defer allocator.free(canonical_exe_path);
-
-    return compilerIdentityDigestForPath(allocator, cache_dir, canonical_exe_path, maybe_stats);
+    const executable = running_executable.get(std.Options.debug_io) catch |err|
+        return toolchainIdentityError(err, error.CompilerExecutablePathUnavailable);
+    return compilerIdentityDigestForFile(allocator, cache_dir, executable.path, executable.file, maybe_stats);
 }
 
-pub fn compilerIdentityDigestForPath(
+/// The identity of the compiler that was started from `canonical_exe_path`
+/// and whose executable is `exe_file`. The path may name another file by now.
+fn compilerIdentityDigestForFile(
     allocator: std.mem.Allocator,
     cache_dir: []const u8,
     canonical_exe_path: []const u8,
+    exe_file: std.Io.File,
     maybe_stats: ?*ToolchainIdentityStats,
 ) ToolchainIdentityError!ToolchainDigest {
     if (maybe_stats) |stats| stats.* = .{};
@@ -472,6 +458,7 @@ pub fn compilerIdentityDigestForPath(
             return toolchainIdentityError(err, error.CompilerIdentityManifestStatUnavailable);
         if (try validateCompilerIdentityManifest(
             canonical_exe_path,
+            exe_file,
             manifest,
             manifest_mtime_nanos,
             maybe_stats,
@@ -485,7 +472,7 @@ pub fn compilerIdentityDigestForPath(
         error.CompilerIdentityManifestReadFailed => return error.CompilerIdentityManifestReadFailed,
     }
 
-    var rebuilt = try rebuildCompilerIdentityManifest(allocator, canonical_exe_path, maybe_stats);
+    var rebuilt = try rebuildCompilerIdentityManifest(allocator, canonical_exe_path, exe_file, maybe_stats);
     defer rebuilt.deinit(allocator);
     writeCompilerIdentityManifestAtomic(allocator, manifest_path, rebuilt) catch |err|
         return toolchainIdentityError(err, error.CompilerIdentityManifestWriteFailed);
@@ -1402,13 +1389,14 @@ fn validateZigLibIdentityManifest(
 
 fn validateCompilerIdentityManifest(
     canonical_exe_path: []const u8,
+    exe_file: std.Io.File,
     manifest: CompilerIdentityManifest,
     manifest_mtime_nanos: i128,
     maybe_stats: ?*ToolchainIdentityStats,
 ) ToolchainIdentityError!bool {
     if (!std.mem.eql(u8, canonical_exe_path, manifest.canonical_path)) return false;
 
-    const stat = cwdFileStat(canonical_exe_path) catch |err|
+    const stat = exe_file.stat(std.Options.debug_io) catch |err|
         return toolchainIdentityError(err, error.CompilerFileStatUnavailable);
     if (maybe_stats) |stats| stats.files_discovered += 1;
     if (stat.kind != .file) return false;
@@ -1441,16 +1429,17 @@ fn rebuildZigLibIdentityManifest(
 fn rebuildCompilerIdentityManifest(
     allocator: std.mem.Allocator,
     canonical_exe_path: []const u8,
+    exe_file: std.Io.File,
     maybe_stats: ?*ToolchainIdentityStats,
 ) ToolchainIdentityError!CompilerIdentityManifest {
     const canonical_path = try allocator.dupe(u8, canonical_exe_path);
     errdefer allocator.free(canonical_path);
 
-    const stat = cwdFileStat(canonical_exe_path) catch |err|
+    const stat = exe_file.stat(std.Options.debug_io) catch |err|
         return toolchainIdentityError(err, error.CompilerFileStatUnavailable);
     if (stat.kind != .file) return error.CompilerFileNotRegular;
     if (maybe_stats) |stats| stats.files_discovered += 1;
-    const content_digest = try hashCompilerFileContents(allocator, canonical_exe_path, maybe_stats);
+    const content_digest = try hashCompilerFileContents(exe_file, maybe_stats);
 
     return .{
         .canonical_path = canonical_path,
@@ -1606,15 +1595,13 @@ fn hashFileContentsFromCwd(path: []const u8, max_bytes: usize) !CacheDigest {
     return hashOpenedFileContents(file, max_bytes);
 }
 
+/// Hashes the file from its start, wherever it has been read before.
 fn hashOpenedFileContents(file: std.Io.File, max_bytes: usize) !CacheDigest {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     var total_bytes: usize = 0;
     while (true) {
-        const bytes_read = file.readStreaming(std.Options.debug_io, &.{&buffer}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
+        const bytes_read = try file.readPositional(std.Options.debug_io, &.{&buffer}, total_bytes);
         if (bytes_read == 0) break;
         total_bytes += bytes_read;
         if (total_bytes > max_bytes) return error.StreamTooLong;
@@ -1717,12 +1704,10 @@ fn hashZigLibFileContents(
 }
 
 fn hashCompilerFileContents(
-    allocator: std.mem.Allocator,
-    canonical_exe_path: []const u8,
+    exe_file: std.Io.File,
     maybe_stats: ?*ToolchainIdentityStats,
 ) ToolchainIdentityError!FileDigest {
-    _ = allocator;
-    const digest = hashFileContentsFromCwd(canonical_exe_path, MAX_TOOLCHAIN_FILE_BYTES) catch |err|
+    const digest = hashOpenedFileContents(exe_file, MAX_TOOLCHAIN_FILE_BYTES) catch |err|
         return toolchainIdentityHashError(err, error.CompilerFileHashUnavailable);
     if (maybe_stats) |stats| stats.files_hashed += 1;
     return digest;
@@ -2629,6 +2614,50 @@ test "Zig lib identity manifest read errors are not treated as corrupt bytes" {
     }
 }
 
+/// The identity of the compiler whose executable is at `path` now.
+fn compilerIdentityDigestForPathForTest(
+    allocator: std.mem.Allocator,
+    cache_dir: []const u8,
+    path: []const u8,
+    maybe_stats: ?*ToolchainIdentityStats,
+) !ToolchainDigest {
+    const exe_file = try std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{});
+    defer exe_file.close(std.Options.debug_io);
+    return compilerIdentityDigestForFile(allocator, cache_dir, path, exe_file, maybe_stats);
+}
+
+test "compiler identity stays that of the running executable when its file is replaced" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const root = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator);
+    defer allocator.free(root);
+    const compiler_path = try std.fs.path.join(allocator, &.{ root, "zap" });
+    defer allocator.free(compiler_path);
+    const cache_dir = try std.fs.path.join(allocator, &.{ root, ".zap-cache/toolchain" });
+    defer allocator.free(cache_dir);
+
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap", .data = "compiler bytes" });
+    const running_file = try tmp_dir.dir.openFile(std.Options.debug_io, "zap", .{});
+    defer running_file.close(std.Options.debug_io);
+    const running_digest = try compilerIdentityDigestForFile(allocator, cache_dir, compiler_path, running_file, null);
+
+    for ([_][]const u8{ "compiler bytes", "other compiler bytes" }) |installed_bytes| {
+        try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap.new", .data = installed_bytes });
+        try tmp_dir.dir.rename("zap.new", tmp_dir.dir, "zap", std.Options.debug_io);
+        const installed_digest = try compilerIdentityDigestForPathForTest(allocator, cache_dir, compiler_path, null);
+        try std.testing.expectEqual(
+            std.mem.eql(u8, installed_bytes, "compiler bytes"),
+            std.mem.eql(u8, &installed_digest, &running_digest),
+        );
+        // Also after the installed one has left its record in the cache.
+        try std.testing.expectEqual(
+            running_digest,
+            try compilerIdentityDigestForFile(allocator, cache_dir, compiler_path, running_file, null),
+        );
+    }
+}
+
 test "compiler identity manifest reuses executable hash on unchanged second call" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
@@ -2644,13 +2673,13 @@ test "compiler identity manifest reuses executable hash on unchanged second call
     defer allocator.free(cache_dir);
 
     var first_stats: ToolchainIdentityStats = .{};
-    const first_hash = try compilerIdentityDigestForPath(allocator, cache_dir, compiler_path, &first_stats);
+    const first_hash = try compilerIdentityDigestForPathForTest(allocator, cache_dir, compiler_path, &first_stats);
     try std.testing.expect(!first_stats.manifest_hit);
     try std.testing.expectEqual(@as(usize, 1), first_stats.files_discovered);
     try std.testing.expectEqual(@as(usize, 1), first_stats.files_hashed);
 
     var second_stats: ToolchainIdentityStats = .{};
-    const second_hash = try compilerIdentityDigestForPath(allocator, cache_dir, compiler_path, &second_stats);
+    const second_hash = try compilerIdentityDigestForPathForTest(allocator, cache_dir, compiler_path, &second_stats);
     try std.testing.expectEqual(first_hash, second_hash);
     try std.testing.expect(second_stats.manifest_hit);
     try std.testing.expectEqual(@as(usize, 1), second_stats.files_discovered);
@@ -2673,12 +2702,12 @@ test "compiler identity manifest invalidates on content and path changes" {
     const path_b = try std.fs.path.join(allocator, &.{ root, "zap-b" });
     defer allocator.free(path_b);
 
-    const hash_a = try compilerIdentityDigestForPath(allocator, cache_dir, path_a, null);
-    const hash_b = try compilerIdentityDigestForPath(allocator, cache_dir, path_b, null);
+    const hash_a = try compilerIdentityDigestForPathForTest(allocator, cache_dir, path_a, null);
+    const hash_b = try compilerIdentityDigestForPathForTest(allocator, cache_dir, path_b, null);
     try std.testing.expect(!std.mem.eql(u8, hash_a[0..], hash_b[0..]));
 
     tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap-a", .data = "changed compiler bytes are longer" }) catch return error.Unexpected;
-    const changed_hash_a = try compilerIdentityDigestForPath(allocator, cache_dir, path_a, null);
+    const changed_hash_a = try compilerIdentityDigestForPathForTest(allocator, cache_dir, path_a, null);
     try std.testing.expect(!std.mem.eql(u8, hash_a[0..], changed_hash_a[0..]));
 }
 
@@ -2695,13 +2724,13 @@ test "compiler identity manifest corrupt or malformed data recomputes safely" {
     const cache_dir = try std.fs.path.join(allocator, &.{ root, ".zap-cache/toolchain" });
     defer allocator.free(cache_dir);
 
-    const first_hash = try compilerIdentityDigestForPath(allocator, cache_dir, compiler_path, null);
+    const first_hash = try compilerIdentityDigestForPathForTest(allocator, cache_dir, compiler_path, null);
     const manifest_path = try compilerIdentityManifestPath(allocator, cache_dir, compiler_path);
     defer allocator.free(manifest_path);
 
     try writeFileAtomic(allocator, manifest_path, "not a valid manifest");
     var corrupt_stats: ToolchainIdentityStats = .{};
-    const corrupt_recomputed = try compilerIdentityDigestForPath(allocator, cache_dir, compiler_path, &corrupt_stats);
+    const corrupt_recomputed = try compilerIdentityDigestForPathForTest(allocator, cache_dir, compiler_path, &corrupt_stats);
     try std.testing.expectEqual(first_hash, corrupt_recomputed);
     try std.testing.expect(!corrupt_stats.manifest_hit);
     try std.testing.expectEqual(@as(usize, 1), corrupt_stats.files_hashed);
@@ -2747,7 +2776,7 @@ test "compiler identity manifest preserves OOM while reading canonical path" {
     );
 }
 
-test "compiler identity digest preserves OOM while resolving executable path" {
+test "compiler identity digest preserves OOM" {
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
@@ -2756,57 +2785,22 @@ test "compiler identity digest preserves OOM while resolving executable path" {
     try std.testing.expect(failing_allocator.has_induced_failure);
 }
 
-test "compiler identity canonicalization preserves OOM" {
+test "compiler identity digest refuses an executable that is no regular file" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap", .data = "compiler bytes" }) catch return error.Unexpected;
-    const root = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
+    const root = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator);
     defer allocator.free(root);
-    const compiler_path = try std.fs.path.join(allocator, &.{ root, "zap" });
-    defer allocator.free(compiler_path);
-
-    var failing_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        canonicalizeCompilerExecutablePath(failing_allocator.allocator(), compiler_path),
-    );
-    try std.testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "compiler identity digest reports executable stat failures" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const root = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(root);
-    const missing_compiler_path = try std.fs.path.join(allocator, &.{ root, "missing-zap" });
-    defer allocator.free(missing_compiler_path);
     const cache_dir = try std.fs.path.join(allocator, &.{ root, ".zap-cache/toolchain" });
     defer allocator.free(cache_dir);
+    const directory = try std.Io.Dir.cwd().openFile(std.Options.debug_io, root, .{});
+    defer directory.close(std.Options.debug_io);
 
     try std.testing.expectError(
-        error.CompilerFileStatUnavailable,
-        compilerIdentityDigestForPath(allocator, cache_dir, missing_compiler_path, null),
+        error.CompilerFileNotRegular,
+        compilerIdentityDigestForFile(allocator, cache_dir, root, directory, null),
     );
-}
-
-test "compiler identity hash helper reports hash failures" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const root = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(root);
-    const missing_compiler_path = try std.fs.path.join(allocator, &.{ root, "missing-zap" });
-    defer allocator.free(missing_compiler_path);
-
-    try std.testing.expectError(
-        error.CompilerFileHashUnavailable,
-        hashCompilerFileContents(allocator, missing_compiler_path, null),
-    );
+    try std.testing.expectError(error.CompilerFileHashUnavailable, hashCompilerFileContents(directory, null));
 }
 
 test "snapshot validation rejects changed file cached artifact glob env and missing dSYM" {
