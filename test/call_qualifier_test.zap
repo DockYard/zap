@@ -26,6 +26,14 @@ pub protocol CallQualifierTest.Cargo {
 
 pub struct CallQualifierTest.Crate(item) {
   contents :: item
+
+  @doc = """
+    The name of the struct that this function belongs to.
+    """
+
+  pub fn maker(_cargo :: cargo) -> String {
+    "CallQualifierTest.Crate"
+  }
 }
 
 @doc = """
@@ -34,6 +42,14 @@ pub struct CallQualifierTest.Crate(item) {
 
 pub struct Crate(item) {
   contents :: item
+
+  @doc = """
+    The name of the struct that this function belongs to.
+    """
+
+  pub fn maker(_cargo :: cargo) -> String {
+    "Crate"
+  }
 }
 
 @doc = """
@@ -143,9 +159,6 @@ pub impl CallQualifierTest.Cargo for Packing_List(item) {
 pub struct CallQualifierTest {
   use Zest.Case
 
-  # The two crates hold values of different types, and so do the two lists: one
-  # struct cannot yet call both structs' functions for the same type (#156).
-
   describe("a call on a struct whose full name ends another struct's name") {
     test("runs the struct's own functions") {
       crate = %Crate(i64){contents: 7}
@@ -169,6 +182,28 @@ pub struct CallQualifierTest {
       list = %CallQualifierTest.Packing_List(i64){first: 7}
       assert(CallQualifierTest.Cargo.origin(list) == "CallQualifierTest.Packing_List")
       assert(CallQualifierTest.Cargo.weight(list, 1) == 3)
+    }
+  }
+
+  describe("calls on both structs for one type") {
+    test("run each struct's own functions") {
+      crate = %Crate(i64){contents: 7}
+      other_crate = %CallQualifierTest.Crate(i64){contents: 7}
+      assert(CallQualifierTest.Cargo.origin(crate) == "Crate")
+      assert(CallQualifierTest.Cargo.origin(other_crate) == "CallQualifierTest.Crate")
+      assert(CallQualifierTest.Cargo.weight(crate, 1) == 11)
+      assert(CallQualifierTest.Cargo.weight(other_crate, 1) == 101)
+      assert(Crate.maker(7) == "Crate")
+      assert(CallQualifierTest.Crate.maker(7) == "CallQualifierTest.Crate")
+    }
+
+    test("run each struct's own functions when the name has an underscore") {
+      list = %Packing_List(i64){first: 7}
+      other_list = %CallQualifierTest.Packing_List(i64){first: 7}
+      assert(CallQualifierTest.Cargo.origin(list) == "Packing_List")
+      assert(CallQualifierTest.Cargo.origin(other_list) == "CallQualifierTest.Packing_List")
+      assert(CallQualifierTest.Cargo.weight(list, 1) == 2)
+      assert(CallQualifierTest.Cargo.weight(other_list, 1) == 3)
     }
   }
 }
