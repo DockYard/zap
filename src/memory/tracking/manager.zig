@@ -63,11 +63,8 @@
 //! concurrently from any thread. The hash map is not lock-free, so the
 //! manager wraps every hash-map mutation in a `cmpxchg`-based spinlock
 //! built directly with `@cmpxchgStrong` / `@atomicStore`. The
-//! spinlock is preferred over `std.Thread.Mutex` because the fork
-//! primitive compiles managers with `link_libc = false`; pulling in
-//! OS-threading primitives that may depend on libc startup risks a
-//! freestanding-ish compilation cycle that `page_allocator` and
-//! `@cmpxchgStrong` both avoid.
+//! spinlock is preferred over `std.Thread.Mutex` because it needs no
+//! OS-threading primitive, and so nothing of libc.
 //!
 //! The canary fill/check is performed under the same lock to ensure
 //! the free path's "look up record, validate canaries, remove record"
@@ -89,18 +86,15 @@
 //! ### Stderr output
 //!
 //! `std.debug.print` is used for the diagnostic messages. It bypasses
-//! the `Io` interface, writes to stderr using the most basic syscalls
-//! available, and works without libc — matching the constraints of
-//! the fork primitive's object-mode compilation (see spec §11.1.1).
+//! the `Io` interface and writes to stderr using the most basic
+//! syscalls available.
 //!
 //! ### Why `page_allocator` and not `c_allocator`?
 //!
-//! The fork primitive `zap_fork_compile_zig_to_object` builds this
-//! file with `link_libc = false`. `c_allocator` requires libc;
-//! `page_allocator` makes a direct `mmap` syscall on POSIX and
-//! `NtAllocateVirtualMemory` on Windows, neither of which depends on
-//! libc startup. Both the inner-allocator backing AND the hashmap
-//! backing route through `page_allocator` for the same reason.
+//! `page_allocator` maps whole pages straight from the OS (`mmap` on
+//! POSIX, `NtAllocateVirtualMemory` on Windows), so the manager depends
+//! on neither the C heap nor libc startup. Both the inner-allocator
+//! backing AND the hashmap backing route through it for that reason.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -192,8 +186,8 @@ comptime {
 // The leak report is rendered by the RUNTIME, not this manager: the
 // unified renderer needs the symbolizer, the `.zap-symbols` side-table,
 // and the shared visual-format spec — all of which live in `runtime.zig`,
-// which this self-contained manager (std + builtin only, `link_libc =
-// false`) cannot import. So the manager owns the authoritative live-
+// which this self-contained manager (std + builtin only) cannot
+// import. So the manager owns the authoritative live-
 // allocation set and the canary state, and hands each survivor / violation
 // to a runtime-installed *report sink* as a `ZapLeakRecord`; the sink
 // symbolizes the backtrace and renders the unified `domain=leak`
@@ -401,10 +395,9 @@ const AllocRecord = struct {
 /// Spinlock state. Two-value `cmpxchg`/`atomicStore` pair, identical to
 /// `std.atomic.Mutex`'s shape but inlined so this manager doesn't bind
 /// to the exact public path (`std.atomic.Mutex` is the canonical Zig
-/// 0.16 lock type that does NOT require `std.Thread`; the fork
-/// primitive compiles object files with `link_libc = false`, and
-/// `std.Thread.Mutex` pulls in OS-threading primitives we'd prefer to
-/// avoid for a self-contained manager).
+/// 0.16 lock type that does NOT require `std.Thread`; `std.Thread.Mutex`
+/// pulls in OS-threading primitives we'd prefer to avoid for a
+/// self-contained manager).
 ///
 /// The lock spins under contention. Tracking is a diagnostic CI tool —
 /// raw throughput is not a goal, and spinlock contention is bounded by
@@ -418,8 +411,7 @@ const SpinLockState = enum(u8) { unlocked = 0, locked = 1 };
 /// v1.0; see the docstring at top of file).
 const TrackingContext = struct {
     /// Live allocations keyed by user-pointer value (`@intFromPtr`).
-    /// Backed by `page_allocator` (the only allocator available in
-    /// `link_libc = false` mode).
+    /// Backed by `page_allocator` (see the docstring at top of file).
     live: std.AutoHashMapUnmanaged(usize, AllocRecord) = .empty,
 
     /// Serialises hash-map mutations and canary fill/check. Spec §4.2
@@ -518,10 +510,8 @@ fn findTamperedCanaryByte(src: [*]const u8, count: usize) ?usize {
 const DiagnosticWriter = *const fn (message: []const u8) void;
 
 /// Default diagnostic sink. Delegates to `std.debug.print` because that
-/// path bypasses the `Io` interface, writes to stderr using the most
-/// basic syscalls available, and works without libc — matching the fork
-/// primitive's `link_libc = false` constraint on object-mode manager
-/// builds (see spec §11.1.1). Format errors are silently dropped: the
+/// path bypasses the `Io` interface and writes to stderr using the most
+/// basic syscalls available. Format errors are silently dropped: the
 /// diagnostic is best-effort and must not panic the program that
 /// triggered the corrupted-canary check.
 fn defaultDiagnosticWriter(message: []const u8) void {
@@ -545,9 +535,8 @@ var diagnostic_writer: DiagnosticWriter = defaultDiagnosticWriter;
 
 /// Format a diagnostic message into a fixed stack buffer and dispatch
 /// it through the module-global `diagnostic_writer`. Using a stack
-/// buffer (rather than calling `std.debug.print` directly) keeps the
-/// `link_libc = false` constraint satisfied while letting tests
-/// substitute a buffer-capturing writer.
+/// buffer (rather than calling `std.debug.print` directly) allocates
+/// nothing and lets tests substitute a buffer-capturing writer.
 ///
 /// The buffer is sized at 512 bytes — comfortably larger than every
 /// diagnostic message this manager emits (the longest current message
