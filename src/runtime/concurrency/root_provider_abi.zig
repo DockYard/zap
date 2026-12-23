@@ -1,4 +1,4 @@
-//! The kernel's mirror of the root-provider ABI (core ABI 1.2; P0-09,
+//! The kernel's mirror of the root-provider ABI (core ABI 1.3; P0-09,
 //! `docs/memory-manager-abi.md` §4.1 and §4.8; canonical definitions in
 //! `src/memory/abi.zig`).
 //!
@@ -20,7 +20,7 @@
 const std = @import("std");
 const traced_root_admission = @import("traced_root_admission.zig");
 
-/// Mirror of `ZapInitOptions` at core ABI 1.2.
+/// Mirror of `ZapInitOptions` at core ABI 1.3.
 pub const ZapInitOptions = extern struct {
     /// `@sizeOf` the options as the kernel built them.
     size: u32,
@@ -73,7 +73,8 @@ pub const ZapRootRangeV1 = extern struct {
 /// Mirror of `ZapRootSetV1`.
 pub const ZapRootSetV1 = extern struct {
     size: u32,
-    /// `traced_root_admission.RootClass` bits the provider filled.
+    /// `traced_root_admission.RootClass` bits the provider filled. The provider
+    /// assigns the field.
     provided: u32,
     execution_stack: ZapRootRangeV1,
     image_globals: [*]const ZapRootRangeV1,
@@ -87,6 +88,7 @@ pub const ZapRootRefusal = enum(u32) {
     foreign_execution_context = 1,
     stack_pointer_outside_segment = 2,
     root_class_unavailable = 3,
+    _,
 };
 
 /// Mirror of `ZapRootProviderV1`.
@@ -97,6 +99,10 @@ pub const ZapRootProviderV1 = extern struct {
     resolve_roots: *const fn (manager_context: *anyopaque, roots: *ZapRootSetV1) callconv(.c) void,
     refuse: *const fn (manager_context: *anyopaque, reason: ZapRootRefusal) callconv(.c) noreturn,
 };
+
+/// The newest core ABI minor that the kernel knows (`CORE_ABI_MINOR` in
+/// `src/memory/abi.zig`). It registers no manager of a newer one.
+pub const core_abi_minor: u16 = 3;
 
 /// The `ZapRootProviderV1.version` the kernel accepts.
 pub const root_provider_version: u16 = 1;

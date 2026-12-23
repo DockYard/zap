@@ -659,8 +659,8 @@ fn createProcessBinding(core: *const ZapMemoryManagerCoreV1) ?process_module.Man
     // every root class of a process fiber never gets a heap — refused here,
     // before its `init` runs. Registration refuses the same core first.
     if (!processHeapAdmitted(model)) return null;
-    // Core ABI 1.2 options (P0-09): every process heap is created with the
-    // runtime's root provider; a manager below 1.2 reads only the v1.0
+    // Core ABI 1.3 options (P0-09): every process heap is created with the
+    // runtime's root provider; a manager below 1.3 reads only the v1.0
     // prefix. The options live only for the `init` call.
     const options = root_provider_abi.ZapInitOptions.forProcessHeap(runtime_state.root_provider);
     const context = core.init(&options) orelse return null;
@@ -843,7 +843,7 @@ fn reclamationModelForCaps(declared_caps: u64) pid_table.ReclamationModel {
 /// the canonical table) AND the runtime has installed its root provider,
 /// through which those classes reach the collector. The table admits none
 /// yet: process fibers' execution stack is published (P0-09 CP3), but it is
-/// admitted only with the collector that consumes it and the core ABI 1.2
+/// admitted only with the collector that consumes it and the core ABI 1.3
 /// requirement (CP4). The build-time driver refuses the same selections
 /// before a binary exists, and the runtime's startup refuses a TRACED
 /// manifest; this is the kernel's half.
@@ -1622,9 +1622,9 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
 /// thread only.
 ///
 /// Returns `ZapProcStatus.ok`, `not_initialized`, `manager_abi_unsupported`
-/// (the core declares a non-1 ABI major or a sub-v1.0 `size`), or
-/// `manager_root_classes_missing` (the core declares TRACED and process
-/// fibers lack a root provider; P0-09).
+/// (the core declares a non-1 ABI major, a newer minor than the kernel knows or
+/// a sub-v1.0 `size`), or `manager_root_classes_missing` (the core declares
+/// TRACED and process fibers lack a root provider; P0-09).
 export fn zap_proc_bind_manager(core_vtable: *const anyopaque) callconv(.c) i32 {
     return zap_proc_register_manager(0, core_vtable);
 }
@@ -1639,8 +1639,9 @@ export fn zap_proc_bind_manager(core_vtable: *const anyopaque) callconv(.c) i32 
 /// registers each slot exactly once. Driver thread only.
 ///
 /// Returns `ZapProcStatus.ok`, `not_initialized`, `manager_index_out_of_range`
-/// (`manager_index >= MAX_MANAGER_SLOTS`), `manager_abi_unsupported` (the
-/// core declares a non-1 ABI major or a sub-v1.0 `size`), or
+/// (`manager_index >= MAX_MANAGER_SLOTS`), `manager_abi_unsupported` (the core
+/// declares a non-1 ABI major, a newer minor than the kernel knows or a
+/// sub-v1.0 `size`), or
 /// `manager_root_classes_missing` (the core declares TRACED and process
 /// fibers lack a root provider on this target — `processHeapAdmitted`,
 /// P0-09). A refused core leaves the slot unchanged.
@@ -1648,7 +1649,9 @@ export fn zap_proc_register_manager(manager_index: u32, core_vtable: *const anyo
     if (!runtime_initialized) return ZapProcStatus.not_initialized;
     if (manager_index >= MAX_MANAGER_SLOTS) return ZapProcStatus.manager_index_out_of_range;
     const core: *const ZapMemoryManagerCoreV1 = @ptrCast(@alignCast(core_vtable));
-    if (core.abi_major != 1 or core.size < @sizeOf(ZapMemoryManagerCoreV1)) {
+    if (core.abi_major != 1 or core.abi_minor > root_provider_abi.core_abi_minor or
+        core.size < @sizeOf(ZapMemoryManagerCoreV1))
+    {
         return ZapProcStatus.manager_abi_unsupported;
     }
     if (!processHeapAdmitted(reclamationModelForCaps(core.declared_caps))) {
@@ -1701,11 +1704,11 @@ export fn zap_proc_publish_driver_execution(segment: root_provider_abi.ZapRootRa
 /// Resolve the execution stack and the runtime roots of a collection of
 /// `manager_context` on the calling thread into `roots` (P0-09). The heap
 /// must be the one the thread's execution context owns: a core quantum's or
-/// a blocking phase's process heap, or the driver's bootstrap heap. Sets the
-/// `execution_stack` class to the context's exact segment (when it has one)
-/// and the `runtime_roots` class to the owner-only ranges of the context
-/// (a process's raise record; none on the driver), and touches no other
-/// class. Allocates nothing, never yields, needs no live runtime.
+/// a blocking phase's process heap, or the driver's bootstrap heap. Assigns
+/// `provided`: the `execution_stack` class with the context's exact segment
+/// (when it has one) and the `runtime_roots` class with the owner-only ranges of
+/// the context (a process's raise record; none on the driver). The runtime adds
+/// its own classes. Allocates nothing, never yields, needs no live runtime.
 ///
 /// Returns `root_provider_abi.execution_roots_resolved`, or the
 /// `ZapRootRefusal` value `foreign_execution_context` when the thread
@@ -1721,6 +1724,7 @@ export fn zap_proc_execution_roots(manager_context: *anyopaque, roots: *root_pro
     };
     const binding: *const ManagerBindingPrefix = @ptrCast(@alignCast(execution.binding orelse return foreign));
     if (binding.context != manager_context) return foreign;
+    roots.provided = 0;
     if (!execution.segment.isEmpty()) {
         roots.execution_stack = execution.segment;
         roots.provided |= root_provider_abi.rootClassBit(.execution_stack);
@@ -13616,7 +13620,7 @@ test "P0-09 roots: every process heap is created with init options carrying the 
     OptionsRecordingCore.reset();
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_bind_manager(@ptrCast(&OptionsRecordingCore.core)));
 
-    // Before installation: the 1.2 options, with no provider.
+    // Before installation: the 1.3 options, with no provider.
     try testing.expect(zap_proc_spawn(p009ReturningEntry, null) != concurrency.Pid.invalid.toBits());
     try testing.expectEqual(@as(usize, 1), OptionsRecordingCore.recorded_count);
     try testing.expectEqual(@as(u32, @sizeOf(root_provider_abi.ZapInitOptions)), OptionsRecordingCore.recorded_size);

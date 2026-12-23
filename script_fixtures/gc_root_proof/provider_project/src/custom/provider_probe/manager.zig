@@ -1,5 +1,5 @@
 //! `Custom.ProviderProbe` — a test fixture: a memory manager that does what a
-//! tracing collector does with its root provider (core ABI 1.2,
+//! tracing collector does with its root provider (core ABI 1.3,
 //! `docs/memory-manager-abi.md` section 4.8), and frees nothing.
 //!
 //! On every allocation it asks the provider for the roots of its heap, checks
@@ -60,6 +60,7 @@ const ZapRootRefusal = enum(u32) {
     foreign_execution_context = 1,
     stack_pointer_outside_segment = 2,
     root_class_unavailable = 3,
+    _,
 };
 
 const ZapRootProviderV1 = extern struct {
@@ -105,7 +106,7 @@ pub const zap_memory_section: ZapMemorySection = .{
     .meta = .{
         .magic = std.mem.readInt(u32, "ZMEM", builtin.target.cpu.arch.endian()),
         .abi_major = 1,
-        .abi_minor = 2,
+        .abi_minor = 3,
         .size = @sizeOf(ZapMemoryManagerMetaV1),
         ._reserved2 = 0,
         .desc_count = 0,
@@ -115,7 +116,7 @@ pub const zap_memory_section: ZapMemorySection = .{
     },
     .core = .{
         .abi_major = 1,
-        .abi_minor = 2,
+        .abi_minor = 3,
         .size = @sizeOf(ZapMemoryManagerCoreV1),
         .declared_caps = DECLARED_CAPS,
         .init = init,

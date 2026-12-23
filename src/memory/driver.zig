@@ -309,6 +309,9 @@ pub const ResolveError = error{
     BadMagic,
     /// ABI major mismatch against the compiler's supported major (1).
     AbiMajorMismatch,
+    /// The manager declares a newer ABI minor than the compiler knows
+    /// (`abi.CORE_ABI_MINOR`).
+    AbiMinorUnsupported,
     /// One of the static validation rules in spec section 3.5 failed
     /// (size too small, declared_caps disagreement, reserved field
     /// non-zero, embedded descriptor for undeclared capability, etc.).
@@ -466,6 +469,7 @@ pub fn resolve(
         ResolveError.SectionInvalid,
         ResolveError.BadMagic,
         ResolveError.AbiMajorMismatch,
+        ResolveError.AbiMinorUnsupported,
         ResolveError.ValidationFailed,
         ResolveError.ReservedCapabilityDeclared,
         => null,
@@ -2308,6 +2312,13 @@ fn validateSection(
         );
         return ResolveError.AbiMajorMismatch;
     }
+    if (meta.abi_minor > abi.CORE_ABI_MINOR) {
+        diag.write(
+            "manager '{s}' declares ABI 1.{d}; this compiler supports ABI 1.0 to 1.{d}",
+            .{ manager_name, meta.abi_minor, abi.CORE_ABI_MINOR },
+        );
+        return ResolveError.AbiMinorUnsupported;
+    }
 
     if (meta.size < @sizeOf(abi.ZapMemoryManagerMetaV1)) {
         diag.write(
@@ -3765,11 +3776,11 @@ test "P0-09 admission: the native host is evaluated, not skipped" {
 
 test "P0-09 admission: Memory.GC with concurrency on is admitted only once its collector attests the root-provider contract" {
     // The runtime publishes every process fiber's stack segment (CP3), but
-    // Memory.GC's collector consumes it only from core ABI 1.2 (CP4). Until
+    // Memory.GC's collector consumes it only from core ABI 1.3 (CP4). Until
     // then a process-fiber GC heap would still bound its stack scan by the
     // OS thread that created it (T1), so the table must keep refusing
     // Memory.GC with concurrency on. The table's process-fiber entry, the
-    // ABI 1.2 requirement and Memory.GC's own bump land together: admitting
+    // ABI 1.3 requirement and Memory.GC's own bump land together: admitting
     // it while it does not attest the contract fails this cell.
     const gc_section = @import("gc/manager.zig").zap_memory_section;
     const host_tuple = admissionTargetTuple(admissionCellOptions(null, .process_fibers)).?;

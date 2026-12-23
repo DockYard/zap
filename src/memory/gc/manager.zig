@@ -130,7 +130,7 @@ const ZapMemoryManagerMetaV1 = extern struct {
     reserved: u32,
 };
 
-/// `ZapInitOptions` at core ABI 1.2 (`src/memory/abi.zig`; spec §4.1). The
+/// `ZapInitOptions` at core ABI 1.3 (`src/memory/abi.zig`; spec §4.1). The
 /// root-provider types below mirror spec §4.8. Memory.GC consumes the
 /// provider from P0-09 CP4 on; until then `gcInit` reads none of these
 /// fields. `src/memory/init_options_abi_test.zig` pins the layouts.
@@ -161,6 +161,7 @@ const ZapRootRefusal = enum(u32) {
     foreign_execution_context = 1,
     stack_pointer_outside_segment = 2,
     root_class_unavailable = 3,
+    _,
 };
 
 const ZapRootProviderV1 = extern struct {

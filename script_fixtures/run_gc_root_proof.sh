@@ -34,6 +34,8 @@
 #        every class the runtime provides. A refused collection ends only the
 #        process; in the root process, in a blocking operation and on the image
 #        thread it ends the program with status 1
+#   V    a manager that declares a newer ABI minor than the compiler knows is
+#        refused at build
 #   S3   a project's own TRACED manager is refused with concurrency on, as the
 #        manifest manager and at its spawn site: admission goes by the declared
 #        capabilities, not by the name
@@ -317,6 +319,16 @@ expect_result "the image thread gets every class the runtime provides" 0 \
   "provider-probe: heap 1: execution_stack=yes image_globals=yes runtime_roots=1" "image sum=10"
 run_provider "$traced_provider_dir" provider_image 1
 expect_result "a refused collection on the image thread ends the program" 1 "$REFUSED"
+
+echo
+echo "== V: a manager of a newer ABI minor =="
+newer_provider_dir="$scratch_dir/newer_provider_project"
+cp -R "$FIXTURES/provider_project" "$newer_provider_dir"
+backend="$newer_provider_dir/src/custom/provider_probe/manager.zig"
+sed -i.bak 's/\.abi_minor = 3,/.abi_minor = 99,/' "$backend" && rm -f "$backend.bak"
+build_provider "$newer_provider_dir" provider_processes
+expect_located_refusal "a manager of a newer minor refused at its spawn site" \
+  "manager 'Custom.ProviderProbe' declares ABI 1.99; this compiler supports ABI 1.0 to 1.3" "processes.zap:17"
 
 echo
 echo "== S3: a project's own TRACED manager with concurrency on ($HOST) =="

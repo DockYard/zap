@@ -2509,6 +2509,9 @@ pub const AbiV1 = struct {
     /// `REFCOUNT_V1` bit in `declared_caps` (spec section 7.1). Bit 0.
     pub const REFCOUNT_V1_BIT: u64 = 0x0000_0000_0000_0001;
 
+    /// The newest core ABI minor that this runtime knows (spec §2.1).
+    pub const CORE_ABI_MINOR: u16 = 3;
+
     /// Native pointer width in bytes. The vtable-bearing ABI structs
     /// below carry pointers, so their advertised sizes and layout
     /// asserts are RELATIVE to `PTR` (mirroring `src/memory/abi.zig`'s
@@ -2545,7 +2548,7 @@ pub const AbiV1 = struct {
 
     /// Options passed to the manager's `init` entry point (spec
     /// section 4.1). Evolves in place via the leading `size` field; core
-    /// ABI 1.2 (P0-09) appends the root provider. Mirrors
+    /// ABI 1.3 (P0-09) appends the root provider. Mirrors
     /// `src/memory/abi.zig`; `src/memory/init_options_abi_test.zig` pins
     /// the two layouts.
     pub const ZapInitOptions = extern struct {
@@ -2553,9 +2556,9 @@ pub const AbiV1 = struct {
         size: u32,
         /// Reserved; 0.
         reserved: u32,
-        /// Core ABI 1.2: the runtime's root provider (`RootProvider`).
+        /// Core ABI 1.3: the runtime's root provider (`RootProvider`).
         root_provider: ?*const ZapRootProviderV1,
-        /// Core ABI 1.2: collect at every n-th allocation; 0 = the manager's
+        /// Core ABI 1.3: collect at every n-th allocation; 0 = the manager's
         /// normal policy.
         stress_collection_stride: u32,
         /// Reserved; 0.
@@ -2593,11 +2596,13 @@ pub const AbiV1 = struct {
         runtime_root_count: usize,
     };
 
-    /// A provider-side refusal of a collection (spec §4.8).
+    /// A provider-side refusal of a collection (spec §4.8). A newer manager may
+    /// have a reason that this runtime does not know.
     pub const ZapRootRefusal = enum(u32) {
         foreign_execution_context = 1,
         stack_pointer_outside_segment = 2,
         root_class_unavailable = 3,
+        _,
     };
 
     /// The root provider the runtime passes in `ZapInitOptions` (spec §4.8).
@@ -3718,7 +3723,7 @@ var test_only_arc_context_storage: if (builtin.is_test) struct {
 else {};
 
 /// The options the test-only manifest manager's `init` last received (P0-09:
-/// the runtime's init site passes core ABI 1.2 options carrying its root
+/// the runtime's init site passes core ABI 1.3 options carrying its root
 /// provider). Test builds only.
 var test_only_arc_init_options_seen: if (builtin.is_test) ?AbiV1.ZapInitOptions else void = if (builtin.is_test) null else {};
 
@@ -4196,6 +4201,9 @@ fn bindMemorySection(section: *const ExternalMemorySectionPrefix, comptime secti
     if (section.meta.abi_major != 1) {
         @panic("zap runtime: " ++ section_label ++ " memory manager declares unsupported ABI major");
     }
+    if (section.meta.abi_minor > AbiV1.CORE_ABI_MINOR or section.core.abi_minor > AbiV1.CORE_ABI_MINOR) {
+        @panic("zap runtime: " ++ section_label ++ " memory manager declares a newer ABI minor than this runtime knows");
+    }
     // Lower and upper bound on `meta.size`. The build-time driver applies
     // the same caps (`MAX_META_SIZE`). The runtime doesn't use `meta.size`
     // for offset arithmetic (the section parser handed off the bytes
@@ -4309,7 +4317,7 @@ pub const TracedRootAdmission = struct {
     /// The classes the runtime itself provides on this binary's target
     /// under `execution_model`. The kernel publishes every process fiber's
     /// segment (P0-09 CP3), but no first-party collector consumes it until
-    /// Memory.GC attests the root-provider contract (core ABI 1.2, P0-09
+    /// Memory.GC attests the root-provider contract (core ABI 1.3, P0-09
     /// CP4), so process fibers stay without an execution-stack provider.
     pub fn runtimeProvidedRootClasses(comptime execution_model: ExecutionModel) RootClassSet {
         var classes = RootClassSet.initOne(.runtime_roots);
@@ -4465,7 +4473,7 @@ pub const ImageExecution = struct {
     }
 };
 
-/// The runtime's root provider (P0-09; core ABI 1.2,
+/// The runtime's root provider (P0-09; core ABI 1.3,
 /// `docs/memory-manager-abi.md` §4.8), passed in `ZapInitOptions` to every
 /// manager `init` the runtime performs. A tracing collector asks it for the
 /// roots of the heap it is collecting, in the current execution context:
@@ -4501,7 +4509,7 @@ pub const RootProvider = struct {
     /// `src/memory/init_options_abi_test.zig` pins the two.
     pub const kernel_execution_roots_resolved: u32 = 0;
 
-    /// The core ABI 1.2 options for a manager `init`.
+    /// The core ABI 1.3 options for a manager `init`.
     pub fn initOptions() AbiV1.ZapInitOptions {
         return .{
             .size = @sizeOf(AbiV1.ZapInitOptions),
@@ -4517,27 +4525,12 @@ pub const RootProvider = struct {
         return @as(u32, 1) << @intFromEnum(class);
     }
 
-    /// A root set with nothing provided, as a collector hands it over.
-    pub fn emptyRootSet() AbiV1.ZapRootSetV1 {
-        return .{
-            .size = @sizeOf(AbiV1.ZapRootSetV1),
-            .provided = 0,
-            .execution_stack = .empty,
-            .image_globals = &no_ranges,
-            .image_global_count = 0,
-            .runtime_roots = &no_ranges,
-            .runtime_root_count = 0,
-        };
-    }
-
-    const no_ranges = [0]AbiV1.ZapRootRangeV1{};
-
     /// The image heap's roots with concurrency off. `image_context` is the
     /// image heap (`active_manager_state.context`), `stack_pointer` the
     /// collecting thread's. Refuses a heap other than the image heap, and a
     /// thread whose stack is not the image thread's segment. A class
-    /// `discovery` did not establish stays unprovided, so the collection
-    /// cannot sweep.
+    /// `discovery` did not establish is not provided, whatever `roots` said
+    /// before, so the collection cannot sweep.
     pub fn resolveImageRoots(
         discovery: ImageExecution.Discovery,
         image_context: ?*anyopaque,
@@ -4547,6 +4540,7 @@ pub const RootProvider = struct {
     ) ?AbiV1.ZapRootRefusal {
         const owned_context = image_context orelse return .foreign_execution_context;
         if (owned_context != manager_context) return .foreign_execution_context;
+        roots.provided = 0;
         if (discovery.thread_segment) |segment| {
             if (!segment.contains(stack_pointer)) return .foreign_execution_context;
             roots.execution_stack = segment;
@@ -4602,6 +4596,7 @@ pub const RootProvider = struct {
             .foreign_execution_context => "a traced heap was collected from an execution context that does not own it; the heap was not swept",
             .stack_pointer_outside_segment => "a traced heap's collector ran with its stack pointer outside its execution context's stack segment; the heap was not swept",
             .root_class_unavailable => "a traced heap's collection could not establish every root class; the heap was not swept",
+            _ => "a traced heap's collector refused a collection for a reason that this runtime does not know; the heap was not swept",
         };
     }
 };
@@ -4622,6 +4617,9 @@ fn zapMemoryStartup() void {
     };
     if (core.abi_major != 1) {
         @panic("zap runtime: active memory manager declares an unsupported ABI major version (expected 1)");
+    }
+    if (core.abi_minor > AbiV1.CORE_ABI_MINOR) {
+        @panic("zap runtime: active memory manager declares a newer ABI minor than this runtime knows");
     }
     // Lower bound: refuse a vtable struct smaller than the v1.0 base
     // size (catches truncated section payloads). The spec also allows
@@ -4661,8 +4659,8 @@ fn zapMemoryStartup() void {
     }
     if (comptime !runtime_concurrency_active) ImageRaiseRecord.publishRootRanges();
 
-    // Core ABI 1.2 options (spec §4.1): every `init` the runtime performs
-    // carries its root provider. A manager below 1.2 reads only the v1.0
+    // Core ABI 1.3 options (spec §4.1): every `init` the runtime performs
+    // carries its root provider. A manager below 1.3 reads only the v1.0
     // prefix; the options live only for the call.
     const options = RootProvider.initOptions();
     const ctx = core.init(&options) orelse {
@@ -36704,6 +36702,19 @@ test "P0-09 image roots: the gate-off provider resolves the main-thread segment,
     const undiscovered: ImageExecution.Discovery = .{ .thread_segment = null, .image_global_ranges = null };
     try std.testing.expect(RootProvider.resolveImageRoots(undiscovered, &image_heap_marker, &image_heap_marker, stack_pointer, &roots) == null);
     try std.testing.expectEqual(RootProvider.rootClassBit(.runtime_roots), roots.provided);
+}
+
+test "P0-09 roots: a refusal for an unknown reason is still a refusal" {
+    const known = [_]AbiV1.ZapRootRefusal{ .foreign_execution_context, .stack_pointer_outside_segment, .root_class_unavailable };
+    const unknown: AbiV1.ZapRootRefusal = @enumFromInt(77);
+    for (known ++ [_]AbiV1.ZapRootRefusal{unknown}) |reason| {
+        const message = RootProvider.refusalMessage(reason);
+        try std.testing.expect(std.mem.endsWith(u8, message, "; the heap was not swept"));
+        for (known) |other| {
+            if (other == reason) continue;
+            try std.testing.expect(!std.mem.eql(u8, message, RootProvider.refusalMessage(other)));
+        }
+    }
 }
 
 test "P0-09 startup: a traced manifest whose stack or global discovery fails stops before user code" {

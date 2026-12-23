@@ -1,5 +1,5 @@
 //! P0-09 D5 — every `ZapInitOptions` mirror keeps the v1.0 prefix, and the
-//! mirrors that know core ABI 1.2 match the canonical layout of the options
+//! mirrors that know core ABI 1.3 match the canonical layout of the options
 //! and of the root-provider ABI (spec `p0-09-spec.md` §5.2, §7.4 D5).
 //!
 //! `ZapInitOptions` grows in place (`docs/memory-manager-abi.md` §4.1): a
@@ -10,14 +10,14 @@
 //! each copy through the type of the manager's `init` parameter — no copy has
 //! to be public.
 //!
-//! The 1.2 mirrors are the canonical definition (`src/memory/abi.zig`), the
+//! The 1.3 mirrors are the canonical definition (`src/memory/abi.zig`), the
 //! runtime's (`src/runtime.zig` `AbiV1`), the kernel's
 //! (`src/runtime/concurrency/root_provider_abi.zig`) and the GC manager's
 //! (`src/memory/gc/manager.zig`). Every other first-party manager, and the
 //! host-test stub, keeps the v1.0 options and never reads past `size`. The
 //! `script_fixtures/**` managers lie outside this module; each pins its own
 //! v1.0 copy with comptime layout asserts. `Custom.ProviderProbe` there has a
-//! 1.2 copy, which `run_gc_root_proof.sh` tests by asking the provider.
+//! 1.3 copy, which `run_gc_root_proof.sh` tests by asking the provider.
 
 const std = @import("std");
 const abi = @import("abi.zig");
@@ -42,7 +42,7 @@ fn InitOptionsOf(comptime init_function: anytype) type {
     return @typeInfo(pointer).pointer.child;
 }
 
-/// The root-provider ABI types a 1.2 options type names, reached through its
+/// The root-provider ABI types a 1.3 options type names, reached through its
 /// fields and the provider's function signatures.
 fn RootProviderTypes(comptime InitOptions: type) type {
     return struct {
@@ -134,14 +134,14 @@ test "P0-09 init_options_abi_test.zig: every ZapInitOptions mirror keeps the v1.
     }
 }
 
-test "P0-09 init_options_abi_test.zig: the core ABI 1.2 mirrors match the canonical options and root-provider layout" {
-    // Core ABI 1.2 (the root-provider contract) appends the provider to the
+test "P0-09 init_options_abi_test.zig: the core ABI 1.3 mirrors match the canonical options and root-provider layout" {
+    // Core ABI 1.3 (the root-provider contract) appends the provider to the
     // v1.0 options.
     const pointer_bytes = @sizeOf(*const anyopaque);
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(abi.ZapInitOptions, "root_provider"));
     try std.testing.expectEqual(8 + pointer_bytes, @offsetOf(abi.ZapInitOptions, "stress_collection_stride"));
     try std.testing.expectEqual(12 + pointer_bytes, @offsetOf(abi.ZapInitOptions, "_reserved_tail"));
-    try std.testing.expectEqual(@as(u32, @sizeOf(abi.ZapInitOptions)), abi.INIT_OPTIONS_SIZE_V1_2);
+    try std.testing.expectEqual(@as(u32, @sizeOf(abi.ZapInitOptions)), abi.INIT_OPTIONS_SIZE_V1_3);
     try std.testing.expectEqual(@as(u32, 8), abi.INIT_OPTIONS_SIZE_V1_0);
 
     try expectOpenEnum("src/memory/abi.zig", RootProviderTypes(abi.ZapInitOptions).Refusal);
@@ -150,6 +150,9 @@ test "P0-09 init_options_abi_test.zig: the core ABI 1.2 mirrors match the canoni
     try expectSameRootProviderAbi("src/memory/gc/manager.zig", InitOptionsOf(gc_manager.init));
     try std.testing.expectEqual(abi.ROOT_PROVIDER_V1_VERSION, runtime.AbiV1.ROOT_PROVIDER_V1_VERSION);
     try std.testing.expectEqual(abi.ROOT_PROVIDER_V1_VERSION, kernel_root_provider_abi.root_provider_version);
+    // Every side refuses a manager of a newer minor than its own.
+    try std.testing.expectEqual(abi.CORE_ABI_MINOR, runtime.AbiV1.CORE_ABI_MINOR);
+    try std.testing.expectEqual(abi.CORE_ABI_MINOR, kernel_root_provider_abi.core_abi_minor);
     // The runtime's provider reads the kernel's execution-roots answer.
     try std.testing.expectEqual(kernel_root_provider_abi.execution_roots_resolved, runtime.RootProvider.kernel_execution_roots_resolved);
 }
