@@ -773,7 +773,7 @@ The roster and when to reach for each:
 | `Memory.ARC` | Atomic refcounting, deterministic per-drop reclamation | The default. General-purpose; predictable prompt frees. |
 | `Memory.Arena` | Bump allocation; frees elided; bulk-freed at process exit — plus the automatic receive-loop reset (below) | Short-lived processes, and long-lived **bounded servers** whose per-message garbage should vanish per iteration. |
 | `Memory.ORC` | ARC plus a Bacon–Rajan per-process cycle collector | You want ARC semantics with insurance against reference cycles. Honest note: Zap's surface immutability means user code cannot currently *construct* a reference cycle, so ORC's cycle-collection value is dormant until mutation primitives land — it is proven at the manager level and safe to use today, behaving like ARC. |
-| `Memory.GC` | Conservative stop-the-world mark-sweep | Not selectable for processes yet: a collector needs the running fiber's stack segment, which the runtime does not publish, so `Process.spawn(entry, Memory.GC)` and a `Memory.GC` manifest with concurrency on are compile errors. With concurrency off it is the whole-binary manager. See `Memory.GC`. |
+| `Memory.GC` | Conservative stop-the-world mark-sweep | Not selectable for processes yet: the runtime publishes the running fiber's stack segment, but the collector does not read it yet, so `Process.spawn(entry, Memory.GC)` and a `Memory.GC` manifest with concurrency on are compile errors. With concurrency off it is the whole-binary manager. See `Memory.GC`. |
 | `Memory.NoOp` / `Memory.Leak` | Never reclaim | Diagnostics/CI (leak baselines, elision verification). Not for production. |
 | `Memory.Tracking` | Wraps allocations with leak/invalid-free/canary detection | Diagnostics/CI. |
 

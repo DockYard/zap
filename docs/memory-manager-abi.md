@@ -1660,6 +1660,8 @@ Multi-process binaries (future) will replace this global with a per-process slot
 
 The compiled `<manager>.o` is content-addressed by `(zig_fork_version, manager_source_hash, target, optimize)`. The compiler caches compiled manager objects in the same on-disk cache as Zap-generated objects; the cache miss happens only on first build or when one of the cache keys changes.
 
+A cached binary is served without resolving its managers again, so traced-heap admission (section 10.5) does not run on such a hit. That is sound only while admission is a pure function of what the key of the binary holds: every manager's backend source, the target, the execution model and the compiler's identity. Admission may read nothing else, and a key must leave none of these out. (The key of a script does not hold the backend source yet, and the key of a project holds only the manifest manager's: issue #133.)
+
 ### 10.4 Failure modes and diagnostics
 
 | Failure                                  | Stage   | Diagnostic                                                                           |
@@ -1755,9 +1757,10 @@ single-manager pipeline into an indexed **manager registry**:
   (`zap_proc_register_manager` returns `manager_root_classes_missing`, and the
   startup that registers stops the image) and the binding mint
   (`createProcessBinding` returns null before the manager's `init` runs).
-  Until the fiber stack segment is published, `process_fibers` has no
-  execution-stack provider on any target, so every TRACED manager is refused
-  with concurrency on.
+  The kernel publishes the stack segment of every running fiber (section 4.8),
+  but no first-party collector reads it yet, so the table gives
+  `process_fibers` no execution-stack provider on any target and every TRACED
+  manager is refused with concurrency on.
 
 - **Monomorphization (the codegen half).** The compiler's spawn-manager pass
   (`monomorphize.collectAndSpecializeSpawnManagers`) recognizes the
