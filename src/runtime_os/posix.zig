@@ -57,6 +57,33 @@ pub const Backend = struct {
         /// POSIX console primitives address files by small-integer
         /// descriptor (`std.posix.fd_t`).
         pub const console_handle: type = std.posix.fd_t;
+
+        /// Whether the runtime can query the calling thread's exact stack
+        /// segment — the execution-stack root class of a traced heap on
+        /// the image thread (P0-09). This backend is also the `else` arm
+        /// for freestanding and the BSDs, so it decides per OS:
+        /// `rootQueriesAvailable`.
+        pub const supports_thread_stack_bounds: bool =
+            rootQueriesAvailable(builtin.target.os.tag, builtin.target.abi);
+
+        /// Whether the runtime can enumerate the main image's writable
+        /// segments — the image-globals root class of a traced heap
+        /// (P0-09). Decided per OS like `supports_thread_stack_bounds`.
+        pub const supports_image_global_ranges: bool =
+            rootQueriesAvailable(builtin.target.os.tag, builtin.target.abi);
+
+        /// The pure mirror (P0-09) of the canonical traced-root table's
+        /// platform rule (`src/memory/abi.zig` `tracedRootSupport`): darwin
+        /// has `pthread_get_stackaddr_np`/`pthread_get_stacksize_np` and
+        /// the Mach-O load commands; linux has `pthread_getattr_np` and
+        /// `dl_iterate_phdr` in glibc and musl. Every other OS this arm
+        /// serves (freestanding, libc-less linux, the BSDs) has neither.
+        /// `src/memory/traced_root_matrix_test.zig` pins it to the canonical
+        /// table for every supported triple.
+        pub fn rootQueriesAvailable(os_tag: std.Target.Os.Tag, abi_tag: std.Target.Abi) bool {
+            if (os_tag.isDarwin()) return true;
+            return os_tag == .linux and (abi_tag == .gnu or abi_tag == .musl);
+        }
     };
 
     /// The standard-stream descriptors. On POSIX these are the

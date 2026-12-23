@@ -718,6 +718,122 @@ comptime {
     );
 }
 
+// ===========================================================================
+// Traced-heap root admission (P0-09; `tmp/lane-handoff/p0-09-spec.md` §5.1).
+//
+// A tracing collector frees whatever it cannot reach from its roots, so it is
+// sound only when it scans EVERY place a live reference into its heap can be.
+// There are four such places, the root classes below. A TRACED selection
+// (`declared_caps` Axis A == `RECLAMATION_TRACED`) is admitted for a target
+// and execution model only when every class has a provider there. This table
+// is the single source of truth: the build driver consults it directly, and
+// the self-contained module roots that cannot import it (the concurrency
+// kernel, the runtime and its runtime_os backends) keep pure mirrors that
+// `src/memory/traced_root_matrix_test.zig` evaluates against it for every
+// fork-supported triple under both execution models.
+// ===========================================================================
+
+/// One kind of memory a tracing collector must scan to find every live
+/// reference into the heap it is collecting.
+pub const RootClass = enum(u5) {
+    /// The exact mapped segment of the stack the collecting execution
+    /// context runs on: a process's fiber stack, or the image thread's OS
+    /// stack. Provided by the runtime.
+    execution_stack,
+    /// Every live register value, spilled by the manager into the frame it
+    /// scans before it reads the stack pointer.
+    registers,
+    /// Every writable segment of the main image (initialised data and bss).
+    /// Provided by the runtime.
+    image_globals,
+    /// Enumerated runtime memory that can reference the heap, such as the
+    /// owning context's raise record. Provided by the runtime.
+    runtime_roots,
+};
+
+/// A set of root classes.
+pub const RootClassSet = std.EnumSet(RootClass);
+
+/// How a binary runs Zap code, which decides the execution contexts a traced
+/// heap can be collected from.
+pub const ExecutionModel = enum {
+    /// Concurrency off: Zap code runs on the image's main OS thread.
+    image_thread,
+    /// Concurrency on: every process runs on its own fiber, on whichever
+    /// core or blocking-pool thread is executing it.
+    process_fibers,
+
+    /// The execution model a build's resolved `runtime_concurrency` gate
+    /// selects.
+    pub fn fromConcurrencyGate(runtime_concurrency: bool) ExecutionModel {
+        return if (runtime_concurrency) .process_fibers else .image_thread;
+    }
+};
+
+/// The core ABI minor at which a TRACED manager attests the root-provider
+/// contract (core ABI 1.2): its `init` consumes the runtime's root provider.
+/// A TRACED manager below this minor knows no root contract.
+pub const traced_root_contract_abi_minor: u16 = 2;
+
+/// Whether a TRACED manager declaring core ABI minor `abi_minor` attests the
+/// root-provider contract. P0-09 CP4 requires it for every TRACED selection,
+/// together with `Memory.GC`'s move to core ABI 1.2; until then a stale
+/// TRACED manager is admitted on the image thread as it was before P0-09.
+pub fn tracedRootContractAttested(abi_minor: u16) bool {
+    return abi_minor >= traced_root_contract_abi_minor;
+}
+
+/// The root classes the runtime and a first-party traced manager can provide
+/// for a traced heap on `arch`-`os`-`abi` under `execution_model`.
+///
+/// | Class           | Provided when |
+/// |-----------------|---------------|
+/// | execution_stack | `image_thread`: darwin, or linux with a gnu or musl libc (the thread-stack query). `process_fibers`: never yet — the fiber-segment publication lands in P0-09 CP3. |
+/// | registers       | aarch64 or x86_64 (the manager's clobber-all spill) |
+/// | image_globals   | darwin, or linux with a gnu or musl libc (the main-image segment walk) |
+/// | runtime_roots   | always |
+pub fn tracedRootSupport(
+    arch: std.Target.Cpu.Arch,
+    os: std.Target.Os.Tag,
+    abi: std.Target.Abi,
+    execution_model: ExecutionModel,
+) RootClassSet {
+    var classes = RootClassSet.initOne(.runtime_roots);
+    const platform_queries = platformRootQueriesAvailable(os, abi);
+    switch (execution_model) {
+        .image_thread => if (platform_queries) classes.insert(.execution_stack),
+        // No execution context publishes a fiber's stack segment until
+        // P0-09 CP3, so no collector running on a fiber can bound its scan.
+        .process_fibers => {},
+    }
+    if (arch == .aarch64 or arch == .x86_64) classes.insert(.registers);
+    if (platform_queries) classes.insert(.image_globals);
+    return classes;
+}
+
+/// The root classes with no provider for a traced heap on the tuple: the
+/// complement of `tracedRootSupport`. Empty exactly when a TRACED selection
+/// is admitted there.
+pub fn missingTracedRootClasses(
+    arch: std.Target.Cpu.Arch,
+    os: std.Target.Os.Tag,
+    abi: std.Target.Abi,
+    execution_model: ExecutionModel,
+) RootClassSet {
+    return tracedRootSupport(arch, os, abi, execution_model).complement();
+}
+
+/// Whether the platform exposes both runtime queries a traced heap needs
+/// outside the stack pointer: the calling thread's stack bounds and the main
+/// image's writable segments. Darwin has `pthread_get_stackaddr_np` /
+/// `pthread_get_stacksize_np` and the Mach-O load commands; linux has
+/// `pthread_getattr_np` and `dl_iterate_phdr` in glibc and musl. Windows,
+/// WASI, freestanding and libc-less linux have neither.
+fn platformRootQueriesAvailable(os: std.Target.Os.Tag, abi: std.Target.Abi) bool {
+    if (os.isDarwin()) return true;
+    return os == .linux and (abi == .gnu or abi == .musl);
+}
+
 test "ZapMemoryManagerMetaV1 layout is exactly 32 bytes" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ZapMemoryManagerMetaV1));
 }
@@ -847,4 +963,28 @@ test "RLOC relocation capability: tag round-trips, 16-byte layout, zero domain r
     // first-party PageBlock domain must never be it.
     const page_block = ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1;
     try std.testing.expect(page_block.high != 0 or page_block.low != 0);
+}
+
+test "P0-09 admission: the concurrency gate selects the execution model" {
+    try std.testing.expectEqual(ExecutionModel.process_fibers, ExecutionModel.fromConcurrencyGate(true));
+    try std.testing.expectEqual(ExecutionModel.image_thread, ExecutionModel.fromConcurrencyGate(false));
+}
+
+test "P0-09 admission: the root-provider contract is attested from core ABI 1.2" {
+    try std.testing.expect(!tracedRootContractAttested(0));
+    try std.testing.expect(!tracedRootContractAttested(1));
+    try std.testing.expect(tracedRootContractAttested(traced_root_contract_abi_minor));
+    try std.testing.expect(tracedRootContractAttested(traced_root_contract_abi_minor + 1));
+}
+
+test "P0-09 admission: the missing root classes are the complement of the supported ones" {
+    const all_classes = RootClassSet.initFull();
+    for ([_]ExecutionModel{ .image_thread, .process_fibers }) |execution_model| {
+        const supported = tracedRootSupport(.aarch64, .macos, .none, execution_model);
+        const missing = missingTracedRootClasses(.aarch64, .macos, .none, execution_model);
+        try std.testing.expect(supported.unionWith(missing).eql(all_classes));
+        try std.testing.expect(supported.intersectWith(missing).count() == 0);
+        // Runtime roots are always provided.
+        try std.testing.expect(supported.contains(.runtime_roots));
+    }
 }
