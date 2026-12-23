@@ -71,6 +71,9 @@ pub const Env = struct {
     alloc: Allocator,
     store: *AllocationStore,
     bindings: std.StringHashMap(CtValue),
+    /// Where `bind` notes what a name stood for before, while an arm of a
+    /// `case` is tried that may turn out not to match.
+    replaced_bindings: ?*std.ArrayListUnmanaged(ReplacedBinding) = null,
     struct_ctx: ?StructContext = null,
     /// IR program containing Zap functions compiled before the
     /// current macro expansion. Qualified Zap function calls are
@@ -127,8 +130,27 @@ pub const Env = struct {
         self.bindings.deinit();
     }
 
+    const ReplacedBinding = struct { name: []const u8, value: ?CtValue };
+
     pub fn bind(self: *Env, name: []const u8, value: CtValue) Allocator.Error!void {
+        if (self.replaced_bindings) |replaced| {
+            try replaced.append(self.alloc, .{ .name = name, .value = self.bindings.get(name) });
+        }
         try self.bindings.put(name, value);
+    }
+
+    /// Take back the bindings that `replaced` notes, the newest first.
+    fn unbind(self: *Env, replaced: []const ReplacedBinding) void {
+        var remaining = replaced.len;
+        while (remaining > 0) {
+            remaining -= 1;
+            const binding = replaced[remaining];
+            if (binding.value) |value| {
+                self.bindings.putAssumeCapacity(binding.name, value);
+            } else {
+                _ = self.bindings.remove(binding.name);
+            }
+        }
     }
 
     pub fn lookup(self: *const Env, name: []const u8) ?CtValue {
@@ -297,21 +319,13 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
             }
         }
 
-        // Case: {:case, meta, [subject, [do: [clauses...]]]}
+        // Case: {:case, meta, [subject, [do: [arms...]]]}
         if (std.mem.eql(u8, form_name, "case")) {
             if (args == .list and args.list.elems.len == 2) {
-                const subject = try eval(env, args.list.elems[0]);
-                const kw = args.list.elems[1];
-                if (kw == .list) {
-                    for (kw.list.elems) |pair| {
-                        if (pair == .tuple and pair.tuple.elems.len == 2) {
-                            if (pair.tuple.elems[0] == .atom and std.mem.eql(u8, pair.tuple.elems[0].atom, "do")) {
-                                if (pair.tuple.elems[1] == .list) {
-                                    return evalCaseClauses(env, subject, pair.tuple.elems[1].list.elems);
-                                }
-                            }
-                        }
-                    }
+                if (ast_data.keywordValue(args.list.elems[1], "do")) |arms| {
+                    const subject = try eval(env, args.list.elems[0]);
+                    if (arms != .list) return failWithMalformedArm(env);
+                    return evalCaseClauses(env, subject, arms.list.elems);
                 }
             }
         }
@@ -345,24 +359,18 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
             }
         }
 
-        // Cond: {:cond, meta, [clauses...]}
+        // Cond: {:cond, meta, [do: [arms...]]}. Like an `if`, it stays syntax
+        // when a condition is not known before the program runs.
         if (std.mem.eql(u8, form_name, "cond")) {
-            if (args == .list) {
-                for (args.list.elems) |clause| {
-                    if (clause == .tuple and clause.tuple.elems.len == 3) {
-                        if (clause.tuple.elems[0] == .atom and std.mem.eql(u8, clause.tuple.elems[0].atom, "->")) {
-                            const clause_args = clause.tuple.elems[2];
-                            if (clause_args == .list and clause_args.list.elems.len == 2) {
-                                const cond_expr = clause_args.list.elems[0];
-                                const body = clause_args.list.elems[1];
-                                const cond_val = try eval(env, cond_expr);
-                                if (cond_val == .bool_val and cond_val.bool_val) {
-                                    return eval(env, body);
-                                }
-                            }
-                        }
-                    }
+            if (ast_data.keywordValue(args, "do")) |arms| {
+                if (arms != .list) return failWithMalformedArm(env);
+                for (arms.list.elems) |clause| {
+                    const arm = ast_data.EncodedArm.from(clause) catch return failWithMalformedArm(env);
+                    const condition = unwrapAstLiteral(try eval(env, arm.head));
+                    if (condition != .bool_val) return value;
+                    if (condition.bool_val) return eval(env, arm.body);
                 }
+                return .nil;
             }
         }
 
@@ -427,30 +435,29 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                     try temporary_values.adopt(list);
                     const val = try eval(env, arg_elems[1]);
                     try temporary_values.adopt(val);
-                    if (list == .list) {
-                        const new_elems = try env.alloc.alloc(CtValue, list.list.elems.len + 1);
-                        var initialized_count: usize = 0;
-                        var new_elems_transferred = false;
-                        errdefer if (!new_elems_transferred) {
-                            deinitInitializedTemporaryCtValues(
-                                env.alloc,
-                                env.store,
-                                new_elems,
-                                initialized_count,
-                                temporary_values.first_owned_record_index,
-                            );
-                            if (new_elems.len > 0) env.alloc.free(new_elems);
-                        };
-                        new_elems[0] = val;
-                        initialized_count += 1;
-                        @memcpy(new_elems[1..], list.list.elems);
-                        initialized_count += list.list.elems.len;
-                        const id = try env.store.alloc(env.alloc, .list, null);
-                        new_elems_transferred = true;
-                        deinitTemporaryCtAggregateShell(env.alloc, env.store, list, temporary_values.first_owned_record_index);
-                        return CtValue{ .list = .{ .alloc_id = id, .elems = new_elems } };
-                    }
+                    if (list == .list) return ctListWithHead(env, &temporary_values, val, list);
                 }
+            }
+
+            // [head | tail] — {:|, meta, [[head], tail]}. A tail that is not
+            // a list yet makes the whole syntax again.
+            if (std.mem.eql(u8, form_name, "|") and arg_elems.len == 2 and
+                arg_elems[0] == .list and arg_elems[0].list.elems.len == 1)
+            {
+                var temporary_values = TemporaryCtValueOwner.init(env.alloc, env.store);
+                defer temporary_values.deinitRootList();
+                errdefer temporary_values.deinitValues();
+
+                const head = try eval(env, arg_elems[0].list.elems[0]);
+                try temporary_values.adopt(head);
+                const tail = try eval(env, arg_elems[1]);
+                try temporary_values.adopt(tail);
+                if (tail == .list) return ctListWithHead(env, &temporary_values, head, tail);
+                const heads = try ast_data.makeList(env.alloc, env.store, &.{head});
+                try temporary_values.adopt(heads);
+                const cons_args = try ast_data.makeList(env.alloc, env.store, &.{ heads, tail });
+                try temporary_values.adopt(cons_args);
+                return try ast_data.makeTuple3(env.alloc, env.store, form, value.tuple.elems[1], cons_args);
             }
 
             // list_at(list, index) — element at zero-based index,
@@ -825,6 +832,9 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
             // strips the leading `:` from atom names, which destroys the
             // signal that distinguishes `:name` from a `name` var.
             if (std.mem.eql(u8, form_name, "%{}")) {
+                if (arg_elems.len == 1) {
+                    if (ast_data.nodeArguments(arg_elems[0], "|", 2)) |update| return evalMapUpdate(env, update[0], update[1]);
+                }
                 var temporary_values = TemporaryCtValueOwner.init(env.alloc, env.store);
                 defer temporary_values.deinitRootList();
                 errdefer temporary_values.deinitValues();
@@ -1177,6 +1187,53 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
     return value;
 }
 
+/// A list of `head` and the elements of the list `tail`. Both belong to `values`.
+fn ctListWithHead(env: *Env, values: *const TemporaryCtValueOwner, head: CtValue, tail: CtValue) MacroEvalError!CtValue {
+    const elems = try env.alloc.alloc(CtValue, tail.list.elems.len + 1);
+    errdefer env.alloc.free(elems);
+    elems[0] = head;
+    @memcpy(elems[1..], tail.list.elems);
+    const id = try env.store.alloc(env.alloc, .list, null);
+    deinitTemporaryCtAggregateShell(env.alloc, env.store, tail, values.first_owned_record_index);
+    return CtValue{ .list = .{ .alloc_id = id, .elems = elems } };
+}
+
+/// %{source | key => value, ...} — the entries of the map `source` with the
+/// values of `pairs` for their keys, which come after the others when `source`
+/// does not have them.
+fn evalMapUpdate(env: *Env, source_form: CtValue, pairs: CtValue) MacroEvalError!CtValue {
+    var temporary_values = TemporaryCtValueOwner.init(env.alloc, env.store);
+    defer temporary_values.deinitRootList();
+    errdefer temporary_values.deinitValues();
+
+    const source = try eval(env, source_form);
+    try temporary_values.adopt(source);
+    if (source != .map or pairs != .list) {
+        return failWithHardDiagnostic(env, "a macro can only update a map that it knows the entries of", .{});
+    }
+    var entries: std.ArrayListUnmanaged(CtValue.CtMapEntry) = .empty;
+    errdefer entries.deinit(env.alloc);
+    try entries.appendSlice(env.alloc, source.map.entries);
+    for (pairs.list.elems) |pair| {
+        if (pair != .tuple or pair.tuple.elems.len != 2) {
+            return failWithHardDiagnostic(env, "macro evaluator reached a malformed map update", .{});
+        }
+        const key = try eval(env, pair.tuple.elems[0]);
+        try temporary_values.adopt(key);
+        const new_value = try eval(env, pair.tuple.elems[1]);
+        try temporary_values.adopt(new_value);
+        const lookup_key = unwrapAstLiteral(key);
+        for (entries.items) |*entry| {
+            if (try ctMapKeyEql(env, entry.key, lookup_key)) {
+                entry.value = new_value;
+                break;
+            }
+        } else try entries.append(env.alloc, .{ .key = key, .value = new_value });
+    }
+    const id = try env.store.alloc(env.alloc, .map, null);
+    return CtValue{ .map = .{ .alloc_id = id, .entries = try entries.toOwnedSlice(env.alloc) } };
+}
+
 fn enterEval(env: *Env) MacroEvalError!void {
     if (env.eval_depth == 0) {
         env.eval_steps_remaining = env.eval_step_budget;
@@ -1342,27 +1399,50 @@ fn evalBinop(env: *Env, op: []const u8, lhs_raw: CtValue, rhs_raw: CtValue) Macr
     return .nil;
 }
 
+/// The body of the first arm that `subject` matches and whose guard holds.
 fn evalCaseClauses(env: *Env, subject: CtValue, clauses: []const CtValue) MacroEvalError!CtValue {
     for (clauses) |clause| {
-        // Each clause: {:->, meta, [[pattern], body]}
-        if (clause == .tuple and clause.tuple.elems.len == 3) {
-            if (clause.tuple.elems[0] == .atom and std.mem.eql(u8, clause.tuple.elems[0].atom, "->")) {
-                const clause_args = clause.tuple.elems[2];
-                if (clause_args == .list and clause_args.list.elems.len == 2) {
-                    const pattern_list = clause_args.list.elems[0];
-                    const body = clause_args.list.elems[1];
-
-                    if (pattern_list == .list and pattern_list.list.elems.len > 0) {
-                        const pattern = pattern_list.list.elems[0];
-                        if (try matchPattern(env, pattern, subject)) {
-                            return eval(env, body);
-                        }
-                    }
-                }
-            }
-        }
+        const arm = ast_data.EncodedArm.from(clause) catch return failWithMalformedArm(env);
+        if (try takesArm(env, subject, arm.head)) return eval(env, arm.body);
     }
     return .nil;
+}
+
+/// Whether `subject` matches the pattern of an arm and its guard holds. The
+/// variables of the pattern are bound then, and only then: they must not hide
+/// others of the same name from the arms that follow.
+fn takesArm(env: *Env, subject: CtValue, head: CtValue) MacroEvalError!bool {
+    const guarded = ast_data.nodeArguments(head, "when", 2);
+    const typed_pattern = if (guarded) |parts| parts[0] else head;
+    // The type that a `case` arm gives its pattern picks no arm, neither here
+    // nor when the program runs.
+    const pattern = if (ast_data.nodeArguments(typed_pattern, "::", 2)) |parts| parts[0] else typed_pattern;
+
+    var replaced: std.ArrayListUnmanaged(Env.ReplacedBinding) = .empty;
+    defer replaced.deinit(env.alloc);
+    const outer = env.replaced_bindings;
+    env.replaced_bindings = &replaced;
+    defer env.replaced_bindings = outer;
+
+    const is_taken = blk: {
+        if (!try matchPattern(env, pattern, subject)) break :blk false;
+        const guard = if (guarded) |parts| parts[1] else break :blk true;
+        const holds = unwrapAstLiteral(try eval(env, guard));
+        if (holds != .bool_val) {
+            return failWithHardDiagnostic(env, "the guard of a `case` arm in a macro must be `true` or `false` when the macro runs", .{});
+        }
+        break :blk holds.bool_val;
+    };
+    if (!is_taken) {
+        env.unbind(replaced.items);
+    } else if (outer) |outer_replaced| {
+        try outer_replaced.appendSlice(env.alloc, replaced.items);
+    }
+    return is_taken;
+}
+
+fn failWithMalformedArm(env: *Env) MacroEvalError {
+    return failWithHardDiagnostic(env, "macro evaluator reached a malformed `case` or `cond` arm", .{});
 }
 
 const MACRO_EVAL_PATTERN_MATCH_INLINE_STACK_CAPACITY: usize = 64;
@@ -4094,7 +4174,8 @@ fn forComprehensionIntrinsic(env: *Env, args: []const CtValue) MacroEvalError!Ct
     defer temporary_values.deinitRootList();
     errdefer temporary_values.deinitValues();
 
-    const var_pattern = args[0];
+    // The type of the variable says nothing about compile-time values.
+    const var_pattern = if (ast_data.nodeArguments(args[0], "::", 2)) |typed| typed[0] else args[0];
     const iterable_ct = try eval(env, args[1]);
     try temporary_values.adopt(iterable_ct);
     const filter_form = args[2]; // unevaluated — re-evaluated per iteration

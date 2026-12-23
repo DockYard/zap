@@ -692,12 +692,9 @@ pub const MacroEngine = struct {
 
             if (appended_items.items.len == 0) continue;
 
-            // Lazily allocate the output slice on first hook fire,
-            // copying over the structs we've already passed.
+            // Copy the structs on the first hook fire.
             if (output == null) {
-                output = try self.allocator.alloc(ast.StructDecl, current_structs.len);
-                @memcpy(output.?[0..mod_idx], current_structs[0..mod_idx]);
-                @memcpy(output.?[mod_idx + 1 ..], current_structs[mod_idx + 1 ..]);
+                output = try self.allocator.dupe(ast.StructDecl, current_structs);
             }
 
             const old_items = mod.items;
@@ -705,14 +702,7 @@ pub const MacroEngine = struct {
             @memcpy(new_items[0..old_items.len], old_items);
             @memcpy(new_items[old_items.len..], appended_items.items);
 
-            output.?[mod_idx] = .{
-                .meta = mod.meta,
-                .name = mod.name,
-                .parent = mod.parent,
-                .items = new_items,
-                .fields = mod.fields,
-                .is_private = mod.is_private,
-            };
+            output.?[mod_idx].items = new_items;
             any_fired = true;
         }
 
@@ -1001,34 +991,28 @@ pub const MacroEngine = struct {
         }
         defer self.current_function_decl = previous_function_decl;
 
+        // Copy the clauses and the declaration whole, so that every field
+        // expansion does not rewrite — provenance included — survives.
         var changed = false;
-        var new_clauses: std.ArrayList(ast.FunctionClause) = .empty;
-
-        for (func.clauses) |clause| {
+        const new_clauses = try self.allocator.dupe(ast.FunctionClause, func.clauses);
+        for (new_clauses) |*clause| {
+            if (clause.refinement) |guard| {
+                const expanded = try self.expandExpr(guard);
+                if (expanded.changed) changed = true;
+                clause.refinement = expanded.expr;
+            }
+            // A protocol signature or a forward declaration has no body.
             if (clause.body) |body| {
                 const expanded = try self.expandBlock(body);
                 if (expanded.changed) changed = true;
-                try new_clauses.append(self.allocator, .{
-                    .meta = clause.meta,
-                    .params = clause.params,
-                    .return_type = clause.return_type,
-                    .refinement = clause.refinement,
-                    .type_bounds = clause.type_bounds,
-                    .body = expanded.stmts,
-                    .raises = clause.raises,
-                });
-            } else {
-                // Bodyless clause (protocol signature, forward decl) — pass through unchanged
-                try new_clauses.append(self.allocator, clause);
+                clause.body = expanded.stmts;
             }
         }
 
         if (!changed) return .{ .decl = func, .changed = false };
 
-        // Copy the whole declaration so every field expansion does not
-        // rewrite — provenance included — survives.
         var expanded_func = func.*;
-        expanded_func.clauses = try new_clauses.toOwnedSlice(self.allocator);
+        expanded_func.clauses = new_clauses;
         const new_func = try self.create(ast.FunctionDecl, expanded_func);
         return .{ .decl = new_func, .changed = true };
     }
@@ -1271,31 +1255,13 @@ pub const MacroEngine = struct {
                 var changed = false;
                 const scrut_exp = try self.expandExpr(ce.scrutinee);
                 if (scrut_exp.changed) changed = true;
-
-                var new_clauses: std.ArrayList(ast.CaseClause) = .empty;
-                for (ce.clauses) |clause| {
-                    const body_exp = try self.expandBlock(clause.body);
-                    if (body_exp.changed) changed = true;
-                    try new_clauses.append(self.allocator, .{
-                        .meta = clause.meta,
-                        .pattern = clause.pattern,
-                        .type_annotation = clause.type_annotation,
-                        .guard = clause.guard,
-                        .body = body_exp.stmts,
-                    });
-                }
+                const clauses = try self.expandCaseClauses(ce.clauses, &changed);
 
                 if (!changed) return .{ .expr = expr, .changed = false };
-                return .{
-                    .expr = try self.create(ast.Expr, .{
-                        .case_expr = .{
-                            .meta = ce.meta,
-                            .scrutinee = scrut_exp.expr,
-                            .clauses = try new_clauses.toOwnedSlice(self.allocator),
-                        },
-                    }),
-                    .changed = true,
-                };
+                var expanded = ce;
+                expanded.scrutinee = scrut_exp.expr;
+                expanded.clauses = clauses;
+                return .{ .expr = try self.create(ast.Expr, .{ .case_expr = expanded }), .changed = true };
             },
 
             .binary_op => |bo| {
@@ -1514,18 +1480,7 @@ pub const MacroEngine = struct {
                 const body_exp = try self.expandBlock(tr.body);
                 if (body_exp.changed) changed = true;
 
-                var new_clauses: std.ArrayList(ast.CaseClause) = .empty;
-                for (tr.rescue_clauses) |clause| {
-                    const clause_body_exp = try self.expandBlock(clause.body);
-                    if (clause_body_exp.changed) changed = true;
-                    try new_clauses.append(self.allocator, .{
-                        .meta = clause.meta,
-                        .pattern = clause.pattern,
-                        .type_annotation = clause.type_annotation,
-                        .guard = clause.guard,
-                        .body = clause_body_exp.stmts,
-                    });
-                }
+                const rescue_clauses = try self.expandCaseClauses(tr.rescue_clauses, &changed);
 
                 var new_after: ?[]const ast.Stmt = null;
                 if (tr.after_block) |cleanup| {
@@ -1540,7 +1495,7 @@ pub const MacroEngine = struct {
                         .try_rescue = .{
                             .meta = tr.meta,
                             .body = body_exp.stmts,
-                            .rescue_clauses = try new_clauses.toOwnedSlice(self.allocator),
+                            .rescue_clauses = rescue_clauses,
                             .after_block = new_after,
                         },
                     }),
@@ -1703,26 +1658,7 @@ pub const MacroEngine = struct {
                         if (expanded.changed) changed = true;
                         break :blk .{ .function = expanded.expr };
                     },
-                    .block => |clauses| blk: {
-                        var new_clauses: std.ArrayList(ast.CaseClause) = .empty;
-                        for (clauses) |clause| {
-                            const guard = if (clause.guard) |guard_expr| guard_blk: {
-                                const expanded = try self.expandExpr(guard_expr);
-                                if (expanded.changed) changed = true;
-                                break :guard_blk expanded.expr;
-                            } else null;
-                            const body = try self.expandBlock(clause.body);
-                            if (body.changed) changed = true;
-                            try new_clauses.append(self.allocator, .{
-                                .meta = clause.meta,
-                                .pattern = clause.pattern,
-                                .type_annotation = clause.type_annotation,
-                                .guard = guard,
-                                .body = body.stmts,
-                            });
-                        }
-                        break :blk .{ .block = try new_clauses.toOwnedSlice(self.allocator) };
-                    },
+                    .block => |clauses| .{ .block = try self.expandCaseClauses(clauses, &changed) },
                 };
 
                 if (!changed) return .{ .expr = expr, .changed = false };
@@ -1769,6 +1705,23 @@ pub const MacroEngine = struct {
             .binary_literal,
             => return .{ .expr = expr, .changed = false },
         }
+    }
+
+    /// Expand the guards and the bodies of arms. Sets `changed` when that
+    /// changed one of them.
+    fn expandCaseClauses(self: *MacroEngine, clauses: []const ast.CaseClause, changed: *bool) anyerror![]const ast.CaseClause {
+        const expanded_clauses = try self.allocator.dupe(ast.CaseClause, clauses);
+        for (expanded_clauses) |*clause| {
+            if (clause.guard) |guard| {
+                const expanded_guard = try self.expandExpr(guard);
+                if (expanded_guard.changed) changed.* = true;
+                clause.guard = expanded_guard.expr;
+            }
+            const body = try self.expandBlock(clause.body);
+            if (body.changed) changed.* = true;
+            clause.body = body.stmts;
+        }
+        return expanded_clauses;
     }
 
     /// Expand a tuple literal's element expressions. Mirrors
@@ -2983,17 +2936,6 @@ pub const MacroEngine = struct {
                 try temporary_values.adopt(result);
                 result = try ast_data.flipScopeOnIdentifiers(self.allocator, store, result, use_scope);
                 try temporary_values.adopt(result);
-
-                // `quote { single_expr }` produces a list with one
-                // element (the body's sole statement). The fast path
-                // (`expandQuote`) unwraps single-statement bodies; the
-                // eval path must match that behavior so authors don't
-                // see a stray list literal wrapping their result.
-                // Multi-statement bodies remain a list and `__block__`
-                // wrapping is left to ctValueToExpr.
-                if (result == .list and result.list.elems.len == 1) {
-                    result = result.list.elems[0];
-                }
             }
 
             // Convert the result back to ast.Expr
@@ -4293,14 +4235,6 @@ pub const MacroEngine = struct {
                 unreachable;
             };
             try temporary_values.adopt(result);
-            // `quote { single_expr }` produces a list with one element
-            // (the body's sole statement). Unwrap so authors don't see
-            // a stray list literal wrapping their result. Multi-stmt
-            // bodies stay a list and ctValueToStructItems wraps in a
-            // `__block__` if needed.
-            if (result == .list and result.list.elems.len == 1) {
-                result = result.list.elems[0];
-            }
         }
 
         if (result != .nil) {
@@ -4834,24 +4768,12 @@ pub const MacroEngine = struct {
         // Pre-expand the do-body once (shared by the all-match leaf).
         const do_body_exp = try self.expandBlock(we.do_body);
 
-        // Pre-expand the else-clause bodies once (shared across every
-        // step's fallthrough). Null stays null (else-less form).
-        const else_clauses_exp: ?[]const ast.CaseClause = if (we.else_clauses) |clauses| blk: {
-            var new_clauses: std.ArrayList(ast.CaseClause) = .empty;
-            for (clauses) |clause| {
-                const body_exp = try self.expandBlock(clause.body);
-                try new_clauses.append(self.allocator, .{
-                    .meta = clause.meta,
-                    .pattern = clause.pattern,
-                    .type_annotation = clause.type_annotation,
-                    .guard = clause.guard,
-                    .body = body_exp.stmts,
-                });
-            }
-            break :blk try new_clauses.toOwnedSlice(self.allocator);
-        } else null;
+        // Pre-expand the else clauses once (shared across every step's
+        // fallthrough). Null stays null (else-less form).
+        var changed = false;
+        const else_clauses = if (we.else_clauses) |clauses| try self.expandCaseClauses(clauses, &changed) else null;
 
-        return self.buildWithSteps(we.steps, 0, do_body_exp.stmts, else_clauses_exp, we.meta);
+        return self.buildWithSteps(we.steps, 0, do_body_exp.stmts, else_clauses, we.meta);
     }
 
     /// Recursive worker for `withToNestedCase`. At step index `i`, emit a
@@ -5081,17 +5003,10 @@ pub const MacroEngine = struct {
     /// runtime out-of-union safety net, not a source-level opt-out).
     fn buildReceiveClauses(self: *MacroEngine, clauses: []const ast.CaseClause, meta: ast.NodeMeta) anyerror!BuiltReceiveClauses {
         var out: std.ArrayList(ast.CaseClause) = .empty;
+        var changed = false;
+        try out.appendSlice(self.allocator, try self.expandCaseClauses(clauses, &changed));
         var arms_are_exhaustive = false;
         for (clauses) |clause| {
-            const body_exp = try self.expandBlock(clause.body);
-            const guard = if (clause.guard) |guard_expr| (try self.expandExpr(guard_expr)).expr else null;
-            try out.append(self.allocator, .{
-                .meta = clause.meta,
-                .pattern = clause.pattern,
-                .type_annotation = clause.type_annotation,
-                .guard = guard,
-                .body = body_exp.stmts,
-            });
             // An unguarded bare bind/wildcard arm catches every message, so
             // the arm set is exhaustive and needs no synthesized catch-all.
             if (clause.guard == null and patternIsIrrefutable(clause.pattern)) {
@@ -6431,6 +6346,45 @@ test "macro engine reaches fixed point" {
     // Should reach fixed point immediately (no macros to expand)
     try std.testing.expectEqual(@as(usize, 0), engine.errors.items.len);
     try std.testing.expectEqual(@as(usize, 1), expanded.structs.len);
+}
+
+test "the case that a receive becomes keeps its mark when a later pass expands an arm" {
+    // The arms of a `cond` are left to the next pass, which then builds the
+    // `case` around them again. Without the mark the checker takes the arm that
+    // the compiler added for the user's, and an unhandled message goes unseen.
+    const source =
+        \\pub union Message { Ping, Stop }
+        \\
+        \\pub struct Loop {
+        \\  pub fn run(ready :: Bool) -> i64 {
+        \\    receive Message {
+        \\      Message.Ping -> cond {
+        \\        ready -> if ready { 1 } else { 2 }
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+    var engine = MacroEngine.init(alloc, parser.interner, &collector.graph);
+    defer engine.deinit();
+    const expanded = try engine.expandProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), engine.errors.items.len);
+
+    const dispatch = expanded.structs[0].items[0].function.clauses[0].body.?[0].expr.case_expr;
+    const nested = dispatch.clauses[0].body[0].expr.case_expr.clauses[0].body[0].expr;
+    try std.testing.expect(nested.* == .case_expr);
+    try std.testing.expectEqual(@as(usize, 2), dispatch.clauses.len);
+    try std.testing.expectEqual(@as(?ast.ReceiveLowering, .{ .synthesized_catch_all_count = 1 }), dispatch.receive_lowering);
 }
 
 test "typed macro: nil in String return position is an error" {

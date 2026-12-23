@@ -630,6 +630,10 @@ pub const ErrorDecl = struct {
 /// compiler's anonymous-function namespace.
 pub const anonymous_function_name_prefix = "__anon_fn_";
 
+/// The name that a function has while its real one is still the expression in
+/// `FunctionDecl.name_expr`, so that a diagnostic has something to show.
+pub const unquoted_name_placeholder = "__unquoted_name__";
+
 pub const FunctionDecl = struct {
     meta: NodeMeta,
     name: StringId,
@@ -1602,6 +1606,25 @@ pub fn parseCanonicalIntegerWidth(digits: []const u8) ?u16 {
     }
     if (digits.len > 1 and digits[0] == '0') return null;
     return std.fmt.parseInt(u16, digits, 10) catch null;
+}
+
+/// Whether a type that is written as the word `name`, without type arguments, is
+/// a type variable: every lowercase word that names no fixed-width number type.
+/// The type store still resolves the words that name another builtin, `u13` or
+/// `i128`. Shared by the parser and the macro data decoder, so that a type means
+/// the same before and after a macro.
+pub fn isTypeVariableSpelling(name: []const u8) bool {
+    if (name.len == 0 or name[0] < 'a' or name[0] > 'z') return false;
+    const named_types = [_][]const u8{
+        "i8",    "i16", "i32", "i64",
+        "u8",    "u16", "u32", "u64",
+        "f16",   "f32", "f64", "usize",
+        "isize",
+    };
+    for (named_types) |named_type| {
+        if (std.mem.eql(u8, name, named_type)) return false;
+    }
+    return true;
 }
 
 /// Whether a name is a `u`/`i`-prefixed integer-width attempt -- the tail is

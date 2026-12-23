@@ -10,6 +10,15 @@
 // Variables: x → {:x, [], nil}
 // Calls: foo(1, 2) → {:foo, [], [1_ast, 2_ast]}
 // Operators: 1 + 2 → {:+, [], [1_ast, 2_ast]}
+// Blocks of a form: if a { b } → {:if, [], [a_ast, [do: b_ast]]}
+// Typed patterns: x :: T → {:::, [], [x_ast, T_ast]}
+// Guards: x if x > 1 → {:when, [], [x_ast, guard_ast]}
+// Arms: head -> body → {:->, [], [[head_ast], body_ast]}
+//
+// A macro is handed a program as such data, and the program goes on from what
+// the macro returns: what has no place in the data is gone from the program.
+// The test "every field of every syntax node survives the round trip through
+// macro data" fails for a field that the converter does not carry.
 // ============================================================
 
 const std = @import("std");
@@ -38,6 +47,12 @@ const AST_DATA_KIND_META_KEY = "$ast_data_kind";
 const BINARY_PAYLOAD_FORM = "$binary_payload";
 const BINARY_SEGMENT_FORM = "$binary_segment";
 const INTERPOLATION_LITERAL_FORM = "$interpolation_literal";
+/// The stand-in for source that did not parse. A program that has one never
+/// gets to run a macro, so nothing but this codec sees the form.
+const POISON_FORM = "$poison";
+/// The keyword that marks a `case` as the rest of a `receive`, with the count
+/// of arms that the macro engine added to it.
+const RECEIVE_LOWERING_META_KEY = "$receive_lowering";
 /// Prefix of the name the decoder mints for every anonymous function it
 /// reconstructs from macro data. It sits inside the compiler's
 /// anonymous-function namespace (`__anon_fn_`, which desugar uniquifies
@@ -114,6 +129,9 @@ fn isSourceValueIdentifierSpellingCached(
 const CtValueDecodeBudget = struct {
     depth_remaining: usize,
     nodes_remaining: usize,
+    /// How many quotes the value that is being decoded is inside of. Only
+    /// there may a type or the name of a function still be an `unquote`.
+    quote_depth: usize = 0,
 
     fn default() CtValueDecodeBudget {
         return .{
@@ -274,35 +292,23 @@ pub fn exprToCtValue(
             return makeTuple3WithOwnedChildren(alloc, store, form, meta, args, &owner);
         },
 
-        .anonymous_function => |v| blk: {
-            // The name atom keeps the form's shape; decoding never trusts
-            // it and mints a fresh compiler-owned name instead.
-            const name = interner.get(v.decl.name);
+        // Closure: {:fn, meta, [:name, [params...], body, return, options]}.
+        // The name atom keeps the form's shape; decoding never trusts it and
+        // mints a fresh compiler-owned name instead. The options are those of
+        // a named function's clause and are left out when there are none.
+        .anonymous_function => |v| {
+            const clause = v.decl.clauses[0];
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
-            try arg_vals.append(.{ .atom = name });
-            const params = try paramsToCtList(alloc, interner, store, v.decl.clauses[0].params);
-            try arg_vals.append(params);
-            const body = if (v.decl.clauses[0].body) |body_stmts|
-                try blockToCtValue(alloc, interner, store, body_stmts)
-            else
-                .nil;
-            try arg_vals.append(body);
-            const ret_type = if (v.decl.clauses[0].return_type) |rt|
-                try typeExprToCtValue(alloc, interner, store, rt)
-            else
-                CtValue.nil;
-            try arg_vals.append(ret_type);
-            if (v.decl.clauses[0].type_bounds.len != 0) {
-                try arg_vals.append(try typeBoundsToCtValue(alloc, interner, store, v.decl.clauses[0].type_bounds));
-            }
-            const args = try arg_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(args);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            break :blk try makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "fn" }, meta, args, &owner);
+            try arg_vals.append(.{ .atom = interner.get(v.decl.name) });
+            try arg_vals.append(try paramsToCtValue(alloc, interner, store, clause.params));
+            try arg_vals.append(if (clause.body) |body| try blockToCtValue(alloc, interner, store, body) else .nil);
+            try arg_vals.append(if (clause.return_type) |return_type| try typeExprToCtValue(alloc, interner, store, return_type) else .nil);
+            var options = TemporaryCtValueList.init(alloc, store);
+            defer options.deinit();
+            try appendClauseConditionPairs(alloc, interner, store, &options, clause);
+            if (options.values.items.len != 0) try arg_vals.append(try options.toCtList());
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "fn" }, v.meta, try arg_vals.toCtList());
         },
 
         // Pipe: {:|>, meta, [left, right]}
@@ -399,27 +405,20 @@ pub fn exprToCtValue(
             return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "if" }, meta, args, &owner);
         },
 
-        // Case: {:case, meta, [subject, [do: [clauses...]]]}
+        // Case: {:case, meta, [subject, [do: [arms...]]]}
         .case_expr => |v| {
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
             try arg_vals.append(try exprToCtValue(alloc, interner, store, v.scrutinee));
-            var clause_vals = TemporaryCtValueList.init(alloc, store);
-            defer clause_vals.deinit();
-            for (v.clauses) |clause| {
-                try clause_vals.append(try caseClauseToCtValue(alloc, interner, store, clause));
+            const do_pair = try makeKeywordPair(alloc, store, "do", try caseClausesToCtValue(alloc, interner, store, v.clauses));
+            try arg_vals.append(try makeListWithTemporaryChildren(alloc, store, &.{do_pair}));
+            var meta_pairs = TemporaryCtValueList.init(alloc, store);
+            defer meta_pairs.deinit();
+            try appendMetaKeywordPairs(alloc, store, &meta_pairs, v.meta, null);
+            if (v.receive_lowering) |lowering| {
+                try meta_pairs.append(try makeKeywordPair(alloc, store, RECEIVE_LOWERING_META_KEY, .{ .int = @intCast(lowering.synthesized_catch_all_count) }));
             }
-            const clauses_list = try clause_vals.toCtList();
-            const do_pair = try makeKeywordPair(alloc, store, "do", clauses_list);
-            const kw_list = try makeListWithTemporaryChildren(alloc, store, &.{do_pair});
-            try arg_vals.append(kw_list);
-            const args = try arg_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(args);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "case" }, meta, args, &owner);
+            return makeTuple3WithMetaPairsAndArgs(alloc, store, .{ .atom = "case" }, &meta_pairs, try arg_vals.toCtList());
         },
 
         // Struct ref: {:__aliases__, meta, [:Part1, :Part2, ...]}
@@ -507,14 +506,7 @@ pub fn exprToCtValue(
             defer arg_vals.deinit();
             try arg_vals.append(try exprToCtValue(alloc, interner, store, v.chain));
             const handler = switch (v.handler) {
-                .block => |clauses| blk: {
-                    var clause_vals = TemporaryCtValueList.init(alloc, store);
-                    defer clause_vals.deinit();
-                    for (clauses) |clause| {
-                        try clause_vals.append(try caseClauseToCtValue(alloc, interner, store, clause));
-                    }
-                    break :blk try clause_vals.toCtList();
-                },
+                .block => |clauses| try caseClausesToCtValue(alloc, interner, store, clauses),
                 .function => |func| try exprToCtValue(alloc, interner, store, func),
             };
             try arg_vals.append(handler);
@@ -527,7 +519,8 @@ pub fn exprToCtValue(
             return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "~>" }, meta, args, &owner);
         },
 
-        // Map: {:%{}, meta, [pairs...]}
+        // Map: {:%{}, meta, [pairs...]}. An update of another map has that map
+        // before the pairs: {:%{}, meta, [{:|, [], [source, [pairs...]]}]}
         .map => |v| {
             var pair_vals = TemporaryCtValueList.init(alloc, store);
             defer pair_vals.deinit();
@@ -542,13 +535,18 @@ pub fn exprToCtValue(
                 pair_owner.release();
                 try pair_vals.append(pair);
             }
-            const args = try pair_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(args);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "%{}" }, meta, args, &owner);
+            var args = try pair_vals.toCtList();
+            if (v.update_source) |source| {
+                var update_vals = TemporaryCtValueList.init(alloc, store);
+                defer update_vals.deinit();
+                // `append` takes the pairs over even when it fails.
+                try update_vals.append(args);
+                try update_vals.append(try exprToCtValue(alloc, interner, store, source));
+                std.mem.swap(CtValue, &update_vals.values.items[0], &update_vals.values.items[1]);
+                const update = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "|" }, try update_vals.toCtList());
+                args = try makeListWithTemporaryChildren(alloc, store, &.{update});
+            }
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "%{}" }, v.meta, args);
         },
 
         // Struct: {:%, meta, [name, {:%{}, [], [fields...]}, update_source_or_nil]}
@@ -686,171 +684,67 @@ pub fn exprToCtValue(
             try owner.adopt(meta);
             return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "raise" }, meta, args, &owner);
         },
-        // {:try_rescue, meta, [do: body, rescue: [clauses...], after: cleanup_or_nil]}
-        // where each rescue clause is {:->, [], [[pattern], body]}, mirroring
-        // the `cond`/`case` arm serialization.
+        // {:try_rescue, meta, [do: body, rescue: [arms...], after: cleanup_or_nil]}
         .try_rescue => |v| {
             var kw_vals = TemporaryCtValueList.init(alloc, store);
             defer kw_vals.deinit();
-            const body_val = try blockToCtValue(alloc, interner, store, v.body);
-            try kw_vals.append(try makeKeywordPair(alloc, store, "do", body_val));
-            var clause_vals = TemporaryCtValueList.init(alloc, store);
-            defer clause_vals.deinit();
-            for (v.rescue_clauses) |clause| {
-                var clause_arg_vals = TemporaryCtValueList.init(alloc, store);
-                defer clause_arg_vals.deinit();
-                const pat = try patternToCtValue(alloc, interner, store, clause.pattern);
-                const pat_list = try makeListWithTemporaryChildren(alloc, store, &.{pat});
-                try clause_arg_vals.append(pat_list);
-                const clause_body = try blockToCtValue(alloc, interner, store, clause.body);
-                try clause_arg_vals.append(clause_body);
-                const clause_args = try clause_arg_vals.toCtList();
-                var clause_owner = TemporaryCtValueOwner.init(alloc, store);
-                defer clause_owner.deinit();
-                try clause_owner.adopt(clause_args);
-                const clause_meta = try emptyList(alloc, store);
-                try clause_owner.adopt(clause_meta);
-                try clause_vals.append(try makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "->" }, clause_meta, clause_args, &clause_owner));
-            }
-            const clauses_list = try clause_vals.toCtList();
-            try kw_vals.append(try makeKeywordPair(alloc, store, "rescue", clauses_list));
-            const after_val: CtValue = if (v.after_block) |cleanup|
+            try kw_vals.append(try makeKeywordPair(alloc, store, "do", try blockToCtValue(alloc, interner, store, v.body)));
+            try kw_vals.append(try makeKeywordPair(alloc, store, "rescue", try caseClausesToCtValue(alloc, interner, store, v.rescue_clauses)));
+            try kw_vals.append(try makeKeywordPair(alloc, store, "after", if (v.after_block) |cleanup|
                 try blockToCtValue(alloc, interner, store, cleanup)
             else
-                CtValue.nil;
-            try kw_vals.append(try makeKeywordPair(alloc, store, "after", after_val));
-            const kw_list = try kw_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(kw_list);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "try_rescue" }, meta, kw_list, &owner);
+                .nil));
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "try_rescue" }, v.meta, try kw_vals.toCtList());
         },
+        // {:with, meta, [steps: [steps...], do: body, else: arms_or_nil]}. A step
+        // is an arm with `<-` for its arrow: {:<-, meta, [[pattern], value]}
         .with_expr => |v| {
-            // {:with, meta, [steps: [steps...], do: do_body, else: clauses_or_nil]}
-            // where each step is {:<-, meta, [[pattern], expr]} (mirroring
-            // the `->` clause encoding but tagged `<-` to denote a bind
-            // step) and each else clause is {:->, [], [[pattern], body]}.
-            // `with` is desugared to nested `case` during macro expansion,
-            // so this round-trip only matters for `with` appearing inside a
-            // quoted macro body.
             var step_vals = TemporaryCtValueList.init(alloc, store);
             defer step_vals.deinit();
             for (v.steps) |step| {
                 var step_arg_vals = TemporaryCtValueList.init(alloc, store);
                 defer step_arg_vals.deinit();
-                const pat = try patternToCtValue(alloc, interner, store, step.pattern);
-                const pat_list = try makeListWithTemporaryChildren(alloc, store, &.{pat});
-                try step_arg_vals.append(pat_list);
+                const pattern = try typedPatternToCtValue(alloc, interner, store, step.pattern, step.type_annotation);
+                try step_arg_vals.append(try makeListWithTemporaryChildren(alloc, store, &.{pattern}));
                 try step_arg_vals.append(try exprToCtValue(alloc, interner, store, step.expr));
-                const step_args = try step_arg_vals.toCtList();
-                var step_owner = TemporaryCtValueOwner.init(alloc, store);
-                defer step_owner.deinit();
-                try step_owner.adopt(step_args);
-                const step_meta = try metaToList(alloc, store, step.meta, null);
-                try step_owner.adopt(step_meta);
-                try step_vals.append(try makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "<-" }, step_meta, step_args, &step_owner));
+                try step_vals.append(try makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "<-" }, step.meta, try step_arg_vals.toCtList()));
             }
-            const steps_list = try step_vals.toCtList();
             var kw_vals = TemporaryCtValueList.init(alloc, store);
             defer kw_vals.deinit();
-            try kw_vals.append(try makeKeywordPair(alloc, store, "steps", steps_list));
-            const do_val = try blockToCtValue(alloc, interner, store, v.do_body);
-            try kw_vals.append(try makeKeywordPair(alloc, store, "do", do_val));
-            const else_val: CtValue = if (v.else_clauses) |clauses| blk: {
-                var clause_vals = TemporaryCtValueList.init(alloc, store);
-                defer clause_vals.deinit();
-                for (clauses) |clause| {
-                    var clause_arg_vals = TemporaryCtValueList.init(alloc, store);
-                    defer clause_arg_vals.deinit();
-                    const pat = try patternToCtValue(alloc, interner, store, clause.pattern);
-                    const pat_list = try makeListWithTemporaryChildren(alloc, store, &.{pat});
-                    try clause_arg_vals.append(pat_list);
-                    const clause_body = try blockToCtValue(alloc, interner, store, clause.body);
-                    try clause_arg_vals.append(clause_body);
-                    const clause_args = try clause_arg_vals.toCtList();
-                    var clause_owner = TemporaryCtValueOwner.init(alloc, store);
-                    defer clause_owner.deinit();
-                    try clause_owner.adopt(clause_args);
-                    const clause_meta = try emptyList(alloc, store);
-                    try clause_owner.adopt(clause_meta);
-                    try clause_vals.append(try makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "->" }, clause_meta, clause_args, &clause_owner));
-                }
-                break :blk try clause_vals.toCtList();
-            } else CtValue.nil;
-            try kw_vals.append(try makeKeywordPair(alloc, store, "else", else_val));
-            const kw_list = try kw_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(kw_list);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "with" }, meta, kw_list, &owner);
+            try kw_vals.append(try makeKeywordPair(alloc, store, "steps", try step_vals.toCtList()));
+            try kw_vals.append(try makeKeywordPair(alloc, store, "do", try blockToCtValue(alloc, interner, store, v.do_body)));
+            try kw_vals.append(try makeKeywordPair(alloc, store, "else", if (v.else_clauses) |clauses|
+                try caseClausesToCtValue(alloc, interner, store, clauses)
+            else
+                .nil));
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "with" }, v.meta, try kw_vals.toCtList());
         },
+        // {:cond, meta, [do: [arms...]]}, an arm with its condition for a head
         .cond_expr => |v| {
-            // {:cond, meta, [do: [clauses...]]} where each clause is {:->, [], [[condition], body]}
             var clause_vals = TemporaryCtValueList.init(alloc, store);
             defer clause_vals.deinit();
             for (v.clauses) |clause| {
-                var clause_arg_vals = TemporaryCtValueList.init(alloc, store);
-                defer clause_arg_vals.deinit();
-                const cond = try exprToCtValue(alloc, interner, store, clause.condition);
-                const cond_list = try makeListWithTemporaryChildren(alloc, store, &.{cond});
-                try clause_arg_vals.append(cond_list);
-                try clause_arg_vals.append(try blockToCtValue(alloc, interner, store, clause.body));
-                const clause_args = try clause_arg_vals.toCtList();
-                var clause_owner = TemporaryCtValueOwner.init(alloc, store);
-                defer clause_owner.deinit();
-                try clause_owner.adopt(clause_args);
-                const clause_meta = try emptyList(alloc, store);
-                try clause_owner.adopt(clause_meta);
-                try clause_vals.append(try makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "->" }, clause_meta, clause_args, &clause_owner));
+                const condition = try exprToCtValue(alloc, interner, store, clause.condition);
+                try clause_vals.append(try armToCtValue(alloc, interner, store, clause.meta, condition, clause.body));
             }
-            const clauses_list = try clause_vals.toCtList();
-            const do_pair = try makeKeywordPair(alloc, store, "do", clauses_list);
-            const kw_list = try makeListWithTemporaryChildren(alloc, store, &.{do_pair});
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(kw_list);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "cond" }, meta, kw_list, &owner);
+            const do_pair = try makeKeywordPair(alloc, store, "do", try clause_vals.toCtList());
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "cond" }, v.meta, try makeListWithTemporaryChildren(alloc, store, &.{do_pair}));
         },
+        // {:receive, meta, [message_type_or_nil, [arms...], after_or_nil]}, the
+        // `after` an arm with the duration for its head
         .receive_expr => |v| {
-            // {:receive, meta, [message_type, [clauses...], after]} where each
-            // clause is {:->, [], [[pattern], body]} and `after` is nil or the
-            // list [duration, body].
-            var clause_vals = TemporaryCtValueList.init(alloc, store);
-            defer clause_vals.deinit();
-            for (v.clauses) |clause| {
-                try clause_vals.append(try caseClauseToCtValue(alloc, interner, store, clause));
-            }
-            const clauses_list = try clause_vals.toCtList();
-
-            const after_val: CtValue = if (v.after) |after| after_blk: {
-                var after_vals = TemporaryCtValueList.init(alloc, store);
-                defer after_vals.deinit();
-                try after_vals.append(try exprToCtValue(alloc, interner, store, after.duration));
-                try after_vals.append(try blockToCtValue(alloc, interner, store, after.body));
-                break :after_blk try after_vals.toCtList();
-            } else CtValue.nil;
-
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
             try arg_vals.append(if (v.message_type) |message_type|
                 try typeExprToCtValue(alloc, interner, store, message_type)
             else
-                CtValue.nil);
-            try arg_vals.append(clauses_list);
-            try arg_vals.append(after_val);
-            const args = try arg_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(args);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "receive" }, meta, args, &owner);
+                .nil);
+            try arg_vals.append(try caseClausesToCtValue(alloc, interner, store, v.clauses));
+            try arg_vals.append(if (v.after) |after|
+                try armToCtValue(alloc, interner, store, after.meta, try exprToCtValue(alloc, interner, store, after.duration), after.body)
+            else
+                .nil);
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "receive" }, v.meta, try arg_vals.toCtList());
         },
         .attr_ref => |v| {
             const name: CtValue = .{ .atom = interner.get(v.name) };
@@ -910,12 +804,11 @@ pub fn exprToCtValue(
         // For comprehension: {:for, meta, [var_pattern, iterable, filter_or_nil, body]}
         // var_pattern is the full Pattern serialization — supports tuple
         // destructure (`{k, v}`), tagged tuples (`{:ok, n}`), cons heads,
-        // wildcards, etc. — going through the same patternToCtValue helper
-        // that case-arms and function params use.
+        // wildcards, etc. — with its type, encoded like the pattern of an arm.
         .for_expr => |v| {
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
-            try arg_vals.append(try patternToCtValue(alloc, interner, store, v.var_pattern));
+            try arg_vals.append(try typedPatternToCtValue(alloc, interner, store, v.var_pattern, v.var_type_annotation));
             try arg_vals.append(try exprToCtValue(alloc, interner, store, v.iterable));
             try arg_vals.append(if (v.filter) |f| try exprToCtValue(alloc, interner, store, f) else CtValue.nil);
             try arg_vals.append(try exprToCtValue(alloc, interner, store, v.body));
@@ -944,26 +837,17 @@ pub fn exprToCtValue(
             return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = ".." }, meta, args, &owner);
         },
 
-        // List cons expression: {:cons, meta, [head, tail]}
+        // List cons expression: {:|, meta, [[head], tail]}, like the pattern
         .list_cons_expr => |v| {
+            const head = try exprToCtValue(alloc, interner, store, v.head);
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
-            try arg_vals.append(try exprToCtValue(alloc, interner, store, v.head));
+            try arg_vals.append(try makeListWithTemporaryChildren(alloc, store, &.{head}));
             try arg_vals.append(try exprToCtValue(alloc, interner, store, v.tail));
-            const args = try arg_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(args);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "cons" }, meta, args, &owner);
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "|" }, v.meta, try arg_vals.toCtList());
         },
 
-        // Poison sentinel (Phase 4.b): a parse-error placeholder. Reflected as
-        // `{:__poison__, meta, nil}` so a `quote`/macro round-trip stays
-        // well-formed; it never reaches a real compile (the program already
-        // failed parsing).
-        .poison => |v| return makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = "__poison__" }, try metaToList(alloc, store, v.meta, null), .nil),
+        .poison => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = POISON_FORM }, try metaToList(alloc, store, v.meta, null), .nil),
     };
 }
 
@@ -981,30 +865,44 @@ pub fn stmtToCtValue(
             defer arg_vals.deinit();
             try arg_vals.append(try patternToCtValue(alloc, interner, store, a.pattern));
             try arg_vals.append(try exprToCtValue(alloc, interner, store, a.value));
-            const args = try arg_vals.toCtList();
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "=" }, args);
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "=" }, a.meta, try arg_vals.toCtList());
         },
-        .function_decl => |f| return functionDeclToCtValue(alloc, interner, store, f),
-        .macro_decl => |m| {
-            const fn_ct = try functionDeclToCtValue(alloc, interner, store, m);
-            if (fn_ct == .tuple and fn_ct.tuple.elems.len == 3) {
-                @constCast(fn_ct.tuple.elems)[0] = .{ .atom = "macro" };
-            }
-            return fn_ct;
-        },
-        .import_decl => |id| {
-            var parts = TemporaryCtValueList.init(alloc, store);
-            defer parts.deinit();
-            for (id.struct_path.parts) |part| {
-                try parts.append(CtValue{ .atom = interner.get(part) });
-            }
-            const aliases_args = try parts.toCtList();
-            const aliases = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, aliases_args);
-            const args = try makeListWithTemporaryChildren(alloc, store, &.{aliases});
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "import" }, args);
-        },
-        .attribute => |attr| return attributeDeclToCtValue(alloc, interner, store, attr),
+        .function_decl => |f| functionDeclToCtValue(alloc, interner, store, "fn", f),
+        .macro_decl => |m| functionDeclToCtValue(alloc, interner, store, "macro", m),
+        .import_decl => |id| importDeclToCtValue(alloc, interner, store, id),
+        .attribute => |attr| attributeDeclToCtValue(alloc, interner, store, attr),
     };
+}
+
+/// Convert an import to CtValue: {:import, meta, [path]}, with
+/// `[only: [entries...]]` or `[except: [entries...]]` after the path when it
+/// has a filter. An entry is the pair `{:name, arity}` or `{:type, :Name}`.
+fn importDeclToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    decl: *const ast.ImportDecl,
+) error{OutOfMemory}!CtValue {
+    var arg_vals = TemporaryCtValueList.init(alloc, store);
+    defer arg_vals.deinit();
+    try arg_vals.append(try structNameToCtValue(alloc, interner, store, decl.struct_path));
+    if (decl.filter) |filter| {
+        const key: []const u8, const entries = switch (filter) {
+            .only => |entries| .{ "only", entries },
+            .except => |entries| .{ "except", entries },
+        };
+        var entry_vals = TemporaryCtValueList.init(alloc, store);
+        defer entry_vals.deinit();
+        for (entries) |entry| {
+            try entry_vals.append(switch (entry) {
+                .function => |function| try makeKeywordPair(alloc, store, interner.get(function.name), .{ .int = @intCast(function.arity) }),
+                .type_import => |type_name| try makeKeywordPair(alloc, store, "type", .{ .atom = interner.get(type_name) }),
+            });
+        }
+        const pair = try makeKeywordPair(alloc, store, key, try entry_vals.toCtList());
+        try arg_vals.append(try makeListWithTemporaryChildren(alloc, store, &.{pair}));
+    }
+    return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "import" }, decl.meta, try arg_vals.toCtList());
 }
 
 fn attributeDeclToCtValue(
@@ -1021,7 +919,7 @@ fn attributeDeclToCtValue(
         try arg_vals.append(try exprToCtValue(alloc, interner, store, val));
     }
     // Type-carrying attributes (`@receives(M)`, `@name :: T = value`)
-    // append the type as a THIRD slot — `{:@, [], [name, value|nil,
+    // append the type as a THIRD slot — `{:@, meta, [name, value|nil,
     // type]}` — so the attribute round-trips through quote/decl codecs
     // with its `type_expr` intact. A type-only attribute keeps an
     // explicit nil value slot so the type slot's position is stable;
@@ -1033,30 +931,65 @@ fn attributeDeclToCtValue(
         }
         try arg_vals.append(try typeExprToCtValue(alloc, interner, store, type_expr));
     }
-    const args = try arg_vals.toCtList();
-    return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "@" }, args);
+    return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "@" }, attr.meta, try arg_vals.toCtList());
 }
 
-/// Convert a case clause to CtValue: {:->, meta, [[pattern], body]}
-fn caseClauseToCtValue(
+/// Convert the arms of a `case`, `~>`, `receive`, `rescue` or `else` to the list
+/// that every one of them carries.
+fn caseClausesToCtValue(
     alloc: Allocator,
     interner: *const ast.StringInterner,
     store: *AllocationStore,
-    clause: ast.CaseClause,
+    clauses: []const ast.CaseClause,
 ) error{OutOfMemory}!CtValue {
-    // Pattern as a list (like Elixir: left side of -> is always a list)
-    const pat_val = try patternToCtValue(alloc, interner, store, clause.pattern);
-    const pattern_list = try makeListWithTemporaryChildren(alloc, store, &.{pat_val});
+    var clause_vals = TemporaryCtValueList.init(alloc, store);
+    defer clause_vals.deinit();
+    for (clauses) |clause| {
+        var head = try typedPatternToCtValue(alloc, interner, store, clause.pattern, clause.type_annotation);
+        if (clause.guard) |guard| {
+            // {:when, [], [pattern, guard]}
+            var guarded_vals = TemporaryCtValueList.init(alloc, store);
+            defer guarded_vals.deinit();
+            try guarded_vals.append(head);
+            try guarded_vals.append(try exprToCtValue(alloc, interner, store, guard));
+            head = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "when" }, try guarded_vals.toCtList());
+        }
+        try clause_vals.append(try armToCtValue(alloc, interner, store, clause.meta, head, clause.body));
+    }
+    return clause_vals.toCtList();
+}
 
-    // Body
+/// An arm, {:->, meta, [[head], body]}. Takes `head` over, and like in Elixir
+/// the left side of the arrow is always a list.
+fn armToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    meta: ast.NodeMeta,
+    head: CtValue,
+    body: []const ast.Stmt,
+) error{OutOfMemory}!CtValue {
     var arg_vals = TemporaryCtValueList.init(alloc, store);
     defer arg_vals.deinit();
-    try arg_vals.append(pattern_list);
-    const body = try blockToCtValue(alloc, interner, store, clause.body);
-    try arg_vals.append(body);
+    try arg_vals.append(try makeListWithTemporaryChildren(alloc, store, &.{head}));
+    try arg_vals.append(try blockToCtValue(alloc, interner, store, body));
+    return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "->" }, meta, try arg_vals.toCtList());
+}
 
-    const args = try arg_vals.toCtList();
-    return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "->" }, args);
+/// The pattern of an arm, a `with` step or a `for` with its type, which look like
+/// a parameter.
+fn typedPatternToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    pattern: *const ast.Pattern,
+    type_annotation: ?*const ast.TypeExpr,
+) error{OutOfMemory}!CtValue {
+    return paramToCtValue(alloc, interner, store, .{
+        .meta = pattern.getMeta(),
+        .pattern = pattern,
+        .type_annotation = type_annotation,
+    });
 }
 
 /// Convert a pattern to CtValue.
@@ -1121,16 +1054,9 @@ pub fn patternToCtValue(
         },
         .struct_pattern => |v| {
             // {:%, meta, [struct_name, {:%{}, [], [field_pairs...]}]}
-            var parts = TemporaryCtValueList.init(alloc, store);
-            defer parts.deinit();
-            for (v.struct_name.parts) |part| {
-                try parts.append(CtValue{ .atom = interner.get(part) });
-            }
-            const name_args = try parts.toCtList();
-            const name_val = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, name_args);
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
-            try arg_vals.append(name_val);
+            try arg_vals.append(try structNameToCtValue(alloc, interner, store, v.struct_name));
 
             var field_vals = TemporaryCtValueList.init(alloc, store);
             defer field_vals.deinit();
@@ -1168,19 +1094,17 @@ pub fn patternToCtValue(
             // Encode as {:variant, meta, [qualifier_aliases, payload_pattern_or_nil]}.
             // The CtValue surface is consumed by quote/unquote and intentionally
             // mirrors Elixir's Macro.escape shape — qualifier becomes an
-            // `__aliases__` list, payload becomes the destructuring pattern or
-            // nil for nullary variants. Type-args are omitted from the CtValue
-            // surface (they're irrelevant to AST-walking macros).
-            var parts = TemporaryCtValueList.init(alloc, store);
-            defer parts.deinit();
-            for (v.qualifier.parts) |part| {
-                try parts.append(CtValue{ .atom = interner.get(part) });
-            }
-            const alias_args = try parts.toCtList();
-            const aliases = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, alias_args);
+            // `__aliases__` list, with its type arguments where a constructor
+            // of the variant has them, payload becomes the destructuring
+            // pattern or nil for nullary variants.
+            const qualifier = ast.Expr{ .struct_ref = .{
+                .meta = .{ .span = v.qualifier.span },
+                .name = v.qualifier,
+                .type_args = v.type_args,
+            } };
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
-            try arg_vals.append(aliases);
+            try arg_vals.append(try exprToCtValue(alloc, interner, store, &qualifier));
             const payload_val: CtValue = if (v.payload) |p|
                 try patternToCtValue(alloc, interner, store, p)
             else
@@ -1698,6 +1622,23 @@ fn makeTuple3WithEmptyMetaAndArgs(
     return makeTuple3WithOwnedChildren(alloc, store, form, meta, args, &owner);
 }
 
+/// A node whose metadata has keywords of its own. Takes `args` over, and what is
+/// in `meta_pairs`.
+fn makeTuple3WithMetaPairsAndArgs(
+    alloc: Allocator,
+    store: *AllocationStore,
+    form: CtValue,
+    meta_pairs: *TemporaryCtValueList,
+    args: CtValue,
+) !CtValue {
+    var owner = TemporaryCtValueOwner.init(alloc, store);
+    defer owner.deinit();
+    try owner.adopt(args);
+    const meta = try meta_pairs.toCtList();
+    try owner.adopt(meta);
+    return makeTuple3WithOwnedChildren(alloc, store, form, meta, args, &owner);
+}
+
 /// Convert NodeMeta to a keyword list CtValue.
 fn metaToList(alloc: Allocator, store: *AllocationStore, meta: ast.NodeMeta, type_name: ?[]const u8) !CtValue {
     var pairs = TemporaryCtValueList.init(alloc, store);
@@ -1853,23 +1794,27 @@ fn structExprMetaWithTypeArgs(
     return pairs.toCtList();
 }
 
-/// Read the `type_args_parens` boolean keyword the struct_expr encoder
-/// stashes on the meta list (see `structExprMetaWithTypeArgs`). Returns
-/// true only for the explicit-empty-parens `%Box(){...}` shape; the
-/// common `%Box{...}` form omits the marker, and the
-/// `type_args`-bearing `%Box(i64){...}` form recovers the flag from a
-/// non-empty decoded `type_args` at the call site.
-fn structExprParensFlagFromMeta(meta_value: CtValue) bool {
-    if (meta_value != .list) return false;
-    for (meta_value.list.elems) |pair| {
-        if (pair != .tuple or pair.tuple.elems.len != 2) continue;
-        const key = pair.tuple.elems[0];
-        if (key != .atom) continue;
-        if (!std.mem.eql(u8, key.atom, "type_args_parens")) continue;
-        const flag = pair.tuple.elems[1];
-        if (flag == .bool_val) return flag.bool_val;
+/// The value of `key` in the keyword list `pairs`, `[key: value, ...]`. Null when
+/// it is not there and when `pairs` is no keyword list. The arguments of a call
+/// are nodes and lists, never pairs, which tells `case x { ... }` from a call
+/// of something that is named `case`.
+pub fn keywordValue(pairs: CtValue, key: []const u8) ?CtValue {
+    if (pairs != .list) return null;
+    for (pairs.list.elems) |pair| {
+        if (pair != .tuple or pair.tuple.elems.len != 2 or pair.tuple.elems[0] != .atom) continue;
+        if (std.mem.eql(u8, pair.tuple.elems[0].atom, key)) return pair.tuple.elems[1];
     }
-    return false;
+    return null;
+}
+
+/// The arguments of `value` when it is the node `{form, meta, [args...]}` with
+/// `count` of them.
+pub fn nodeArguments(value: CtValue, form: []const u8, count: usize) ?[]const CtValue {
+    if (value != .tuple or value.tuple.elems.len != 3) return null;
+    const node = value.tuple.elems;
+    if (node[0] != .atom or !std.mem.eql(u8, node[0].atom, form)) return null;
+    if (node[2] != .list or node[2].list.elems.len != count) return null;
+    return node[2].list.elems;
 }
 
 /// Convert a block ([]const Stmt) to CtValue.
@@ -1892,28 +1837,19 @@ fn blockToCtValue(
     return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__block__" }, args);
 }
 
-fn paramsToCtList(
+/// The name of a struct as a node: {:__aliases__, [], [:Part, ...]}
+fn structNameToCtValue(
     alloc: Allocator,
     interner: *const ast.StringInterner,
     store: *AllocationStore,
-    params: []const ast.Param,
+    name: ast.StructName,
 ) error{OutOfMemory}!CtValue {
-    var vals = TemporaryCtValueList.init(alloc, store);
-    defer vals.deinit();
-    for (params) |param| {
-        const pat = try patternToCtValue(alloc, interner, store, param.pattern);
-        if (param.type_annotation) |type_expr| {
-            var arg_vals = TemporaryCtValueList.init(alloc, store);
-            defer arg_vals.deinit();
-            try arg_vals.append(pat);
-            try arg_vals.append(try typeExprToCtValue(alloc, interner, store, type_expr));
-            const args = try arg_vals.toCtList();
-            try vals.append(try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "::" }, args));
-        } else {
-            try vals.append(pat);
-        }
+    var parts = TemporaryCtValueList.init(alloc, store);
+    defer parts.deinit();
+    for (name.parts) |part| {
+        try parts.append(CtValue{ .atom = interner.get(part) });
     }
-    return vals.toCtList();
+    return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, try parts.toCtList());
 }
 
 /// Convert a call's callee to the form atom/node.
@@ -1981,42 +1917,32 @@ fn unopToString(op: ast.UnaryOp.Op) []const u8 {
 // Reverse conversion: CtValue 3-tuple → ast.Expr
 // ============================================================
 
-/// Decode an `{:__aliases__, meta, [:Part1, :Part2, ...]}` CtValue
-/// 3-tuple back into a `.struct_ref` AST node, reconstructing any
-/// parametric `type_args` the encoder stashed on the meta keyword
-/// list (see `structRefMetaWithTypeArgs`). Shared by the two decode
-/// sites that can encounter an `__aliases__` form: a bare struct
-/// reference (`Option(i64).None`) and a parametric variant
-/// constructor used as a *call callee* (`Option(i64).Some(42)`,
-/// whose call form slot holds this very 3-tuple). `aliases_tuple`
-/// MUST be a 3-tuple whose first element is the `__aliases__` atom.
+/// The type arguments that `structRefMetaWithTypeArgs` keeps in the metadata of
+/// a struct name, none when there is no such keyword.
 fn structRefTypeArgsFromMetaBudgeted(
     alloc: Allocator,
     interner: *ast.StringInterner,
     meta_value: CtValue,
     budget: *CtValueDecodeBudget,
 ) CtValueDecodeError![]const *const ast.TypeExpr {
-    if (meta_value != .list) return &.{};
-
-    for (meta_value.list.elems) |pair| {
-        if (pair != .tuple or pair.tuple.elems.len != 2) continue;
-        const key = pair.tuple.elems[0];
-        if (key != .atom) continue;
-        if (!std.mem.eql(u8, key.atom, "type_args")) continue;
-        const args_val = pair.tuple.elems[1];
-        if (args_val != .list) continue;
-
-        var decoded = DecodedTypeExprList.init(alloc);
-        defer decoded.deinit();
-        for (args_val.list.elems) |arg_ct| {
-            try decoded.append(try ctValueToTypeExprBudgeted(alloc, interner, arg_ct, budget));
-        }
-        return decoded.takeOwnedSlice();
+    const args_val = keywordValue(meta_value, "type_args") orelse return &.{};
+    if (args_val != .list) return error.InvalidCtValueShape;
+    var decoded = DecodedTypeExprList.init(alloc);
+    defer decoded.deinit();
+    for (args_val.list.elems) |arg_ct| {
+        try decoded.append(try ctValueToTypeExprBudgeted(alloc, interner, arg_ct, budget));
     }
-
-    return &.{};
+    return decoded.takeOwnedSlice();
 }
 
+/// Decode an `{:__aliases__, meta, [:Part1, :Part2, ...]}` CtValue
+/// 3-tuple back into a `.struct_ref` AST node with any parametric
+/// `type_args`. Shared by the two decode sites that can encounter
+/// this form: a bare struct reference (`Option(i64).None`) and a
+/// parametric variant constructor used as a *call callee*
+/// (`Option(i64).Some(42)`, whose call form slot holds this very
+/// 3-tuple). `aliases_tuple` MUST be a 3-tuple whose first element is
+/// the `__aliases__` atom. Takes `node_meta` over when it succeeds.
 fn aliasesTupleToStructRef(
     alloc: Allocator,
     interner: *ast.StringInterner,
@@ -2024,55 +1950,51 @@ fn aliasesTupleToStructRef(
     node_meta: ast.NodeMeta,
     budget: *CtValueDecodeBudget,
 ) CtValueDecodeError!*const ast.Expr {
-    try budget.enter();
-    defer budget.leave();
-
     const elems = aliases_tuple.tuple.elems;
-    const meta_value = elems[1];
-    const args_value = elems[2];
-
-    // Decode parametric type-args from the meta keyword list, mirroring
-    // the bare-`__aliases__` decode arm in `ctValueToExpr`.
-    const owned_meta = node_meta;
-    errdefer deinitDecodedMeta(alloc, owned_meta);
-
-    const type_args = try structRefTypeArgsFromMetaBudgeted(alloc, interner, meta_value, budget);
+    const type_args = try structRefTypeArgsFromMetaBudgeted(alloc, interner, elems[1], budget);
     errdefer deinitDecodedTypeExprSlice(alloc, type_args);
-
-    const expr = try alloc.create(ast.Expr);
-    errdefer alloc.destroy(expr);
-    const name_parts = try aliasesArgsToNameParts(alloc, interner, args_value);
+    const name_parts = try aliasesArgsToNameParts(alloc, interner, elems[2]);
     errdefer freeDecodedSlice(alloc, name_parts);
-
+    const expr = try alloc.create(ast.Expr);
     expr.* = .{ .struct_ref = .{
-        .meta = owned_meta,
-        .name = .{ .parts = name_parts, .span = owned_meta.span },
+        .meta = node_meta,
+        .name = .{ .parts = name_parts, .span = node_meta.span },
         .type_args = type_args,
     } };
     return expr;
 }
 
 /// Decode the atom segments of an `{:__aliases__, meta, [:Part, ...]}` args
-/// list into owned struct-name parts (empty for a non-list).
+/// list into owned struct-name parts.
 fn aliasesArgsToNameParts(
     alloc: Allocator,
     interner: *ast.StringInterner,
     args_value: CtValue,
 ) CtValueDecodeError![]const ast.StringId {
-    var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-    defer parts.deinit(alloc);
-    if (args_value == .list) {
-        for (args_value.list.elems) |elem| {
-            if (elem == .atom) {
-                try parts.append(alloc, try interner.intern(elem.atom));
-            }
-        }
+    if (args_value != .list or args_value.list.elems.len == 0) return error.InvalidCtValueShape;
+    const parts = try alloc.alloc(ast.StringId, args_value.list.elems.len);
+    errdefer alloc.free(parts);
+    for (args_value.list.elems, parts) |segment, *part| {
+        if (segment != .atom) return error.InvalidCtValueShape;
+        part.* = try interner.intern(segment.atom);
     }
-    return try parts.toOwnedSlice(alloc);
+    return parts;
+}
+
+/// Decode `{:__aliases__, meta, [:Part, ...]}` into the struct name it stands for.
+fn ctValueToStructName(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    span: ast.SourceSpan,
+) CtValueDecodeError!ast.StructName {
+    if (value != .tuple or value.tuple.elems.len != 3 or value.tuple.elems[0] != .atom or
+        !std.mem.eql(u8, value.tuple.elems[0].atom, "__aliases__")) return error.InvalidCtValueShape;
+    return .{ .parts = try aliasesArgsToNameParts(alloc, interner, value.tuple.elems[2]), .span = span };
 }
 
 /// Encode a clause's `where` bounds as a keyword list
-/// `[variable: {:__aliases__, [], [:Part, ...]}, ...]`: each bound's struct
+/// `[variable: {:__aliases__, meta, [:Part, ...]}, ...]`: each bound's struct
 /// name in the same `__aliases__` form a struct reference encodes to.
 fn typeBoundsToCtValue(
     alloc: Allocator,
@@ -2091,41 +2013,35 @@ fn typeBoundsToCtValue(
 
 /// Decode the `where` keyword list `typeBoundsToCtValue` produces into owned
 /// `ast.TypeBound`s. Anything but that shape is `InvalidCtValueShape`.
-fn ctValueToTypeBounds(
+fn ctValueToTypeBoundsBudgeted(
     alloc: Allocator,
     interner: *ast.StringInterner,
     value: CtValue,
+    budget: *CtValueDecodeBudget,
 ) CtValueDecodeError![]const ast.TypeBound {
     if (value != .list) return error.InvalidCtValueShape;
-    var bounds: std.ArrayListUnmanaged(ast.TypeBound) = .empty;
-    errdefer {
-        for (bounds.items) |bound| deinitDecodedStructName(alloc, bound.bound);
-        bounds.deinit(alloc);
-    }
+    var bounds = DecodedTypeBoundList.init(alloc);
+    defer bounds.deinit();
     for (value.list.elems) |pair| {
         if (pair != .tuple or pair.tuple.elems.len != 2 or pair.tuple.elems[0] != .atom) return error.InvalidCtValueShape;
-        const aliases = pair.tuple.elems[1];
-        if (aliases != .tuple or aliases.tuple.elems.len != 3 or aliases.tuple.elems[0] != .atom or
-            !std.mem.eql(u8, aliases.tuple.elems[0].atom, "__aliases__")) return error.InvalidCtValueShape;
-        const name_args = aliases.tuple.elems[2];
-        if (name_args != .list or name_args.list.elems.len == 0) return error.InvalidCtValueShape;
-        for (name_args.list.elems) |part| {
-            if (part != .atom) return error.InvalidCtValueShape;
-        }
+        const reference = pair.tuple.elems[1];
+        const name = try ctValueToStructName(alloc, interner, reference, .{ .start = 0, .end = 0 });
+        errdefer deinitDecodedStructName(alloc, name);
+        const meta = try keywordListToMetaBudgeted(alloc, reference.tuple.elems[1], budget);
+        errdefer deinitDecodedMeta(alloc, meta);
         const variable = try interner.intern(pair.tuple.elems[0].atom);
-        const parts = try aliasesArgsToNameParts(alloc, interner, name_args);
-        errdefer freeDecodedSlice(alloc, parts);
-        try bounds.append(alloc, .{
-            .meta = .{ .span = .{ .start = 0, .end = 0 } },
-            .variable = variable,
-            .bound = .{ .parts = parts, .span = .{ .start = 0, .end = 0 } },
-        });
+        try bounds.items.append(alloc, .{ .meta = meta, .variable = variable, .bound = .{ .parts = name.parts, .span = meta.span } });
     }
-    return try bounds.toOwnedSlice(alloc);
+    return bounds.takeOwnedSlice();
+}
+
+fn deinitDecodedTypeBound(alloc: Allocator, bound: ast.TypeBound) void {
+    deinitDecodedStructName(alloc, bound.bound);
+    deinitDecodedMeta(alloc, bound.meta);
 }
 
 fn deinitDecodedTypeBoundSlice(alloc: Allocator, bounds: []const ast.TypeBound) void {
-    for (bounds) |bound| deinitDecodedStructName(alloc, bound.bound);
+    for (bounds) |bound| deinitDecodedTypeBound(alloc, bound);
     freeDecodedSlice(alloc, bounds);
 }
 
@@ -2232,6 +2148,7 @@ fn deinitDecodedExpr(alloc: Allocator, expr: *const ast.Expr) void {
             if (receive_expr.after) |after| {
                 deinitDecodedExpr(alloc, after.duration);
                 deinitDecodedStmtSlice(alloc, after.body);
+                deinitDecodedMeta(alloc, after.meta);
             }
             deinitDecodedMeta(alloc, receive_expr.meta);
         },
@@ -2437,11 +2354,10 @@ fn deinitDecodedTypeExpr(alloc: Allocator, type_expr: *const ast.TypeExpr) void 
             deinitDecodedTypeExpr(alloc, paren.inner);
             deinitDecodedMeta(alloc, paren.meta);
         },
-        // Never DECODED: the type decoder rejects an escaped
-        // `{:unquote, …}` node (`InvalidCtValueShape`), so a decoded
-        // tree cannot contain this variant. Only its own meta would
-        // need release if that invariant ever changed.
-        .unquote_expr => |unquote| deinitDecodedMeta(alloc, unquote.meta),
+        .unquote_expr => |unquote| {
+            deinitDecodedExpr(alloc, unquote.expr);
+            deinitDecodedMeta(alloc, unquote.meta);
+        },
     }
     alloc.destroy(mutable);
 }
@@ -2527,10 +2443,16 @@ fn deinitDecodedStructDecl(alloc: Allocator, decl: *const ast.StructDecl) void {
     const mutable = @constCast(decl);
     deinitDecodedStructName(alloc, mutable.name);
     freeDecodedSlice(alloc, mutable.type_params);
+    deinitDecodedTypeParamDefaults(alloc, mutable.type_param_defaults);
     deinitDecodedStructItemSlice(alloc, mutable.items);
     deinitDecodedStructFieldDeclSlice(alloc, mutable.fields);
     deinitDecodedMeta(alloc, mutable.meta);
     alloc.destroy(mutable);
+}
+
+fn deinitDecodedTypeParamDefaults(alloc: Allocator, defaults: []const ?*const ast.TypeExpr) void {
+    for (defaults) |default| if (default) |type_expr| deinitDecodedTypeExpr(alloc, type_expr);
+    freeDecodedSlice(alloc, defaults);
 }
 
 fn deinitDecodedUnionDecl(alloc: Allocator, decl: *const ast.UnionDecl) void {
@@ -2828,8 +2750,13 @@ const DecodedStructPatternFieldList = DecodedListGuard(ast.StructPatternField, d
 const DecodedBinarySegmentList = DecodedListGuard(ast.BinarySegment, deinitDecodedBinarySegment);
 const DecodedTypeMapFieldList = DecodedListGuard(ast.TypeMapField, deinitDecodedTypeMapField);
 const DecodedParamList = DecodedListGuard(ast.Param, deinitDecodedParam);
+const DecodedTypeBoundList = DecodedListGuard(ast.TypeBound, deinitDecodedTypeBound);
 const DecodedFunctionClauseList = DecodedListGuard(ast.FunctionClause, deinitDecodedFunctionClause);
 const DecodedStructFieldDeclList = DecodedListGuard(ast.StructFieldDecl, deinitDecodedStructFieldDecl);
+const DecodedStructItemList = DecodedListGuard(ast.StructItem, deinitDecodedStructItem);
+const DecodedTypeParamList = DecodedListGuard(ast.TypeParam, deinitDecodedTypeParam);
+const DecodedTypeStructFieldList = DecodedListGuard(ast.TypeStructField, deinitDecodedTypeStructField);
+const DecodedWithStepList = DecodedListGuard(ast.WithStep, deinitDecodedWithStep);
 const DecodedUnionVariantList = DecodedListGuard(ast.UnionVariant, deinitDecodedUnionVariant);
 
 fn isEncodedBinarySegment(value: CtValue) bool {
@@ -3134,57 +3061,104 @@ fn decodedStructFieldBudgeted(
     return .{ .name = name, .value = value };
 }
 
-fn decodedCondClauseBudgeted(
+/// The parts of the arm `{:->, meta, [[head], body]}`.
+pub const EncodedArm = struct {
+    meta: CtValue,
+    head: CtValue,
+    body: CtValue,
+
+    pub fn from(value: CtValue) CtValueDecodeError!EncodedArm {
+        const parts = nodeArguments(value, "->", 2) orelse return error.InvalidCtValueShape;
+        if (parts[0] != .list or parts[0].list.elems.len != 1) return error.InvalidCtValueShape;
+        return .{ .meta = value.tuple.elems[1], .head = parts[0].list.elems[0], .body = parts[1] };
+    }
+};
+
+/// The position of an arm or of the callee of a call. One that a macro put
+/// together may have none, and stands where the whole expression does.
+fn decodedInnerMetaBudgeted(
     alloc: Allocator,
-    interner: *ast.StringInterner,
-    node_meta: ast.NodeMeta,
-    condition_value: CtValue,
-    body_value: CtValue,
+    meta_value: CtValue,
+    outer_meta: ast.NodeMeta,
     budget: *CtValueDecodeBudget,
-) CtValueDecodeError!ast.CondClause {
-    const clause_meta = try cloneDecodedMeta(alloc, node_meta);
-    errdefer deinitDecodedMeta(alloc, clause_meta);
-    const condition = try ctValueToExprBudgeted(alloc, interner, condition_value, budget);
-    errdefer deinitDecodedExpr(alloc, condition);
-    const body = try ctValueToStmtsBudgeted(alloc, interner, body_value, budget);
-    errdefer deinitDecodedStmtSlice(alloc, body);
-    return .{ .meta = clause_meta, .condition = condition, .body = body };
+) CtValueDecodeError!ast.NodeMeta {
+    if (hasEmptyCtMetadata(meta_value)) return cloneDecodedMeta(alloc, outer_meta);
+    return keywordListToMetaBudgeted(alloc, meta_value, budget);
 }
 
-fn decodedBindParamBudgeted(
+fn ctValueToCondClauseBudgeted(
     alloc: Allocator,
     interner: *ast.StringInterner,
-    node_meta: ast.NodeMeta,
-    name: []const u8,
-    type_value: ?CtValue,
+    value: CtValue,
+    outer_meta: ast.NodeMeta,
     budget: *CtValueDecodeBudget,
-) CtValueDecodeError!ast.Param {
-    if (!isSourceValueIdentifierSpelling(name)) {
-        return error.InvalidCtValueShape;
+) CtValueDecodeError!ast.CondClause {
+    const arm = try EncodedArm.from(value);
+    const meta = try decodedInnerMetaBudgeted(alloc, arm.meta, outer_meta, budget);
+    errdefer deinitDecodedMeta(alloc, meta);
+    const condition = try ctValueToExprBudgeted(alloc, interner, arm.head, budget);
+    errdefer deinitDecodedExpr(alloc, condition);
+    const body = try ctValueToStmtsBudgeted(alloc, interner, arm.body, budget);
+    return .{ .meta = meta, .condition = condition, .body = body };
+}
+
+/// The `after` arm of a `receive`, `{:->, meta, [[duration], body]}`.
+fn ctValueToReceiveAfterBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    outer_meta: ast.NodeMeta,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!ast.ReceiveAfter {
+    const clause = try ctValueToCondClauseBudgeted(alloc, interner, value, outer_meta, budget);
+    return .{ .meta = clause.meta, .duration = clause.condition, .body = clause.body };
+}
+
+/// A step of a `with`, `{:<-, meta, [[pattern], value]}`.
+fn ctValueToWithStepBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!ast.WithStep {
+    const parts = nodeArguments(value, "<-", 2) orelse return error.InvalidCtValueShape;
+    if (parts[0] != .list or parts[0].list.elems.len != 1) return error.InvalidCtValueShape;
+    const meta = try keywordListToMetaBudgeted(alloc, value.tuple.elems[1], budget);
+    errdefer deinitDecodedMeta(alloc, meta);
+    const matched = try ctValueToTypedPatternBudgeted(alloc, interner, parts[0].list.elems[0], budget);
+    errdefer matched.deinit(alloc);
+    const expr = try ctValueToExprBudgeted(alloc, interner, parts[1], budget);
+    return .{ .meta = meta, .pattern = matched.pattern, .type_annotation = matched.type_annotation, .expr = expr };
+}
+
+/// A pattern and the type that a `::` gives it, see `typedPatternToCtValue`.
+const DecodedTypedPattern = struct {
+    pattern: *const ast.Pattern,
+    type_annotation: ?*const ast.TypeExpr,
+
+    fn deinit(self: DecodedTypedPattern, alloc: Allocator) void {
+        deinitDecodedPattern(alloc, self.pattern);
+        if (self.type_annotation) |type_annotation| deinitDecodedTypeExpr(alloc, type_annotation);
     }
-    const name_id = try interner.intern(name);
-    const pattern_meta = try cloneDecodedMeta(alloc, node_meta);
-    var pattern_meta_owned = true;
-    errdefer if (pattern_meta_owned) deinitDecodedMeta(alloc, pattern_meta);
-    const pattern = try alloc.create(ast.Pattern);
-    pattern.* = .{ .bind = .{ .meta = pattern_meta, .name = name_id } };
-    pattern_meta_owned = false;
+};
+
+fn ctValueToTypedPatternBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!DecodedTypedPattern {
+    const typed = nodeArguments(value, "::", 2) orelse
+        return .{ .pattern = try ctValueToPatternBudgeted(alloc, interner, value, budget), .type_annotation = null };
+    const pattern = try ctValueToPatternBudgeted(alloc, interner, typed[0], budget);
     errdefer deinitDecodedPattern(alloc, pattern);
+    return .{ .pattern = pattern, .type_annotation = try ctValueToTypeExprBudgeted(alloc, interner, typed[1], budget) };
+}
 
-    const type_annotation = if (type_value) |ct_type|
-        try ctValueToTypeExprBudgeted(alloc, interner, ct_type, budget)
-    else
-        null;
-    errdefer if (type_annotation) |type_expr| deinitDecodedTypeExpr(alloc, type_expr);
-
-    const param_meta = try cloneDecodedMeta(alloc, node_meta);
-    errdefer deinitDecodedMeta(alloc, param_meta);
-
-    return .{
-        .meta = param_meta,
-        .pattern = pattern,
-        .type_annotation = type_annotation,
-    };
+/// The ownership that a keyword names, see `paramToCtValue`.
+fn ctValueToOwnership(value: CtValue) CtValueDecodeError!ast.Ownership {
+    if (value != .atom) return error.InvalidCtValueShape;
+    return std.meta.stringToEnum(ast.Ownership, value.atom) orelse error.InvalidCtValueShape;
 }
 
 fn decodedStructPatternFieldBudgeted(
@@ -3229,44 +3203,85 @@ fn decodedTypeMapFieldBudgeted(
     return .{ .key = key, .value = value };
 }
 
-fn decodedStructFieldDeclBudgeted(
+/// A field of a struct, `{:name, type}` or {:=, [], [{:name, type}, default]}.
+fn ctValueToStructFieldDeclBudgeted(
     alloc: Allocator,
     interner: *ast.StringInterner,
-    name_value: CtValue,
-    type_value: CtValue,
+    value: CtValue,
     budget: *CtValueDecodeBudget,
 ) CtValueDecodeError!ast.StructFieldDecl {
-    if (name_value != .atom) return error.InvalidCtValueShape;
-    const name = try interner.intern(name_value.atom);
-    const type_expr = try ctValueToTypeExprBudgeted(alloc, interner, type_value, budget);
+    const defaulted = nodeArguments(value, "=", 2);
+    const pair = if (defaulted) |parts| parts[0] else value;
+    if (pair != .tuple or pair.tuple.elems.len != 2 or pair.tuple.elems[0] != .atom) return error.InvalidCtValueShape;
+    const name = try interner.intern(pair.tuple.elems[0].atom);
+    const type_expr = try ctValueToTypeExprBudgeted(alloc, interner, pair.tuple.elems[1], budget);
     errdefer deinitDecodedTypeExpr(alloc, type_expr);
     return .{
         .meta = .{ .span = .{ .start = 0, .end = 0 } },
         .name = name,
         .type_expr = type_expr,
-        .default = null,
+        .default = if (defaulted) |parts| try ctValueToExprBudgeted(alloc, interner, parts[1], budget) else null,
     };
 }
 
-fn decodedUnionVariantBudgeted(
+/// A variant of a union, `:Name` or `{:Name, type}`.
+fn ctValueToUnionVariantBudgeted(
     alloc: Allocator,
     interner: *ast.StringInterner,
-    name_value: CtValue,
-    type_value: ?CtValue,
+    value: CtValue,
     budget: *CtValueDecodeBudget,
 ) CtValueDecodeError!ast.UnionVariant {
-    if (name_value != .atom) return error.InvalidCtValueShape;
-    const name = try interner.intern(name_value.atom);
-    const type_expr = if (type_value) |value|
-        try ctValueToTypeExprBudgeted(alloc, interner, value, budget)
-    else
-        null;
-    errdefer if (type_expr) |expr| deinitDecodedTypeExpr(alloc, expr);
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    if (value == .atom) return .{ .meta = meta, .name = try interner.intern(value.atom) };
+    if (value != .tuple or value.tuple.elems.len != 2 or value.tuple.elems[0] != .atom) return error.InvalidCtValueShape;
     return .{
-        .meta = .{ .span = .{ .start = 0, .end = 0 } },
-        .name = name,
-        .type_expr = type_expr,
+        .meta = meta,
+        .name = try interner.intern(value.tuple.elems[0].atom),
+        .type_expr = try ctValueToTypeExprBudgeted(alloc, interner, value.tuple.elems[1], budget),
     };
+}
+
+/// The type parameters that a struct or a union declares, see
+/// `typeParamsToCtValue`. `defaults` is empty when none has one.
+const DecodedTypeParams = struct {
+    names: []const ast.StringId = &.{},
+    defaults: []const ?*const ast.TypeExpr = &.{},
+
+    fn deinit(self: DecodedTypeParams, alloc: Allocator) void {
+        freeDecodedSlice(alloc, self.names);
+        deinitDecodedTypeParamDefaults(alloc, self.defaults);
+    }
+};
+
+fn ctValueToTypeParamsBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!DecodedTypeParams {
+    if (value != .list) return error.InvalidCtValueShape;
+    const params = value.list.elems;
+    try budget.consumeNodes(params.len);
+
+    const names = try alloc.alloc(ast.StringId, params.len);
+    errdefer freeDecodedSlice(alloc, names);
+    var default_count: usize = 0;
+    for (params, names) |param, *name| {
+        const has_default = param == .tuple and param.tuple.elems.len == 2;
+        const encoded_name = if (has_default) param.tuple.elems[0] else param;
+        if (encoded_name != .atom) return error.InvalidCtValueShape;
+        name.* = try interner.intern(encoded_name.atom);
+        if (has_default) default_count += 1;
+    }
+    if (default_count == 0) return .{ .names = names };
+
+    const defaults = try alloc.alloc(?*const ast.TypeExpr, params.len);
+    @memset(defaults, null);
+    errdefer deinitDecodedTypeParamDefaults(alloc, defaults);
+    for (params, defaults) |param, *default| {
+        if (param == .tuple) default.* = try ctValueToTypeExprBudgeted(alloc, interner, param.tuple.elems[1], budget);
+    }
+    return .{ .names = names, .defaults = defaults };
 }
 
 fn ctValueToExprBudgeted(
@@ -3374,9 +3389,10 @@ fn ctValueToExprBudgeted(
 
     // `$ast_data_kind` is authoritative only for the owning `<<>>` form.
     // Generic macro metadata forwarding must not contaminate ordinary nodes.
+    const meta_value = value.tuple.elems[1];
     const decoded_metadata = try keywordListToMetaAndAstDataKindBudgeted(
         alloc,
-        value.tuple.elems[1],
+        meta_value,
         budget,
     );
     const node_meta = decoded_metadata.node_meta;
@@ -3418,6 +3434,11 @@ fn ctValueToExprBudgeted(
                 break :blk expr;
             },
             .atom => |name| blk: {
+                if (std.mem.eql(u8, name, POISON_FORM)) {
+                    const expr = try alloc.create(ast.Expr);
+                    expr.* = .{ .poison = .{ .meta = node_meta } };
+                    break :blk expr;
+                }
                 // Atom with nil args = variable or atom literal. Lowercase and
                 // underscore-prefixed forms claim identifier syntax and must be
                 // a complete lexer token; uppercase legacy atoms remain literals.
@@ -3459,8 +3480,8 @@ fn ctValueToExprBudgeted(
                 const object = try ctValueToExprBudgeted(alloc, interner, dot_args.list.elems[0], budget);
                 var object_owned = true;
                 errdefer if (object_owned) deinitDecodedExpr(alloc, object);
-                const field_name = try interner.intern(ctFieldName(dot_args.list.elems[1]) orelse "unknown");
-                const callee_meta = try cloneDecodedMeta(alloc, node_meta);
+                const field_name = try interner.intern(ctFieldName(dot_args.list.elems[1]) orelse return error.InvalidCtValueShape);
+                const callee_meta = try decodedInnerMetaBudgeted(alloc, form.tuple.elems[1], node_meta, budget);
                 var callee_meta_owned = true;
                 errdefer if (callee_meta_owned) deinitDecodedMeta(alloc, callee_meta);
 
@@ -3502,8 +3523,13 @@ fn ctValueToExprBudgeted(
             // "argument 1 expects `Option({type_var})`, got `Nil`"
             // regression for quoted (Zest `test`/`describe`) bodies.
             if (dot_form == .atom and std.mem.eql(u8, dot_form.atom, "__aliases__")) {
-                const callee_meta = try cloneDecodedMeta(alloc, node_meta);
-                const callee = try aliasesTupleToStructRef(alloc, interner, form, callee_meta, budget);
+                const callee = blk: {
+                    try budget.enter();
+                    defer budget.leave();
+                    const callee_meta = try decodedInnerMetaBudgeted(alloc, form.tuple.elems[1], node_meta, budget);
+                    errdefer deinitDecodedMeta(alloc, callee_meta);
+                    break :blk try aliasesTupleToStructRef(alloc, interner, form, callee_meta, budget);
+                };
                 errdefer deinitDecodedExpr(alloc, callee);
 
                 const arg_elems = if (args == .list) args.list.elems else &[_]CtValue{};
@@ -3636,18 +3662,51 @@ fn ctValueToExprBudgeted(
         return expr;
     }
 
+    // Map: {:%{}, meta, [pairs...]}, or an update of another map
+    // {:%{}, meta, [{:|, [], [source, [pairs...]]}]}
     if (std.mem.eql(u8, form_name, "%{}")) {
+        const update = if (arg_elems.len == 1) nodeArguments(arg_elems[0], "|", 2) else null;
+        if (update != null and update.?[1] != .list) return error.InvalidCtValueShape;
+        const pairs = if (update) |parts| parts[1].list.elems else arg_elems;
+        const update_source = if (update) |parts| try ctValueToExprBudgeted(alloc, interner, parts[0], budget) else null;
+        errdefer if (update_source) |source| deinitDecodedExpr(alloc, source);
         var fields = DecodedMapFieldList.init(alloc);
         defer fields.deinit();
-        for (arg_elems) |pair| {
-            if (pair == .tuple and pair.tuple.elems.len == 2) {
-                try fields.append(try decodedMapFieldBudgeted(alloc, interner, pair.tuple.elems[0], pair.tuple.elems[1], budget));
-            }
+        for (pairs) |pair| {
+            if (pair != .tuple or pair.tuple.elems.len != 2) return error.InvalidCtValueShape;
+            try fields.append(try decodedMapFieldBudgeted(alloc, interner, pair.tuple.elems[0], pair.tuple.elems[1], budget));
         }
         const expr = try alloc.create(ast.Expr);
         errdefer alloc.destroy(expr);
         const field_slice = try fields.takeOwnedSlice();
-        expr.* = .{ .map = .{ .meta = node_meta, .fields = field_slice } };
+        expr.* = .{ .map = .{ .meta = node_meta, .update_source = update_source, .fields = field_slice } };
+        return expr;
+    }
+
+    // List cons: {:|, meta, [[head], tail]}
+    if (std.mem.eql(u8, form_name, "|")) {
+        if (arg_elems.len != 2 or arg_elems[0] != .list or arg_elems[0].list.elems.len != 1) return error.InvalidCtValueShape;
+        const head = try ctValueToExprBudgeted(alloc, interner, arg_elems[0].list.elems[0], budget);
+        errdefer deinitDecodedExpr(alloc, head);
+        const tail = try ctValueToExprBudgeted(alloc, interner, arg_elems[1], budget);
+        errdefer deinitDecodedExpr(alloc, tail);
+        const expr = try alloc.create(ast.Expr);
+        expr.* = .{ .list_cons_expr = .{ .meta = node_meta, .head = head, .tail = tail } };
+        return expr;
+    }
+
+    // Intrinsic: {:__intrinsic__, meta, [:name, args...]}
+    if (std.mem.eql(u8, form_name, "__intrinsic__") and arg_elems.len >= 1 and arg_elems[0] == .atom) {
+        const name = try interner.intern(arg_elems[0].atom);
+        var intrinsic_args = DecodedExprList.init(alloc);
+        defer intrinsic_args.deinit();
+        for (arg_elems[1..]) |arg| {
+            try intrinsic_args.append(try ctValueToExprBudgeted(alloc, interner, arg, budget));
+        }
+        const expr = try alloc.create(ast.Expr);
+        errdefer alloc.destroy(expr);
+        const args_slice = try intrinsic_args.takeOwnedSlice();
+        expr.* = .{ .intrinsic = .{ .meta = node_meta, .name = name, .args = args_slice } };
         return expr;
     }
 
@@ -3700,7 +3759,8 @@ fn ctValueToExprBudgeted(
             // starved monomorphization of the concrete instantiation.
             const type_args = try structRefTypeArgsFromMetaBudgeted(alloc, interner, value.tuple.elems[1], budget);
             errdefer deinitDecodedTypeExprSlice(alloc, type_args);
-            const type_args_parens_present = type_args.len > 0 or structExprParensFlagFromMeta(value.tuple.elems[1]);
+            const parens_keyword = keywordValue(value.tuple.elems[1], "type_args_parens") orelse CtValue.nil;
+            const type_args_parens_present = type_args.len > 0 or (parens_keyword == .bool_val and parens_keyword.bool_val);
 
             const expr = try alloc.create(ast.Expr);
             errdefer alloc.destroy(expr);
@@ -3749,33 +3809,7 @@ fn ctValueToExprBudgeted(
     }
 
     if (std.mem.eql(u8, form_name, "__aliases__")) {
-        var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-        defer parts.deinit(alloc);
-        for (arg_elems) |elem| {
-            if (elem == .atom) {
-                try parts.append(alloc, try interner.intern(elem.atom));
-            }
-        }
-        // Decode parametric type-args from the meta keyword list.
-        // `exprToCtValue` for `.struct_ref` (in this file) encodes
-        // non-empty `mr.type_args` as a `type_args: [...]` keyword
-        // on the meta. Round-tripping through CtValue without this
-        // dropped type-args for parametric variant constructors
-        // (`Option(i64).Some(42)`) — the case the Zest macro engine
-        // hit when quoting test bodies. Empty list when the meta
-        // carries no `type_args` entry (the common case).
-        const type_args = try structRefTypeArgsFromMetaBudgeted(alloc, interner, value.tuple.elems[1], budget);
-        errdefer deinitDecodedTypeExprSlice(alloc, type_args);
-        const expr = try alloc.create(ast.Expr);
-        errdefer alloc.destroy(expr);
-        const name_parts = try parts.toOwnedSlice(alloc);
-        errdefer freeDecodedSlice(alloc, name_parts);
-        expr.* = .{ .struct_ref = .{
-            .meta = node_meta,
-            .name = .{ .parts = name_parts, .span = node_meta.span },
-            .type_args = type_args,
-        } };
-        return expr;
+        return aliasesTupleToStructRef(alloc, interner, value, node_meta, budget);
     }
 
     if (std.mem.eql(u8, form_name, "if")) {
@@ -3817,66 +3851,37 @@ fn ctValueToExprBudgeted(
         }
     }
 
-    if (std.mem.eql(u8, form_name, "case")) {
-        if (arg_elems.len == 2) {
+    // Case: {:case, meta, [subject, [do: [arms...]]]}. Without the `do` it is
+    // the call of a function or a macro of that name, `case("label") { ... }`.
+    if (std.mem.eql(u8, form_name, "case") and arg_elems.len == 2) {
+        if (keywordValue(arg_elems[1], "do")) |arms| {
             const subject = try ctValueToExprBudgeted(alloc, interner, arg_elems[0], budget);
             errdefer deinitDecodedExpr(alloc, subject);
-            var clauses = DecodedCaseClauseList.init(alloc);
-            defer clauses.deinit();
-
-            const kw = arg_elems[1];
-            if (kw == .list) {
-                for (kw.list.elems) |pair| {
-                    if (pair == .tuple and pair.tuple.elems.len == 2 and pair.tuple.elems[0] == .atom) {
-                        if (std.mem.eql(u8, pair.tuple.elems[0].atom, "do") and pair.tuple.elems[1] == .list) {
-                            for (pair.tuple.elems[1].list.elems) |clause_val| {
-                                try clauses.append(try ctValueToCaseClauseBudgeted(alloc, interner, clause_val, budget));
-                            }
-                        }
-                    }
-                }
-            }
+            const clauses = try ctValueToCaseClausesBudgeted(alloc, interner, arms, node_meta, budget);
+            errdefer deinitDecodedCaseClauseSlice(alloc, clauses);
+            const receive_lowering: ?ast.ReceiveLowering = if (keywordValue(meta_value, RECEIVE_LOWERING_META_KEY)) |added_arms| blk: {
+                if (added_arms != .int) return error.InvalidCtValueShape;
+                break :blk .{ .synthesized_catch_all_count = try checkedCtInt(u32, added_arms.int) };
+            } else null;
             const expr = try alloc.create(ast.Expr);
-            errdefer alloc.destroy(expr);
-            const clause_slice = try clauses.takeOwnedSlice();
             expr.* = .{ .case_expr = .{
                 .meta = node_meta,
                 .scrutinee = subject,
-                .clauses = clause_slice,
+                .clauses = clauses,
+                .receive_lowering = receive_lowering,
             } };
             return expr;
         }
     }
 
-    // Cond: {:cond, meta, [do: [clauses...]]}
+    // Cond: {:cond, meta, [do: [arms...]]}
     if (std.mem.eql(u8, form_name, "cond")) {
+        const arms = keywordValue(args, "do") orelse return error.InvalidCtValueShape;
+        if (arms != .list) return error.InvalidCtValueShape;
         var clauses = DecodedCondClauseList.init(alloc);
         defer clauses.deinit();
-        if (arg_elems.len == 1 and arg_elems[0] == .list) {
-            for (arg_elems[0].list.elems) |pair| {
-                if (pair == .tuple and pair.tuple.elems.len == 2 and pair.tuple.elems[0] == .atom) {
-                    if (std.mem.eql(u8, pair.tuple.elems[0].atom, "do") and pair.tuple.elems[1] == .list) {
-                        for (pair.tuple.elems[1].list.elems) |clause_val| {
-                            if (clause_val == .tuple and clause_val.tuple.elems.len == 3) {
-                                if (clause_val.tuple.elems[2] == .list and clause_val.tuple.elems[2].list.elems.len == 2) {
-                                    const cond_list = clause_val.tuple.elems[2].list.elems[0];
-                                    const body_val = clause_val.tuple.elems[2].list.elems[1];
-                                    if (cond_list == .list and cond_list.list.elems.len == 1) {
-                                        try clauses.append(try decodedCondClauseBudgeted(
-                                            alloc,
-                                            interner,
-                                            node_meta,
-                                            cond_list.list.elems[0],
-                                            body_val,
-                                            budget,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        for (arms.list.elems) |arm| {
+            try clauses.append(try ctValueToCondClauseBudgeted(alloc, interner, arm, node_meta, budget));
         }
         const expr = try alloc.create(ast.Expr);
         errdefer alloc.destroy(expr);
@@ -3885,95 +3890,91 @@ fn ctValueToExprBudgeted(
         return expr;
     }
 
-    // Receive: {:receive, meta, [message_type, [clauses...], after]} where
-    // each clause is {:->, [], [[pattern], body]} and `after` is nil or the
-    // list [duration, body].
+    // Receive: {:receive, meta, [message_type, [arms...], after]}, where the
+    // first is nil for a `receive` that gets its type from `@receives(M)` and
+    // the last is nil or an arm.
     if (std.mem.eql(u8, form_name, "receive")) {
-        if (arg_elems.len == 3) {
-            // A nil first element is the token-less `receive { … }` form
-            // (plan item 2.2a) — the type comes from `@receives(M)`.
-            const message_type: ?*const ast.TypeExpr = if (arg_elems[0] == .nil)
+        if (arg_elems.len != 3) return error.InvalidCtValueShape;
+        const message_type: ?*const ast.TypeExpr = if (arg_elems[0] == .nil)
+            null
+        else
+            try ctValueToTypeExprBudgeted(alloc, interner, arg_elems[0], budget);
+        errdefer if (message_type) |decoded_message_type| deinitDecodedTypeExpr(alloc, decoded_message_type);
+        const clauses = try ctValueToCaseClausesBudgeted(alloc, interner, arg_elems[1], node_meta, budget);
+        errdefer deinitDecodedCaseClauseSlice(alloc, clauses);
+        const after: ?ast.ReceiveAfter = if (arg_elems[2] == .nil)
+            null
+        else
+            try ctValueToReceiveAfterBudgeted(alloc, interner, arg_elems[2], node_meta, budget);
+        errdefer if (after) |arm| {
+            deinitDecodedExpr(alloc, arm.duration);
+            deinitDecodedStmtSlice(alloc, arm.body);
+            deinitDecodedMeta(alloc, arm.meta);
+        };
+        const expr = try alloc.create(ast.Expr);
+        expr.* = .{ .receive_expr = .{
+            .meta = node_meta,
+            .message_type = message_type,
+            .clauses = clauses,
+            .after = after,
+        } };
+        return expr;
+    }
+
+    // Try/rescue: {:try_rescue, meta, [do: body, rescue: [arms...], after: cleanup_or_nil]}
+    if (std.mem.eql(u8, form_name, "try_rescue")) {
+        if (keywordValue(args, "do")) |body_value| {
+            const body = try ctValueToStmtsBudgeted(alloc, interner, body_value, budget);
+            errdefer deinitDecodedStmtSlice(alloc, body);
+            const arms = keywordValue(args, "rescue") orelse return error.InvalidCtValueShape;
+            const clauses = try ctValueToCaseClausesBudgeted(alloc, interner, arms, node_meta, budget);
+            errdefer deinitDecodedCaseClauseSlice(alloc, clauses);
+            const cleanup = keywordValue(args, "after") orelse CtValue.nil;
+            const after_block: ?[]const ast.Stmt = if (cleanup == .nil)
                 null
             else
-                try ctValueToTypeExprBudgeted(alloc, interner, arg_elems[0], budget);
-            errdefer if (message_type) |decoded_message_type| deinitDecodedTypeExpr(alloc, decoded_message_type);
-
-            var clauses = DecodedCaseClauseList.init(alloc);
-            defer clauses.deinit();
-            if (arg_elems[1] == .list) {
-                for (arg_elems[1].list.elems) |clause_val| {
-                    try clauses.append(try ctValueToCaseClauseBudgeted(alloc, interner, clause_val, budget));
-                }
-            }
-
-            var after_arm: ?ast.ReceiveAfter = null;
-            if (arg_elems[2] == .list and arg_elems[2].list.elems.len == 2) {
-                const duration = try ctValueToExprBudgeted(alloc, interner, arg_elems[2].list.elems[0], budget);
-                errdefer deinitDecodedExpr(alloc, duration);
-                const after_body = try ctValueToStmtsBudgeted(alloc, interner, arg_elems[2].list.elems[1], budget);
-                after_arm = .{
-                    .meta = ast.NodeMeta{ .span = node_meta.span },
-                    .duration = duration,
-                    .body = after_body,
-                };
-            }
-
+                try ctValueToStmtsBudgeted(alloc, interner, cleanup, budget);
+            errdefer if (after_block) |after_stmts| deinitDecodedStmtSlice(alloc, after_stmts);
             const expr = try alloc.create(ast.Expr);
-            errdefer alloc.destroy(expr);
-            const clause_slice = try clauses.takeOwnedSlice();
-            expr.* = .{ .receive_expr = .{
+            expr.* = .{ .try_rescue = .{
                 .meta = node_meta,
-                .message_type = message_type,
-                .clauses = clause_slice,
-                .after = after_arm,
+                .body = body,
+                .rescue_clauses = clauses,
+                .after_block = after_block,
             } };
             return expr;
         }
     }
 
-    // Try/rescue: {:try_rescue, meta, [do: body, rescue: [clauses...], after: cleanup_or_nil]}
-    // where each rescue clause is {:->, [], [[pattern], body]}. Mirror of the
-    // encode in the `.try_rescue` arm of the expr→ct-value path; without this
-    // decode arm a quoted `try`/`rescue` fell through to InvalidCtValueShape.
-    if (std.mem.eql(u8, form_name, "try_rescue")) {
-        var body_stmts: []const ast.Stmt = &.{};
-        var have_body = false;
-        errdefer if (have_body) deinitDecodedStmtSlice(alloc, body_stmts);
-        var clauses = DecodedCaseClauseList.init(alloc);
-        defer clauses.deinit();
-        var after_block: ?[]const ast.Stmt = null;
-        errdefer if (after_block) |after_stmts| deinitDecodedStmtSlice(alloc, after_stmts);
-
-        for (arg_elems) |pair| {
-            if (pair != .tuple or pair.tuple.elems.len != 2 or pair.tuple.elems[0] != .atom) continue;
-            const key = pair.tuple.elems[0].atom;
-            const val = pair.tuple.elems[1];
-            if (std.mem.eql(u8, key, "do")) {
-                body_stmts = try ctValueToStmtsBudgeted(alloc, interner, val, budget);
-                have_body = true;
-            } else if (std.mem.eql(u8, key, "rescue")) {
-                if (val == .list) {
-                    for (val.list.elems) |clause_val| {
-                        try clauses.append(try ctValueToCaseClauseBudgeted(alloc, interner, clause_val, budget));
-                    }
-                }
-            } else if (std.mem.eql(u8, key, "after")) {
-                if (val != .nil) {
-                    after_block = try ctValueToStmtsBudgeted(alloc, interner, val, budget);
-                }
+    // With: {:with, meta, [steps: [steps...], do: body, else: arms_or_nil]}
+    if (std.mem.eql(u8, form_name, "with")) {
+        if (keywordValue(args, "steps")) |encoded_steps| {
+            if (encoded_steps != .list) return error.InvalidCtValueShape;
+            var steps = DecodedWithStepList.init(alloc);
+            defer steps.deinit();
+            for (encoded_steps.list.elems) |step| {
+                try steps.append(try ctValueToWithStepBudgeted(alloc, interner, step, budget));
             }
+            const body_value = keywordValue(args, "do") orelse return error.InvalidCtValueShape;
+            const do_body = try ctValueToStmtsBudgeted(alloc, interner, body_value, budget);
+            errdefer deinitDecodedStmtSlice(alloc, do_body);
+            const arms = keywordValue(args, "else") orelse CtValue.nil;
+            const else_clauses: ?[]const ast.CaseClause = if (arms == .nil)
+                null
+            else
+                try ctValueToCaseClausesBudgeted(alloc, interner, arms, node_meta, budget);
+            errdefer if (else_clauses) |clauses| deinitDecodedCaseClauseSlice(alloc, clauses);
+            const expr = try alloc.create(ast.Expr);
+            errdefer alloc.destroy(expr);
+            const step_slice = try steps.takeOwnedSlice();
+            expr.* = .{ .with_expr = .{
+                .meta = node_meta,
+                .steps = step_slice,
+                .do_body = do_body,
+                .else_clauses = else_clauses,
+            } };
+            return expr;
         }
-
-        const expr = try alloc.create(ast.Expr);
-        errdefer alloc.destroy(expr);
-        const clause_slice = try clauses.takeOwnedSlice();
-        expr.* = .{ .try_rescue = .{
-            .meta = node_meta,
-            .body = body_stmts,
-            .rescue_clauses = clause_slice,
-            .after_block = after_block,
-        } };
-        return expr;
     }
 
     // Binary expressions and string interpolation share the outer `<<>>`
@@ -4066,19 +4067,11 @@ fn ctValueToExprBudgeted(
     // are still accepted via the atom → bind-pattern fallback.
     if (std.mem.eql(u8, form_name, "for")) {
         if (arg_elems.len == 4) {
-            const var_pattern: *const ast.Pattern = if (arg_elems[0] == .atom) blk: {
-                const encoded_name = arg_elems[0].atom;
-                if (!isSourceValueIdentifierSpelling(encoded_name)) {
-                    return error.InvalidCtValueShape;
-                }
-                const bind_name = try interner.intern(encoded_name);
-                const pattern_meta = try cloneDecodedMeta(alloc, node_meta);
-                errdefer deinitDecodedMeta(alloc, pattern_meta);
-                const pat = try alloc.create(ast.Pattern);
-                pat.* = .{ .bind = .{ .meta = pattern_meta, .name = bind_name } };
-                break :blk pat;
-            } else try ctValueToPatternBudgeted(alloc, interner, arg_elems[0], budget);
-            errdefer deinitDecodedPattern(alloc, var_pattern);
+            const variable = if (arg_elems[0] == .atom)
+                try bareNameToTypedPattern(alloc, interner, node_meta, arg_elems[0].atom)
+            else
+                try ctValueToTypedPatternBudgeted(alloc, interner, arg_elems[0], budget);
+            errdefer variable.deinit(alloc);
             const iterable = try ctValueToExprBudgeted(alloc, interner, arg_elems[1], budget);
             errdefer deinitDecodedExpr(alloc, iterable);
             const filter_expr = if (arg_elems[2] != .nil)
@@ -4091,8 +4084,8 @@ fn ctValueToExprBudgeted(
             const expr = try alloc.create(ast.Expr);
             expr.* = .{ .for_expr = .{
                 .meta = node_meta,
-                .var_pattern = var_pattern,
-                .var_type_annotation = null,
+                .var_pattern = variable.pattern,
+                .var_type_annotation = variable.type_annotation,
                 .iterable = iterable,
                 .filter = filter_expr,
                 .body = body,
@@ -4109,18 +4102,13 @@ fn ctValueToExprBudgeted(
             // Handler can be a list of clauses or an expression
             const handler_val = arg_elems[1];
             if (handler_val == .list) {
-                var clauses = DecodedCaseClauseList.init(alloc);
-                defer clauses.deinit();
-                for (handler_val.list.elems) |clause_val| {
-                    try clauses.append(try ctValueToCaseClauseBudgeted(alloc, interner, clause_val, budget));
-                }
+                const clauses = try ctValueToCaseClausesBudgeted(alloc, interner, handler_val, node_meta, budget);
+                errdefer deinitDecodedCaseClauseSlice(alloc, clauses);
                 const expr = try alloc.create(ast.Expr);
-                errdefer alloc.destroy(expr);
-                const clause_slice = try clauses.takeOwnedSlice();
                 expr.* = .{ .error_pipe = .{
                     .meta = node_meta,
                     .chain = chain,
-                    .handler = .{ .block = clause_slice },
+                    .handler = .{ .block = clauses },
                 } };
                 return expr;
             } else {
@@ -4139,10 +4127,12 @@ fn ctValueToExprBudgeted(
 
     if (std.mem.eql(u8, form_name, "quote")) {
         if (arg_elems.len == 1 and arg_elems[0] == .list) {
+            budget.quote_depth += 1;
+            defer budget.quote_depth -= 1;
             var stmts = DecodedStmtList.init(alloc);
             defer stmts.deinit();
             for (arg_elems[0].list.elems) |elem| {
-                try stmts.append(.{ .expr = try ctValueToExprBudgeted(alloc, interner, elem, budget) });
+                try stmts.append(try ctValueToStmtBudgeted(alloc, interner, elem, budget));
             }
             const expr = try alloc.create(ast.Expr);
             errdefer alloc.destroy(expr);
@@ -4196,24 +4186,11 @@ fn ctValueToExprBudgeted(
             // Optional third element: the qualifying struct name as a
             // list of part atoms (see the encoder) — restores the
             // qualifier a `&Mod.Sub.fn/arity` capture carries.
-            var struct_name: ?ast.StructName = null;
-            if (arg_elems.len == 3 and arg_elems[2] == .list and arg_elems[2].list.elems.len > 0) {
-                const part_elems = arg_elems[2].list.elems;
-                const part_slice = try alloc.alloc(ast.StringId, part_elems.len);
-                var all_atoms = true;
-                for (part_elems, 0..) |part, part_index| {
-                    if (part != .atom) {
-                        all_atoms = false;
-                        break;
-                    }
-                    part_slice[part_index] = try interner.intern(part.atom);
-                }
-                if (all_atoms) {
-                    struct_name = .{ .parts = part_slice, .span = node_meta.span };
-                } else {
-                    alloc.free(part_slice);
-                }
-            }
+            const struct_name: ?ast.StructName = if (arg_elems.len == 3)
+                .{ .parts = try aliasesArgsToNameParts(alloc, interner, arg_elems[2]), .span = node_meta.span }
+            else
+                null;
+            errdefer if (struct_name) |name| deinitDecodedStructName(alloc, name);
             const expr = try alloc.create(ast.Expr);
             expr.* = .{ .function_ref = .{
                 .meta = node_meta,
@@ -4225,21 +4202,18 @@ fn ctValueToExprBudgeted(
         }
     }
 
-    if (std.mem.eql(u8, form_name, "import")) {
-        // Handled as statement, not expression — return nil placeholder
-        const expr = try alloc.create(ast.Expr);
-        expr.* = .{ .nil_literal = .{ .meta = node_meta } };
-        return expr;
-    }
-
-    if (std.mem.eql(u8, form_name, "=")) {
+    if (std.mem.eql(u8, form_name, "=") or
+        std.mem.eql(u8, form_name, "import") or
+        std.mem.eql(u8, form_name, "macro"))
+    {
         // An assignment is a STATEMENT: it introduces a binding, and no
         // expression node can carry that binder. Decoding it here could
         // only yield the value side, silently dropping the pattern — so
-        // every later read of the bound name resolves to nothing. Fail
-        // closed and let the caller report a located diagnostic;
+        // every later read of the bound name resolves to nothing. The same
+        // goes for the names that an import or a macro declaration brings.
+        // Fail closed and let the caller report a located diagnostic;
         // statement positions decode through `ctValueToStmtBudgeted`,
-        // which reconstructs the `.assignment` intact.
+        // which reconstructs the statement intact.
         return error.InvalidCtValueShape;
     }
 
@@ -4279,172 +4253,63 @@ fn ctValueToExprBudgeted(
 
     if (std.mem.eql(u8, form_name, "@")) {
         if (arg_elems.len == 1 and arg_elems[0] == .atom) {
-            const attr_name = try interner.intern(arg_elems[0].atom);
+            const attr_name = try interner.intern(ctFieldName(arg_elems[0]).?);
             const expr = try alloc.create(ast.Expr);
             expr.* = .{ .attr_ref = .{ .meta = node_meta, .name = attr_name } };
             return expr;
         }
     }
 
-    // Function declaration form {:fn, meta, clauses} at expression level:
-    // Convert to a block containing the function declaration + a call to it.
-    // This allows macros that produce function declarations to work in
-    // expression contexts (e.g., test() inside run/0).
-    if (std.mem.eql(u8, form_name, "fn") and arg_elems.len > 0) {
-        if (arg_elems[0] == .tuple and arg_elems[0].tuple.elems.len == 3) {
-            // This looks like a clause: {:->, meta, [head, opts]}
-            const clause_ct = arg_elems[0];
-            if (clause_ct.tuple.elems[0] == .atom and std.mem.eql(u8, clause_ct.tuple.elems[0].atom, "->")) {
-                // Use the original value tuple directly for conversion
-                const interner_mut: *ast.StringInterner = @constCast(interner);
-                const maybe_struct_item = try ctValueToStructItemBudgeted(alloc, interner_mut, value, budget);
-                if (maybe_struct_item) |mi| {
-                    switch (mi) {
-                        .function, .priv_function => |decl| {
-                            // Wrap in a block: { function_decl; call_to_function }
-                            var decl_owned = true;
-                            errdefer if (decl_owned) deinitDecodedFunctionDecl(alloc, decl);
-                            const call_callee_meta = try cloneDecodedMeta(alloc, node_meta);
-                            var call_callee_meta_owned = true;
-                            errdefer if (call_callee_meta_owned) deinitDecodedMeta(alloc, call_callee_meta);
-                            const call_callee = try alloc.create(ast.Expr);
-                            call_callee.* = .{ .var_ref = .{ .meta = call_callee_meta, .name = decl.name } };
-                            call_callee_meta_owned = false;
-                            var call_callee_owned = true;
-                            errdefer if (call_callee_owned) deinitDecodedExpr(alloc, call_callee);
-
-                            const call_meta = try cloneDecodedMeta(alloc, node_meta);
-                            var call_meta_owned = true;
-                            errdefer if (call_meta_owned) deinitDecodedMeta(alloc, call_meta);
-                            const call_expr = try alloc.create(ast.Expr);
-                            call_expr.* = .{ .call = .{ .meta = call_meta, .callee = call_callee, .args = &.{} } };
-                            call_callee_owned = false;
-                            call_meta_owned = false;
-                            var call_expr_owned = true;
-                            errdefer if (call_expr_owned) deinitDecodedExpr(alloc, call_expr);
-
-                            // Create block with function_decl statement + call expression
-                            const stmts = try alloc.alloc(ast.Stmt, 2);
-                            var stmts_initialized: usize = 0;
-                            errdefer {
-                                for (stmts[0..stmts_initialized]) |stmt| deinitDecodedStmt(alloc, stmt);
-                                freeDecodedSlice(alloc, stmts);
-                            }
-                            stmts[0] = .{ .function_decl = decl };
-                            decl_owned = false;
-                            stmts_initialized = 1;
-                            stmts[1] = .{ .expr = call_expr };
-                            call_expr_owned = false;
-                            stmts_initialized = 2;
-                            const block_expr = try alloc.create(ast.Expr);
-                            block_expr.* = .{ .block = .{ .meta = node_meta, .stmts = stmts } };
-                            return block_expr;
-                        },
-                        else => deinitDecodedStructItem(alloc, mi),
-                    }
-                }
-            }
+    if (std.mem.eql(u8, form_name, "fn")) {
+        // A declaration {:fn, meta, [clauses...]} where an expression stands:
+        // a block that declares the function and calls it. This allows macros
+        // that produce a function to work in expression contexts. Among
+        // statements a declaration is only that, see `ctValueToStmtBudgeted`.
+        if (isDeclarationOfFunction(args)) {
+            var stmts = DecodedStmtList.init(alloc);
+            defer stmts.deinit();
+            const decl = try ctValueToFunctionDeclBudgeted(alloc, interner, value, budget);
+            const function_name = decl.name;
+            try stmts.append(.{ .function_decl = decl });
+            const call_meta = try cloneDecodedMeta(alloc, node_meta);
+            try stmts.append(.{ .expr = try decodedCallOfName(alloc, call_meta, function_name, &.{}) });
+            const expr = try alloc.create(ast.Expr);
+            errdefer alloc.destroy(expr);
+            const stmt_slice = try stmts.takeOwnedSlice();
+            expr.* = .{ .block = .{ .meta = node_meta, .stmts = stmt_slice } };
+            return expr;
         }
-    }
 
-    // Anonymous function: {:fn, meta, [name, params, body]}
-    // Reconstructed from exprToCtValue's anonymous_function handler.
-    if (std.mem.eql(u8, form_name, "fn") and arg_elems.len >= 3 and arg_elems.len <= 5 and arg_elems[0] == .atom) {
-        {
-            const interner_mut: *ast.StringInterner = @constCast(interner);
+        // Closure: {:fn, meta, [:name, [params...], body, return, options]}
+        if (arg_elems.len >= 3 and arg_elems.len <= 5 and arg_elems[0] == .atom) {
             // The name atom only identifies the form; an anonymous
             // function's name is the compiler's. Trusting it let macro data
             // mint a function under any reserved helper name — e.g.
             // `{:fn, [], [:__for_0, ...]}` beside a comprehension shadowed
             // desugar's `__for_0` helper (P1-02-A RESIDUAL-05). Mint a
             // fresh name in the anonymous-function namespace instead.
-            const fn_name = try interner_mut.internFresh(decoded_anonymous_function_name_prefix);
-
-            // Reconstruct params from the CtValue list
-            var params = DecodedParamList.init(alloc);
-            defer params.deinit();
-            if (arg_elems[1] == .list) {
-                for (arg_elems[1].list.elems) |param_ct| {
-                    try params.append(try ctValueToAnonymousFunctionParamBudgeted(alloc, interner_mut, node_meta, param_ct, budget));
-                }
-            }
-
-            // Reconstruct body
-            var body_stmts = DecodedStmtList.init(alloc);
-            defer body_stmts.deinit();
-            if (arg_elems[2] != .nil) {
-                const body_expr = try ctValueToExprBudgeted(alloc, interner, arg_elems[2], budget);
-                try body_stmts.append(.{ .expr = body_expr });
-            }
-
-            // Reconstruct return type if present (4th arg)
-            const return_type: ?*const ast.TypeExpr = if (arg_elems.len >= 4 and arg_elems[3] != .nil)
-                try ctValueToTypeExprBudgeted(alloc, interner_mut, arg_elems[3], budget)
-            else
-                null;
-            var return_type_owned = return_type != null;
-            errdefer if (return_type_owned) deinitDecodedTypeExpr(alloc, return_type.?);
-
-            // `where` bounds (5th arg), absent in forms built before bounds existed.
-            const type_bounds: []const ast.TypeBound = if (arg_elems.len >= 5)
-                try ctValueToTypeBounds(alloc, interner_mut, arg_elems[4])
-            else
-                &.{};
-            var type_bounds_owned = true;
-            errdefer if (type_bounds_owned) deinitDecodedTypeBoundSlice(alloc, type_bounds);
-
-            const clause_meta = try cloneDecodedMeta(alloc, node_meta);
-            var clause_meta_owned = true;
-            errdefer if (clause_meta_owned) deinitDecodedMeta(alloc, clause_meta);
-
-            const params_slice = try params.takeOwnedSlice();
-            var params_slice_owned = true;
-            errdefer if (params_slice_owned) deinitDecodedParamSlice(alloc, params_slice);
-            const body_slice = try body_stmts.takeOwnedSlice();
-            var body_slice_owned = true;
-            errdefer if (body_slice_owned) deinitDecodedStmtSlice(alloc, body_slice);
-
-            const clauses = try alloc.alloc(ast.FunctionClause, 1);
-            clauses[0] = .{
-                .meta = clause_meta,
-                .params = params_slice,
-                .return_type = return_type,
-                .refinement = null,
-                .type_bounds = type_bounds,
-                .body = body_slice,
-            };
-            clause_meta_owned = false;
-            params_slice_owned = false;
-            body_slice_owned = false;
-            return_type_owned = false;
-            type_bounds_owned = false;
-            var clauses_owned = true;
-            errdefer {
-                if (clauses_owned) {
-                    deinitDecodedFunctionClause(alloc, clauses[0]);
-                    freeDecodedSlice(alloc, clauses);
-                }
-            }
-
+            const function_name = try interner.internFresh(decoded_anonymous_function_name_prefix);
+            var clauses = DecodedFunctionClauseList.init(alloc);
+            defer clauses.deinit();
+            try clauses.append(try ctValueToClosureClauseBudgeted(alloc, interner, arg_elems, node_meta, budget));
             const decl_meta = try cloneDecodedMeta(alloc, node_meta);
-            var decl_meta_owned = true;
-            errdefer if (decl_meta_owned) deinitDecodedMeta(alloc, decl_meta);
+            errdefer deinitDecodedMeta(alloc, decl_meta);
             const decl = try alloc.create(ast.FunctionDecl);
+            errdefer alloc.destroy(decl);
+            const expr = try alloc.create(ast.Expr);
+            errdefer alloc.destroy(expr);
+            const clause_slice = try clauses.takeOwnedSlice();
             decl.* = .{
                 .meta = decl_meta,
-                .name = fn_name,
-                .clauses = clauses,
+                .name = function_name,
+                .clauses = clause_slice,
                 .visibility = .private,
                 .origin = .compiler_generated,
             };
-            clauses_owned = false;
-            decl_meta_owned = false;
-            errdefer deinitDecodedFunctionDecl(alloc, decl);
-
-            const anon_expr = try alloc.create(ast.Expr);
-            anon_expr.* = .{ .anonymous_function = .{ .meta = node_meta, .decl = decl } };
-            return anon_expr;
+            expr.* = .{ .anonymous_function = .{ .meta = node_meta, .decl = decl } };
+            return expr;
         }
+        return error.InvalidCtValueShape;
     }
 
     // Default: treat as a function call — {:name, meta, [args...]}.
@@ -4456,42 +4321,203 @@ fn ctValueToExprBudgeted(
     // atom literals from variable references in the AST encoding;
     // function names use the unprefixed form, so strip it here so
     // the generated `var_ref` resolves correctly.
-    {
-        const raw_name = form_name;
-        const callee_name = if (raw_name.len > 0 and raw_name[0] == ':')
-            raw_name[1..]
-        else
-            raw_name;
-        const callee_name_id = try interner.intern(callee_name);
-        const callee_meta = try cloneDecodedMeta(alloc, node_meta);
-        var callee_meta_owned = true;
-        errdefer if (callee_meta_owned) deinitDecodedMeta(alloc, callee_meta);
-        const callee = try alloc.create(ast.Expr);
-        callee.* = .{ .var_ref = .{ .meta = callee_meta, .name = callee_name_id } };
-        callee_meta_owned = false;
-        errdefer deinitDecodedExpr(alloc, callee);
-
-        var call_args = DecodedExprList.init(alloc);
-        defer call_args.deinit();
-        for (arg_elems) |elem| {
-            try call_args.append(try ctValueToExprBudgeted(alloc, interner, elem, budget));
-        }
-
-        const expr = try alloc.create(ast.Expr);
-        errdefer alloc.destroy(expr);
-        const call_args_slice = try call_args.takeOwnedSlice();
-        expr.* = .{ .call = .{
-            .meta = node_meta,
-            .callee = callee,
-            .args = call_args_slice,
-        } };
-        return expr;
+    const callee_name = try interner.intern(ctFieldName(form) orelse unreachable);
+    var call_args = DecodedExprList.init(alloc);
+    defer call_args.deinit();
+    for (arg_elems) |elem| {
+        try call_args.append(try ctValueToExprBudgeted(alloc, interner, elem, budget));
     }
+    const call_args_slice = try call_args.takeOwnedSlice();
+    errdefer deinitDecodedExprSlice(alloc, call_args_slice);
+    const call_meta = try cloneDecodedMeta(alloc, node_meta);
+    const call = try decodedCallOfName(alloc, call_meta, callee_name, call_args_slice);
+    deinitDecodedMeta(alloc, node_meta);
+    return call;
+}
+
+/// A call of the function `name`, which is the form of the call in macro data
+/// and stands where the call does. Takes `meta` over, and `args` when it
+/// succeeds.
+fn decodedCallOfName(
+    alloc: Allocator,
+    meta: ast.NodeMeta,
+    name: ast.StringId,
+    args: []const *const ast.Expr,
+) Allocator.Error!*const ast.Expr {
+    errdefer deinitDecodedMeta(alloc, meta);
+    const callee_meta = try cloneDecodedMeta(alloc, meta);
+    errdefer deinitDecodedMeta(alloc, callee_meta);
+    const callee = try alloc.create(ast.Expr);
+    errdefer alloc.destroy(callee);
+    const call = try alloc.create(ast.Expr);
+    callee.* = .{ .var_ref = .{ .meta = callee_meta, .name = name } };
+    call.* = .{ .call = .{ .meta = meta, .callee = callee, .args = args } };
+    return call;
+}
+
+/// Whether `args` are those of a declaration, `{:fn, meta, [{:->, ...}...]}`,
+/// and not of a closure, which has the same form.
+fn isDeclarationOfFunction(args: CtValue) bool {
+    return args == .list and args.list.elems.len != 0 and nodeArguments(args.list.elems[0], "->", 2) != null;
+}
+
+/// The options of a function's clause, see `functionDeclToCtValue`.
+const DecodedClauseOptions = struct {
+    return_type: ?*const ast.TypeExpr = null,
+    body: ?[]const ast.Stmt = null,
+    refinement: ?*const ast.Expr = null,
+    type_bounds: []const ast.TypeBound = &.{},
+    raises: ?[]const *const ast.TypeExpr = null,
+
+    fn deinit(self: DecodedClauseOptions, alloc: Allocator) void {
+        if (self.return_type) |return_type| deinitDecodedTypeExpr(alloc, return_type);
+        if (self.body) |body| deinitDecodedStmtSlice(alloc, body);
+        if (self.refinement) |refinement| deinitDecodedExpr(alloc, refinement);
+        deinitDecodedTypeBoundSlice(alloc, self.type_bounds);
+        if (self.raises) |raises| deinitDecodedTypeExprSlice(alloc, raises);
+    }
+
+    fn clause(self: DecodedClauseOptions, meta: ast.NodeMeta, params: []const ast.Param) ast.FunctionClause {
+        return .{
+            .meta = meta,
+            .params = params,
+            .return_type = self.return_type,
+            .refinement = self.refinement,
+            .type_bounds = self.type_bounds,
+            .body = self.body,
+            .raises = self.raises,
+        };
+    }
+};
+
+fn ctValueToClauseOptionsBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    options: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!DecodedClauseOptions {
+    if (options != .list) return error.InvalidCtValueShape;
+    var decoded = DecodedClauseOptions{};
+    errdefer decoded.deinit(alloc);
+    if (keywordValue(options, "return")) |value| decoded.return_type = try ctValueToTypeExprBudgeted(alloc, interner, value, budget);
+    if (keywordValue(options, "do")) |value| decoded.body = try ctValueToStmtsBudgeted(alloc, interner, value, budget);
+    if (keywordValue(options, "when")) |value| decoded.refinement = try ctValueToExprBudgeted(alloc, interner, value, budget);
+    if (keywordValue(options, "where")) |value| decoded.type_bounds = try ctValueToTypeBoundsBudgeted(alloc, interner, value, budget);
+    if (keywordValue(options, "raises")) |value| {
+        if (value != .list) return error.InvalidCtValueShape;
+        var error_types = DecodedTypeExprList.init(alloc);
+        defer error_types.deinit();
+        for (value.list.elems) |error_type| {
+            try error_types.append(try ctValueToTypeExprBudgeted(alloc, interner, error_type, budget));
+        }
+        decoded.raises = try error_types.takeOwnedSlice();
+    }
+    return decoded;
+}
+
+/// The clause of a closure with the arguments `parts`, which stands where the
+/// closure does.
+fn ctValueToClosureClauseBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    parts: []const CtValue,
+    closure_meta: ast.NodeMeta,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!ast.FunctionClause {
+    if (parts[1] != .list) return error.InvalidCtValueShape;
+    var params = DecodedParamList.init(alloc);
+    defer params.deinit();
+    for (parts[1].list.elems) |param| {
+        try params.append(try ctValueToParamBudgeted(alloc, interner, param, closure_meta, budget));
+    }
+    var options: DecodedClauseOptions = if (parts.len > 4)
+        try ctValueToClauseOptionsBudgeted(alloc, interner, parts[4], budget)
+    else
+        .{};
+    errdefer options.deinit(alloc);
+    // The body and the return type of a closure have places of their own.
+    if (options.body != null or options.return_type != null) return error.InvalidCtValueShape;
+    if (parts[2] != .nil) options.body = try ctValueToStmtsBudgeted(alloc, interner, parts[2], budget);
+    if (parts.len > 3 and parts[3] != .nil) options.return_type = try ctValueToTypeExprBudgeted(alloc, interner, parts[3], budget);
+    const meta = try cloneDecodedMeta(alloc, closure_meta);
+    errdefer deinitDecodedMeta(alloc, meta);
+    return options.clause(meta, try params.takeOwnedSlice());
+}
+
+/// Convert `{:fn, meta, [clauses...]}` or `{:macro, meta, [clauses...]}` back to
+/// the declaration, see `functionDeclToCtValue`.
+fn ctValueToFunctionDeclBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!*const ast.FunctionDecl {
+    const meta_value = value.tuple.elems[1];
+    const encoded_clauses = value.tuple.elems[2];
+    if (encoded_clauses != .list or encoded_clauses.list.elems.len == 0) return error.InvalidCtValueShape;
+
+    var clauses = DecodedFunctionClauseList.init(alloc);
+    defer clauses.deinit();
+    var name: ?ast.StringId = null;
+    var name_expr: ?*const ast.Expr = null;
+    errdefer if (name_expr) |expr| deinitDecodedExpr(alloc, expr);
+    for (encoded_clauses.list.elems) |encoded_clause| {
+        const parts = nodeArguments(encoded_clause, "->", 2) orelse return error.InvalidCtValueShape;
+        const head = parts[0];
+        if (head != .tuple or head.tuple.elems.len != 3) return error.InvalidCtValueShape;
+
+        // The head's form atom is the function name. When the function was
+        // written as `pub fn unquote(name)(...) {}`, the form is by now a bare
+        // atom, the resolved name, or a wrapped string literal
+        // `{"foo", _, nil}` when the unquoted value was a string. It is still
+        // the `unquote` itself only inside a quote that nobody has expanded.
+        const clause_name = if (try extractIdentifierNameBudgeted(head.tuple.elems[0], budget)) |text|
+            try interner.intern(text)
+        else if (budget.quote_depth > 0 and nodeArguments(head.tuple.elems[0], "unquote", 1) != null) blk: {
+            if (name_expr == null) name_expr = try ctValueToExprBudgeted(alloc, interner, head.tuple.elems[0], budget);
+            break :blk try interner.intern(ast.unquoted_name_placeholder);
+        } else return error.InvalidCtValueShape;
+        if (name != null and name.? != clause_name) return error.InvalidCtValueShape;
+        name = clause_name;
+
+        var params = DecodedParamList.init(alloc);
+        defer params.deinit();
+        if (head.tuple.elems[2] == .list) {
+            for (head.tuple.elems[2].list.elems) |param| {
+                try params.append(try ctValueToParamBudgeted(alloc, interner, param, null, budget));
+            }
+        }
+        const options = try ctValueToClauseOptionsBudgeted(alloc, interner, parts[1], budget);
+        const clause = blk: {
+            errdefer options.deinit(alloc);
+            const meta = try keywordListToMetaBudgeted(alloc, encoded_clause.tuple.elems[1], budget);
+            errdefer deinitDecodedMeta(alloc, meta);
+            break :blk options.clause(meta, try params.takeOwnedSlice());
+        };
+        try clauses.append(clause);
+    }
+
+    const visibility = keywordValue(meta_value, "visibility") orelse CtValue.nil;
+    const is_public = visibility == .atom and std.mem.eql(u8, visibility.atom, "pub");
+    const meta = try keywordListToMetaBudgeted(alloc, meta_value, budget);
+    errdefer deinitDecodedMeta(alloc, meta);
+    const decl = try alloc.create(ast.FunctionDecl);
+    errdefer alloc.destroy(decl);
+    const clause_slice = try clauses.takeOwnedSlice();
+    decl.* = .{
+        .meta = meta,
+        .name = name.?,
+        .name_expr = name_expr,
+        .clauses = clause_slice,
+        .visibility = if (is_public) .public else .private,
+    };
+    return decl;
 }
 
 /// Convert a single CtValue element to an ast.Stmt, recognizing assignment
-/// forms {:=, meta, [target, value]} and reconstructing them as proper
-/// `.assignment` statements. All other forms become `.expr` statements.
+/// forms {:=, meta, [target, value]}, declarations, imports and attributes,
+/// and reconstructing them as the statements they are. All other forms become
+/// `.expr` statements.
 ///
 /// Quote bodies MUST decode through here rather than through
 /// `ctValueToExpr`: a statement position can hold binding forms that
@@ -4535,32 +4561,19 @@ fn ctValueToStmtBudgeted(
                 return .{ .assignment = assignment };
             }
         }
-        if (form == .atom and std.mem.eql(u8, form.atom, "@")) {
-            if (args_val == .list and args_val.list.elems.len >= 1 and args_val.list.elems[0] == .atom) {
-                const attr_value: ?*const ast.Expr = if (args_val.list.elems.len >= 2 and !isNilCtSlot(args_val.list.elems[1]))
-                    try ctValueToExprBudgeted(alloc, interner, args_val.list.elems[1], budget)
-                else
-                    null;
-                errdefer if (attr_value) |value_expr| deinitDecodedExpr(alloc, value_expr);
-                // Third slot: the attribute's `type_expr` (see
-                // `attributeDeclToCtValue`) — `@receives(M)`-class
-                // attributes carry their payload TYPE here.
-                const attr_type: ?*const ast.TypeExpr = if (args_val.list.elems.len >= 3 and !isNilCtSlot(args_val.list.elems[2]))
-                    try ctValueToTypeExprBudgeted(alloc, interner, args_val.list.elems[2], budget)
-                else
-                    null;
-                errdefer if (attr_type) |type_expr| deinitDecodedTypeExpr(alloc, type_expr);
-                const node_meta = try keywordListToMetaBudgeted(alloc, value.tuple.elems[1], budget);
-                errdefer deinitDecodedMeta(alloc, node_meta);
-                const attr_name = try interner.intern(ctFieldName(args_val.list.elems[0]) orelse args_val.list.elems[0].atom);
-                const decl = try alloc.create(ast.AttributeDecl);
-                decl.* = .{
-                    .meta = node_meta,
-                    .name = attr_name,
-                    .type_expr = attr_type,
-                    .value = attr_value,
-                };
-                return .{ .attribute = decl };
+        if (form == .atom) {
+            if (std.mem.eql(u8, form.atom, "fn") and isDeclarationOfFunction(args_val)) {
+                return .{ .function_decl = try ctValueToFunctionDeclBudgeted(alloc, interner, value, budget) };
+            }
+            if (std.mem.eql(u8, form.atom, "macro")) {
+                return .{ .macro_decl = try ctValueToFunctionDeclBudgeted(alloc, interner, value, budget) };
+            }
+            if (std.mem.eql(u8, form.atom, "import")) {
+                return .{ .import_decl = try ctValueToImportDeclBudgeted(alloc, interner, value, budget) };
+            }
+            // A name alone, `@name`, reads the attribute.
+            if (std.mem.eql(u8, form.atom, "@") and args_val == .list and args_val.list.elems.len >= 2) {
+                return .{ .attribute = try ctValueToAttributeDeclBudgeted(alloc, interner, value, budget) };
             }
         }
     }
@@ -4633,42 +4646,51 @@ fn ctValueToCaseClause(
     value: CtValue,
 ) CtValueDecodeError!ast.CaseClause {
     var budget = CtValueDecodeBudget.default();
-    return ctValueToCaseClauseBudgeted(alloc, interner, value, &budget);
+    return ctValueToCaseClauseBudgeted(alloc, interner, value, .{ .span = .{ .start = 0, .end = 0 } }, &budget);
+}
+
+/// The arms of the expression at `outer_meta`, see `caseClausesToCtValue`.
+fn ctValueToCaseClausesBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    outer_meta: ast.NodeMeta,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError![]const ast.CaseClause {
+    if (value != .list) return error.InvalidCtValueShape;
+    var clauses = DecodedCaseClauseList.init(alloc);
+    defer clauses.deinit();
+    for (value.list.elems) |arm| {
+        try clauses.append(try ctValueToCaseClauseBudgeted(alloc, interner, arm, outer_meta, budget));
+    }
+    return clauses.takeOwnedSlice();
 }
 
 fn ctValueToCaseClauseBudgeted(
     alloc: Allocator,
     interner: *ast.StringInterner,
     value: CtValue,
+    outer_meta: ast.NodeMeta,
     budget: *CtValueDecodeBudget,
 ) CtValueDecodeError!ast.CaseClause {
     try budget.enter();
     defer budget.leave();
 
-    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
-
-    // Expect {:->, [], [[pattern], body]}
-    if (value != .tuple or value.tuple.elems.len != 3) return error.InvalidCtValueShape;
-    if (value.tuple.elems[0] != .atom or !std.mem.eql(u8, value.tuple.elems[0].atom, "->")) return error.InvalidCtValueShape;
-
-    const arrow_args = value.tuple.elems[2];
-    if (arrow_args != .list or arrow_args.list.elems.len != 2) return error.InvalidCtValueShape;
-
-    const pat_list = arrow_args.list.elems[0];
-    if (pat_list != .list or pat_list.list.elems.len == 0) return error.InvalidCtValueShape;
-
-    const body_val = arrow_args.list.elems[1];
-    const pattern = try ctValueToPatternBudgeted(alloc, interner, pat_list.list.elems[0], budget);
-    errdefer deinitDecodedPattern(alloc, pattern);
-    const stmts = try ctValueToStmtsBudgeted(alloc, interner, body_val, budget);
-    errdefer deinitDecodedStmtSlice(alloc, stmts);
-
+    const arm = try EncodedArm.from(value);
+    const guarded = nodeArguments(arm.head, "when", 2);
+    const meta = try decodedInnerMetaBudgeted(alloc, arm.meta, outer_meta, budget);
+    errdefer deinitDecodedMeta(alloc, meta);
+    const matched = try ctValueToTypedPatternBudgeted(alloc, interner, if (guarded) |parts| parts[0] else arm.head, budget);
+    errdefer matched.deinit(alloc);
+    const guard = if (guarded) |parts| try ctValueToExprBudgeted(alloc, interner, parts[1], budget) else null;
+    errdefer if (guard) |guard_expr| deinitDecodedExpr(alloc, guard_expr);
+    const body = try ctValueToStmtsBudgeted(alloc, interner, arm.body, budget);
     return .{
         .meta = meta,
-        .pattern = pattern,
-        .type_annotation = null,
-        .guard = null,
-        .body = stmts,
+        .pattern = matched.pattern,
+        .type_annotation = matched.type_annotation,
+        .guard = guard,
+        .body = body,
     };
 }
 
@@ -4874,14 +4896,10 @@ fn ctValueToPatternBudgeted(
                 const aliases_ct = pat_args.list.elems[0];
                 const payload_ct = pat_args.list.elems[1];
 
-                var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-                defer parts.deinit(alloc);
-                if (aliases_ct == .tuple and aliases_ct.tuple.elems.len == 3 and aliases_ct.tuple.elems[2] == .list) {
-                    for (aliases_ct.tuple.elems[2].list.elems) |part| {
-                        if (part == .atom) try parts.append(alloc, try interner.intern(part.atom));
-                    }
-                }
-
+                const qualifier = try ctValueToStructName(alloc, interner, aliases_ct, meta.span);
+                errdefer deinitDecodedStructName(alloc, qualifier);
+                const type_args = try structRefTypeArgsFromMetaBudgeted(alloc, interner, aliases_ct.tuple.elems[1], budget);
+                errdefer deinitDecodedTypeExprSlice(alloc, type_args);
                 const payload: ?*const ast.Pattern = if (payload_ct == .nil)
                     null
                 else
@@ -4889,12 +4907,10 @@ fn ctValueToPatternBudgeted(
                 errdefer if (payload) |payload_pattern| deinitDecodedPattern(alloc, payload_pattern);
 
                 const pat = try alloc.create(ast.Pattern);
-                errdefer alloc.destroy(pat);
-                const part_slice = try parts.toOwnedSlice(alloc);
-                errdefer freeDecodedSlice(alloc, part_slice);
                 pat.* = .{ .tagged_union_variant = .{
                     .meta = meta,
-                    .qualifier = .{ .parts = part_slice, .span = meta.span },
+                    .qualifier = qualifier,
+                    .type_args = type_args,
                     .payload = payload,
                 } };
                 return pat;
@@ -4906,14 +4922,8 @@ fn ctValueToPatternBudgeted(
             if (pat_args == .list and pat_args.list.elems.len == 2) {
                 const aliases_ct = pat_args.list.elems[0];
                 const map_ct = pat_args.list.elems[1];
-                // Extract struct name
-                var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-                defer parts.deinit(alloc);
-                if (aliases_ct == .tuple and aliases_ct.tuple.elems.len == 3 and aliases_ct.tuple.elems[2] == .list) {
-                    for (aliases_ct.tuple.elems[2].list.elems) |part| {
-                        if (part == .atom) try parts.append(alloc, try interner.intern(part.atom));
-                    }
-                }
+                const struct_name = try ctValueToStructName(alloc, interner, aliases_ct, meta.span);
+                errdefer deinitDecodedStructName(alloc, struct_name);
                 // Extract fields
                 var fields = DecodedStructPatternFieldList.init(alloc);
                 defer fields.deinit();
@@ -4926,12 +4936,10 @@ fn ctValueToPatternBudgeted(
                 }
                 const pat = try alloc.create(ast.Pattern);
                 errdefer alloc.destroy(pat);
-                const part_slice = try parts.toOwnedSlice(alloc);
-                errdefer freeDecodedSlice(alloc, part_slice);
                 const field_slice = try fields.takeOwnedSlice();
                 pat.* = .{ .struct_pattern = .{
                     .meta = meta,
-                    .struct_name = .{ .parts = part_slice, .span = meta.span },
+                    .struct_name = struct_name,
                     .fields = field_slice,
                 } };
                 return pat;
@@ -5570,19 +5578,38 @@ pub fn typeExprToCtValue(
             defer arg_vals.deinit();
             try arg_vals.append(try param_vals.toCtList());
             try arg_vals.append(try typeExprToCtValue(alloc, interner, store, f.return_type));
-            const args = try arg_vals.toCtList();
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "fn_type" }, args);
+            // The ownerships that the type names are keywords of the node, as
+            // for a parameter: `param_ownerships: [:borrowed, nil]` when only
+            // the first of two parameters has one, and `return_ownership`.
+            var meta_pairs = TemporaryCtValueList.init(alloc, store);
+            defer meta_pairs.deinit();
+            if (std.mem.indexOfScalar(bool, f.param_ownerships_explicit, true) != null) {
+                var ownership_vals = TemporaryCtValueList.init(alloc, store);
+                defer ownership_vals.deinit();
+                for (f.param_ownerships, f.param_ownerships_explicit) |ownership, explicit| {
+                    try ownership_vals.append(if (explicit) .{ .atom = @tagName(ownership) } else .nil);
+                }
+                try meta_pairs.append(try makeKeywordPair(alloc, store, "param_ownerships", try ownership_vals.toCtList()));
+            }
+            if (f.return_ownership_explicit) {
+                try meta_pairs.append(try makeKeywordPair(alloc, store, "return_ownership", .{ .atom = @tagName(f.return_ownership) }));
+            }
+            return makeTuple3WithMetaPairsAndArgs(alloc, store, .{ .atom = "fn_type" }, &meta_pairs, try arg_vals.toCtList());
         },
         .never => makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = "Never" }, try emptyList(alloc, store), .nil),
         .paren => |p| typeExprToCtValue(alloc, interner, store, p.inner),
+        // {:%, [], [name, {:%{}, [], [{:field, type}...]}]}, like the pattern
         .struct_type => |s| {
-            var parts = TemporaryCtValueList.init(alloc, store);
-            defer parts.deinit();
-            for (s.struct_name.parts) |part| {
-                try parts.append(CtValue{ .atom = interner.get(part) });
+            var arg_vals = TemporaryCtValueList.init(alloc, store);
+            defer arg_vals.deinit();
+            try arg_vals.append(try structNameToCtValue(alloc, interner, store, s.struct_name));
+            var field_vals = TemporaryCtValueList.init(alloc, store);
+            defer field_vals.deinit();
+            for (s.fields) |field| {
+                try field_vals.append(try makeKeywordPair(alloc, store, interner.get(field.name), try typeExprToCtValue(alloc, interner, store, field.type_expr)));
             }
-            const args = try parts.toCtList();
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, args);
+            try arg_vals.append(try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "%{}" }, try field_vals.toCtList()));
+            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "%" }, try arg_vals.toCtList());
         },
         .union_type => |u| {
             var member_vals = TemporaryCtValueList.init(alloc, store);
@@ -5620,7 +5647,8 @@ pub fn typeExprToCtValue(
 }
 
 /// Convert a CtValue back to a TypeExpr.
-/// Atoms become simple named types: :i64 → TypeNameExpr("i64").
+/// Atoms become simple named types: :i64 → TypeNameExpr("i64"), or type
+/// variables when that is how a program spells one: :element → TypeVarExpr.
 /// The exceptions are the literal encodings: a bare ':'-prefixed atom
 /// (what `intern_atom` produces and what a macro splices into a tag
 /// slot) decodes as a literal atom type, and the wrapped
@@ -5660,10 +5688,7 @@ fn ctValueToTypeExprBudgeted(
             te.* = .{ .literal = .{ .meta = meta, .value = .{ .atom = atom_name } } };
             return te;
         }
-        const type_name = try interner.intern(value.atom);
-        const te = try alloc.create(ast.TypeExpr);
-        te.* = .{ .name = .{ .meta = meta, .name = type_name, .args = &.{} } };
-        return te;
+        return decodedNamedType(alloc, interner, value.atom);
     }
 
     if (value == .tuple and value.tuple.elems.len == 3) {
@@ -5708,15 +5733,20 @@ fn ctValueToTypeExprBudgeted(
         }
 
         if (form == .atom) {
-            // An UNSUBSTITUTED `unquote(...)` reaching type decode means
-            // the splice escaped its quote context (a macro forgot to
-            // bind the variable, or `unquote` was written outside
-            // `quote`). Without this guard the generic named-type arm
-            // below would silently decode it as a type literally named
+            // An UNSUBSTITUTED `unquote(...)` reaching type decode outside
+            // a quote means the splice escaped its quote context (a macro
+            // forgot to bind the variable, or `unquote` was written
+            // outside `quote`). Without this guard the generic named-type
+            // arm below would silently decode it as a type literally named
             // `unquote` — reject it instead so the macro engine surfaces
             // a malformed-expansion diagnostic at the offending macro.
             if (std.mem.eql(u8, form.atom, "unquote")) {
-                return CtValueDecodeError.InvalidCtValueShape;
+                if (budget.quote_depth == 0) return CtValueDecodeError.InvalidCtValueShape;
+                const expr = try ctValueToExprBudgeted(alloc, interner, value, budget);
+                errdefer deinitDecodedExpr(alloc, expr);
+                const te = try alloc.create(ast.TypeExpr);
+                te.* = .{ .unquote_expr = .{ .meta = meta, .expr = expr } };
+                return te;
             }
 
             if (std.mem.eql(u8, form.atom, "list") and args == .list and args.list.elems.len == 1) {
@@ -5780,6 +5810,18 @@ fn ctValueToTypeExprBudgeted(
                 const explicit = try alloc.alloc(bool, params.items.items.len);
                 errdefer freeDecodedSlice(alloc, explicit);
                 @memset(explicit, false);
+                if (keywordValue(value.tuple.elems[1], "param_ownerships")) |named| {
+                    if (named != .list or named.list.elems.len != ownerships.len) return error.InvalidCtValueShape;
+                    for (named.list.elems, ownerships, explicit) |ownership, *param_ownership, *is_explicit| {
+                        if (ownership == .nil) continue;
+                        param_ownership.* = try ctValueToOwnership(ownership);
+                        is_explicit.* = true;
+                    }
+                }
+                const owned_return: ?ast.Ownership = if (keywordValue(value.tuple.elems[1], "return_ownership")) |ownership|
+                    try ctValueToOwnership(ownership)
+                else
+                    null;
                 const te = try alloc.create(ast.TypeExpr);
                 errdefer alloc.destroy(te);
                 const param_slice = try params.takeOwnedSlice();
@@ -5789,6 +5831,8 @@ fn ctValueToTypeExprBudgeted(
                     .param_ownerships = ownerships,
                     .param_ownerships_explicit = explicit,
                     .return_type = ret,
+                    .return_ownership = owned_return orelse .shared,
+                    .return_ownership_explicit = owned_return != null,
                 } };
                 return te;
             }
@@ -5807,33 +5851,37 @@ fn ctValueToTypeExprBudgeted(
                 return te;
             }
 
-            // Struct type: {:__aliases__, [], [:Part1, :Part2, ...]}
-            if (std.mem.eql(u8, form.atom, "__aliases__") and args == .list) {
-                var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-                defer parts.deinit(alloc);
-                for (args.list.elems) |part| {
-                    if (part == .atom) try parts.append(alloc, try interner.intern(part.atom));
+            // Struct type: {:%, [], [name, {:%{}, [], [{:field, type}...]}]}, or
+            // the name alone when a macro puts an expression where a type goes.
+            if (std.mem.eql(u8, form.atom, "__aliases__") or std.mem.eql(u8, form.atom, "%")) {
+                const parts = nodeArguments(value, "%", 2);
+                const struct_name = try ctValueToStructName(alloc, interner, if (parts) |found| found[0] else value, meta.span);
+                errdefer deinitDecodedStructName(alloc, struct_name);
+                var fields = DecodedTypeStructFieldList.init(alloc);
+                defer fields.deinit();
+                if (parts) |found| {
+                    const map_node = found[1];
+                    if (map_node != .tuple or map_node.tuple.elems.len != 3 or map_node.tuple.elems[2] != .list) return error.InvalidCtValueShape;
+                    for (map_node.tuple.elems[2].list.elems) |pair| {
+                        if (pair != .tuple or pair.tuple.elems.len != 2 or pair.tuple.elems[0] != .atom) return error.InvalidCtValueShape;
+                        const field_name = try interner.intern(pair.tuple.elems[0].atom);
+                        try fields.append(.{ .name = field_name, .type_expr = try ctValueToTypeExprBudgeted(alloc, interner, pair.tuple.elems[1], budget) });
+                    }
                 }
                 const te = try alloc.create(ast.TypeExpr);
                 errdefer alloc.destroy(te);
-                const part_slice = try parts.toOwnedSlice(alloc);
-                errdefer freeDecodedSlice(alloc, part_slice);
-                te.* = .{ .struct_type = .{
-                    .meta = meta,
-                    .struct_name = .{ .parts = part_slice, .span = meta.span },
-                    .fields = &.{},
-                } };
+                const field_slice = try fields.takeOwnedSlice();
+                te.* = .{ .struct_type = .{ .meta = meta, .struct_name = struct_name, .fields = field_slice } };
                 return te;
             }
 
             // Named type with args or simple name
             if (args == .nil or args == .list) {
+                if (args == .nil or args.list.elems.len == 0) return decodedNamedType(alloc, interner, form.atom);
                 var type_args = DecodedTypeExprList.init(alloc);
                 defer type_args.deinit();
-                if (args == .list) {
-                    for (args.list.elems) |a| {
-                        try type_args.append(try ctValueToTypeExprBudgeted(alloc, interner, a, budget));
-                    }
+                for (args.list.elems) |a| {
+                    try type_args.append(try ctValueToTypeExprBudgeted(alloc, interner, a, budget));
                 }
                 const type_name = try interner.intern(form.atom);
                 const te = try alloc.create(ast.TypeExpr);
@@ -5848,25 +5896,34 @@ fn ctValueToTypeExprBudgeted(
     return error.InvalidCtValueShape;
 }
 
-/// Convert a FunctionDecl to CtValue:
-/// {:fn, [visibility: :pub], [{:name, [], [params...]}, [return: type, do: body]]}
+/// The type that a program spells with the word `name`, without type arguments.
+fn decodedNamedType(alloc: Allocator, interner: *ast.StringInterner, name: []const u8) CtValueDecodeError!*const ast.TypeExpr {
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    const type_name = try interner.intern(name);
+    const type_expr = try alloc.create(ast.TypeExpr);
+    type_expr.* = if (ast.isTypeVariableSpelling(name))
+        .{ .variable = .{ .meta = meta, .name = type_name } }
+    else
+        .{ .name = .{ .meta = meta, .name = type_name, .args = &.{} } };
+    return type_expr;
+}
+
+/// Convert a function (`form` is "fn") or a macro (`form` is "macro") to CtValue:
+/// {:fn, [visibility: :pub], [clauses...]} with a clause
+/// {:->, meta, [{:name, [], [params...]}, [return: type, do: body, ...]]}.
+/// The options of a clause are there only when it has them, so a declaration
+/// without a body has no `do`. See `appendClauseConditionPairs` for the others.
 pub fn functionDeclToCtValue(
     alloc: Allocator,
     interner: *const ast.StringInterner,
     store: *AllocationStore,
+    form: []const u8,
     decl: *const ast.FunctionDecl,
 ) error{OutOfMemory}!CtValue {
     var clause_vals = TemporaryCtValueList.init(alloc, store);
     defer clause_vals.deinit();
 
     for (decl.clauses) |clause| {
-        // Params
-        var param_vals = TemporaryCtValueList.init(alloc, store);
-        defer param_vals.deinit();
-        for (clause.params) |param| {
-            try param_vals.append(try paramToCtValue(alloc, interner, store, param));
-        }
-
         // Function head: {:name, [], [params...]}.
         //
         // When `decl.name_expr` is set, the macro author wrote
@@ -5874,7 +5931,7 @@ pub fn functionDeclToCtValue(
         // the unquote AST itself (not a literal atom). The macro
         // engine's substituteCtValue will rewrite the form when the
         // surrounding `quote { ... }` is expanded with bindings.
-        const params_list = try param_vals.toCtList();
+        const params_list = try paramsToCtValue(alloc, interner, store, clause.params);
         var head_owner = TemporaryCtValueOwner.init(alloc, store);
         defer head_owner.deinit();
         try head_owner.adopt(params_list);
@@ -5892,161 +5949,242 @@ pub fn functionDeclToCtValue(
         defer clause_arg_vals.deinit();
         try clause_arg_vals.append(head);
 
-        // Keyword opts: [return: type, do: body]
-        var kw_elems = TemporaryCtValueList.init(alloc, store);
-        defer kw_elems.deinit();
-        if (clause.return_type) |rt| {
-            try kw_elems.append(try makeKeywordPair(alloc, store, "return", try typeExprToCtValue(alloc, interner, store, rt)));
+        var options = TemporaryCtValueList.init(alloc, store);
+        defer options.deinit();
+        if (clause.return_type) |return_type| {
+            try options.append(try makeKeywordPair(alloc, store, "return", try typeExprToCtValue(alloc, interner, store, return_type)));
         }
-
-        // Body (optional — protocol signatures and forward declarations have no body)
-        if (clause.body) |body_stmts| {
-            var body_vals = TemporaryCtValueList.init(alloc, store);
-            defer body_vals.deinit();
-            for (body_stmts) |stmt| {
-                try body_vals.append(try stmtToCtValue(alloc, interner, store, stmt));
-            }
-            const body_ct = if (body_vals.values.items.len == 1)
-                body_vals.takeOnly()
-            else
-                try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__block__" }, try body_vals.toCtList());
-            try kw_elems.append(try makeKeywordPair(alloc, store, "do", body_ct));
+        if (clause.body) |body| {
+            try options.append(try makeKeywordPair(alloc, store, "do", try blockToCtValue(alloc, interner, store, body)));
         }
+        try appendClauseConditionPairs(alloc, interner, store, &options, clause);
 
-        // Guard
-        if (clause.refinement) |guard| {
-            try kw_elems.append(try makeKeywordPair(alloc, store, "when", try exprToCtValue(alloc, interner, store, guard)));
-        }
-
-        // `where` bounds
-        if (clause.type_bounds.len != 0) {
-            try kw_elems.append(try makeKeywordPair(alloc, store, "where", try typeBoundsToCtValue(alloc, interner, store, clause.type_bounds)));
-        }
-
-        const opts = try kw_elems.toCtList();
-
-        // Clause: {:->, [], [head, opts]}
-        try clause_arg_vals.append(opts);
-        const clause_args = try clause_arg_vals.toCtList();
-        try clause_vals.append(try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "->" }, clause_args));
+        try clause_arg_vals.append(try options.toCtList());
+        try clause_vals.append(try makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "->" }, clause.meta, try clause_arg_vals.toCtList()));
     }
 
-    const clauses_list = try clause_vals.toCtList();
-    var owner = TemporaryCtValueOwner.init(alloc, store);
-    defer owner.deinit();
-    try owner.adopt(clauses_list);
-
-    // Metadata with visibility
-    var meta_elems = TemporaryCtValueList.init(alloc, store);
-    defer meta_elems.deinit();
-    try meta_elems.append(try makeKeywordPair(alloc, store, "visibility", .{
-        .atom = if (decl.visibility == .public) "pub" else "private",
-    }));
-    if (decl.meta.span.line > 0) {
-        try meta_elems.append(try makeKeywordPair(alloc, store, "line", .{ .int = @intCast(decl.meta.span.line) }));
-    }
-    const meta = try meta_elems.toCtList();
-    try owner.adopt(meta);
-
-    return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "fn" }, meta, clauses_list, &owner);
+    var meta_pairs = TemporaryCtValueList.init(alloc, store);
+    defer meta_pairs.deinit();
+    try meta_pairs.append(try visibilityPair(alloc, store, decl.visibility == .public));
+    try appendMetaKeywordPairs(alloc, store, &meta_pairs, decl.meta, null);
+    return makeTuple3WithMetaPairsAndArgs(alloc, store, .{ .atom = form }, &meta_pairs, try clause_vals.toCtList());
 }
 
-/// Convert a Param to CtValue:
-/// {:::, [], [{:name, [], nil}, :type]} or {:name, [], nil} (no type)
+/// The options that say when a clause applies and what it raises, for named
+/// functions and closures alike: `when: guard`, `where: [variable: struct, ...]`
+/// and `raises: [types...]`, which is empty for a clause that raises nothing.
+fn appendClauseConditionPairs(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    options: *TemporaryCtValueList,
+    clause: ast.FunctionClause,
+) error{OutOfMemory}!void {
+    if (clause.refinement) |guard| {
+        try options.append(try makeKeywordPair(alloc, store, "when", try exprToCtValue(alloc, interner, store, guard)));
+    }
+    if (clause.type_bounds.len != 0) {
+        try options.append(try makeKeywordPair(alloc, store, "where", try typeBoundsToCtValue(alloc, interner, store, clause.type_bounds)));
+    }
+    if (clause.raises) |raises| {
+        var type_vals = TemporaryCtValueList.init(alloc, store);
+        defer type_vals.deinit();
+        for (raises) |error_type| {
+            try type_vals.append(try typeExprToCtValue(alloc, interner, store, error_type));
+        }
+        try options.append(try makeKeywordPair(alloc, store, "raises", try type_vals.toCtList()));
+    }
+}
+
+fn visibilityPair(alloc: Allocator, store: *AllocationStore, is_public: bool) error{OutOfMemory}!CtValue {
+    return makeKeywordPair(alloc, store, "visibility", .{ .atom = if (is_public) "pub" else "private" });
+}
+
+fn paramsToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    params: []const ast.Param,
+) error{OutOfMemory}!CtValue {
+    var param_vals = TemporaryCtValueList.init(alloc, store);
+    defer param_vals.deinit();
+    for (params) |param| {
+        try param_vals.append(try paramToCtValue(alloc, interner, store, param));
+    }
+    return param_vals.toCtList();
+}
+
+/// Convert a Param to CtValue: its pattern, which is all of a parameter without
+/// a type. The type makes it {:::, [], [pattern, type]}, with the keyword
+/// `ownership` when the parameter names one, and a default makes that
+/// {:=, [], [parameter, default]}.
 fn paramToCtValue(
     alloc: Allocator,
     interner: *const ast.StringInterner,
     store: *AllocationStore,
     param: ast.Param,
 ) error{OutOfMemory}!CtValue {
-    var arg_vals = TemporaryCtValueList.init(alloc, store);
-    defer arg_vals.deinit();
-    const pat_val = try patternToCtValue(alloc, interner, store, param.pattern);
-
-    if (param.type_annotation) |ta| {
-        // {:::, [], [pattern, type]}
-        try arg_vals.append(pat_val);
-        try arg_vals.append(try typeExprToCtValue(alloc, interner, store, ta));
-        const args = try arg_vals.toCtList();
-        return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "::" }, args);
+    var encoded = try patternToCtValue(alloc, interner, store, param.pattern);
+    if (param.type_annotation) |type_annotation| {
+        var typed_vals = TemporaryCtValueList.init(alloc, store);
+        defer typed_vals.deinit();
+        try typed_vals.append(encoded);
+        try typed_vals.append(try typeExprToCtValue(alloc, interner, store, type_annotation));
+        var meta_pairs = TemporaryCtValueList.init(alloc, store);
+        defer meta_pairs.deinit();
+        if (param.ownership_explicit) {
+            try meta_pairs.append(try makeKeywordPair(alloc, store, "ownership", .{ .atom = @tagName(param.ownership) }));
+        }
+        encoded = try makeTuple3WithMetaPairsAndArgs(alloc, store, .{ .atom = "::" }, &meta_pairs, try typed_vals.toCtList());
     }
-
-    return pat_val;
+    if (param.default) |default| {
+        var defaulted_vals = TemporaryCtValueList.init(alloc, store);
+        defer defaulted_vals.deinit();
+        try defaulted_vals.append(encoded);
+        try defaulted_vals.append(try exprToCtValue(alloc, interner, store, default));
+        encoded = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "=" }, try defaulted_vals.toCtList());
+    }
+    return encoded;
 }
 
-/// Convert a StructDecl to CtValue:
-/// {:struct, [visibility: :pub], [:Name, [do: [items...]]]}
-pub fn functionBearingStructDeclToCtValue(
+/// Convert a struct inside a struct to CtValue:
+/// {:struct, [visibility: :pub], [name, [fields...]]}. The keyword `extends`,
+/// the keyword `type_params` and a third argument `[do: [items...]]` are there
+/// only when the struct has them. A field is the pair `{:name, type}`, inside
+/// {:=, [], [field, default]} when it has a default, and a type parameter its
+/// name, as the pair `{:name, type}` when it has a default.
+fn structDeclToCtValue(
     alloc: Allocator,
     interner: *const ast.StringInterner,
     store: *AllocationStore,
     decl: *const ast.StructDecl,
 ) error{OutOfMemory}!CtValue {
-    // Struct name as atom
-    var name_parts = TemporaryCtValueList.init(alloc, store);
-    defer name_parts.deinit();
-    for (decl.name.parts) |part| {
-        try name_parts.append(CtValue{ .atom = interner.get(part) });
-    }
-    const name_args = try name_parts.toCtList();
-    const name_val = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, name_args);
-
     var arg_vals = TemporaryCtValueList.init(alloc, store);
     defer arg_vals.deinit();
-    try arg_vals.append(name_val);
-
-    // Items
-    var item_vals = TemporaryCtValueList.init(alloc, store);
-    defer item_vals.deinit();
-    for (decl.items) |item| {
-        try item_vals.append(try structItemToCtValue(alloc, interner, store, item));
-    }
-    const items_list = try item_vals.toCtList();
-    const do_pair = try makeKeywordPair(alloc, store, "do", items_list);
-    const opts = try makeListWithTemporaryChildren(alloc, store, &.{do_pair});
-
-    try arg_vals.append(opts);
-    const args = try arg_vals.toCtList();
-    var owner = TemporaryCtValueOwner.init(alloc, store);
-    defer owner.deinit();
-    try owner.adopt(args);
-
-    // Metadata
-    var meta_elems = TemporaryCtValueList.init(alloc, store);
-    defer meta_elems.deinit();
-    try meta_elems.append(try makeKeywordPair(alloc, store, "visibility", .{
-        .atom = if (decl.is_private) "private" else "pub",
-    }));
-    const meta = try meta_elems.toCtList();
-    try owner.adopt(meta);
-    return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "struct" }, meta, args, &owner);
-}
-
-/// Convert a StructDecl to CtValue:
-/// {:struct, [visibility: :pub], [:Name, [fields...]]}
-pub fn structDeclToCtValue(
-    alloc: Allocator,
-    interner: *const ast.StringInterner,
-    store: *AllocationStore,
-    decl: *const ast.StructDecl,
-) error{OutOfMemory}!CtValue {
-    const name_val: CtValue = if (decl.name.parts.len > 0) .{ .atom = interner.get(decl.name.parts[0]) } else .nil;
+    try arg_vals.append(if (decl.name.parts.len == 1)
+        .{ .atom = interner.get(decl.name.parts[0]) }
+    else
+        try structNameToCtValue(alloc, interner, store, decl.name));
 
     var field_vals = TemporaryCtValueList.init(alloc, store);
     defer field_vals.deinit();
     for (decl.fields) |field| {
-        const field_name: CtValue = .{ .atom = interner.get(field.name) };
-        const field_type = try typeExprToCtValue(alloc, interner, store, field.type_expr);
-        try field_vals.append(try makeTuple2WithTemporaryChildren(alloc, store, field_name, field_type));
+        const pair = try makeKeywordPair(alloc, store, interner.get(field.name), try typeExprToCtValue(alloc, interner, store, field.type_expr));
+        const default = field.default orelse {
+            try field_vals.append(pair);
+            continue;
+        };
+        var defaulted_vals = TemporaryCtValueList.init(alloc, store);
+        defer defaulted_vals.deinit();
+        try defaulted_vals.append(pair);
+        try defaulted_vals.append(try exprToCtValue(alloc, interner, store, default));
+        try field_vals.append(try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "=" }, try defaulted_vals.toCtList()));
     }
-    const fields_list = try field_vals.toCtList();
+    try arg_vals.append(try field_vals.toCtList());
 
+    if (decl.items.len != 0) {
+        var item_vals = TemporaryCtValueList.init(alloc, store);
+        defer item_vals.deinit();
+        for (decl.items) |item| {
+            try item_vals.append(try structItemToCtValue(alloc, interner, store, item));
+        }
+        const do_pair = try makeKeywordPair(alloc, store, "do", try item_vals.toCtList());
+        try arg_vals.append(try makeListWithTemporaryChildren(alloc, store, &.{do_pair}));
+    }
+
+    var meta_pairs = TemporaryCtValueList.init(alloc, store);
+    defer meta_pairs.deinit();
+    try meta_pairs.append(try visibilityPair(alloc, store, !decl.is_private));
+    if (decl.parent) |parent| {
+        try meta_pairs.append(try makeKeywordPair(alloc, store, "extends", .{ .atom = interner.get(parent) }));
+    }
+    if (decl.type_params.len != 0) {
+        try meta_pairs.append(try makeKeywordPair(alloc, store, "type_params", try typeParamsToCtValue(alloc, interner, store, decl.type_params, decl.type_param_defaults)));
+    }
+    try appendMetaKeywordPairs(alloc, store, &meta_pairs, decl.meta, null);
+    return makeTuple3WithMetaPairsAndArgs(alloc, store, .{ .atom = "struct" }, &meta_pairs, try arg_vals.toCtList());
+}
+
+/// `defaults` is as long as `type_params`, or empty when none of them has one.
+fn typeParamsToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    type_params: []const ast.StringId,
+    defaults: []const ?*const ast.TypeExpr,
+) error{OutOfMemory}!CtValue {
+    var param_vals = TemporaryCtValueList.init(alloc, store);
+    defer param_vals.deinit();
+    for (type_params, 0..) |type_param, index| {
+        const param_name = interner.get(type_param);
+        const default = if (index < defaults.len) defaults[index] else null;
+        try param_vals.append(if (default) |type_expr|
+            try makeKeywordPair(alloc, store, param_name, try typeExprToCtValue(alloc, interner, store, type_expr))
+        else
+            .{ .atom = param_name });
+    }
+    return param_vals.toCtList();
+}
+
+/// Convert a union to CtValue: {:union, [visibility: :pub], [:Name, [variants...]]}
+/// with the keyword `type_params` when it has some. A variant is its name, as
+/// the pair `{:Name, type}` when it carries a value.
+fn unionDeclToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    decl: *const ast.UnionDecl,
+) error{OutOfMemory}!CtValue {
+    var variant_vals = TemporaryCtValueList.init(alloc, store);
+    defer variant_vals.deinit();
+    for (decl.variants) |variant| {
+        const variant_name = interner.get(variant.name);
+        try variant_vals.append(if (variant.type_expr) |type_expr|
+            try makeKeywordPair(alloc, store, variant_name, try typeExprToCtValue(alloc, interner, store, type_expr))
+        else
+            .{ .atom = variant_name });
+    }
     var arg_vals = TemporaryCtValueList.init(alloc, store);
     defer arg_vals.deinit();
-    try arg_vals.append(name_val);
-    try arg_vals.append(fields_list);
-    const args = try arg_vals.toCtList();
-    return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "struct" }, args);
+    try arg_vals.append(.{ .atom = interner.get(decl.name) });
+    try arg_vals.append(try variant_vals.toCtList());
+
+    var meta_pairs = TemporaryCtValueList.init(alloc, store);
+    defer meta_pairs.deinit();
+    try meta_pairs.append(try visibilityPair(alloc, store, !decl.is_private));
+    if (decl.type_params.len != 0) {
+        try meta_pairs.append(try makeKeywordPair(alloc, store, "type_params", try typeParamsToCtValue(alloc, interner, store, decl.type_params, &.{})));
+    }
+    try appendMetaKeywordPairs(alloc, store, &meta_pairs, decl.meta, null);
+    return makeTuple3WithMetaPairsAndArgs(alloc, store, .{ .atom = "union" }, &meta_pairs, try arg_vals.toCtList());
+}
+
+/// Convert `type name(a, b) = body` (`form` is "type") or `opaque ...` to
+/// CtValue: {:type, meta, [:name, body, [params...]]}, where a parameter is a
+/// variable and the last argument is there only when the type has some.
+fn typeDeclToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    form: []const u8,
+    meta: ast.NodeMeta,
+    name: ast.StringId,
+    params: []const ast.TypeParam,
+    body: *const ast.TypeExpr,
+) error{OutOfMemory}!CtValue {
+    var arg_vals = TemporaryCtValueList.init(alloc, store);
+    defer arg_vals.deinit();
+    try arg_vals.append(.{ .atom = interner.get(name) });
+    try arg_vals.append(try typeExprToCtValue(alloc, interner, store, body));
+    if (params.len != 0) {
+        var param_vals = TemporaryCtValueList.init(alloc, store);
+        defer param_vals.deinit();
+        for (params) |param| {
+            try param_vals.append(try makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = interner.get(param.name) }, try metaToList(alloc, store, param.meta, null), .nil));
+        }
+        try arg_vals.append(try param_vals.toCtList());
+    }
+    return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = form }, meta, try arg_vals.toCtList());
 }
 
 /// Convert a StructItem to CtValue.
@@ -6057,107 +6195,31 @@ pub fn structItemToCtValue(
     item: ast.StructItem,
 ) error{OutOfMemory}!CtValue {
     return switch (item) {
-        .function, .priv_function => |f| functionDeclToCtValue(alloc, interner, store, f),
-        .macro, .priv_macro => |m| {
-            // Same as function but with :macro form
-            const fn_ct = try functionDeclToCtValue(alloc, interner, store, m);
-            // Replace :fn with :macro in the form position
-            if (fn_ct == .tuple and fn_ct.tuple.elems.len == 3) {
-                @constCast(fn_ct.tuple.elems)[0] = .{ .atom = "macro" };
-            }
-            return fn_ct;
-        },
+        .function, .priv_function => |f| functionDeclToCtValue(alloc, interner, store, "fn", f),
+        .macro, .priv_macro => |m| functionDeclToCtValue(alloc, interner, store, "macro", m),
         .struct_decl => |s| structDeclToCtValue(alloc, interner, store, s),
-        .union_decl => |u| {
-            // {:union, [], [:Name, [variants...]]}
-            const name_val: CtValue = .{ .atom = interner.get(u.name) };
-            var variant_vals = TemporaryCtValueList.init(alloc, store);
-            defer variant_vals.deinit();
-            for (u.variants) |v| {
-                if (v.type_expr) |te| {
-                    // Data variant: {:VariantName, type}
-                    const vname: CtValue = .{ .atom = interner.get(v.name) };
-                    const vtype = try typeExprToCtValue(alloc, interner, store, te);
-                    try variant_vals.append(try makeTuple2WithTemporaryChildren(alloc, store, vname, vtype));
-                } else {
-                    // Unit variant: :VariantName
-                    try variant_vals.append(CtValue{ .atom = interner.get(v.name) });
-                }
-            }
-            var arg_vals = TemporaryCtValueList.init(alloc, store);
-            defer arg_vals.deinit();
-            try arg_vals.append(name_val);
-            try arg_vals.append(try variant_vals.toCtList());
-            const args = try arg_vals.toCtList();
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "union" }, args);
-        },
-        .import_decl => |id| {
-            var parts = TemporaryCtValueList.init(alloc, store);
-            defer parts.deinit();
-            for (id.struct_path.parts) |part| {
-                try parts.append(CtValue{ .atom = interner.get(part) });
-            }
-            const aliases = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, try parts.toCtList());
-            const args = try makeListWithTemporaryChildren(alloc, store, &.{aliases});
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "import" }, args);
-        },
+        .union_decl => |u| unionDeclToCtValue(alloc, interner, store, u),
+        .import_decl => |id| importDeclToCtValue(alloc, interner, store, id),
+        // {:use, meta, [path]}, or {:use, meta, [path, options]}
         .use_decl => |ud| {
-            var parts = TemporaryCtValueList.init(alloc, store);
-            defer parts.deinit();
-            for (ud.struct_path.parts) |part| {
-                try parts.append(CtValue{ .atom = interner.get(part) });
-            }
-            const aliases = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, try parts.toCtList());
-            const args = try makeListWithTemporaryChildren(alloc, store, &.{aliases});
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "use" }, args);
+            var arg_vals = TemporaryCtValueList.init(alloc, store);
+            defer arg_vals.deinit();
+            try arg_vals.append(try structNameToCtValue(alloc, interner, store, ud.struct_path));
+            if (ud.opts) |options| try arg_vals.append(try exprToCtValue(alloc, interner, store, options));
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "use" }, ud.meta, try arg_vals.toCtList());
         },
+        // {:alias, meta, [path]}, or {:alias, meta, [path, name]}
         .alias_decl => |ad| {
-            // {:alias, [], [struct_path, as_name]}
-            var parts = TemporaryCtValueList.init(alloc, store);
-            defer parts.deinit();
-            for (ad.struct_path.parts) |part| {
-                try parts.append(CtValue{ .atom = interner.get(part) });
-            }
-            const mod_val = try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, try parts.toCtList());
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
-            try arg_vals.append(mod_val);
-            if (ad.as_name) |as_name| {
-                var as_parts = TemporaryCtValueList.init(alloc, store);
-                defer as_parts.deinit();
-                for (as_name.parts) |part| {
-                    try as_parts.append(CtValue{ .atom = interner.get(part) });
-                }
-                try arg_vals.append(try makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "__aliases__" }, try as_parts.toCtList()));
-            }
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "alias" }, try arg_vals.toCtList());
+            try arg_vals.append(try structNameToCtValue(alloc, interner, store, ad.struct_path));
+            if (ad.as_name) |as_name| try arg_vals.append(try structNameToCtValue(alloc, interner, store, as_name));
+            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "alias" }, ad.meta, try arg_vals.toCtList());
         },
-        .type_decl => |td| {
-            // {:type, [], [:Name, body_type]}
-            const name_val: CtValue = .{ .atom = interner.get(td.name) };
-            var arg_vals = TemporaryCtValueList.init(alloc, store);
-            defer arg_vals.deinit();
-            try arg_vals.append(name_val);
-            try arg_vals.append(try typeExprToCtValue(alloc, interner, store, td.body));
-            const args = try arg_vals.toCtList();
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "type" }, args);
-        },
-        .opaque_decl => |od| {
-            // {:opaque, [], [:Name, body_type]}
-            const name_val: CtValue = .{ .atom = interner.get(od.name) };
-            var arg_vals = TemporaryCtValueList.init(alloc, store);
-            defer arg_vals.deinit();
-            try arg_vals.append(name_val);
-            try arg_vals.append(try typeExprToCtValue(alloc, interner, store, od.body));
-            const args = try arg_vals.toCtList();
-            return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "opaque" }, args);
-        },
-        .attribute => |attr| {
-            return attributeDeclToCtValue(alloc, interner, store, attr);
-        },
-        .struct_level_expr => |expr| {
-            return exprToCtValue(alloc, interner, store, expr);
-        },
+        .type_decl => |td| typeDeclToCtValue(alloc, interner, store, "type", td.meta, td.name, td.params, td.body),
+        .opaque_decl => |od| typeDeclToCtValue(alloc, interner, store, "opaque", od.meta, od.name, od.params, od.body),
+        .attribute => |attr| attributeDeclToCtValue(alloc, interner, store, attr),
+        .struct_level_expr => |expr| exprToCtValue(alloc, interner, store, expr),
     };
 }
 
@@ -6165,8 +6227,6 @@ pub fn structItemToCtValue(
 // Reverse declaration conversion: CtValue → StructItem
 // ============================================================
 
-/// Convert a CtValue back to a StructItem.
-/// Expects {:fn, meta, clauses} or {:macro, meta, clauses} etc.
 /// Extract a function/macro name string from a CtValue used as the
 /// "form atom" position of a function-head 3-tuple. Used by
 /// `ctValueToStructItem` to support `pub fn unquote(name)(...)` —
@@ -6195,6 +6255,11 @@ fn extractIdentifierNameBudgeted(value: CtValue, budget: *CtValueDecodeBudget) C
     }
 }
 
+/// Convert a CtValue back to a StructItem. Expects {:fn, meta, clauses} or
+/// {:macro, meta, clauses} etc., and returns null for an expression.
+///
+/// The item gets no position of its own: a declaration that a macro makes
+/// stands where the macro is called, which the caller knows.
 pub fn ctValueToStructItem(
     alloc: Allocator,
     interner: *ast.StringInterner,
@@ -6218,438 +6283,351 @@ fn ctValueToStructItemBudgeted(
     const form = value.tuple.elems[0];
     if (form != .atom) return null;
     const form_name = form.atom;
-    const meta_val = value.tuple.elems[1];
     const args = value.tuple.elems[2];
+    if (args != .list) return null;
+    const arg_elems = args.list.elems;
+    const unplaced = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
 
-    // Extract visibility from metadata
-    const is_public = blk: {
-        if (meta_val == .list) {
-            for (meta_val.list.elems) |pair| {
-                try budget.consumeNode();
-                if (pair == .tuple and pair.tuple.elems.len == 2) {
-                    if (pair.tuple.elems[0] == .atom and std.mem.eql(u8, pair.tuple.elems[0].atom, "visibility")) {
-                        if (pair.tuple.elems[1] == .atom) {
-                            break :blk std.mem.eql(u8, pair.tuple.elems[1].atom, "pub");
-                        }
-                    }
-                }
-            }
+    // Function: {:fn, meta, [clauses...]}, or {:macro, meta, [clauses...]}
+    const is_macro = std.mem.eql(u8, form_name, "macro");
+    if (is_macro or std.mem.eql(u8, form_name, "fn")) {
+        if (!isDeclarationOfFunction(args)) return null;
+        const decl = @constCast(try ctValueToFunctionDeclBudgeted(alloc, interner, value, budget));
+        deinitDecodedMeta(alloc, decl.meta);
+        decl.meta = unplaced;
+        for (@constCast(decl.clauses)) |*clause| {
+            deinitDecodedMeta(alloc, clause.meta);
+            clause.meta = unplaced;
         }
-        break :blk false;
-    };
-
-    if (std.mem.eql(u8, form_name, "fn") or std.mem.eql(u8, form_name, "macro")) {
-        const is_macro = std.mem.eql(u8, form_name, "macro");
-        if (args != .list) return null;
-
-        // Each clause: {:->, [], [{:name, [], [params...]}, [return: type, do: body]]}
-        var clauses = DecodedFunctionClauseList.init(alloc);
-        defer clauses.deinit();
-        var func_name: ast.StringId = 0;
-
-        for (args.list.elems) |clause_ct| {
-            if (clause_ct != .tuple or clause_ct.tuple.elems.len != 3) continue;
-            if (clause_ct.tuple.elems[0] != .atom or !std.mem.eql(u8, clause_ct.tuple.elems[0].atom, "->")) continue;
-            const clause_args = clause_ct.tuple.elems[2];
-            if (clause_args != .list or clause_args.list.elems.len != 2) continue;
-
-            const head = clause_args.list.elems[0];
-            const opts = clause_args.list.elems[1];
-
-            // Head: {:name, [], [params...]}.
-            //
-            // The head's form atom is the function name. When the
-            // function was written as `pub fn unquote(name)(...) {}`,
-            // the form may now be (post-macro-substitution):
-            //   - a bare atom — the resolved name
-            //   - a wrapped string literal `{"foo", _, nil}` — same
-            //     situation when the unquoted value was a string
-            //   - an unresolved unquote tuple — the substitute pass
-            //     didn't bind the param; treat as an error and skip
-            //     (the macro engine will already have logged a real
-            //     diagnostic for the surrounding macro)
-            if (head != .tuple or head.tuple.elems.len != 3) continue;
-            if (try extractIdentifierNameBudgeted(head.tuple.elems[0], budget)) |name_str| {
-                func_name = try interner.intern(name_str);
-            } else continue;
-
-            // Params
-            var params = DecodedParamList.init(alloc);
-            defer params.deinit();
-            if (head.tuple.elems[2] == .list) {
-                for (head.tuple.elems[2].list.elems) |param_ct| {
-                    try params.append(try ctValueToParamBudgeted(alloc, interner, param_ct, budget));
-                }
-            }
-
-            // Extract opts: [return: type, do: body, when: guard]
-            var return_type: ?*const ast.TypeExpr = null;
-            var return_type_owned = false;
-            errdefer if (return_type_owned) deinitDecodedTypeExpr(alloc, return_type.?);
-            var body_stmts: []const ast.Stmt = &.{};
-            var body_stmts_owned = false;
-            errdefer if (body_stmts_owned) deinitDecodedStmtSlice(alloc, body_stmts);
-            var guard: ?*const ast.Expr = null;
-            var guard_owned = false;
-            errdefer if (guard_owned) deinitDecodedExpr(alloc, guard.?);
-            var type_bounds: []const ast.TypeBound = &.{};
-            errdefer deinitDecodedTypeBoundSlice(alloc, type_bounds);
-
-            if (opts == .list) {
-                for (opts.list.elems) |pair| {
-                    if (pair == .tuple and pair.tuple.elems.len == 2 and pair.tuple.elems[0] == .atom) {
-                        const key = pair.tuple.elems[0].atom;
-                        if (std.mem.eql(u8, key, "return")) {
-                            if (return_type_owned) deinitDecodedTypeExpr(alloc, return_type.?);
-                            return_type = try ctValueToTypeExprBudgeted(alloc, interner, pair.tuple.elems[1], budget);
-                            return_type_owned = true;
-                        } else if (std.mem.eql(u8, key, "do")) {
-                            if (body_stmts_owned) deinitDecodedStmtSlice(alloc, body_stmts);
-                            body_stmts = try ctValueToStmtsBudgeted(alloc, interner, pair.tuple.elems[1], budget);
-                            body_stmts_owned = true;
-                        } else if (std.mem.eql(u8, key, "when")) {
-                            if (guard_owned) deinitDecodedExpr(alloc, guard.?);
-                            guard = try ctValueToExprBudgeted(alloc, interner, pair.tuple.elems[1], budget);
-                            guard_owned = true;
-                        } else if (std.mem.eql(u8, key, "where")) {
-                            deinitDecodedTypeBoundSlice(alloc, type_bounds);
-                            type_bounds = &.{};
-                            type_bounds = try ctValueToTypeBounds(alloc, interner, pair.tuple.elems[1]);
-                        }
-                    }
-                }
-            }
-
-            const params_slice = try params.takeOwnedSlice();
-            var params_slice_owned = true;
-            errdefer if (params_slice_owned) deinitDecodedParamSlice(alloc, params_slice);
-
-            try clauses.append(.{
-                .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                .params = params_slice,
-                .return_type = return_type,
-                .refinement = guard,
-                .type_bounds = type_bounds,
-                .body = body_stmts,
-            });
-            params_slice_owned = false;
-            return_type_owned = false;
-            body_stmts_owned = false;
-            guard_owned = false;
-            type_bounds = &.{};
-        }
-
-        const decl = try alloc.create(ast.FunctionDecl);
-        errdefer alloc.destroy(decl);
-        const clause_slice = try clauses.takeOwnedSlice();
-        decl.* = .{
-            .meta = .{ .span = .{ .start = 0, .end = 0 } },
-            .name = func_name,
-            .clauses = clause_slice,
-            .visibility = if (is_public) .public else .private,
-        };
-
         if (is_macro) {
-            return if (is_public) .{ .macro = decl } else .{ .priv_macro = decl };
+            return if (decl.visibility == .public) .{ .macro = decl } else .{ .priv_macro = decl };
         }
-        return if (is_public) .{ .function = decl } else .{ .priv_function = decl };
+        return if (decl.visibility == .public) .{ .function = decl } else .{ .priv_function = decl };
     }
 
     if (std.mem.eql(u8, form_name, "import")) {
-        if (args == .list and args.list.elems.len > 0) {
-            const aliases = args.list.elems[0];
-            if (aliases == .tuple and aliases.tuple.elems.len == 3) {
-                if (aliases.tuple.elems[0] == .atom and std.mem.eql(u8, aliases.tuple.elems[0].atom, "__aliases__")) {
-                    if (aliases.tuple.elems[2] == .list) {
-                        var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-                        defer parts.deinit(alloc);
-                        for (aliases.tuple.elems[2].list.elems) |part| {
-                            if (part == .atom) try parts.append(alloc, try interner.intern(part.atom));
-                        }
-                        const decl = try alloc.create(ast.ImportDecl);
-                        errdefer alloc.destroy(decl);
-                        const part_slice = try parts.toOwnedSlice(alloc);
-                        errdefer freeDecodedSlice(alloc, part_slice);
-                        decl.* = .{
-                            .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                            .struct_path = .{ .parts = part_slice, .span = .{ .start = 0, .end = 0 } },
-                            .filter = null,
-                        };
-                        return .{ .import_decl = decl };
-                    }
-                }
-            }
-        }
-    }
-
-    // Struct: {:struct, meta, [name, [fields...]]}
-    if (std.mem.eql(u8, form_name, "struct")) {
-        if (args == .list and args.list.elems.len == 2) {
-            const name_val = args.list.elems[0];
-            const fields_val = args.list.elems[1];
-            var name_parts_list: std.ArrayListUnmanaged(ast.StringId) = .empty;
-            defer name_parts_list.deinit(alloc);
-            if (name_val == .atom) try name_parts_list.append(alloc, try interner.intern(name_val.atom));
-            var fields = DecodedStructFieldDeclList.init(alloc);
-            defer fields.deinit();
-            if (fields_val == .list) {
-                for (fields_val.list.elems) |pair| {
-                    if (pair == .tuple and pair.tuple.elems.len == 2 and pair.tuple.elems[0] == .atom) {
-                        try fields.append(try decodedStructFieldDeclBudgeted(alloc, interner, pair.tuple.elems[0], pair.tuple.elems[1], budget));
-                    }
-                }
-            }
-            const decl = try alloc.create(ast.StructDecl);
-            errdefer alloc.destroy(decl);
-            const name_parts = try name_parts_list.toOwnedSlice(alloc);
-            errdefer freeDecodedSlice(alloc, name_parts);
-            const field_slice = try fields.takeOwnedSlice();
-            decl.* = .{
-                .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                .name = .{ .parts = name_parts, .span = .{ .start = 0, .end = 0 } },
-                .fields = field_slice,
-            };
-            return .{ .struct_decl = decl };
-        }
-    }
-
-    // Use: {:use, meta, [aliases]}
-    if (std.mem.eql(u8, form_name, "use")) {
-        if (args == .list and args.list.elems.len > 0) {
-            const aliases = args.list.elems[0];
-            if (aliases == .tuple and aliases.tuple.elems.len == 3) {
-                if (aliases.tuple.elems[0] == .atom and std.mem.eql(u8, aliases.tuple.elems[0].atom, "__aliases__")) {
-                    if (aliases.tuple.elems[2] == .list) {
-                        var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-                        defer parts.deinit(alloc);
-                        for (aliases.tuple.elems[2].list.elems) |part| {
-                            if (part == .atom) try parts.append(alloc, try interner.intern(part.atom));
-                        }
-                        const decl = try alloc.create(ast.UseDecl);
-                        errdefer alloc.destroy(decl);
-                        const part_slice = try parts.toOwnedSlice(alloc);
-                        errdefer freeDecodedSlice(alloc, part_slice);
-                        decl.* = .{
-                            .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                            .struct_path = .{ .parts = part_slice, .span = .{ .start = 0, .end = 0 } },
-                            .opts = null,
-                        };
-                        return .{ .use_decl = decl };
-                    }
-                }
-            }
-        }
-    }
-
-    // Union: {:union, meta, [name, [variants...]]}
-    if (std.mem.eql(u8, form_name, "union")) {
-        if (args == .list and args.list.elems.len >= 1) {
-            const name_val = args.list.elems[0];
-            const name_id: ast.StringId = if (name_val == .atom) try interner.intern(name_val.atom) else 0;
-            var variants = DecodedUnionVariantList.init(alloc);
-            defer variants.deinit();
-            if (args.list.elems.len >= 2 and args.list.elems[1] == .list) {
-                for (args.list.elems[1].list.elems) |v| {
-                    if (v == .atom) {
-                        try variants.append(try decodedUnionVariantBudgeted(alloc, interner, v, null, budget));
-                    } else if (v == .tuple and v.tuple.elems.len == 2 and v.tuple.elems[0] == .atom) {
-                        try variants.append(try decodedUnionVariantBudgeted(alloc, interner, v.tuple.elems[0], v.tuple.elems[1], budget));
-                    }
-                }
-            }
-            const decl = try alloc.create(ast.UnionDecl);
-            errdefer alloc.destroy(decl);
-            const variant_slice = try variants.takeOwnedSlice();
-            decl.* = .{
-                .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                .name = name_id,
-                .variants = variant_slice,
-            };
-            return .{ .union_decl = decl };
-        }
+        const decl = @constCast(try ctValueToImportDeclBudgeted(alloc, interner, value, budget));
+        deinitDecodedMeta(alloc, decl.meta);
+        decl.meta = unplaced;
+        return .{ .import_decl = decl };
     }
 
     // Attribute: {:@, meta, [:name]}, {:@, meta, [:name, value]}, or the
-    // type-carrying {:@, meta, [:name, value|nil, type]} (see
-    // `attributeDeclToCtValue`) — the third slot restores `type_expr`
-    // so generated `@receives(M)`-class attributes survive the codec.
-    // The name atom may carry the AST atom-literal `:` prefix when the
-    // node was macro-built (`make_call("@", [intern_atom(...), …])`),
-    // and a macro-built empty value slot arrives as the WRAPPED nil
-    // literal — both are stripped/skipped so the decoded attribute
-    // matches its source-declared shape.
+    // type-carrying {:@, meta, [:name, value|nil, type]}
     if (std.mem.eql(u8, form_name, "@")) {
-        if (args == .list and args.list.elems.len >= 1 and args.list.elems[0] == .atom) {
-            const attr_value: ?*const ast.Expr = if (args.list.elems.len >= 2 and !isNilCtSlot(args.list.elems[1]))
-                try ctValueToExprBudgeted(alloc, interner, args.list.elems[1], budget)
-            else
-                null;
-            errdefer if (attr_value) |value_expr| deinitDecodedExpr(alloc, value_expr);
-            const attr_type: ?*const ast.TypeExpr = if (args.list.elems.len >= 3 and !isNilCtSlot(args.list.elems[2]))
-                try ctValueToTypeExprBudgeted(alloc, interner, args.list.elems[2], budget)
-            else
-                null;
-            errdefer if (attr_type) |type_expr| deinitDecodedTypeExpr(alloc, type_expr);
-            const attr_name = try interner.intern(ctFieldName(args.list.elems[0]) orelse args.list.elems[0].atom);
-            const decl = try alloc.create(ast.AttributeDecl);
-            decl.* = .{
-                .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                .name = attr_name,
-                .type_expr = attr_type,
-                .value = attr_value,
-            };
-            return .{ .attribute = decl };
-        }
+        const decl = @constCast(try ctValueToAttributeDeclBudgeted(alloc, interner, value, budget));
+        deinitDecodedMeta(alloc, decl.meta);
+        decl.meta = unplaced;
+        return .{ .attribute = decl };
     }
 
-    // Alias: {:alias, meta, [struct_path, ?as_name]}
+    // Use: {:use, meta, [path]}, or {:use, meta, [path, options]}. `use` is no
+    // keyword, so with other arguments it is a call.
+    if (std.mem.eql(u8, form_name, "use")) {
+        if (arg_elems.len != 1 and arg_elems.len != 2) return null;
+        const names_struct = arg_elems[0] == .tuple and arg_elems[0].tuple.elems.len == 3 and
+            arg_elems[0].tuple.elems[0] == .atom and std.mem.eql(u8, arg_elems[0].tuple.elems[0].atom, "__aliases__");
+        if (!names_struct) return null;
+        const struct_path = try ctValueToStructName(alloc, interner, arg_elems[0], unplaced.span);
+        errdefer deinitDecodedStructName(alloc, struct_path);
+        const opts = if (arg_elems.len == 2) try ctValueToExprBudgeted(alloc, interner, arg_elems[1], budget) else null;
+        errdefer if (opts) |options| deinitDecodedExpr(alloc, options);
+        const decl = try alloc.create(ast.UseDecl);
+        decl.* = .{ .meta = unplaced, .struct_path = struct_path, .opts = opts };
+        return .{ .use_decl = decl };
+    }
+
+    // Alias: {:alias, meta, [path]}, or {:alias, meta, [path, name]}
     if (std.mem.eql(u8, form_name, "alias")) {
-        if (args == .list and args.list.elems.len >= 1) {
-            const mod_aliases = args.list.elems[0];
-            var mod_parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-            defer mod_parts.deinit(alloc);
-            if (mod_aliases == .tuple and mod_aliases.tuple.elems.len == 3 and mod_aliases.tuple.elems[2] == .list) {
-                for (mod_aliases.tuple.elems[2].list.elems) |part| {
-                    if (part == .atom) try mod_parts.append(alloc, try interner.intern(part.atom));
-                }
-            }
-            var as_name: ?ast.StructName = null;
-            var as_name_owned = false;
-            errdefer if (as_name_owned) deinitDecodedStructName(alloc, as_name.?);
-            if (args.list.elems.len >= 2) {
-                const as_aliases = args.list.elems[1];
-                if (as_aliases == .tuple and as_aliases.tuple.elems.len == 3 and as_aliases.tuple.elems[2] == .list) {
-                    var as_parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-                    defer as_parts.deinit(alloc);
-                    for (as_aliases.tuple.elems[2].list.elems) |part| {
-                        if (part == .atom) try as_parts.append(alloc, try interner.intern(part.atom));
-                    }
-                    as_name = .{ .parts = try as_parts.toOwnedSlice(alloc), .span = .{ .start = 0, .end = 0 } };
-                    as_name_owned = true;
-                }
-            }
-            const decl = try alloc.create(ast.AliasDecl);
-            errdefer alloc.destroy(decl);
-            const mod_part_slice = try mod_parts.toOwnedSlice(alloc);
-            errdefer freeDecodedSlice(alloc, mod_part_slice);
-            decl.* = .{
-                .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                .struct_path = .{ .parts = mod_part_slice, .span = .{ .start = 0, .end = 0 } },
-                .as_name = as_name,
-            };
-            as_name_owned = false;
-            return .{ .alias_decl = decl };
-        }
+        if (arg_elems.len != 1 and arg_elems.len != 2) return error.InvalidCtValueShape;
+        const struct_path = try ctValueToStructName(alloc, interner, arg_elems[0], unplaced.span);
+        errdefer deinitDecodedStructName(alloc, struct_path);
+        const as_name = if (arg_elems.len == 2) try ctValueToStructName(alloc, interner, arg_elems[1], unplaced.span) else null;
+        errdefer if (as_name) |name| deinitDecodedStructName(alloc, name);
+        const decl = try alloc.create(ast.AliasDecl);
+        decl.* = .{ .meta = unplaced, .struct_path = struct_path, .as_name = as_name };
+        return .{ .alias_decl = decl };
     }
 
-    // Type: {:type, meta, [:Name, body_type]}
-    if (std.mem.eql(u8, form_name, "type")) {
-        if (args == .list and args.list.elems.len >= 2 and args.list.elems[0] == .atom) {
-            const name = try interner.intern(args.list.elems[0].atom);
-            const body = try ctValueToTypeExprBudgeted(alloc, interner, args.list.elems[1], budget);
-            errdefer deinitDecodedTypeExpr(alloc, body);
-            const decl = try alloc.create(ast.TypeDecl);
-            decl.* = .{
-                .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                .name = name,
-                .params = &.{},
-                .body = body,
-            };
-            return .{ .type_decl = decl };
-        }
+    if (std.mem.eql(u8, form_name, "struct")) {
+        return .{ .struct_decl = try ctValueToStructDeclBudgeted(alloc, interner, value, budget) };
     }
 
-    // Opaque: {:opaque, meta, [:Name, body_type]}
-    if (std.mem.eql(u8, form_name, "opaque")) {
-        if (args == .list and args.list.elems.len >= 2 and args.list.elems[0] == .atom) {
-            const name = try interner.intern(args.list.elems[0].atom);
-            const body = try ctValueToTypeExprBudgeted(alloc, interner, args.list.elems[1], budget);
-            errdefer deinitDecodedTypeExpr(alloc, body);
+    if (std.mem.eql(u8, form_name, "union")) {
+        return .{ .union_decl = try ctValueToUnionDeclBudgeted(alloc, interner, value, budget) };
+    }
+
+    // Type: {:type, meta, [:name, body]}, or {:type, meta, [:name, body, params]},
+    // and the same for `opaque`
+    const is_opaque = std.mem.eql(u8, form_name, "opaque");
+    if (is_opaque or std.mem.eql(u8, form_name, "type")) {
+        if (arg_elems.len != 2 and arg_elems.len != 3) return error.InvalidCtValueShape;
+        if (arg_elems[0] != .atom) return error.InvalidCtValueShape;
+        const name = try interner.intern(arg_elems[0].atom);
+        const body = try ctValueToTypeExprBudgeted(alloc, interner, arg_elems[1], budget);
+        errdefer deinitDecodedTypeExpr(alloc, body);
+        var params = DecodedTypeParamList.init(alloc);
+        defer params.deinit();
+        if (arg_elems.len == 3) {
+            if (arg_elems[2] != .list) return error.InvalidCtValueShape;
+            for (arg_elems[2].list.elems) |param| {
+                if (param != .tuple or param.tuple.elems.len != 3 or param.tuple.elems[0] != .atom) return error.InvalidCtValueShape;
+                const param_name = try interner.intern(param.tuple.elems[0].atom);
+                try params.append(.{ .meta = try keywordListToMetaBudgeted(alloc, param.tuple.elems[1], budget), .name = param_name });
+            }
+        }
+        if (is_opaque) {
             const decl = try alloc.create(ast.OpaqueDecl);
-            decl.* = .{
-                .meta = .{ .span = .{ .start = 0, .end = 0 } },
-                .name = name,
-                .params = &.{},
-                .body = body,
-            };
+            errdefer alloc.destroy(decl);
+            decl.* = .{ .meta = unplaced, .name = name, .params = try params.takeOwnedSlice(), .body = body };
             return .{ .opaque_decl = decl };
         }
-    }
-
-    // Struct: {:struct, meta, [name, [do: [items...]]]}
-    if (std.mem.eql(u8, form_name, "struct")) {
-        if (args == .list and args.list.elems.len >= 2) {
-            // Struct goes in TopItem, not StructItem — return null for now
-            // (structs inside structs are rare)
-        }
+        const decl = try alloc.create(ast.TypeDecl);
+        errdefer alloc.destroy(decl);
+        decl.* = .{ .meta = unplaced, .name = name, .params = try params.takeOwnedSlice(), .body = body };
+        return .{ .type_decl = decl };
     }
 
     return null;
 }
 
-/// Convert a CtValue back to a Param.
-fn ctValueToParam(
+/// Convert an import back, see `importDeclToCtValue`.
+fn ctValueToImportDeclBudgeted(
     alloc: Allocator,
     interner: *ast.StringInterner,
     value: CtValue,
-) CtValueDecodeError!ast.Param {
-    var budget = CtValueDecodeBudget.default();
-    return ctValueToParamBudgeted(alloc, interner, value, &budget);
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!*const ast.ImportDecl {
+    const args = value.tuple.elems[2];
+    if (args != .list or (args.list.elems.len != 1 and args.list.elems.len != 2)) return error.InvalidCtValueShape;
+    const meta = try keywordListToMetaBudgeted(alloc, value.tuple.elems[1], budget);
+    errdefer deinitDecodedMeta(alloc, meta);
+    const struct_path = try ctValueToStructName(alloc, interner, args.list.elems[0], meta.span);
+    errdefer deinitDecodedStructName(alloc, struct_path);
+    const filter = if (args.list.elems.len == 2) try ctValueToImportFilterBudgeted(alloc, interner, args.list.elems[1], budget) else null;
+    errdefer if (filter) |present| deinitDecodedImportFilter(alloc, present);
+    const decl = try alloc.create(ast.ImportDecl);
+    decl.* = .{ .meta = meta, .struct_path = struct_path, .filter = filter };
+    return decl;
 }
 
+/// `[only: [entries...]]` or `[except: [entries...]]`.
+fn ctValueToImportFilterBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!ast.ImportFilter {
+    const only = keywordValue(value, "only");
+    const encoded_entries = only orelse keywordValue(value, "except") orelse return error.InvalidCtValueShape;
+    if (encoded_entries != .list) return error.InvalidCtValueShape;
+    try budget.consumeNodes(encoded_entries.list.elems.len);
+
+    const entries = try alloc.alloc(ast.ImportEntry, encoded_entries.list.elems.len);
+    errdefer freeDecodedSlice(alloc, entries);
+    for (encoded_entries.list.elems, entries) |encoded, *entry| {
+        if (encoded != .tuple or encoded.tuple.elems.len != 2 or encoded.tuple.elems[0] != .atom) return error.InvalidCtValueShape;
+        const key = encoded.tuple.elems[0].atom;
+        entry.* = switch (encoded.tuple.elems[1]) {
+            .int => |arity| .{ .function = .{ .name = try interner.intern(key), .arity = try checkedCtInt(u32, arity) } },
+            .atom => |type_name| if (std.mem.eql(u8, key, "type")) .{ .type_import = try interner.intern(type_name) } else return error.InvalidCtValueShape,
+            else => return error.InvalidCtValueShape,
+        };
+    }
+    return if (only != null) .{ .only = entries } else .{ .except = entries };
+}
+
+/// Convert an attribute back, see `attributeDeclToCtValue`. The name atom may
+/// carry the AST atom-literal `:` prefix when the node was macro-built
+/// (`make_call("@", [intern_atom(...), …])`).
+fn ctValueToAttributeDeclBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!*const ast.AttributeDecl {
+    const args = value.tuple.elems[2];
+    if (args != .list or args.list.elems.len == 0 or args.list.elems.len > 3) return error.InvalidCtValueShape;
+    const arg_elems = args.list.elems;
+    if (arg_elems[0] != .atom) return error.InvalidCtValueShape;
+    const name = try interner.intern(ctFieldName(arg_elems[0]).?);
+    const type_value = if (arg_elems.len == 3 and !isNilCtSlot(arg_elems[2])) arg_elems[2] else null;
+    // Before a type an empty slot holds the place of a value, which a
+    // macro-built node writes as the WRAPPED nil literal. Without one that
+    // literal is the value.
+    const has_value = arg_elems.len > 1 and
+        (if (type_value != null) !isNilCtSlot(arg_elems[1]) else arg_elems[1] != .nil);
+
+    const meta = try keywordListToMetaBudgeted(alloc, value.tuple.elems[1], budget);
+    errdefer deinitDecodedMeta(alloc, meta);
+    const attr_value = if (has_value) try ctValueToExprBudgeted(alloc, interner, arg_elems[1], budget) else null;
+    errdefer if (attr_value) |value_expr| deinitDecodedExpr(alloc, value_expr);
+    const type_expr = if (type_value) |encoded| try ctValueToTypeExprBudgeted(alloc, interner, encoded, budget) else null;
+    errdefer if (type_expr) |attr_type| deinitDecodedTypeExpr(alloc, attr_type);
+    const decl = try alloc.create(ast.AttributeDecl);
+    decl.* = .{ .meta = meta, .name = name, .type_expr = type_expr, .value = attr_value };
+    return decl;
+}
+
+/// Convert a struct inside a struct back, see `structDeclToCtValue`.
+fn ctValueToStructDeclBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!*const ast.StructDecl {
+    const meta_value = value.tuple.elems[1];
+    const args = value.tuple.elems[2];
+    if (args != .list or (args.list.elems.len != 2 and args.list.elems.len != 3)) return error.InvalidCtValueShape;
+    const arg_elems = args.list.elems;
+    if (arg_elems[1] != .list) return error.InvalidCtValueShape;
+
+    const unplaced = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    const name: ast.StructName = if (arg_elems[0] == .atom)
+        .{ .parts = try alloc.dupe(ast.StringId, &.{try interner.intern(arg_elems[0].atom)}), .span = unplaced.span }
+    else
+        try ctValueToStructName(alloc, interner, arg_elems[0], unplaced.span);
+    errdefer deinitDecodedStructName(alloc, name);
+    const parent: ?ast.StringId = if (keywordValue(meta_value, "extends")) |parent_name| blk: {
+        if (parent_name != .atom) return error.InvalidCtValueShape;
+        break :blk try interner.intern(parent_name.atom);
+    } else null;
+    const type_params: DecodedTypeParams = if (keywordValue(meta_value, "type_params")) |params|
+        try ctValueToTypeParamsBudgeted(alloc, interner, params, budget)
+    else
+        .{};
+    errdefer type_params.deinit(alloc);
+
+    var fields = DecodedStructFieldDeclList.init(alloc);
+    defer fields.deinit();
+    for (arg_elems[1].list.elems) |field| {
+        try fields.append(try ctValueToStructFieldDeclBudgeted(alloc, interner, field, budget));
+    }
+    var items = DecodedStructItemList.init(alloc);
+    defer items.deinit();
+    if (arg_elems.len == 3) {
+        const encoded_items = keywordValue(arg_elems[2], "do") orelse return error.InvalidCtValueShape;
+        if (encoded_items != .list) return error.InvalidCtValueShape;
+        for (encoded_items.list.elems) |item| {
+            try items.append(try ctValueToStructItemBudgeted(alloc, interner, item, budget) orelse
+                .{ .struct_level_expr = try ctValueToExprBudgeted(alloc, interner, item, budget) });
+        }
+    }
+
+    const decl = try alloc.create(ast.StructDecl);
+    errdefer alloc.destroy(decl);
+    const field_slice = try fields.takeOwnedSlice();
+    errdefer deinitDecodedStructFieldDeclSlice(alloc, field_slice);
+    const item_slice = try items.takeOwnedSlice();
+    decl.* = .{
+        .meta = unplaced,
+        .name = name,
+        .parent = parent,
+        .type_params = type_params.names,
+        .type_param_defaults = type_params.defaults,
+        .items = item_slice,
+        .fields = field_slice,
+        .is_private = isMarkedPrivate(meta_value),
+    };
+    return decl;
+}
+
+/// Convert a union back, see `unionDeclToCtValue`.
+fn ctValueToUnionDeclBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!*const ast.UnionDecl {
+    const meta_value = value.tuple.elems[1];
+    const args = value.tuple.elems[2];
+    if (args != .list or args.list.elems.len != 2) return error.InvalidCtValueShape;
+    if (args.list.elems[0] != .atom or args.list.elems[1] != .list) return error.InvalidCtValueShape;
+    const name = try interner.intern(args.list.elems[0].atom);
+    const type_params: DecodedTypeParams = if (keywordValue(meta_value, "type_params")) |params|
+        try ctValueToTypeParamsBudgeted(alloc, interner, params, budget)
+    else
+        .{};
+    errdefer type_params.deinit(alloc);
+    // Only a struct has defaults for its type parameters.
+    if (type_params.defaults.len != 0) return error.InvalidCtValueShape;
+    var variants = DecodedUnionVariantList.init(alloc);
+    defer variants.deinit();
+    for (args.list.elems[1].list.elems) |variant| {
+        try variants.append(try ctValueToUnionVariantBudgeted(alloc, interner, variant, budget));
+    }
+    const decl = try alloc.create(ast.UnionDecl);
+    errdefer alloc.destroy(decl);
+    decl.* = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .name = name,
+        .type_params = type_params.names,
+        .variants = try variants.takeOwnedSlice(),
+        .is_private = isMarkedPrivate(meta_value),
+    };
+    return decl;
+}
+
+fn isMarkedPrivate(meta_value: CtValue) bool {
+    const visibility = keywordValue(meta_value, "visibility") orelse return false;
+    return visibility == .atom and std.mem.eql(u8, visibility.atom, "private");
+}
+
+/// Convert a CtValue back to a Param, see `paramToCtValue`. Macro code may give
+/// a parameter of a closure as a bare name. That has no metadata of its own and
+/// takes `closure_meta`, the closure's.
 fn ctValueToParamBudgeted(
     alloc: Allocator,
     interner: *ast.StringInterner,
     value: CtValue,
+    closure_meta: ?ast.NodeMeta,
     budget: *CtValueDecodeBudget,
 ) CtValueDecodeError!ast.Param {
     try budget.enter();
     defer budget.leave();
 
-    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    const defaulted = nodeArguments(value, "=", 2);
+    const typed_value = if (defaulted) |parts| parts[0] else value;
+    const typed = nodeArguments(typed_value, "::", 2);
+    const pattern_value = if (typed) |parts| parts[0] else typed_value;
 
-    // {:::, [], [pattern, type]}
-    if (value == .tuple and value.tuple.elems.len == 3) {
-        if (value.tuple.elems[0] == .atom and std.mem.eql(u8, value.tuple.elems[0].atom, "::")) {
-            if (value.tuple.elems[2] == .list and value.tuple.elems[2].list.elems.len == 2) {
-                const pat = try ctValueToPatternBudgeted(alloc, interner, value.tuple.elems[2].list.elems[0], budget);
-                errdefer deinitDecodedPattern(alloc, pat);
-                const te = try ctValueToTypeExprBudgeted(alloc, interner, value.tuple.elems[2].list.elems[1], budget);
-                errdefer deinitDecodedTypeExpr(alloc, te);
-                return .{ .meta = meta, .pattern = pat, .type_annotation = te };
-            }
-        }
-    }
-
-    // Just a pattern, no type annotation
-    const pat = try ctValueToPatternBudgeted(alloc, interner, value, budget);
-    errdefer deinitDecodedPattern(alloc, pat);
-    return .{ .meta = meta, .pattern = pat, .type_annotation = null };
+    const pattern = if (closure_meta != null and pattern_value == .atom)
+        (try bareNameToTypedPattern(alloc, interner, closure_meta.?, pattern_value.atom)).pattern
+    else
+        try ctValueToPatternBudgeted(alloc, interner, pattern_value, budget);
+    errdefer deinitDecodedPattern(alloc, pattern);
+    const type_annotation = if (typed) |parts| try ctValueToTypeExprBudgeted(alloc, interner, parts[1], budget) else null;
+    errdefer if (type_annotation) |type_expr| deinitDecodedTypeExpr(alloc, type_expr);
+    const ownership: ?ast.Ownership = if (typed != null) blk: {
+        const named = keywordValue(typed_value.tuple.elems[1], "ownership") orelse break :blk null;
+        break :blk try ctValueToOwnership(named);
+    } else null;
+    const default = if (defaulted) |parts| try ctValueToExprBudgeted(alloc, interner, parts[1], budget) else null;
+    errdefer if (default) |default_expr| deinitDecodedExpr(alloc, default_expr);
+    return .{
+        .meta = if (closure_meta) |meta| try cloneDecodedMeta(alloc, meta) else .{ .span = .{ .start = 0, .end = 0 } },
+        .pattern = pattern,
+        .type_annotation = type_annotation,
+        .ownership = ownership orelse .shared,
+        .ownership_explicit = ownership != null,
+        .default = default,
+    };
 }
 
-/// Convert a CtValue back to a parameter of the anonymous function that has
-/// `function_meta`. Macro code may give a parameter as a bare name, which has no
-/// metadata of its own and takes the function's.
-fn ctValueToAnonymousFunctionParamBudgeted(
+/// The variable `name`, which macro code gave as a bare atom, at `meta`.
+fn bareNameToTypedPattern(
     alloc: Allocator,
     interner: *ast.StringInterner,
-    function_meta: ast.NodeMeta,
-    value: CtValue,
-    budget: *CtValueDecodeBudget,
-) CtValueDecodeError!ast.Param {
-    if (value == .atom) return decodedBindParamBudgeted(alloc, interner, function_meta, value.atom, null, budget);
-    if (value == .tuple and value.tuple.elems.len == 3 and value.tuple.elems[2] == .list and
-        value.tuple.elems[0] == .atom and std.mem.eql(u8, value.tuple.elems[0].atom, "::"))
-    {
-        const typed = value.tuple.elems[2].list.elems;
-        if (typed.len == 2 and typed[0] == .atom) {
-            return decodedBindParamBudgeted(alloc, interner, function_meta, typed[0].atom, typed[1], budget);
-        }
-    }
-    var param = try ctValueToParamBudgeted(alloc, interner, value, budget);
-    errdefer deinitDecodedParam(alloc, param);
-    param.meta = try cloneDecodedMeta(alloc, function_meta);
-    return param;
+    meta: ast.NodeMeta,
+    name: []const u8,
+) CtValueDecodeError!DecodedTypedPattern {
+    if (!isSourceValueIdentifierSpelling(name)) return error.InvalidCtValueShape;
+    const name_id = try interner.intern(name);
+    const pattern_meta = try cloneDecodedMeta(alloc, meta);
+    errdefer deinitDecodedMeta(alloc, pattern_meta);
+    const pattern = try alloc.create(ast.Pattern);
+    pattern.* = .{ .bind = .{ .meta = pattern_meta, .name = name_id } };
+    return .{ .pattern = pattern, .type_annotation = null };
 }
 
 // ============================================================
@@ -6924,10 +6902,10 @@ fn exerciseDeclarationCtValueAllocationFailures(
     var store = AllocationStore{};
     defer store.deinit(allocator);
 
-    const function_value = try functionDeclToCtValue(allocator, interner, &store, function_decl);
+    const function_value = try functionDeclToCtValue(allocator, interner, &store, "fn", function_decl);
     defer deinitTemporaryCtValue(allocator, &store, function_value);
 
-    const struct_value = try functionBearingStructDeclToCtValue(allocator, interner, &store, struct_decl);
+    const struct_value = try structDeclToCtValue(allocator, interner, &store, struct_decl);
     defer deinitTemporaryCtValue(allocator, &store, struct_value);
 
     const union_value = try structItemToCtValue(allocator, interner, &store, .{ .union_decl = union_decl });
@@ -10792,7 +10770,7 @@ const SyntaxSampler = struct {
                 var declaration = try self.makeFields(T);
                 declaration.name_expr = null;
                 if (self.in_quote) {
-                    declaration.name = try self.interner.intern("__unquoted_name__");
+                    declaration.name = try self.interner.intern(ast.unquoted_name_placeholder);
                     declaration.name_expr = try self.unquote();
                 }
                 return declaration;
@@ -11077,6 +11055,13 @@ fn sampleSyntaxNode(comptime Node: type, comptime variant_name: []const u8, samp
     return node;
 }
 
+/// An expression among the items of a struct is encoded as an expression, and a
+/// type that a macro computes stands only in a quote.
+fn isTestedAsAnotherNode(comptime Node: type, comptime variant_name: []const u8) bool {
+    return (Node == ast.StructItem and std.mem.eql(u8, variant_name, "struct_level_expr")) or
+        (Node == ast.TypeExpr and std.mem.eql(u8, variant_name, "unquote_expr"));
+}
+
 /// Whether every value that a node of this kind can have in its fields comes
 /// back from the codec. Prints the first one that does not.
 fn syntaxNodeSurvives(comptime Node: type, comptime variant_name: []const u8) !bool {
@@ -11106,16 +11091,92 @@ fn syntaxNodeSurvives(comptime Node: type, comptime variant_name: []const u8) !b
     return true;
 }
 
+test "a declaration among statements keeps its position" {
+    inline for (.{ "function_decl", "macro_decl", "import_decl", "attribute" }) |variant_name| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var interner = ast.StringInterner.init(alloc);
+        var sampler = SyntaxSampler{ .allocator = alloc, .interner = &interner, .optional_parts = .filled, .choice = 0 };
+        const node = try sampleSyntaxNode(ast.Stmt, variant_name, &sampler);
+        var store = AllocationStore{};
+        const decoded = try ctValueToStmt(alloc, &interner, try stmtToCtValue(alloc, &interner, &store, node));
+
+        errdefer std.debug.print("in a {s}\n", .{variant_name});
+        try std.testing.expectEqualStrings(variant_name, @tagName(decoded));
+        const declaration = @field(node, variant_name);
+        const decoded_declaration = @field(decoded, variant_name);
+        try std.testing.expectEqual(declaration.meta.span, decoded_declaration.meta.span);
+        if (@TypeOf(declaration) == *const ast.FunctionDecl) {
+            for (declaration.clauses, decoded_declaration.clauses) |clause, decoded_clause| {
+                try std.testing.expectEqual(clause.meta.span, decoded_clause.meta.span);
+            }
+        }
+    }
+}
+
 test "every field of every syntax node survives the round trip through macro data" {
     var lost: usize = 0;
     inline for (.{ ast.Expr, ast.Pattern, ast.TypeExpr, ast.Stmt, ast.StructItem }) |Node| {
         inline for (@typeInfo(Node).@"union".fields) |variant| {
-            // An expression among the items of a struct is an expression, and a
-            // computed type only stands in a quote. Both are tested as those.
-            const elsewhere = comptime (Node == ast.StructItem and std.mem.eql(u8, variant.name, "struct_level_expr")) or
-                (Node == ast.TypeExpr and std.mem.eql(u8, variant.name, "unquote_expr"));
-            if (!elsewhere and !try syntaxNodeSurvives(Node, variant.name)) lost += 1;
+            if (comptime isTestedAsAnotherNode(Node, variant.name)) continue;
+            if (!try syntaxNodeSurvives(Node, variant.name)) lost += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 0), lost);
+}
+
+/// Runs the codec on a `Node` with an allocator that fails, and frees what it
+/// made when that does not happen.
+fn SyntaxNodeCleanup(comptime Node: type) type {
+    return struct {
+        fn encode(allocator: Allocator, interner: *ast.StringInterner, node: *const Node) !void {
+            var store = AllocationStore{};
+            defer store.deinit(allocator);
+            const value = try syntaxNodeToCtValue(Node, allocator, interner, &store, node);
+            deinitTemporaryCtValue(allocator, &store, value);
+        }
+
+        fn decode(allocator: Allocator, value: CtValue) !void {
+            var interner = ast.StringInterner.init(allocator);
+            defer interner.deinit();
+            switch (Node) {
+                ast.Expr => deinitDecodedExpr(allocator, try ctValueToExpr(allocator, &interner, value)),
+                ast.Pattern => deinitDecodedPattern(allocator, try ctValueToPattern(allocator, &interner, value)),
+                ast.TypeExpr => deinitDecodedTypeExpr(allocator, try ctValueToTypeExpr(allocator, &interner, value)),
+                ast.Stmt => deinitDecodedStmt(allocator, try ctValueToStmt(allocator, &interner, value)),
+                ast.StructItem => deinitDecodedStructItem(allocator, (try ctValueToStructItem(allocator, &interner, value)).?),
+                else => comptime unreachable,
+            }
+        }
+    };
+}
+
+fn expectSyntaxNodeCleanup(comptime Node: type, comptime variant_name: []const u8) !void {
+    // As many choices as there are kinds of callee, the longest union in a node.
+    for (0..4) |choice| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var interner = ast.StringInterner.init(alloc);
+        var sampler = SyntaxSampler{ .allocator = alloc, .interner = &interner, .optional_parts = .filled, .choice = choice };
+        const node = try sampleSyntaxNode(Node, variant_name, &sampler);
+        var store = AllocationStore{};
+        const encoded = try syntaxNodeToCtValue(Node, alloc, &interner, &store, &node);
+
+        // The check counts what is freed by itself, so it does not need the
+        // testing allocator, which would make its many runs slow.
+        errdefer std.debug.print("in {s}.{s}, choice {d}\n", .{ @typeName(Node), variant_name, choice });
+        try std.testing.checkAllAllocationFailures(alloc, SyntaxNodeCleanup(Node).encode, .{ &interner, &node });
+        try std.testing.checkAllAllocationFailures(alloc, SyntaxNodeCleanup(Node).decode, .{encoded});
+    }
+}
+
+test "converting a syntax node to macro data and back frees everything when an allocation fails" {
+    inline for (.{ ast.Expr, ast.Pattern, ast.TypeExpr, ast.Stmt, ast.StructItem }) |Node| {
+        inline for (@typeInfo(Node).@"union".fields) |variant| {
+            if (comptime isTestedAsAnotherNode(Node, variant.name)) continue;
+            try expectSyntaxNodeCleanup(Node, variant.name);
+        }
+    }
 }

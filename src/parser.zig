@@ -2086,11 +2086,7 @@ pub const Parser = struct {
         var name_expr: ?*const ast.Expr = null;
         if (self.current.isUnquoteIdent(self.source) and self.peekNext() == .left_paren) {
             name_expr = try self.parseUnquoteExpr();
-            // Use a placeholder name so downstream code that prints
-            // diagnostics has something to render before macro
-            // expansion resolves it. The placeholder is overwritten
-            // when the macro engine evaluates `name_expr`.
-            name = try self.interner.intern("__unquoted_name__");
+            name = try self.interner.intern(ast.unquoted_name_placeholder);
         } else {
             const name_tok = try self.parseSymbolicName();
             name = try self.internToken(name_tok);
@@ -2117,7 +2113,7 @@ pub const Parser = struct {
         var name_expr: ?*const ast.Expr = null;
         if (self.current.isUnquoteIdent(self.source) and self.peekNext() == .left_paren) {
             name_expr = try self.parseUnquoteExpr();
-            name = try self.interner.intern("__unquoted_name__");
+            name = try self.interner.intern(ast.unquoted_name_placeholder);
         } else {
             const name_tok = try self.parseSymbolicName();
             name = try self.internToken(name_tok);
@@ -6497,25 +6493,7 @@ pub const Parser = struct {
             _ = try self.expect(.right_paren);
         }
 
-        // If lowercase with no args, could be a type variable
-        if (text[0] >= 'a' and text[0] <= 'z' and args.items.len == 0) {
-            const known_types = [_][]const u8{
-                "i8",    "i16", "i32", "i64",
-                "u8",    "u16", "u32", "u64",
-                "f16",   "f32", "f64", "usize",
-                "isize",
-            };
-            for (known_types) |kt| {
-                if (std.mem.eql(u8, text, kt)) {
-                    return self.create(ast.TypeExpr, .{
-                        .name = .{
-                            .meta = .{ .span = ast.SourceSpan.from(tok.loc) },
-                            .name = name,
-                            .args = &[_]*const ast.TypeExpr{},
-                        },
-                    });
-                }
-            }
+        if (args.items.len == 0 and ast.isTypeVariableSpelling(text)) {
             return self.create(ast.TypeExpr, .{
                 .variable = .{
                     .meta = .{ .span = ast.SourceSpan.from(tok.loc) },
