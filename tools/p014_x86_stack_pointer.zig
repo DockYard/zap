@@ -46,7 +46,6 @@ fn readSpWriteCorpus(allocator: std.mem.Allocator) !SpWriteCorpus {
     // The non-vacuity signals, read from the corpus that was actually
     // produced rather than from what the variants were meant to produce.
     var line_iter = std.mem.splitScalar(u8, owned, '\n');
-    var write_count: usize = 0;
     while (line_iter.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         const parts = splitInstruction(line) orelse continue;
@@ -57,7 +56,6 @@ fn readSpWriteCorpus(allocator: std.mem.Allocator) !SpWriteCorpus {
         while (field_iter.next()) |field| last_field = field;
         if (!isX86StackPointer(std.mem.trim(u8, last_field, " \t\r"))) continue;
         if (x86MnemonicWritesNothing(parts.mnemonic)) continue;
-        write_count += 1;
 
         if (std.mem.startsWith(u8, parts.mnemonic, "lea")) saw_lea = true;
         if (std.mem.startsWith(u8, parts.mnemonic, "sub")) saw_sub = true;
@@ -545,11 +543,11 @@ fn x86MnemonicDereferencesMemory(mnemonic: []const u8) bool {
 /// source, not a destination.
 fn x86MnemonicWritesNothing(mnemonic: []const u8) bool {
     const writes_nothing = [_][]const u8{
-        "cmp", "cmpq", "cmpl", "cmpw",  "cmpb",
-        "test", "testq", "testl", "testw", "testb",
-        "push", "pushq", "pushl", "jmp",  "call",
-        "callq", "ret",  "retq", "nop",  "nopl",
-        "nopw", "ud2",
+        "cmp",   "cmpq",  "cmpl",  "cmpw",  "cmpb",
+        "test",  "testq", "testl", "testw", "testb",
+        "push",  "pushq", "pushl", "jmp",   "call",
+        "callq", "ret",   "retq",  "nop",   "nopl",
+        "nopw",  "ud2",
     };
     for (writes_nothing) |name| if (std.mem.eql(u8, mnemonic, name)) return true;
     // Conditional branches: `je`, `jne`, `jae`, `jb`, ...
@@ -587,10 +585,9 @@ fn movIntoStackPointerSource(line: []const u8) ?u8 {
     // `add` is deliberately NOT excluded wholesale. `addq $-imm, %rsp`
     // is an in-place descent the step decoder owns, but `addq %r11,
     // %rsp` is a REGISTER-source install whose magnitude lives in the
-    // register, and excluding it
-    // here would lose the only arm that can classify it. The immediate
-    // form is filtered below by the same `%`-prefix test that already
-    // rejects `addq $0x18000, %rsp`.
+    // register, and excluding it here would lose the only arm that can
+    // classify it. The immediate form is filtered below by the same
+    // `%`-prefix test that already rejects `addq $0x18000, %rsp`.
     if (std.mem.startsWith(u8, mnemonic, "sub")) return null;
     if (std.mem.startsWith(u8, mnemonic, "and")) return null;
 
@@ -852,6 +849,7 @@ fn isFixedOffsetAboveStackPointer(mnemonic: []const u8, operands: []const u8) bo
     // An empty or non-negative displacement is at or above SP.
     return displacement.len == 0 or displacement[0] != '-';
 }
+
 /// Classify the `movq %r11, %rsp` at `install_index` by walking the source
 /// register's reaching definitions backwards.
 ///
@@ -1328,7 +1326,6 @@ fn findGuardViolations(
     );
     return violations;
 }
-
 
 // ---------------------------------------------------------------------------
 // The OFFSET axis
@@ -2365,4 +2362,3 @@ test "P0-14 gate: every SP write in the corpus is claimed by some arm" {
     try std.testing.expect(corpus.saw_sub_into_stack_pointer);
     try std.testing.expect(corpus.saw_install_into_stack_pointer);
 }
-

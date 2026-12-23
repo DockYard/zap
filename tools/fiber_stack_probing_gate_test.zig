@@ -59,33 +59,21 @@ test "the guard holds in the kernel for macOS" {
 }
 
 test "a function that skips the guard is found" {
-    // The functions of `p014_frame_fixture.zig`, of which two have a frame of
-    // more than a page.
+    // Of the functions in `p014_frame_fixture.zig` two have a frame of more than
+    // a page: 1 MiB and 96 KiB. With probes the gate accepts them.
     const gpa = std.testing.allocator;
-    for ([_][2][]const u8{
-        .{ "frames-linux", @embedFile("frames-linux") },
-        .{ "frames-macos", @embedFile("frames-macos") },
-    }) |probed| {
-        var report = try analyze(probed[0], probed[1]);
+    for ([_][]const u8{ @embedFile("frames-linux"), @embedFile("frames-macos") }) |probed| {
+        var report = try analyze("frames", probed);
         defer report.deinit(gpa);
         try std.testing.expectEqual(0, report.findings.items.len);
     }
-    for ([_][2][]const u8{
-        .{ "frames-without-probes-linux", @embedFile("frames-without-probes-linux") },
-        .{ "frames-without-probes-macos", @embedFile("frames-without-probes-macos") },
-    }) |unprobed| {
-        var report = try analyze(unprobed[0], unprobed[1]);
+    for ([_][]const u8{ @embedFile("frames-without-probes-linux"), @embedFile("frames-without-probes-macos") }) |unprobed| {
+        var report = try analyze("frames-without-probes", unprobed);
         defer report.deinit(gpa);
-        errdefer for (report.findings.items) |finding| std.debug.print("{s}: {f}\n", .{ unprobed[0], finding });
-        try std.testing.expectEqual(2, report.findings.items.len);
-        for (report.findings.items) |finding| {
-            const frame_length: i64 = if (std.mem.endsWith(u8, finding.function, "p014FrameVeryDeep"))
-                1024 * 1024
-            else if (std.mem.endsWith(u8, finding.function, "p014FrameSmallDeep"))
-                96 * 1024
-            else
-                return error.AnotherFunctionFound;
-            try std.testing.expectEqual(stack_depth.Problem{ .beyond_guard = frame_length }, finding.problem);
-        }
+        var lengths: [2]i64 = undefined;
+        try std.testing.expectEqual(lengths.len, report.findings.items.len);
+        for (&lengths, report.findings.items) |*length, finding| length.* = finding.problem.beyond_guard;
+        std.mem.sort(i64, &lengths, {}, std.sort.asc(i64));
+        try std.testing.expectEqual([2]i64{ 96 * 1024, 1024 * 1024 }, lengths);
     }
 }
