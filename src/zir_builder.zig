@@ -814,18 +814,11 @@ pub const ZirDriver = struct {
     param_refs: std.ArrayListUnmanaged(u32),
     allocator: Allocator,
     program: ?ir.Program,
-    /// Cached per-struct type-decl classification index. `emitStructTypeDecls`
-    /// runs once per emitted struct and used to scan ALL `program.type_defs`
-    /// with a `classifyTypeDef` string transform+compare each — O(structs ×
-    /// type_defs), which blows up on whole-program builds (monomorphization
-    /// multiplies both). This index precomputes, in one O(type_defs) pass
-    /// (`buildTypeDeclIndex`), the `.primary` type_def per struct name, so
-    /// each emission is O(1). The arena owns every key string; the index is
-    /// rebuilt whenever `program` is reassigned (namespace/recursive emission
-    /// swaps it — tracked by `type_decl_index_built_for`).
-    type_decl_index_arena: ?std.heap.ArenaAllocator = null,
-    type_decl_index_built_for: ?[]const ir.TypeDef = null,
-    type_decl_primary: std.StringHashMapUnmanaged(usize) = .empty,
+    /// `program`'s type definitions by name (`setProgram`), the first one of a
+    /// name it carries more than once. Every reference to a declared type looks
+    /// its definition up (`findTypeDef`); a scan there would make the time of a
+    /// build grow with the square of the program.
+    type_defs_by_name: std.StringHashMapUnmanaged(*const ir.TypeDef) = .empty,
     lib_mode: bool = false,
     /// Phase 2.b — set true once a root `main` entry point has been
     /// emitted (executable output). Gates the injection of the root
@@ -1188,9 +1181,7 @@ pub const ZirDriver = struct {
     }
 
     fn deinitOwnedState(self: *ZirDriver) void {
-        // Frees every type-decl-index key string, list, and map bucket at once
-        // (all arena-backed); the maps themselves need no separate deinit.
-        if (self.type_decl_index_arena) |*index_arena| index_arena.deinit();
+        self.type_defs_by_name.deinit(self.allocator);
         self.emitted_function_names.deinit(self.allocator);
         self.local_refs.deinit(self.allocator);
         self.param_refs.deinit(self.allocator);
@@ -2177,49 +2168,36 @@ pub const ZirDriver = struct {
         }
     }
 
-    /// Build (or rebuild) the per-module type-decl classification index for
-    /// the current `program`, in one O(type_defs) pass that replicates
-    /// `classifyTypeDef` EXACTLY: a type_def is the `.primary` of the module
-    /// its name encodes to (`ast.nativeModuleName`). Two type_defs never
-    /// share a module (the encoding is injective); first occurrence wins
-    /// for a name the program carries twice. The arena owns every key
-    /// string.
-    fn buildTypeDeclIndex(self: *ZirDriver) !void {
-        const prog = self.program orelse return;
-
-        if (self.type_decl_index_arena) |*existing| {
-            _ = existing.reset(.free_all);
-        } else {
-            self.type_decl_index_arena = std.heap.ArenaAllocator.init(self.allocator);
+    /// Make `program` the program this driver emits, and index its type
+    /// definitions (`type_defs_by_name`).
+    fn setProgram(self: *ZirDriver, program: ir.Program) Allocator.Error!void {
+        self.program = program;
+        self.type_defs_by_name.clearRetainingCapacity();
+        for (program.type_defs) |*type_def| {
+            const entry = try self.type_defs_by_name.getOrPut(self.allocator, type_def.name);
+            if (!entry.found_existing) entry.value_ptr.* = type_def;
         }
-        // Old map storage lived in the arena just freed/reset — start fresh.
-        self.type_decl_primary = .empty;
-        const arena = self.type_decl_index_arena.?.allocator();
+    }
 
-        for (prog.type_defs, 0..) |type_def, index| {
-            const module_name = try ast.nativeModuleName(arena, type_def.name);
-            const primary_gop = try self.type_decl_primary.getOrPut(arena, module_name);
-            if (!primary_gop.found_existing) primary_gop.value_ptr.* = index;
-        }
+    /// The program's definition of the type named `type_name`, if any.
+    fn findTypeDef(self: *const ZirDriver, type_name: []const u8) ?*const ir.TypeDef {
+        return self.type_defs_by_name.get(type_name);
+    }
 
-        self.type_decl_index_built_for = prog.type_defs;
+    /// The definition of the type that the module named `module_name` holds:
+    /// the one whose name encodes to it (`ast.nativeModuleName`). Null for a
+    /// module that holds only functions.
+    fn typeDefOfModule(self: *const ZirDriver, module_name: []const u8) Allocator.Error!?*const ir.TypeDef {
+        const type_name = ast.structSourceNameFromSymbolPrefix(self.allocator, module_name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidStructSymbolPrefix => return null,
+        };
+        defer if (type_name.ptr != module_name.ptr) self.allocator.free(type_name);
+        return self.findTypeDef(type_name);
     }
 
     fn emitStructTypeDecls(self: *ZirDriver) !void {
-        const prog = self.program orelse return;
         const current_struct = self.current_emit_struct orelse return;
-
-        // Rebuild the classification index when `program` changed — a nested or
-        // recursive emission swaps `self.program`; the `type_defs` slice is its
-        // identity. Built once for a stable program, then reused across every
-        // struct emission (the O(type_defs)-per-struct → O(type_defs)-once win).
-        const cached = self.type_decl_index_built_for;
-        if (cached == null or
-            cached.?.ptr != prog.type_defs.ptr or
-            cached.?.len != prog.type_defs.len)
-        {
-            try self.buildTypeDeclIndex();
-        }
 
         try self.emitClosureEnvTypeDecls();
 
@@ -2229,11 +2207,10 @@ pub const ZirDriver = struct {
         // by consumers via `@import("...")`. When the primary has no
         // `struct_def` entry — e.g. a top-level struct holding only functions —
         // nothing is emitted and the root stays a fields-less struct.
-        if (self.type_decl_primary.get(current_struct)) |index| {
-            switch (prog.type_defs[index].kind) {
-                .struct_def => |def| try self.emitRootFields(def),
-                else => {},
-            }
+        const type_def = (try self.typeDefOfModule(current_struct)) orelse return;
+        switch (type_def.kind) {
+            .struct_def => |def| try self.emitRootFields(def),
+            else => {},
         }
     }
 
@@ -3983,15 +3960,11 @@ pub const ZirDriver = struct {
     }
 
     fn findStructDef(self: *const ZirDriver, type_name: []const u8) ?ir.StructDef {
-        const prog = self.program orelse return null;
-        for (prog.type_defs) |type_def| {
-            if (!std.mem.eql(u8, type_def.name, type_name)) continue;
-            return switch (type_def.kind) {
-                .struct_def => |def| def,
-                else => null,
-            };
-        }
-        return null;
+        const type_def = self.findTypeDef(type_name) orelse return null;
+        return switch (type_def.kind) {
+            .struct_def => |def| def,
+            else => null,
+        };
     }
 
     /// A struct is "recursive" iff at least one of its fields was assigned
@@ -4063,29 +4036,25 @@ pub const ZirDriver = struct {
     }
 
     fn findEnumDef(self: *const ZirDriver, type_name: []const u8) bool {
-        const prog = self.program orelse return false;
-        for (prog.type_defs) |type_def| {
-            if (!std.mem.eql(u8, type_def.name, type_name)) continue;
-            return type_def.kind == .enum_def;
-        }
-        return false;
+        const type_def = self.findTypeDef(type_name) orelse return false;
+        return type_def.kind == .enum_def;
     }
 
     /// Check if a type name corresponds to any known type definition (struct, enum, or union).
     fn findAnyTypeDef(self: *const ZirDriver, type_name: []const u8) bool {
-        return self.findStructDef(type_name) != null or self.findEnumDef(type_name) or self.findUnionDef(type_name) != null;
+        const type_def = self.findTypeDef(type_name) orelse return false;
+        return switch (type_def.kind) {
+            .struct_def, .enum_def, .union_def => true,
+            .protocol_vtable_def, .protocol_vtable_instance_def => false,
+        };
     }
 
     fn findUnionDef(self: *const ZirDriver, type_name: []const u8) ?ir.UnionDef {
-        const prog = self.program orelse return null;
-        for (prog.type_defs) |type_def| {
-            if (!std.mem.eql(u8, type_def.name, type_name)) continue;
-            return switch (type_def.kind) {
-                .union_def => |def| def,
-                else => null,
-            };
-        }
-        return null;
+        const type_def = self.findTypeDef(type_name) orelse return null;
+        return switch (type_def.kind) {
+            .union_def => |def| def,
+            else => null,
+        };
     }
 
     /// Emit a ZIR ref to a struct type by name. Every type_def is a
@@ -4490,7 +4459,7 @@ pub const ZirDriver = struct {
     }
 
     pub fn buildProgram(self: *ZirDriver, program: ir.Program) !void {
-        self.program = program;
+        try self.setProgram(program);
         self.capture_closure_function_map.clearRetainingCapacity();
         self.capture_param_derived_closure_map.clearRetainingCapacity();
         try self.collectClosureConstructionCaptureTypes(program);
@@ -12814,17 +12783,25 @@ test "module-naming: a dotted and an underscored struct own distinct type module
         .{ .name = "Probe_Box", .kind = .{ .struct_def = .{ .fields = &fields_underscored } } },
         .{ .name = "Socket.StreamVTable", .kind = .{ .protocol_vtable_def = .{ .protocol_name = "Socket.Stream", .methods = &.{} } } },
         .{ .name = "Socket_StreamVTable", .kind = .{ .protocol_vtable_def = .{ .protocol_name = "Socket_Stream", .methods = &.{} } } },
+        // A program may carry a definition more than once; the first counts.
+        .{ .name = "Probe.Box", .kind = .{ .struct_def = .{ .fields = &.{} } } },
     };
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
-    driver.program = .{ .functions = &.{}, .type_defs = &type_defs, .entry = null };
-    try driver.buildTypeDeclIndex();
+    try driver.setProgram(.{ .functions = &.{}, .type_defs = &type_defs, .entry = null });
 
-    try std.testing.expectEqual(@as(?usize, 0), driver.type_decl_primary.get("Probe.Box"));
-    try std.testing.expectEqual(@as(?usize, 1), driver.type_decl_primary.get("Probe__Box"));
-    try std.testing.expectEqual(@as(?usize, 2), driver.type_decl_primary.get("Socket.StreamVTable"));
-    try std.testing.expectEqual(@as(?usize, 3), driver.type_decl_primary.get("Socket__StreamVTable"));
-    try std.testing.expect(driver.type_decl_primary.get("Probe_Box") == null);
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[0]), try driver.typeDefOfModule("Probe.Box"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[1]), try driver.typeDefOfModule("Probe__Box"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[2]), try driver.typeDefOfModule("Socket.StreamVTable"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[3]), try driver.typeDefOfModule("Socket__StreamVTable"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, null), try driver.typeDefOfModule("Probe_Box"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, null), try driver.typeDefOfModule("Probe"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[1]), driver.findTypeDef("Probe_Box"));
+    try std.testing.expect(driver.findStructDef("Probe_Box") != null);
+    try std.testing.expect(driver.findUnionDef("Probe_Box") == null);
+    try std.testing.expect(!driver.findEnumDef("Probe_Box"));
+    try std.testing.expect(driver.findAnyTypeDef("Probe_Box"));
+    try std.testing.expect(!driver.findAnyTypeDef("Socket_StreamVTable"));
     try std.testing.expect(ZirDriver.classifyTypeDef("Probe.Box", "Probe.Box") == .primary);
     try std.testing.expect(ZirDriver.classifyTypeDef("Probe_Box", "Probe__Box") == .primary);
     try std.testing.expect(ZirDriver.classifyTypeDef("Probe_Box", "Probe.Box") == .foreign);
@@ -12874,7 +12851,7 @@ test "stale-symbols: a bare call name finds an imported function by its packed l
     const functions = [_]ir.Function{imported};
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
-    driver.program = .{ .functions = &functions, .type_defs = &.{}, .entry = null };
+    try driver.setProgram(.{ .functions = &functions, .type_defs = &.{}, .entry = null });
     driver.current_emit_struct = "Caller";
 
     const found = (try driver.findFunctionByLocalName("begin_test")) orelse return error.TestUnexpectedResult;
@@ -13052,7 +13029,7 @@ fn encodeEmittedSymbolTableForTest(emits: struct { app: bool, root: bool, runtim
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
     driver.runtime_concurrency = emits.runtime_concurrency;
-    driver.program = program;
+    try driver.setProgram(program);
     if (emits.app) {
         const app_handle = zir_builder_create() orelse return error.ZirCreateFailed;
         var app_scope = StructEmissionScope.enter(&driver, app_handle, "App");
@@ -15852,9 +15829,10 @@ test "ZirDriver.boxRecursiveZigType boxes recursive structs and propagates OutOf
         .local_refs = .empty,
         .param_refs = .empty,
         .allocator = std.testing.allocator,
-        .program = recursive_program,
+        .program = null,
     };
     defer normal_driver.deinitOwnedState();
+    try normal_driver.setProgram(recursive_program);
 
     const boxed_struct = try normal_driver.boxRecursiveZigType(.{ .struct_ref = "Tree" });
     try std.testing.expect(boxed_struct == .ptr);
@@ -15870,16 +15848,18 @@ test "ZirDriver.boxRecursiveZigType boxes recursive structs and propagates OutOf
     try std.testing.expect(boxed_optional.optional.ptr.* == .struct_ref);
     try std.testing.expectEqualStrings("Tree", boxed_optional.optional.ptr.struct_ref);
 
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var failing_driver = ZirDriver{
         .handle = undefined,
         .local_refs = .empty,
         .param_refs = .empty,
         .allocator = failing_allocator.allocator(),
-        .program = recursive_program,
+        .program = null,
     };
     defer failing_driver.deinitOwnedState();
+    try failing_driver.setProgram(recursive_program);
 
+    failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(error.OutOfMemory, failing_driver.boxRecursiveZigType(.{ .struct_ref = "Tree" }));
     try std.testing.expect(failing_allocator.has_induced_failure);
 }

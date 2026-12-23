@@ -2128,7 +2128,8 @@ pub fn structSymbolPrefix(allocator: std.mem.Allocator, segments: []const []cons
 }
 
 /// The dotted source name (`Tool.Entry_Point`) of the struct whose packed
-/// symbol prefix is `prefix` (`Tool.Entry__Point`): the inverse of
+/// symbol prefix is `prefix` (`Tool.Entry__Point`), and of the type whose
+/// native module that is (`nativeModuleName`): the inverse of
 /// `structSymbolPrefix`. Segments never contain `.`, and the escape doubles
 /// every underscore, so a prefix splits on `.` and each run of underscores
 /// halves; a run of odd length was never produced by `structSymbolPrefix`
