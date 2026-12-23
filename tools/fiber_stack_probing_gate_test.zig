@@ -4992,3 +4992,50 @@ test "P0-14 gate: the reclassified kernel entry points are clean for a stated re
         try std.testing.expect(installs >= 2);
     }
 }
+
+// ---------------------------------------------------------------------------
+// #451: what the analysis has to see in the objects of the build machine
+// ---------------------------------------------------------------------------
+
+/// How many violations the gate finds in a function with this code, a listing
+/// of LLVM's `objdump -d --no-show-raw-insn`.
+fn violationCount(listing: []const u8) !usize {
+    var violations = try findGuardViolations(std.testing.allocator, listing);
+    defer violations.deinit(std.testing.allocator);
+    return violations.items.len;
+}
+
+test "#451: a frame between one and two pages needs a probe, though no step is above a page" {
+    // `char buffer[6000]` in C, compiled without probes.
+    try std.testing.expectEqual(1, try violationCount("0000000000000088 <pageAndAHalf>:\n" ++
+        "      88:      \tstp\tx29, x30, [sp, #-0x20]!\n" ++
+        "      8c:      \tstr\tx28, [sp, #0x10]\n" ++
+        "      90:      \tmov\tx29, sp\n" ++
+        "      94:      \tsub\tsp, sp, #0x1, lsl #12   // =0x1000\n" ++
+        "      98:      \tsub\tsp, sp, #0x770\n" ++
+        "      9c:      \tmov\tx0, sp\n" ++
+        "      a0:      \tbl\t0xa0 <pageAndAHalf+0x18>\n"));
+}
+
+test "#451: a step in vector lengths counts with the longest vector" {
+    // 31 vectors of up to 256 bytes.
+    try std.testing.expectEqual(1, try violationCount("0000000000000000 <vectors>:\n" ++
+        "       0:      \tstp\tx29, x30, [sp, #-0x10]!\n" ++
+        "       4:      \taddvl\tsp, sp, #-0x1f\n" ++
+        "       8:      \tstr\tz0, [sp]\n"));
+}
+
+test "#451: a probe elsewhere in the function does not excuse a frame of unknown size" {
+    try std.testing.expectEqual(1, try violationCount("0000000000000000 <variableLength>:\n" ++
+        "       0:      \tstp\tx29, x30, [sp, #-0x10]!\n" ++
+        "       4:      \tmov\tx29, sp\n" ++
+        "       8:      \tstr\txzr, [sp]\n" ++
+        "       c:      \tmov\tx8, sp\n" ++
+        "      10:      \tsub\tx0, x8, x9\n" ++
+        "      14:      \tmov\tsp, x0\n" ++
+        "      18:      \tbl\t0x18 <variableLength+0x18>\n"));
+}
+
+test "#451: a listing without functions is an error" {
+    try std.testing.expectError(error.NoFunctions, violationCount(""));
+}
