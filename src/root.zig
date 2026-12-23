@@ -227,6 +227,7 @@ test {
     _ = @import("addr2line.zig");
     _ = @import("memory/section_parser.zig");
     _ = @import("memory/abi.zig");
+    _ = @import("memory/traced_root_matrix_test.zig");
     _ = @import("memory/driver.zig");
     _ = @import("concurrency_driver.zig");
     _ = @import("memory/elision.zig");

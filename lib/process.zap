@@ -202,10 +202,12 @@ pub struct Process {
     function `Process.spawn/1` accepts.
 
     The manager is monomorphized into the spawn-reachable call graph, so hot
-    allocating paths carry NO per-allocation dispatch; a manager backend that is
-    unsound on the target (e.g. a conservative-tracing manager on WebAssembly)
-    is a spawn-time error while the backend stays linkable for the managers this
-    binary CAN use there.
+    allocating paths carry NO per-allocation dispatch. A manager the build
+    cannot run soundly for this target and execution model is a COMPILE ERROR
+    located at the spawn site: a tracing manager such as `Memory.GC` needs a
+    root provider for every root class of the process's fiber, which processes
+    do not have yet, so `Process.spawn(entry, Memory.GC)` is refused (see
+    `Memory.GC`).
     """
 
   pub macro spawn(entry :: Expr, manager :: Expr) -> Expr {

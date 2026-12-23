@@ -4,8 +4,9 @@
 # Every command copies this worktree there first (committed or not, without
 # scratch or build output), runs in that copy, and returns the command's exit
 # status. Each worktree has its own copy, caches and logs on the build machine,
-# so several can work at once. Ending this script ends the remote command and
-# everything it started.
+# so several can work at once. When the connection drops, the command goes on
+# and this script connects again and prints what it missed. Ending this script
+# ends the command and everything it started.
 #
 # Usage: scripts/remote.sh <command> [arguments]
 #
@@ -16,10 +17,11 @@
 #   kernel                  concurrency kernel tests, Debug and ReleaseFast
 #   unit [FILTER]           unit tests of the compiler and the CLI
 #   test                    the whole of `zig build test`
-#   zir-test [FILTER]       the ZIR integration tests, one shard per core;
-#                           `log zir-test/shard-N` shows one
+#   zir-test [FILTER]       the ZIR integration tests, one per core at a time;
+#                           `log zir-test/N` shows test N
 #   accept [NAME...]        acceptance scripts, script_fixtures/run_NAME.sh
-#   run CMD...              any command, in the copied tree
+#   run CMD...              any command, in the copied tree; what it leaves in
+#                           $TMPDIR is deleted when it ends
 #   log [NAME]              print a log of the last runs, or list them
 #   mac zap                 build Zap for macOS there, copy it to tmp/mac/
 #   mac kernel              build the kernel tests for macOS there, run them here
@@ -27,13 +29,20 @@
 #                           (script_mode_acceptance by default)
 #   toolchain               build the Zig fork that .zig-fork-commit names
 #   status                  load, disk and running commands
-#   clean                   delete this worktree's copy, caches and logs there
+#   disconnect              drop this worktree's connection, for example after
+#                           a change of network; running commands connect again
+#   clean                   end this worktree's commands and delete its copy,
+#                           caches and logs there
 #
 # Setup, once per clone:
 #   git config zap.buildHost <ssh-host>     (key login, aarch64 Linux)
 #   git config zap.zigFork <path>           (default: ~/projects/zig)
+# Setup, once on the build machine:
+#   loginctl enable-linger                  (commands outlive the connection)
 #
 # ZAP_REMOTE_TIMEOUT=<seconds> limits `run` (default 1800).
+# ZAP_REMOTE_LEASE=<seconds> is how long a command goes on without a sign of this
+# script, and how long this script tries to reach the machine (default 300).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -50,49 +59,154 @@ if [ -z "$host" ]; then
   exit 2
 fi
 
+lease=${ZAP_REMOTE_LEASE:-300}
 lane=$(git symbolic-ref --quiet --short HEAD || basename "$PWD")
 lane=$(printf '%s' "$lane" | tr -c 'A-Za-z0-9._-' '-')
 lane_dir=zap-build/lanes/$lane
-incoming=$lane_dir/incoming/$$-$RANDOM
-ssh_options=(-o BatchMode=yes -o ControlMaster=auto -o "ControlPath=$HOME/.ssh/zap-%C" -o ControlPersist=300
+local_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-remote.XXXXXX")
+ssh_log=$local_dir/ssh.log # what ssh itself says, apart from a command's errors
+ssh_options=(-E "$ssh_log" -o BatchMode=yes -o ConnectTimeout=20 -o ControlMaster=auto -o ControlPersist=1800
+  -o "ControlPath=$HOME/.ssh/zap-$(printf '%s %s' "$host" "$PWD" | cksum | cut -d' ' -f1)"
   -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 
-# The remote side takes the end of its standard input as "the client is gone".
-# This pipe never ends while the ssh process that reads it lives.
-stdin_pipe=$(mktemp -u "${TMPDIR:-/tmp}/zap-remote.XXXXXX")
-mkfifo "$stdin_pipe"
-exec 3<> "$stdin_pipe"
-rm -f "$stdin_pipe"
+running="" # what this script waits for now, see `run`
+heartbeat=""
+job_unit=""
+exec < /dev/null
 
-sync_tree() {
-  ssh "${ssh_options[@]}" "$host" "mkdir -p $lane_dir/tree"
-  rsync --archive --compress --mkpath --link-dest=../../tree/ -e "ssh ${ssh_options[*]}" \
-    --exclude-from=scripts/remote-excludes.txt \
-    ./ "$host:$incoming/"
+end_group() { [ -z "$1" ] || kill -- "-$1" 2> /dev/null || true; }
+
+clean_up() {
+  end_group "$heartbeat"
+  rm -rf "$local_dir"
 }
+trap clean_up EXIT
 
-# Runs in the background and waits, so a signal to this script reaches ssh.
-worker() {
-  local command status=0
-  command=$(printf '%q ' env "ZAP_REMOTE_TIMEOUT=${ZAP_REMOTE_TIMEOUT:-1800}" bash "$incoming/scripts/remote-worker.sh" "$@")
-  ssh "${ssh_options[@]}" "$host" "$command" <&3 &
-  local ssh_process=$!
-  trap 'kill "$ssh_process" 2>/dev/null' INT TERM HUP
-  wait "$ssh_process" || status=$?
-  trap - INT TERM HUP
+# Ends what runs here and there. Nothing waits for the message to the build
+# machine, so it is still sent when this script is killed a moment later.
+abandon() {
+  trap '' INT TERM HUP
+  end_group "$running"
+  if [ -n "$job_unit" ]; then
+    set -m
+    remote "systemctl --user stop $job_unit" > /dev/null 2>&1 &
+  fi
+  exit 143
+}
+trap abandon INT TERM HUP
+
+# Runs a command as a process group of its own and waits for it, so a signal to
+# this script is handled at once and can end the whole command.
+run() {
+  local status=0
+  set -m
+  "$@" &
+  set +m
+  running=$!
+  wait "$running" || status=$?
+  running=""
   return "$status"
 }
 
-fetch() { # fetch <path under the lane directory> <local directory>
-  mkdir -p "$2"
-  rsync --archive --compress --delete -e "ssh ${ssh_options[*]}" "$host:$lane_dir/$1" "$2"
+# ---------------------------------------------------------------------------
+# The connection
+# ---------------------------------------------------------------------------
+
+remote() { ssh "${ssh_options[@]}" "$host" "$@"; }
+
+# Runs an ssh or rsync command, again while the build machine cannot be
+# reached, so only commands that may run twice.
+reach() {
+  local status waiting_since="" log=$local_dir/reach.log
+  while :; do
+    status=0
+    run "$@" 2> "$log" || status=$?
+    case $status in
+      255 | 10 | 12 | 30 | 35) ;; # a lost connection: ssh's status, and rsync's
+      *)
+        cat "$log" >&2
+        return "$status"
+        ;;
+    esac
+    if [ -z "$waiting_since" ]; then
+      waiting_since=$SECONDS
+      echo "the build machine does not answer; trying again" >&2
+    elif [ $((SECONDS - waiting_since)) -ge "$lease" ]; then
+      echo "error: the build machine has not answered for $lease s: $(cat "$log" "$ssh_log" | tail -1)" >&2
+      return 255
+    fi
+    run sleep 3
+  done
 }
 
-fetch_mac_zap() {
-  worker mac-zap
+fetch() { # fetch <path under the worktree's directory there> <local directory>
+  mkdir -p "$2"
+  reach rsync --archive --compress --delete -e "ssh ${ssh_options[*]}" "$host:$lane_dir/$1" "$2"
+}
+
+# ---------------------------------------------------------------------------
+# Jobs: one command on the build machine
+# ---------------------------------------------------------------------------
+
+size() { wc -c < "$1" | tr -d ' '; }
+
+# Prints what the job wrote since the last call and goes on to its end. The two
+# files hold exactly what arrived, so that the next call asks for the rest. A
+# `tee` fails when whoever reads our output is gone; that ends all of this.
+follow() {
+  {
+    {
+      local status=0
+      remote "bash $job_copy/scripts/remote-worker.sh --follow $(size "$local_dir/out") $(size "$local_dir/err")" <&3 || status=$?
+      echo "$status" > "$local_dir/status"
+    } 2>&1 >&4 | { tee -a "$local_dir/err" >&2 || kill 0; }
+  } 4>&1 | { tee -a "$local_dir/out" || kill 0; }
+}
+
+run_job() { # run_job <worker command> [arguments]
+  local job=$$-$RANDOM status=0
+  job_copy=$lane_dir/jobs/$job/copy
+  job_unit=zapjob-$lane-$job
+  : > "$local_dir/out"
+  : > "$local_dir/err"
+
+  reach remote "mkdir -p $lane_dir/tree $job_copy"
+  reach rsync --archive --compress --delete --link-dest=../../../tree/ -e "ssh ${ssh_options[*]}" \
+    --exclude-from=scripts/remote-excludes.txt ./ "$host:$job_copy/"
+  reach remote "$(printf '%q ' bash "$job_copy/scripts/remote-worker.sh" --start "${ZAP_REMOTE_TIMEOUT:-1800}" "$lease" "$@")"
+
+  # A line every ten seconds tells the build machine that this script lives.
+  mkfifo "$local_dir/heartbeat"
+  exec 3<> "$local_dir/heartbeat"
+  set -m
+  while kill -0 $$ 2> /dev/null; do echo && sleep 10; done >&3 2> /dev/null &
+  set +m
+  heartbeat=$!
+  disown "$heartbeat"
+
+  while :; do
+    run follow || [ $? != 143 ] || abandon # 143: it ended itself, see there
+    status=$(cat "$local_dir/status")
+    [ "$status" = 255 ] || break
+    reach remote true || break
+  done
+
+  end_group "$heartbeat"
+  heartbeat=""
+  exec 3>&-
+  rm "$local_dir/heartbeat"
+  job_unit=""
+  return "$status"
+}
+
+build_mac_zap() {
+  run_job mac-zap
   fetch mac/zap/ tmp/mac/zap/
 }
 
+# ---------------------------------------------------------------------------
+
+{ # bash reads a script while it runs; it has all of this before it starts
 command=$1
 shift
 case $command in
@@ -104,26 +218,24 @@ case $command in
       fi
       set -- --record "$(git rev-parse --short=12 HEAD)"
     fi
-    sync_tree
-    worker "$command" "$@"
+    run_job "$command" "$@"
     ;;
   mac)
-    sync_tree
     target=${1:-}
     [ $# -eq 0 ] || shift
     case $target in
       zap)
-        fetch_mac_zap
+        build_mac_zap
         echo "tmp/mac/zap/bin/zap"
         ;;
       accept)
         [ $# -gt 0 ] || set -- script_mode_acceptance
-        fetch_mac_zap
+        build_mac_zap
         status=0
         for name in "$@"; do
           home=$(mktemp -d /tmp/zap-mac-accept.XXXXXX) # not under the worktree: #169
           log=tmp/mac/accept-$name.log
-          if HOME=$home XDG_CACHE_HOME=$home/cache TMPDIR=$home ZAP=$PWD/tmp/mac/zap/bin/zap bash "script_fixtures/run_$name.sh" > "$log" 2>&1; then
+          if HOME=$home XDG_CACHE_HOME=$home/.cache TMPDIR=$home ZAP=$PWD/tmp/mac/zap/bin/zap bash "script_fixtures/run_$name.sh" > "$log" 2>&1; then
             echo "macOS accept $name: ok"
           else
             echo "macOS accept $name: FAILED, see $log"
@@ -135,7 +247,7 @@ case $command in
         exit "$status"
         ;;
       kernel)
-        worker mac-kernel
+        run_job mac-kernel
         fetch mac/kernel/ tmp/mac/kernel/
         status=0
         for mode in Debug ReleaseFast; do
@@ -154,13 +266,19 @@ case $command in
   toolchain)
     zig_fork=$(git config zap.zigFork || echo "$HOME/projects/zig")
     commit=$(cat .zig-fork-commit)
-    git -C "$zig_fork" push --quiet --force "ssh://$host/~/zap-build/git/zig.git" "$commit:refs/heads/toolchain/${commit:0:12}"
-    sync_tree
-    worker toolchain
+    reach remote true
+    GIT_SSH_COMMAND="ssh ${ssh_options[*]}" git -C "$zig_fork" push --quiet --force \
+      "ssh://$host/~/zap-build/git/zig.git" "$commit:refs/heads/toolchain/${commit:0:12}"
+    run_job toolchain
+    ;;
+  disconnect)
+    remote -O exit 2> /dev/null || { echo "there is no connection to drop" >&2 && exit 1; }
     ;;
   clean)
     # Extracted Zig libraries are read-only, which stops a plain rm.
-    ssh "${ssh_options[@]}" "$host" "[ ! -e $lane_dir ] || { chmod -R u+w $lane_dir; rm -rf $lane_dir; }"
+    reach remote "[ ! -e $lane_dir ] || {
+      for job in \$(ls $lane_dir/jobs 2> /dev/null); do systemctl --user stop zapjob-$lane-\$job 2> /dev/null; done
+      chmod -R u+w $lane_dir && rm -rf $lane_dir; }"
     ;;
   *)
     echo "error: unknown command '$command'" >&2
@@ -168,3 +286,5 @@ case $command in
     exit 2
     ;;
 esac
+exit
+}

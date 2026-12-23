@@ -284,6 +284,40 @@ pub fn build(b: *std.Build) void {
     run_doc_measurement_drift_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
     test_step.dependOn(&run_doc_measurement_drift_gate_tests.step);
 
+    // The runner behind the ZIR integration tests, whose callers go by its test
+    // list and by the exit status of a single test.
+    const selectable_runner_fixture = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/selectable_test_runner_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .test_runner = .{ .path = b.path("tools/selectable_test_runner.zig"), .mode = .simple },
+    });
+    const run_fixture_list = b.addRunArtifact(selectable_runner_fixture);
+    run_fixture_list.addArg("--list");
+    run_fixture_list.expectStdOutEqual(
+        \\selectable_test_runner_fixture.test.passes
+        \\selectable_test_runner_fixture.test.is skipped
+        \\selectable_test_runner_fixture.test.fails
+        \\
+    );
+    test_step.dependOn(&run_fixture_list.step);
+    const FixtureRun = struct { test_number: ?[]const u8, message: []const u8, exit_code: u8 };
+    for ([_]FixtureRun{
+        .{ .test_number = "1", .message = "test.passes...OK", .exit_code = 0 },
+        .{ .test_number = "2", .message = "test.is skipped...SKIP", .exit_code = 77 },
+        .{ .test_number = "3", .message = "failed: selectable_test_runner_fixture.test.fails (TestUnexpectedResult)", .exit_code = 1 },
+        .{ .test_number = "4", .message = "a number from 1 to 3", .exit_code = 2 },
+        .{ .test_number = null, .message = "1 passed; 1 skipped; 1 failed.", .exit_code = 1 },
+    }) |fixture_run| {
+        const run_fixture = b.addRunArtifact(selectable_runner_fixture);
+        if (fixture_run.test_number) |test_number| run_fixture.addArg(test_number);
+        run_fixture.expectStdErrMatch(fixture_run.message);
+        run_fixture.expectExitCode(fixture_run.exit_code);
+        test_step.dependOn(&run_fixture.step);
+    }
+
     // -----------------------------------------------------------------------
     // runtime_os seam backends. The three `src/runtime_os/*.zig` files are
     // real, separately-compilable Zig — they are `@embedFile`'d into the
@@ -1054,10 +1088,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true, // std.c.getenv; Linux does not link libc on its own
         }),
         .filters = if (zir_test_filter) |f| &.{f} else &.{},
-        .test_runner = .{ .path = b.path("tools/sharded_test_runner.zig"), .mode = .simple },
+        .test_runner = .{ .path = b.path("tools/selectable_test_runner.zig"), .mode = .simple },
     });
     // The tests run zap one after another and mostly wait for it. This step
-    // gives a caller the binary, to run its shards side by side.
+    // gives a caller the binary, to run several of them at once.
     const install_zir_tests = b.addInstallArtifact(zir_tests, .{ .dest_sub_path = "zir-tests" });
     const zir_test_binary_step = b.step("zir-test-binary", "Build the ZIR integration tests and zap without running the tests");
     zir_test_binary_step.dependOn(&install_zir_tests.step);
