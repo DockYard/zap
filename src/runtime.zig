@@ -7385,7 +7385,7 @@ pub const ProcessRuntime = struct {
         byte_length: usize,
     ) ?bool {
         const process = requireCurrentProcessHandle();
-        if (cell.header.count() != 1) return null;
+        if (!ArcRuntime.refcountProvesUnique(&cell.header)) return null;
         const alignment = comptime Cell.bufferAlign();
         const cell_bytes: [*]u8 = @ptrCast(@constCast(cell));
         if (!ArcRuntime.detachRegion(cell_bytes, byte_length, alignment)) return null;
@@ -11231,6 +11231,39 @@ pub const ArcRuntime = struct {
             @panic("zap runtime: per-process manager dispatch with no active memory manager");
     }
 
+    /// Allocate `byte_length` bytes in `context` through the manager that
+    /// created it: the RUNNING process's own in a binary with several managers,
+    /// the manifest's otherwise. `context` is `currentManagerContext()`. Every
+    /// raw allocation of the runtime goes through here, so a context never
+    /// reaches another manager. Returns null on OOM.
+    inline fn managerAllocate(context: *anyopaque, byte_length: usize, alignment_bytes: u32) ?[*]u8 {
+        if (comptime multi_manager_active) {
+            return currentManagerCore().allocate(context, byte_length, alignment_bytes);
+        }
+        if (comptime !active_manager_source_available) {
+            const core = active_manager_state.core orelse
+                @panic("zap runtime: allocation with no active memory manager");
+            return core.allocate(context, byte_length, alignment_bytes);
+        }
+        return active_manager.allocate(context, byte_length, alignment_bytes);
+    }
+
+    /// Return a block from `managerAllocate` to `context`, with the byte length
+    /// and alignment it was requested with.
+    inline fn managerDeallocate(context: *anyopaque, memory: [*]u8, byte_length: usize, alignment_bytes: u32) void {
+        if (comptime multi_manager_active) {
+            currentManagerCore().deallocate(context, memory, byte_length, alignment_bytes);
+            return;
+        }
+        if (comptime !active_manager_source_available) {
+            const core = active_manager_state.core orelse
+                @panic("zap runtime: deallocation with no active memory manager");
+            core.deallocate(context, memory, byte_length, alignment_bytes);
+            return;
+        }
+        active_manager.deallocate(context, memory, byte_length, alignment_bytes);
+    }
+
     /// Per-thread cache of the running process's REFCOUNT_V1 capability vtable
     /// (or `null` for a NON-refcounted process — Arena/NoOp/GC), keyed by its
     /// manager CORE pointer (plan item 3.1/3.3; the A.4 OQ1 resolve-once
@@ -11314,30 +11347,63 @@ pub const ArcRuntime = struct {
     }
 
     /// The RUNNING process's reclamation model, decoded at RUNTIME from its
-    /// manager core's `declared_caps` (plan item 3.4, P3-J4 — cross-model
-    /// message copy). This is the receiver-side model query the deep-copy
-    /// walker's reconstruction reads to pick its adoption discipline: a
-    /// process receiving a message reconstructs the value graph into ITS OWN
-    /// heap under ITS OWN model, and the model is not a compile-time constant
-    /// in a multi-manager binary (the runtime is compiled once under the
-    /// MANIFEST caps — `reclamation_model` — but a process may run any of the
-    /// four models). Reading `currentProcessBinding().core.declared_caps` and
-    /// decoding it (the same `decodeReclamationModel` the manifest uses) yields
-    /// the running process's true model.
+    /// manager core's `declared_caps` (plan item 3.4, P3-J4). The model is not a
+    /// compile-time constant in a binary with several managers: the runtime is
+    /// compiled once under the MANIFEST caps (`reclamation_model`), but a
+    /// process may run any of the four models. Whatever depends on what the
+    /// running process's manager does asks here: the deep-copy walker for its
+    /// adoption discipline, and `refcountProvesUnique`, `mayChangeInPlace` and
+    /// `freesIndividually` below. Only what the binary's code was compiled to do
+    /// (whether a cell has a header, whether a share clones) follows the
+    /// manifest.
     ///
     /// Out of any process quantum (bootstrap / atexit / driver thread between
-    /// quanta) or with the concurrency gate OFF, no per-process binding is
-    /// published, so this folds to the comptime manifest `reclamation_model` —
-    /// which is exactly the model the bootstrap context runs under, and (gate
-    /// OFF) the only model the binary has. The comptime branch drops the
-    /// extern-global reference entirely with the gate off (zero cost).
+    /// quanta) no per-process binding is published, so this folds to the
+    /// manifest's model, which is the model the bootstrap context runs under.
+    /// In a binary with one manager it is that manager's model at compile time,
+    /// so nothing is loaded.
     inline fn currentReclamationModel() ReclamationModel {
-        if (comptime runtime_concurrency_active) {
+        if (comptime multi_manager_active) {
             if (currentProcessBinding()) |binding| {
                 return decodeReclamationModel(binding.core.declared_caps);
             }
         }
         return reclamation_model;
+    }
+
+    /// Whether the refcount of an inline-header cell proves that the RUNNING
+    /// process holds the only reference to it. In a process whose manager keeps
+    /// no refcounts the header says nothing: a cell reads 1 however many names
+    /// share it, because every retain is a no-op there.
+    pub inline fn refcountProvesUnique(header_ptr: *const ArcHeader) bool {
+        return currentReclamationModel() == .refcounted and header_ptr.count() == 1;
+    }
+
+    /// Whether the RUNNING process may change an inline-header cell in place,
+    /// because nobody else can observe it:
+    ///
+    ///   * `.refcounted`: the count proves it (`refcountProvesUnique`). A binary
+    ///     whose manifest keeps no refcounts has no header, so the count reads 0
+    ///     and the answer is no.
+    ///   * `.individual_no_refcount`: every owner got its own clone when the
+    ///     value was shared, but only where the runtime was compiled to clone
+    ///     there, which is the manifest's model. Elsewhere a share aliases.
+    ///   * `.bulk_or_never` and `.traced`: nothing proves it at run time.
+    pub inline fn mayChangeInPlace(header_ptr: *const ArcHeader) bool {
+        return switch (currentReclamationModel()) {
+            .refcounted => refcountProvesUnique(header_ptr),
+            .individual_no_refcount => reclamation_model == .individual_no_refcount,
+            .bulk_or_never, .traced => false,
+        };
+    }
+
+    /// Whether a release in the RUNNING process frees the cell at once. The
+    /// runtime has these paths only in a binary whose manifest manager is
+    /// `.individual_no_refcount`; a process with another model shares its cells
+    /// without a clone and must not take them.
+    inline fn freesIndividually() bool {
+        if (comptime !eager_individual_free) return false;
+        return currentReclamationModel() == .individual_no_refcount;
     }
 
     /// Raw (header-less) allocation of `byte_length` bytes at `alignment`
@@ -11361,19 +11427,7 @@ pub const ArcRuntime = struct {
         ensureMemoryStartup();
         const ctx = currentManagerContext() orelse
             @panic("zap runtime: container-buffer alloc with null manager context");
-        const alignment_bytes: u32 = @intCast(alignment.toByteUnits());
-        // Multi-manager (per-spawn managers): dispatch through the RUNNING
-        // process's own manager core so an Arena process's container backing
-        // lands in Arena and an ARC process's in ARC (plan item 3.1/3.3, J3).
-        if (comptime multi_manager_active) {
-            return currentManagerCore().allocate(ctx, byte_length, alignment_bytes);
-        }
-        if (comptime !active_manager_source_available) {
-            const core = active_manager_state.core orelse
-                @panic("zap runtime: container-buffer alloc with no active memory manager");
-            return core.allocate(ctx, byte_length, alignment_bytes);
-        }
-        return active_manager.allocate(ctx, byte_length, alignment_bytes);
+        return managerAllocate(ctx, byte_length, @intCast(alignment.toByteUnits()));
     }
 
     /// Free a container buffer previously returned by `containerBufferAlloc`,
@@ -11389,20 +11443,7 @@ pub const ArcRuntime = struct {
         // wholesale-freed); an individual free would double-free — skip it.
         if (active_manager_state.shutdown_complete) return;
         const ctx = currentManagerContext() orelse return;
-        const alignment_bytes: u32 = @intCast(alignment.toByteUnits());
-        // Multi-manager: free back to the RUNNING process's own manager core
-        // (the same core its `containerBufferAlloc` used — a process only frees
-        // its own cells during its own quantum, the scheduler-local invariant).
-        if (comptime multi_manager_active) {
-            currentManagerCore().deallocate(ctx, memory, byte_length, alignment_bytes);
-            return;
-        }
-        if (comptime !active_manager_source_available) {
-            const core = active_manager_state.core orelse return;
-            core.deallocate(ctx, memory, byte_length, alignment_bytes);
-            return;
-        }
-        active_manager.deallocate(ctx, memory, byte_length, alignment_bytes);
+        managerDeallocate(ctx, memory, byte_length, @intCast(alignment.toByteUnits()));
     }
 
     /// Detach a container buffer from the CURRENT (sender) process's heap so a
@@ -11674,17 +11715,8 @@ pub const ArcRuntime = struct {
             // `headerlessCellSize`). `core.allocate` asserts `size > 0`.
             const size = headerlessCellSize(T);
             const alignment_bytes = @alignOf(T);
-            const raw = blk: {
-                if (comptime !active_manager_source_available) {
-                    const core = active_manager_state.core orelse
-                        @panic("zap runtime: allocAny dispatched with no active memory manager");
-                    break :blk core.allocate(ctx, size, @intCast(alignment_bytes)) orelse
-                        @panic("zap runtime: out of memory: manager.allocate returned null");
-                } else {
-                    break :blk active_manager.allocate(ctx, size, @intCast(alignment_bytes)) orelse
-                        @panic("zap runtime: out of memory: manager.allocate returned null");
-                }
-            };
+            const raw = managerAllocate(ctx, size, @intCast(alignment_bytes)) orelse
+                @panic("zap runtime: out of memory: manager.allocate returned null");
             const slot: *T = @ptrCast(@alignCast(raw));
             slot.* = value;
             // Phase 4.c: attribute this allocation (Zap type + capture the
@@ -11771,7 +11803,7 @@ pub const ArcRuntime = struct {
                     // process's own heap; wholesale teardown reclaims it
                     // (bulk_or_never). Its retain/release/refcount ops elide via
                     // the null-capability branches at the other dispatch sites.
-                    break :blk currentManagerCore().allocate(ctx, size, @intCast(alignment_bytes));
+                    break :blk managerAllocate(ctx, size, @intCast(alignment_bytes));
                 }
                 if (comptime !active_manager_source_available) {
                     const cap = active_manager_state.refcount_capability orelse
@@ -11826,15 +11858,8 @@ pub const ArcRuntime = struct {
         const ctx = currentManagerContext() orelse
             @panic("zap runtime: allocAny dispatched with null manager context");
         const layout = LegacyArcInnerLayout(T);
-        const raw = blk: {
-            if (comptime !active_manager_source_available) {
-                const core = active_manager_state.core orelse
-                    @panic("zap runtime: allocAny dispatched with no active memory manager");
-                break :blk core.allocate(ctx, layout.size, @intCast(layout.alignment));
-            } else {
-                break :blk active_manager.allocate(ctx, layout.size, @intCast(layout.alignment));
-            }
-        } orelse @panic("zap runtime: out of memory: manager.allocate returned null");
+        const raw = managerAllocate(ctx, layout.size, @intCast(layout.alignment)) orelse
+            @panic("zap runtime: out of memory: manager.allocate returned null");
         // Header at offset 0, value at `value_offset`. Write each
         // field through its own typed pointer so the user payload's
         // alignment / layout requirements are honoured without
@@ -11943,17 +11968,8 @@ pub const ArcRuntime = struct {
         }
         const ctx = currentManagerContext() orelse
             @panic("zap runtime: allocInlineHeaderCell dispatched with null manager context");
-        const size = @sizeOf(T);
-        const alignment_bytes = @alignOf(T);
-        const raw = blk: {
-            if (comptime !active_manager_source_available) {
-                const core = active_manager_state.core orelse
-                    @panic("zap runtime: allocInlineHeaderCell dispatched with no active memory manager");
-                break :blk core.allocate(ctx, size, @intCast(alignment_bytes));
-            } else {
-                break :blk active_manager.allocate(ctx, size, @intCast(alignment_bytes));
-            }
-        } orelse @panic("zap runtime: out of memory: manager.allocate returned null");
+        const raw = managerAllocate(ctx, @sizeOf(T), @alignOf(T)) orelse
+            @panic("zap runtime: out of memory: manager.allocate returned null");
         return @ptrCast(@alignCast(raw));
     }
 
@@ -11982,16 +11998,7 @@ pub const ArcRuntime = struct {
         }
         const ctx = currentManagerContext() orelse
             @panic("zap runtime: freeInlineHeaderCell dispatched with null manager context");
-        const size = @sizeOf(T);
-        const alignment_bytes = @alignOf(T);
-        const raw: [*]u8 = @ptrCast(@alignCast(ptr));
-        if (comptime !active_manager_source_available) {
-            const core = active_manager_state.core orelse
-                @panic("zap runtime: freeInlineHeaderCell dispatched with no active memory manager");
-            core.deallocate(ctx, raw, size, @intCast(alignment_bytes));
-        } else {
-            active_manager.deallocate(ctx, raw, size, @intCast(alignment_bytes));
-        }
+        managerDeallocate(ctx, @ptrCast(@alignCast(ptr)), @sizeOf(T), @alignOf(T));
     }
 
     /// Generate a per-type deep-walk callback that the active manager's
@@ -12520,6 +12527,7 @@ pub const ArcRuntime = struct {
             return freeConsumedCellNonRefcountedImpl(allocator, unwrapped);
         }
         _ = &allocator;
+        if (!freesIndividually()) return;
         const T = arcPtrChild(@TypeOf(ptr));
         if (comptime hasInlineArcHeader(T)) {
             @compileError("freeAnyConsumedCell: inline-header Arc type cannot be a box inner cell: " ++ @typeName(T));
@@ -12542,13 +12550,7 @@ pub const ArcRuntime = struct {
         const size = headerlessCellSize(T);
         const alignment_bytes = @alignOf(T);
         const raw: [*]u8 = @ptrCast(@constCast(ptr));
-        if (comptime !active_manager_source_available) {
-            const core = active_manager_state.core orelse
-                @panic("zap runtime: freeAnyConsumedCell dispatched with no active memory manager");
-            core.deallocate(ctx, raw, size, @intCast(alignment_bytes));
-        } else {
-            active_manager.deallocate(ctx, raw, size, @intCast(alignment_bytes));
-        }
+        managerDeallocate(ctx, raw, size, @intCast(alignment_bytes));
     }
 
     /// Phase 6 lifecycle-pairing dispatcher for `freeAny` under a manager
@@ -12572,6 +12574,7 @@ pub const ArcRuntime = struct {
         }
         @setEvalBranchQuota(2000);
         _ = &allocator;
+        if (!freesIndividually()) return;
         const T = arcPtrChild(@TypeOf(ptr));
         if (comptime hasInlineArcHeader(T)) {
             // Self-managed: T owns its own pool, allocated via the
@@ -12637,13 +12640,7 @@ pub const ArcRuntime = struct {
         const size = headerlessCellSize(T);
         const alignment_bytes = @alignOf(T);
         const raw: [*]u8 = @ptrCast(@constCast(ptr));
-        if (comptime !active_manager_source_available) {
-            const core = active_manager_state.core orelse
-                @panic("zap runtime: freeAny dispatched with no active memory manager");
-            core.deallocate(ctx, raw, size, @intCast(alignment_bytes));
-        } else {
-            active_manager.deallocate(ctx, raw, size, @intCast(alignment_bytes));
-        }
+        managerDeallocate(ctx, raw, size, @intCast(alignment_bytes));
     }
 
     /// Runtime-side dispatcher implementation of `freeAny`. Phase 4.x:
@@ -12730,14 +12727,7 @@ pub const ArcRuntime = struct {
                     "zap runtime: v1.0 legacy freeAny: null manager context",
                 );
                 const raw: [*]u8 = @ptrCast(@alignCast(header_obj));
-                if (comptime !active_manager_source_available) {
-                    const core = active_manager_state.core orelse @panic(
-                        "zap runtime: v1.0 legacy freeAny: no active manager core",
-                    );
-                    core.deallocate(ctx, raw, layout.size, @intCast(layout.alignment));
-                } else {
-                    active_manager.deallocate(ctx, raw, layout.size, @intCast(layout.alignment));
-                }
+                managerDeallocate(ctx, raw, layout.size, @intCast(layout.alignment));
             }
         };
     }
@@ -13317,14 +13307,7 @@ pub const ArcRuntime = struct {
                 const ctx = currentManagerContext() orelse @panic(
                     "zap runtime: v1.0 legacy release: null manager context",
                 );
-                if (comptime !active_manager_source_available) {
-                    const core = active_manager_state.core orelse @panic(
-                        "zap runtime: v1.0 legacy release: no active manager core",
-                    );
-                    core.deallocate(ctx, base_byte_ptr, layout.size, @intCast(layout.alignment));
-                } else {
-                    active_manager.deallocate(ctx, base_byte_ptr, layout.size, @intCast(layout.alignment));
-                }
+                managerDeallocate(ctx, base_byte_ptr, layout.size, @intCast(layout.alignment));
             }
         };
     }
@@ -13456,6 +13439,7 @@ pub const ArcRuntime = struct {
             return;
         }
         if (comptime !elementHasEagerlyFreedChild(T)) return;
+        if (!freesIndividually()) return;
         if (comptime isProtocolBox(T)) {
             releaseProtocolBoxValue(slot.*);
             slot.* = .{ .data_ptr = null, .vtable = null };
@@ -14186,6 +14170,8 @@ pub const ArcRuntime = struct {
             const unwrapped = ptr orelse return 0;
             return refCountAny(unwrapped);
         }
+        // A process whose manager keeps no refcounts has no count to report.
+        if (currentReclamationModel() != .refcounted) return 0;
         const T = arcPtrChild(@TypeOf(ptr));
         if (comptime hasInlineArcHeader(T)) {
             return ptr.header.count();
@@ -14428,13 +14414,7 @@ pub const ArcRuntime = struct {
         }
         const ctx = currentManagerContext() orelse
             @panic("zap runtime: reuse-decline free dispatched with null manager context");
-        if (comptime !active_manager_source_available) {
-            const core = active_manager_state.core orelse
-                @panic("zap runtime: reuse-decline free dispatched with no active memory manager");
-            core.deallocate(ctx, base, size, @intCast(alignment));
-        } else {
-            active_manager.deallocate(ctx, base, size, @intCast(alignment));
-        }
+        managerDeallocate(ctx, base, size, @intCast(alignment));
     }
 };
 
@@ -15027,12 +15007,10 @@ pub fn List(comptime T: type) type {
         ///     this gate and mutate in place unconditionally; this gate is only
         ///     the fallback for the not-statically-proven remainder, where copy
         ///     is the only sound choice.
+        ///
+        /// The model is the RUNNING process's (`ArcRuntime.mayChangeInPlace`).
         inline fn mutationMayMoveInPlace(self: *const Self) bool {
-            return switch (comptime reclamation_model) {
-                .refcounted => self.header.count() == 1,
-                .individual_no_refcount => true, // clone-on-share guarantees a unique buffer per owner
-                .bulk_or_never, .traced => false, // no uniqueness signal at runtime; proven-unique sites already use *_owned_unchecked
-            };
+            return ArcRuntime.mayChangeInPlace(&self.header);
         }
 
         // -------------------------------------------------------------------
@@ -15466,7 +15444,7 @@ pub fn List(comptime T: type) type {
             const total_len = av_view.len + bv_view.len;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
-            if (!av.isIterCell() and av.header.count() == 1 and av.cap >= total_len) {
+            if (!av.isIterCell() and ArcRuntime.refcountProvesUnique(&av.header) and av.cap >= total_len) {
                 incrementRuntimeStatCounter(&list_rc1_fast_path_total);
                 const mut: *Self = @constCast(av);
                 const dst_data = mut.dataPtr();
@@ -15478,7 +15456,7 @@ pub fn List(comptime T: type) type {
                 return mut;
             }
 
-            if (!av.isIterCell() and av.header.count() == 1) {
+            if (!av.isIterCell() and ArcRuntime.refcountProvesUnique(&av.header)) {
                 incrementRuntimeStatCounter(&list_rc1_fast_path_total);
                 const mut: *Self = @constCast(av);
                 const same_source = bv_view.source == av;
@@ -15569,7 +15547,7 @@ pub fn List(comptime T: type) type {
                 release(tail);
                 return fresh;
             }
-            if (t.header.count() == 1) {
+            if (ArcRuntime.refcountProvesUnique(&t.header)) {
                 const mut: *Self = @constCast(t);
                 if (mut.cap > mut.len) {
                     incrementRuntimeStatCounter(&list_cons_rc1_inplace_total);
@@ -16507,8 +16485,8 @@ pub fn ListIter(comptime T: type) type {
 
         pub fn releaseFromListPtr(list_ptr: *const ListT) void {
             const self = fromListPtr(list_ptr);
-            if (comptime reclamation_model == .individual_no_refcount) {
-                releaseOwnedSourceAndFree(self);
+            if (comptime eager_individual_free) {
+                if (ArcRuntime.freesIndividually()) releaseOwnedSourceAndFree(self);
                 return;
             }
             ArcRuntime.headerRelease(&self.header, iterDeepWalk);
@@ -16540,11 +16518,7 @@ pub fn ListIter(comptime T: type) type {
         }
 
         inline fn mayAdvanceInPlace(self: *const Self) bool {
-            return switch (comptime reclamation_model) {
-                .refcounted => self.header.count() == 1,
-                .individual_no_refcount => true,
-                .bulk_or_never, .traced => false,
-            };
+            return ArcRuntime.mayChangeInPlace(&self.header);
         }
 
         inline fn defaultElement() T {
@@ -24907,7 +24881,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
             // ensures that last-use Map.put calls reach this function
             // with refcount == 1.
             incrementRuntimeStatCounter(&dense_map_mut_calls_total);
-            if (self.header.count() == 1) {
+            if (ArcRuntime.refcountProvesUnique(&self.header)) {
                 incrementRuntimeStatCounter(&dense_map_rc1_fast_path_total);
                 const mut: *Self = @constCast(self);
                 return putInPlace(mut, key, value, callsite);
@@ -25112,7 +25086,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
             // without allocating. On shared ownership we deep-retain
             // clone, then run the same swap-remove on the clone — the
             // source map stays unchanged.
-            if (self.header.count() == 1) {
+            if (ArcRuntime.refcountProvesUnique(&self.header)) {
                 const mut: *Self = @constCast(self);
                 if (findEntry(mut, key)) |found_entry_idx| {
                     deleteFoundInPlace(mut, found_entry_idx);
@@ -25299,14 +25273,16 @@ pub fn Map(comptime K: type, comptime V: type) type {
                     break :blk materialized;
                 }
                 if (comptime eager_individual_free) {
-                    if (target_cap == a.capacity) break :blk @constCast(a);
-                    const grown = cloneBufferMovingChildren(a, target_cap, @returnAddress()) orelse return null;
-                    if (comptime instrument_map) mapInstrumentationOnRelease(@intFromPtr(a), a.len);
-                    @constCast(a).bufferFreeShallow();
-                    break :blk grown;
+                    if (ArcRuntime.mayChangeInPlace(&a.header)) {
+                        if (target_cap == a.capacity) break :blk @constCast(a);
+                        const grown = cloneBufferMovingChildren(a, target_cap, @returnAddress()) orelse return null;
+                        if (comptime instrument_map) mapInstrumentationOnRelease(@intFromPtr(a), a.len);
+                        @constCast(a).bufferFreeShallow();
+                        break :blk grown;
+                    }
                 }
                 if (comptime reclamation_model == .refcounted) {
-                    if (a.header.count() == 1) {
+                    if (ArcRuntime.refcountProvesUnique(&a.header)) {
                         if (target_cap == a.capacity) break :blk @constCast(a);
                         const grown = cloneBufferMovingChildren(a, target_cap, @returnAddress()) orelse return null;
                         if (comptime instrument_map) mapInstrumentationOnRelease(@intFromPtr(a), a.len);
@@ -26138,8 +26114,8 @@ pub fn MapIter(comptime K: type, comptime V: type) type {
         /// reference and return the cell to its slab pool).
         pub fn releaseFromMapPtr(map_ptr: *const MapT) void {
             const self = fromMapPtr(map_ptr);
-            if (comptime reclamation_model == .individual_no_refcount) {
-                releaseOwnedSourceAndFree(self);
+            if (comptime eager_individual_free) {
+                if (ArcRuntime.freesIndividually()) releaseOwnedSourceAndFree(self);
                 return;
             }
             ArcRuntime.headerRelease(&self.header, iterDeepWalk);
@@ -26186,11 +26162,7 @@ pub fn MapIter(comptime K: type, comptime V: type) type {
         }
 
         inline fn mayAdvanceInPlace(self: *const Self) bool {
-            return switch (comptime reclamation_model) {
-                .refcounted => self.header.count() == 1,
-                .individual_no_refcount => true,
-                .bulk_or_never, .traced => false,
-            };
+            return ArcRuntime.mayChangeInPlace(&self.header);
         }
 
         inline fn defaultK() K {
