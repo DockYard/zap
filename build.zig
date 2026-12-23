@@ -303,15 +303,19 @@ pub fn build(b: *std.Build) void {
         \\
     );
     test_step.dependOn(&run_fixture_list.step);
-    const run_whole_fixture = b.addRunArtifact(selectable_runner_fixture);
-    run_whole_fixture.expectStdErrMatch("1 passed; 1 skipped; 1 failed.");
-    run_whole_fixture.expectExitCode(1);
-    test_step.dependOn(&run_whole_fixture.step);
-    for ([_][]const u8{ "1", "2", "3", "4" }, [_]u8{ 0, 77, 1, 2 }) |test_number, exit_status| {
-        const run_fixture_test = b.addRunArtifact(selectable_runner_fixture);
-        run_fixture_test.addArg(test_number);
-        run_fixture_test.expectExitCode(exit_status);
-        test_step.dependOn(&run_fixture_test.step);
+    const FixtureRun = struct { test_number: ?[]const u8, message: []const u8, exit_code: u8 };
+    for ([_]FixtureRun{
+        .{ .test_number = "1", .message = "test.passes...OK", .exit_code = 0 },
+        .{ .test_number = "2", .message = "test.is skipped...SKIP", .exit_code = 77 },
+        .{ .test_number = "3", .message = "failed: selectable_test_runner_fixture.test.fails (TestUnexpectedResult)", .exit_code = 1 },
+        .{ .test_number = "4", .message = "a number from 1 to 3", .exit_code = 2 },
+        .{ .test_number = null, .message = "1 passed; 1 skipped; 1 failed.", .exit_code = 1 },
+    }) |fixture_run| {
+        const run_fixture = b.addRunArtifact(selectable_runner_fixture);
+        if (fixture_run.test_number) |test_number| run_fixture.addArg(test_number);
+        run_fixture.expectStdErrMatch(fixture_run.message);
+        run_fixture.expectExitCode(fixture_run.exit_code);
+        test_step.dependOn(&run_fixture.step);
     }
 
     // -----------------------------------------------------------------------
