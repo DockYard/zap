@@ -2302,16 +2302,6 @@ pub const Collector = struct {
                 }
             },
             .block => |blk| {
-                // Hoist function declarations from block expressions to the parent
-                // scope so they're visible to the enclosing function. This enables
-                // macros that produce {function_decl, call} blocks at expression level.
-                for (blk.stmts) |stmt| {
-                    switch (stmt) {
-                        .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget, func.origin),
-                        .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget, mac.origin),
-                        else => {},
-                    }
-                }
                 const blk_scope = try self.graph.createScope(parent_scope, .block);
                 // Register block scope in node_scope_map so the TypeChecker's
                 // body traversal can enter it for binding type propagation.
