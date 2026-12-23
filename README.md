@@ -775,6 +775,9 @@ zig build test
 ./zig-out/bin/zap doc --no-deps
 ```
 
+`zig build test` needs LLVM's disassembler. macOS has it as `objdump`. On Linux,
+install `llvm-objdump` or name it with `-Dllvm-objdump=<path>`.
+
 When changing the Zig fork, rebuild `libzap_compiler.a` and point Zap at it:
 
 ```sh

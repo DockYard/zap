@@ -1086,7 +1086,10 @@ pub fn build(b: *std.Build) void {
 /// The stack probing gate, tools/fiber_stack_probing_gate_test.zig. It reads
 /// machine code, which is compiled and disassembled here.
 fn addStackProbingGate(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step {
-    const llvm_objdump = b.option([]const u8, "llvm-objdump", "LLVM's disassembler, for the stack probing gate (default: llvm-objdump)") orelse "llvm-objdump";
+    // On macOS, `objdump` is LLVM's. Elsewhere it may be GNU's, which reads the
+    // machine code of few systems.
+    const default_objdump = if (builtin.os.tag == .macos) "objdump" else "llvm-objdump";
+    const llvm_objdump = b.option([]const u8, "llvm-objdump", "LLVM's disassembler, for the stack probing gate (default: " ++ default_objdump ++ ")") orelse default_objdump;
     const gate_module = b.createModule(.{
         .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
         .target = target,
