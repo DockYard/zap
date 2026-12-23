@@ -3809,6 +3809,37 @@ test "assertExportsManagerSymbol rejects ELF object lacking the symbol" {
     try std.testing.expect(diag.text().len > 0);
 }
 
+test "P0-09 abi: a manager that declares a newer minor than this compiler knows is refused" {
+    // Spec §2.1: the compiler accepts a manager whose minor is at most its own.
+    // A newer one may rely on fields that this compiler and its runtime do not
+    // have.
+    var section = synthesizePayloadWithCaps(0);
+    const meta: *align(1) abi.ZapMemoryManagerMetaV1 = @ptrCast(&section);
+    const core: *align(1) abi.ZapMemoryManagerCoreV1 = @ptrCast(section[meta.core_vtable_offset..].ptr);
+    var diag_buf: [512]u8 = undefined;
+    for ([_]u16{ 0, 1, 2, 3 }) |known_minor| {
+        meta.abi_minor = known_minor;
+        core.abi_minor = known_minor;
+        var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+        const validated = try validateSection("Custom.Known", &section, @sizeOf(usize), &diag);
+        try std.testing.expectEqual(known_minor, validated.abi_minor);
+    }
+    for ([_]u16{ 4, 99 }) |newer_minor| {
+        meta.abi_minor = newer_minor;
+        core.abi_minor = newer_minor;
+        var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+        if (validateSection("Custom.Newer", &section, @sizeOf(usize), &diag)) |_| {
+            return error.NewerMinorAccepted;
+        } else |_| {}
+        var expected_buf: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(
+            &expected_buf,
+            "manager 'Custom.Newer' declares ABI 1.{d}; this compiler supports ABI 1.0 to 1.3",
+            .{newer_minor},
+        ), diag.text());
+    }
+}
+
 test "validateSection rejects reserved capability bit" {
     var meta: abi.ZapMemoryManagerMetaV1 = .{
         .magic = abi.ZMEM_MAGIC_LE,

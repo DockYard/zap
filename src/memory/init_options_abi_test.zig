@@ -80,6 +80,13 @@ fn expectSameLayout(comptime label: []const u8, comptime Canonical: type, compti
     try std.testing.expectEqual(@alignOf(Canonical), @alignOf(Mirror));
 }
 
+/// A reason to refuse a collection comes from a manager, which can be newer than
+/// the runtime. Every value must therefore be a valid one.
+fn expectOpenEnum(comptime label: []const u8, comptime Refusal: type) !void {
+    errdefer std.debug.print("P0-09 D5: {s}'s ZapRootRefusal has no room for a newer reason\n", .{label});
+    try std.testing.expect(!@typeInfo(Refusal).@"enum".is_exhaustive);
+}
+
 /// Same member names with the same values.
 fn expectSameEnum(comptime label: []const u8, comptime Canonical: type, comptime Mirror: type) !void {
     errdefer std.debug.print("P0-09 D5: {s} ({s}) drifted from the canonical values\n", .{ label, @typeName(Mirror) });
@@ -100,6 +107,7 @@ fn expectSameRootProviderAbi(comptime label: []const u8, comptime InitOptions: t
     try expectSameLayout(label, Canonical.RootSet, Mirror.RootSet);
     try expectSameLayout(label, Canonical.RootRange, Mirror.RootRange);
     try expectSameEnum(label, Canonical.Refusal, Mirror.Refusal);
+    try expectOpenEnum(label, Mirror.Refusal);
 }
 
 test "P0-09 init_options_abi_test.zig: every ZapInitOptions mirror keeps the v1.0 prefix" {
@@ -117,9 +125,9 @@ test "P0-09 init_options_abi_test.zig: every ZapInitOptions mirror keeps the v1.
 
     // A v1.0-only manager reads exactly the eight-byte v1.0 options.
     inline for (.{
-        InitOptionsOf(arc_manager.init),      InitOptionsOf(orc_manager.init),
-        InitOptionsOf(arena_manager.init),    InitOptionsOf(tracking_manager.init),
-        InitOptionsOf(leak_manager.init),     InitOptionsOf(no_op_manager.init),
+        InitOptionsOf(arc_manager.init),         InitOptionsOf(orc_manager.init),
+        InitOptionsOf(arena_manager.init),       InitOptionsOf(tracking_manager.init),
+        InitOptionsOf(leak_manager.init),        InitOptionsOf(no_op_manager.init),
         InitOptionsOf(active_manager_stub.init),
     }) |InitOptions| {
         try std.testing.expectEqual(@as(usize, 8), @sizeOf(InitOptions));
@@ -136,6 +144,7 @@ test "P0-09 init_options_abi_test.zig: the core ABI 1.2 mirrors match the canoni
     try std.testing.expectEqual(@as(u32, @sizeOf(abi.ZapInitOptions)), abi.INIT_OPTIONS_SIZE_V1_2);
     try std.testing.expectEqual(@as(u32, 8), abi.INIT_OPTIONS_SIZE_V1_0);
 
+    try expectOpenEnum("src/memory/abi.zig", RootProviderTypes(abi.ZapInitOptions).Refusal);
     try expectSameRootProviderAbi("src/runtime.zig", runtime.AbiV1.ZapInitOptions);
     try expectSameRootProviderAbi("src/runtime/concurrency/root_provider_abi.zig", kernel_root_provider_abi.ZapInitOptions);
     try expectSameRootProviderAbi("src/memory/gc/manager.zig", InitOptionsOf(gc_manager.init));

@@ -6446,6 +6446,17 @@ test "abi: zap_proc_register_manager validates index range and core ABI" {
         ZapProcStatus.manager_abi_unsupported,
         zap_proc_register_manager(1, @ptrCast(&bad_core)),
     );
+    // A newer minor than the kernel's own may rely on fields it does not have
+    // (manager ABI §2.1).
+    var newest_core = TestManagerCore.core;
+    newest_core.abi_minor = 3;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&newest_core)));
+    var newer_core = TestManagerCore.core;
+    for ([_]u16{ 4, 99 }) |newer_minor| {
+        newer_core.abi_minor = newer_minor;
+        try testing.expectEqual(ZapProcStatus.manager_abi_unsupported, zap_proc_register_manager(1, @ptrCast(&newer_core)));
+        try testing.expectEqual(ZapProcStatus.manager_abi_unsupported, zap_proc_bind_manager(@ptrCast(&newer_core)));
+    }
     try testing.expectEqual(
         ZapProcStatus.ok,
         zap_proc_register_manager(1, @ptrCast(&TestManagerCore.core)),
@@ -12898,7 +12909,7 @@ const ForeignThreadExecutionProbe = struct {
     fn run(probe: *ForeignThreadExecutionProbe) void {
         observeCurrentExecution(&probe.observation);
         var heap_marker: u8 = 0;
-        var roots = p009EmptyRootSet();
+        var roots = p009UsedRootSet();
         probe.roots_answer = zap_proc_execution_roots(&heap_marker, &roots);
     }
 };
@@ -13170,12 +13181,12 @@ test "P0-09 execution: a process that moved to another thread reads that thread'
 // (P0-09 CP4).
 // ---------------------------------------------------------------------------
 
-/// A root set with nothing provided, as a collector hands it to the provider.
-fn p009EmptyRootSet() root_provider_abi.ZapRootSetV1 {
+/// A root set that a collector uses again: it still claims every class.
+fn p009UsedRootSet() root_provider_abi.ZapRootSetV1 {
     const no_ranges = [0]root_provider_abi.ZapRootRangeV1{};
     return .{
         .size = @sizeOf(root_provider_abi.ZapRootSetV1),
-        .provided = 0,
+        .provided = std.math.maxInt(u32),
         .execution_stack = .empty,
         .image_globals = &no_ranges,
         .image_global_count = 0,
@@ -13218,18 +13229,18 @@ const ExecutionRootsObservation = struct {
 };
 
 fn observeExecutionRoots(observation: *ExecutionRootsObservation, manager_context: *anyopaque) void {
-    observation.roots = p009EmptyRootSet();
+    observation.roots = p009UsedRootSet();
     observation.answer = zap_proc_execution_roots(manager_context, &observation.roots);
 }
 
 fn expectResolvedOnSegment(observation: ExecutionRootsObservation, segment_low: usize, segment_high: usize) !void {
     try testing.expectEqual(root_provider_abi.execution_roots_resolved, observation.answer);
-    const provided = observation.roots.provided;
-    try testing.expect(provided & root_provider_abi.rootClassBit(.execution_stack) != 0);
-    try testing.expect(provided & root_provider_abi.rootClassBit(.runtime_roots) != 0);
-    // The kernel never claims a class the runtime or the manager provides.
-    try testing.expect(provided & root_provider_abi.rootClassBit(.image_globals) == 0);
-    try testing.expect(provided & root_provider_abi.rootClassBit(.registers) == 0);
+    // Exactly the two classes that the kernel provides: none that the runtime
+    // or the manager provides, and none that was in the set before.
+    try testing.expectEqual(
+        root_provider_abi.rootClassBit(.execution_stack) | root_provider_abi.rootClassBit(.runtime_roots),
+        observation.roots.provided,
+    );
     try testing.expectEqual(segment_low, observation.roots.execution_stack.low);
     try testing.expectEqual(segment_high, observation.roots.execution_stack.high);
 }
@@ -13384,6 +13395,35 @@ test "P0-09 execution: the driver thread outside a quantum publishes its OS thre
     try testing.expectEqual(published.binding, probe.after_quanta.binding);
     try testing.expectEqual(published.binding, probe.after_quanta.active_arc_context);
     try testing.expectEqual(probe.segment.low, probe.after_quanta.segment_low);
+}
+
+const UndiscoveredDriverProbe = struct {
+    bootstrap_heap_marker: u8 = 0,
+    bootstrap_binding: ProcessManagerBinding = undefined,
+    own_roots: ExecutionRootsObservation = .{},
+
+    fn run(probe: *UndiscoveredDriverProbe) void {
+        probe.bootstrap_binding = .{
+            .core = &TestManagerCore.core,
+            .context = &probe.bootstrap_heap_marker,
+            .arena_reset = null,
+            .stats = null,
+            .iteration_watermark = .{ .chunk = null, .bump_cursor = 0, .chunk_end = 0, .next_chunk_size = 0 },
+            .iteration_watermark_captured = false,
+        };
+        zap_proc_publish_driver_execution(.empty, &probe.bootstrap_binding);
+        observeExecutionRoots(&probe.own_roots, &probe.bootstrap_heap_marker);
+    }
+};
+
+test "P0-09 execution: a driver whose stack segment was not discovered provides no execution stack" {
+    // The runtime publishes an empty segment when it had no reason to look for
+    // one, or did not find it. A collection must then find the class missing.
+    var probe = UndiscoveredDriverProbe{};
+    const thread = try std.Thread.spawn(.{}, UndiscoveredDriverProbe.run, .{&probe});
+    thread.join();
+    try testing.expectEqual(root_provider_abi.execution_roots_resolved, probe.own_roots.answer);
+    try testing.expectEqual(root_provider_abi.rootClassBit(.runtime_roots), probe.own_roots.roots.provided);
 }
 
 // -- K6: ownership ------------------------------------------------------------

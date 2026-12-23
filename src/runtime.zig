@@ -36553,8 +36553,18 @@ fn p009StackPointer() usize {
     return @intFromPtr(&stack_marker);
 }
 
-fn p009RangeContains(range: AbiV1.ZapRootRangeV1, address: usize) bool {
-    return range.low <= address and address < range.high;
+/// A root set that a collector uses again: it still claims every class.
+fn p009UsedRootSet() AbiV1.ZapRootSetV1 {
+    const no_ranges = [0]AbiV1.ZapRootRangeV1{};
+    return .{
+        .size = @sizeOf(AbiV1.ZapRootSetV1),
+        .provided = std.math.maxInt(u32),
+        .execution_stack = .empty,
+        .image_globals = &no_ranges,
+        .image_global_count = 0,
+        .runtime_roots = &no_ranges,
+        .runtime_root_count = 0,
+    };
 }
 
 const ForeignStackPointerProbe = struct {
@@ -36574,26 +36584,27 @@ test "P0-09 image roots: the gate-off provider resolves the main-thread segment,
     const discovery = ImageExecution.discover();
     const stack_pointer = p009StackPointer();
     const segment = discovery.thread_segment orelse return error.ImageThreadSegmentUndiscovered;
-    try std.testing.expect(p009RangeContains(segment, stack_pointer));
+    try std.testing.expect(segment.contains(stack_pointer));
     const image_ranges = discovery.image_global_ranges orelse return error.ImageGlobalRangesUndiscovered;
     var global_covered = false;
     var raise_box_covered = false;
     for (image_ranges) |range| {
-        if (p009RangeContains(range, @intFromPtr(&p009_image_global_probe))) global_covered = true;
-        if (p009RangeContains(range, @intFromPtr(&ImageRaiseRecord.box))) raise_box_covered = true;
-        try std.testing.expect(!p009RangeContains(range, @intFromPtr(&p009StackPointer)));
+        if (range.contains(@intFromPtr(&p009_image_global_probe))) global_covered = true;
+        if (range.contains(@intFromPtr(&ImageRaiseRecord.box))) raise_box_covered = true;
+        try std.testing.expect(!range.contains(@intFromPtr(&p009StackPointer)));
     }
     try std.testing.expect(global_covered and raise_box_covered);
 
-    // The image heap, collected on the image thread: every runtime-provided
-    // class, the thread's own segment, and the image raise record.
+    // The image heap, collected on the image thread: the thread's own segment,
+    // the image's segments and the image raise record, and no class that was in
+    // the set before.
     var image_heap_marker: u8 = 0;
-    var roots = RootProvider.emptyRootSet();
+    var roots = p009UsedRootSet();
     try std.testing.expect(RootProvider.resolveImageRoots(discovery, &image_heap_marker, &image_heap_marker, stack_pointer, &roots) == null);
-    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.execution_stack) != 0);
-    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.image_globals) != 0);
-    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.runtime_roots) != 0);
-    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.registers) == 0);
+    try std.testing.expectEqual(
+        RootProvider.rootClassBit(.execution_stack) | RootProvider.rootClassBit(.image_globals) | RootProvider.rootClassBit(.runtime_roots),
+        roots.provided,
+    );
     try std.testing.expectEqual(segment.low, roots.execution_stack.low);
     try std.testing.expectEqual(segment.high, roots.execution_stack.high);
     try std.testing.expectEqual(image_ranges.len, roots.image_global_count);
@@ -36607,20 +36618,19 @@ test "P0-09 image roots: the gate-off provider resolves the main-thread segment,
 
     // A heap the image does not own, and a thread that is not the image thread.
     var foreign_heap_marker: u8 = 0;
-    roots = RootProvider.emptyRootSet();
+    roots = p009UsedRootSet();
     try std.testing.expectEqual(AbiV1.ZapRootRefusal.foreign_execution_context, RootProvider.resolveImageRoots(discovery, &image_heap_marker, &foreign_heap_marker, stack_pointer, &roots).?);
     var foreign_probe = ForeignStackPointerProbe{};
     const thread = try std.Thread.spawn(.{}, ForeignStackPointerProbe.run, .{&foreign_probe});
     thread.join();
-    roots = RootProvider.emptyRootSet();
+    roots = p009UsedRootSet();
     try std.testing.expectEqual(AbiV1.ZapRootRefusal.foreign_execution_context, RootProvider.resolveImageRoots(discovery, &image_heap_marker, &image_heap_marker, foreign_probe.stack_pointer, &roots).?);
 
     // An undiscovered class is reported as not provided, never invented.
-    roots = RootProvider.emptyRootSet();
+    roots = p009UsedRootSet();
     const undiscovered: ImageExecution.Discovery = .{ .thread_segment = null, .image_global_ranges = null };
     try std.testing.expect(RootProvider.resolveImageRoots(undiscovered, &image_heap_marker, &image_heap_marker, stack_pointer, &roots) == null);
-    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.execution_stack) == 0);
-    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.image_globals) == 0);
+    try std.testing.expectEqual(RootProvider.rootClassBit(.runtime_roots), roots.provided);
 }
 
 test "P0-09 startup: a traced manifest whose stack or global discovery fails stops before user code" {
