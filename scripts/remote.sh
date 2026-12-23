@@ -206,6 +206,7 @@ build_mac_zap() {
 
 # ---------------------------------------------------------------------------
 
+{ # bash reads a script while it runs; it has all of this before it starts
 command=$1
 shift
 case $command in
@@ -285,3 +286,5 @@ case $command in
     exit 2
     ;;
 esac
+exit
+}
