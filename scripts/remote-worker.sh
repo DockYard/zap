@@ -157,7 +157,7 @@ run_logged() {
 # Homes are in memory, so what a run leaves behind is gone with the job.
 use_home() {
   mkdir -p "$1"
-  export HOME=$1 XDG_CACHE_HOME=$1/cache TMPDIR=$1
+  export HOME=$1 XDG_CACHE_HOME=$1/.cache TMPDIR=$1
 }
 
 # A home that shares no cache with any other run.
@@ -333,7 +333,7 @@ run_acceptance() {
 
 run_command() {
   export HOME=$lane_dir/home TMPDIR=$scratch ZAP=$zap PATH="$(dirname "$zig"):$PATH"
-  export XDG_CACHE_HOME=$HOME/cache
+  export XDG_CACHE_HOME=$HOME/.cache
   mkdir -p "$HOME"
   cd "$tree"
   timeout --kill-after=5 "${ZAP_REMOTE_TIMEOUT:-1800}" "$@"

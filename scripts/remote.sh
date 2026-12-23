@@ -235,7 +235,7 @@ case $command in
         for name in "$@"; do
           home=$(mktemp -d /tmp/zap-mac-accept.XXXXXX) # not under the worktree: #169
           log=tmp/mac/accept-$name.log
-          if HOME=$home XDG_CACHE_HOME=$home/cache TMPDIR=$home ZAP=$PWD/tmp/mac/zap/bin/zap bash "script_fixtures/run_$name.sh" > "$log" 2>&1; then
+          if HOME=$home XDG_CACHE_HOME=$home/.cache TMPDIR=$home ZAP=$PWD/tmp/mac/zap/bin/zap bash "script_fixtures/run_$name.sh" > "$log" 2>&1; then
             echo "macOS accept $name: ok"
           else
             echo "macOS accept $name: FAILED, see $log"
