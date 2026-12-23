@@ -10640,3 +10640,482 @@ test "round-trip: struct declaration to CtValue" {
     try std.testing.expect(back != null);
     try std.testing.expect(back.? == .struct_decl);
 }
+
+// ============================================================
+// The round trip of every syntax node
+//
+// A macro is handed its caller's program as data, and the program goes on from
+// what the macro hands back. A field that the codec does not carry is gone from
+// that program, and nothing says so. These tests give every field of every node
+// a value of its own, send the node through the codec and compare field by
+// field. They read the fields off the types in ast.zig: a field that is added
+// to a node fails here until the codec carries it or the list below explains it.
+// ============================================================
+
+/// What macro data leaves out on purpose, as the type and the name of a field.
+const fields_left_out_of_macro_data = .{
+    // Not written in a program: the collector and the macro engine set these on
+    // the nodes that come back, and a macro must not claim the compiler as the
+    // origin of its function.
+    .{ ast.NodeMeta, "scope_id" },
+    .{ ast.NodeMeta, "expansion" },
+    .{ ast.FunctionDecl, "origin" },
+    // A declaration stands where its macro is called, which the macro engine
+    // knows. A declaration among statements keeps its own position, see the
+    // test of that below.
+    .{ ast.FunctionDecl, "meta" },
+    .{ ast.FunctionClause, "meta" },
+    .{ ast.StructDecl, "meta" },
+    .{ ast.UnionDecl, "meta" },
+    .{ ast.TypeDecl, "meta" },
+    .{ ast.OpaqueDecl, "meta" },
+    .{ ast.AliasDecl, "meta" },
+    .{ ast.ImportDecl, "meta" },
+    .{ ast.UseDecl, "meta" },
+    .{ ast.AttributeDecl, "meta" },
+    // The positions of parts that data writes without a node: a type is the
+    // atom of its name, a list the list of its elements, a struct name the list
+    // of its parts, a parameter its pattern and its type, a field and a variant
+    // a name with a type.
+    .{ ast.ListExpr, "meta" },
+    .{ ast.ListPattern, "meta" },
+    .{ ast.StructName, "span" },
+    .{ ast.Param, "meta" },
+    .{ ast.StructFieldDecl, "meta" },
+    .{ ast.UnionVariant, "meta" },
+    .{ ast.TypeNameExpr, "meta" },
+    .{ ast.TypeVarExpr, "meta" },
+    .{ ast.TypeTupleExpr, "meta" },
+    .{ ast.TypeListExpr, "meta" },
+    .{ ast.TypeMapExpr, "meta" },
+    .{ ast.TypeStructExpr, "meta" },
+    .{ ast.TypeUnionExpr, "meta" },
+    .{ ast.TypeFunExpr, "meta" },
+    .{ ast.TypeLiteralExpr, "meta" },
+    .{ ast.TypeNeverExpr, "meta" },
+    .{ ast.TypeUnquoteExpr, "meta" },
+};
+
+fn isLeftOutOfMacroData(comptime T: type, comptime field_name: []const u8) bool {
+    for (fields_left_out_of_macro_data) |left_out| {
+        if (T == left_out[0] and std.mem.eql(u8, field_name, left_out[1])) return true;
+    }
+    return false;
+}
+
+/// Fills syntax nodes for the round trip. The fields come from the type of the
+/// node, and no two names or numbers in a node are the same, so a field that is
+/// lost, left at its default or swapped with another one shows.
+const SyntaxSampler = struct {
+    allocator: Allocator,
+    interner: *ast.StringInterner,
+    optional_parts: OptionalParts,
+    /// Which variant of a union or an enum inside the node to take, counted
+    /// around all of them.
+    choice: usize,
+    in_pattern: bool = false,
+    in_quote: bool = false,
+    bare_metadata: bool = false,
+    name_count: u32 = 0,
+
+    /// What to do with the parts that a node can do without.
+    const OptionalParts = enum { left_out, empty, filled };
+
+    /// As many as the longest enum in a node has values, `ast.BinaryOp.Op`.
+    const choice_count = 16;
+
+    fn name(self: *SyntaxSampler, comptime prefix: []const u8) Allocator.Error!ast.StringId {
+        self.name_count += 1;
+        const text = try std.fmt.allocPrint(self.allocator, prefix ++ "_{d}", .{self.name_count});
+        return self.interner.intern(text);
+    }
+
+    fn make(self: *SyntaxSampler, comptime T: type) Allocator.Error!T {
+        switch (T) {
+            bool => return true,
+            u16 => {
+                self.name_count += 1;
+                return @intCast(self.name_count);
+            },
+            u32 => return self.name("name"),
+            i64 => return @intCast(try self.name("number")),
+            f64 => return @as(f64, @floatFromInt(try self.name("number"))) + 0.5,
+            void => return {},
+            ast.NodeMeta => {
+                const optional_parts = self.optional_parts;
+                defer self.optional_parts = optional_parts;
+                self.optional_parts = if (self.bare_metadata) .left_out else .filled;
+                return self.makeFields(T);
+            },
+            scope_mod.ScopeSet => {
+                var scopes: scope_mod.ScopeSet = .empty;
+                try scopes.add(self.allocator, try self.name("scope"));
+                try scopes.add(self.allocator, try self.name("scope"));
+                return scopes;
+            },
+            ast.StructName => {
+                var struct_name = try self.makeFields(T);
+                const parts = try self.allocator.alloc(ast.StringId, if (self.optional_parts == .left_out) 1 else 2);
+                for (parts) |*part| part.* = try self.name("Name");
+                struct_name.parts = parts;
+                return struct_name;
+            },
+            ast.TypeNameExpr => {
+                var type_name = try self.makeFields(T);
+                type_name.name = try self.name("Name");
+                return type_name;
+            },
+            ast.TypeFunExpr => {
+                var function = try self.makeFields(T);
+                if (function.params.len == 2) {
+                    // Only a parameter that names its ownership has another one
+                    // than the default.
+                    const owned = function.param_ownerships[0];
+                    function.param_ownerships = try self.allocator.dupe(ast.Ownership, &.{ owned, .shared });
+                    function.param_ownerships_explicit = &.{ true, false };
+                }
+                return function;
+            },
+            ast.TypeUnquoteExpr => {
+                var unquoted = try self.makeFields(T);
+                unquoted.expr = try self.unquote();
+                return unquoted;
+            },
+            ast.StructDecl => {
+                var declaration = try self.makeFields(T);
+                if (declaration.type_param_defaults.len == 2) {
+                    declaration.type_param_defaults = try self.allocator.dupe(?*const ast.TypeExpr, &.{ null, declaration.type_param_defaults[1] });
+                }
+                return declaration;
+            },
+            ast.FunctionDecl => {
+                var declaration = try self.makeFields(T);
+                declaration.name_expr = null;
+                if (self.in_quote) {
+                    declaration.name = try self.interner.intern("__unquoted_name__");
+                    declaration.name_expr = try self.unquote();
+                }
+                return declaration;
+            },
+            ast.AnonymousFunctionExpr => {
+                var closure = try self.makeFields(T);
+                const declaration = try self.allocator.create(ast.FunctionDecl);
+                declaration.* = try self.make(ast.FunctionDecl);
+                declaration.name_expr = null;
+                declaration.clauses = declaration.clauses[0..1];
+                closure.decl = declaration;
+                return closure;
+            },
+            ast.CallExpr => {
+                var call = try self.makeFields(T);
+                call.callee = try self.callee();
+                return call;
+            },
+            ast.BinarySegmentType => {
+                var type_spec = try self.makeVariant(T, self.choice);
+                if (type_spec == .float) type_spec.float.bits = 32;
+                return type_spec;
+            },
+            ast.BinarySegment => {
+                var segment = try self.makeFields(T);
+                segment.value = if (self.in_pattern)
+                    .{ .pattern = try self.make(*const ast.Pattern) }
+                else
+                    .{ .expr = try self.make(*const ast.Expr) };
+                if (self.choice % 2 == 1) segment.value = .{ .string_literal = try self.name("text") };
+                if (!ast.binarySegmentTypeAllowsEndianness(segment.type_spec)) segment.endianness = .big;
+                if (!ast.binarySegmentTypeAllowsExplicitSize(segment.type_spec)) segment.size = null;
+                return segment;
+            },
+            else => {},
+        }
+        switch (@typeInfo(T)) {
+            .@"struct" => return self.makeFields(T),
+            .@"union" => return self.makeVariant(T, self.choice),
+            .@"enum" => return std.enums.values(T)[self.choice % std.enums.values(T).len],
+            .optional => |optional| return if (self.optional_parts == .left_out) null else try self.make(optional.child),
+            .pointer => |pointer| switch (pointer.size) {
+                .slice => return self.makeSlice(pointer.child),
+                .one => return self.makeNested(pointer.child),
+                else => comptime unreachable,
+            },
+            else => comptime unreachable,
+        }
+    }
+
+    fn makeFields(self: *SyntaxSampler, comptime T: type) Allocator.Error!T {
+        var value: T = undefined;
+        inline for (@typeInfo(T).@"struct".fields) |field| {
+            const default = comptime field.defaultValue();
+            @field(value, field.name) = if (default != null and self.optional_parts == .left_out)
+                default.?
+            else
+                try self.make(field.type);
+        }
+        return value;
+    }
+
+    fn makeVariant(self: *SyntaxSampler, comptime T: type, index: usize) Allocator.Error!T {
+        const variants = @typeInfo(T).@"union".fields;
+        inline for (variants, 0..) |variant, variant_index| {
+            if (variant_index == index % variants.len) {
+                return @unionInit(T, variant.name, try self.make(variant.type));
+            }
+        }
+        unreachable;
+    }
+
+    /// The elements of a list: one of each kind, or two when there is just one.
+    fn makeSlice(self: *SyntaxSampler, comptime Element: type) Allocator.Error![]const Element {
+        const kinds = if (@typeInfo(Element) == .@"union") @typeInfo(Element).@"union".fields.len else 1;
+        const length: usize = switch (self.optional_parts) {
+            .filled => @max(kinds, 2),
+            // A function without a clause cannot be written.
+            .left_out, .empty => if (Element == ast.FunctionClause) 1 else 0,
+        };
+        const elements = try self.allocator.alloc(Element, length);
+        for (elements, 0..) |*element, index| {
+            element.* = switch (Element) {
+                ast.Stmt => try self.statement(index),
+                ast.StructItem => try self.structItem(index),
+                else => if (kinds > 1) try self.makeVariant(Element, index) else try self.make(Element),
+            };
+        }
+        return elements;
+    }
+
+    /// A node inside the one that is being filled, as small as it can be.
+    fn makeNested(self: *SyntaxSampler, comptime T: type) Allocator.Error!*const T {
+        const optional_parts = self.optional_parts;
+        defer self.optional_parts = optional_parts;
+        self.optional_parts = .left_out;
+
+        const node = try self.allocator.create(T);
+        node.* = switch (T) {
+            ast.Expr => .{ .var_ref = try self.make(ast.VarRef) },
+            ast.Pattern => .{ .bind = try self.make(ast.BindPattern) },
+            ast.TypeExpr => .{ .name = try self.make(ast.TypeNameExpr) },
+            // One expansion is inside another without an end.
+            ast.ExpansionInfo => .{ .call_site = try self.make(ast.SourceSpan), .macro_name = try self.name("name") },
+            else => try self.make(T),
+        };
+        return node;
+    }
+
+    fn unquote(self: *SyntaxSampler) Allocator.Error!*const ast.Expr {
+        const node = try self.allocator.create(ast.Expr);
+        node.* = .{ .unquote_expr = try self.make(ast.UnquoteExpr) };
+        return node;
+    }
+
+    /// What a call calls: a name, a function of a value, the variant of a union
+    /// or the result of another call.
+    fn callee(self: *SyntaxSampler) Allocator.Error!*const ast.Expr {
+        const node = try self.allocator.create(ast.Expr);
+        node.* = switch (self.choice % 4) {
+            0 => .{ .var_ref = try self.make(ast.VarRef) },
+            1 => .{ .field_access = try self.make(ast.FieldAccess) },
+            2 => .{ .struct_ref = try self.make(ast.StructRef) },
+            3 => .{ .call = .{
+                .meta = try self.make(ast.NodeMeta),
+                .callee = try self.make(*const ast.Expr),
+                .args = &.{},
+            } },
+            else => unreachable,
+        };
+        return node;
+    }
+
+    fn statement(self: *SyntaxSampler, index: usize) Allocator.Error!ast.Stmt {
+        var stmt = try self.makeVariant(ast.Stmt, index);
+        if (stmt == .attribute) stmt.attribute = try self.settingAttribute(stmt.attribute);
+        return stmt;
+    }
+
+    /// `attribute` with a value. Among statements a name without one is a read
+    /// of the attribute.
+    fn settingAttribute(self: *SyntaxSampler, attribute: *const ast.AttributeDecl) Allocator.Error!*const ast.AttributeDecl {
+        const setting = try self.allocator.create(ast.AttributeDecl);
+        setting.* = attribute.*;
+        if (setting.value == null) setting.value = try self.make(*const ast.Expr);
+        return setting;
+    }
+
+    fn structItem(self: *SyntaxSampler, index: usize) Allocator.Error!ast.StructItem {
+        var item = try self.makeVariant(ast.StructItem, index);
+        try self.matchVisibility(&item);
+        return item;
+    }
+
+    /// Give a function the visibility that its place among the items has.
+    fn matchVisibility(self: *SyntaxSampler, item: *ast.StructItem) Allocator.Error!void {
+        const declaration, const visibility: ast.FunctionDecl.Visibility = switch (item.*) {
+            .function, .macro => |*declaration| .{ declaration, .public },
+            .priv_function, .priv_macro => |*declaration| .{ declaration, .private },
+            else => return,
+        };
+        const visible = try self.allocator.create(ast.FunctionDecl);
+        visible.* = declaration.*.*;
+        visible.visibility = visibility;
+        declaration.* = visible;
+    }
+};
+
+/// Fail when `actual`, which came back from the codec, differs from `expected`
+/// in something that macro data carries. The fields that lead to the difference
+/// are printed, the innermost first.
+fn expectCarried(comptime T: type, expected: T, actual: T) anyerror!void {
+    switch (T) {
+        scope_mod.ScopeSet => return std.testing.expectEqualSlices(scope_mod.ScopeId, expected.slice(), actual.slice()),
+        // Parentheses only group, and data is grouped already.
+        ast.Pattern, ast.TypeExpr => if (expected == .paren) return expectCarried(T, expected.paren.inner.*, actual),
+        ast.CallExpr => if (expected.callee.* == .var_ref) {
+            // A called name is the form of its call and has no node of its own.
+            try std.testing.expectEqual(.var_ref, std.meta.activeTag(actual.callee.*));
+            try std.testing.expectEqual(expected.callee.var_ref.name, actual.callee.var_ref.name);
+            return expectFieldsCarried(T, expected, actual, &.{"callee"});
+        },
+        ast.AnonymousFunctionExpr => {
+            // The compiler names and owns every closure.
+            try expectFieldsCarried(T, expected, actual, &.{"decl"});
+            return expectFieldsCarried(ast.FunctionDecl, expected.decl.*, actual.decl.*, &.{ "name", "visibility" });
+        },
+        else => {},
+    }
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool, .int, .float, .@"enum" => try std.testing.expectEqual(expected, actual),
+        .@"struct" => try expectFieldsCarried(T, expected, actual, &.{}),
+        .@"union" => {
+            try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+            switch (expected) {
+                inline else => |payload, tag| {
+                    errdefer std.debug.print("    in {s}.{s}\n", .{ @typeName(T), @tagName(tag) });
+                    try expectCarried(@TypeOf(payload), payload, @field(actual, @tagName(tag)));
+                },
+            }
+        },
+        .optional => |optional| {
+            try std.testing.expectEqual(expected != null, actual != null);
+            if (expected) |present| try expectCarried(optional.child, present, actual.?);
+        },
+        .pointer => |pointer| switch (pointer.size) {
+            .one => try expectCarried(pointer.child, expected.*, actual.*),
+            .slice => {
+                try std.testing.expectEqual(expected.len, actual.len);
+                for (expected, actual) |expected_element, actual_element| {
+                    try expectCarried(pointer.child, expected_element, actual_element);
+                }
+            },
+            else => comptime unreachable,
+        },
+        else => comptime unreachable,
+    }
+}
+
+fn expectFieldsCarried(
+    comptime T: type,
+    expected: T,
+    actual: T,
+    comptime compared_elsewhere: []const []const u8,
+) anyerror!void {
+    inline for (@typeInfo(T).@"struct".fields) |field| {
+        const skipped = comptime isLeftOutOfMacroData(T, field.name) or for (compared_elsewhere) |other| {
+            if (std.mem.eql(u8, field.name, other)) break true;
+        } else false;
+        if (!skipped) {
+            errdefer std.debug.print("    in {s}.{s}\n", .{ @typeName(T), field.name });
+            try expectCarried(field.type, @field(expected, field.name), @field(actual, field.name));
+        }
+    }
+}
+
+fn syntaxNodeToCtValue(
+    comptime Node: type,
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    store: *AllocationStore,
+    node: *const Node,
+) !CtValue {
+    return switch (Node) {
+        ast.Expr => exprToCtValue(alloc, interner, store, node),
+        ast.Pattern => patternToCtValue(alloc, interner, store, node),
+        ast.TypeExpr => typeExprToCtValue(alloc, interner, store, node),
+        ast.Stmt => stmtToCtValue(alloc, interner, store, node.*),
+        ast.StructItem => structItemToCtValue(alloc, interner, store, node.*),
+        else => comptime unreachable,
+    };
+}
+
+fn ctValueToSyntaxNode(comptime Node: type, alloc: Allocator, interner: *ast.StringInterner, value: CtValue) !Node {
+    return switch (Node) {
+        ast.Expr => (try ctValueToExpr(alloc, interner, value)).*,
+        ast.Pattern => (try ctValueToPattern(alloc, interner, value)).*,
+        ast.TypeExpr => (try ctValueToTypeExpr(alloc, interner, value)).*,
+        ast.Stmt => try ctValueToStmt(alloc, interner, value),
+        ast.StructItem => (try ctValueToStructItem(alloc, interner, value)) orelse error.NotAStructItem,
+        else => comptime unreachable,
+    };
+}
+
+/// A `Node` of the kind `variant_name`, filled by `sampler`.
+fn sampleSyntaxNode(comptime Node: type, comptime variant_name: []const u8, sampler: *SyntaxSampler) !Node {
+    const Payload = @FieldType(Node, variant_name);
+    sampler.in_pattern = Node == ast.Pattern;
+    sampler.in_quote = Node == ast.Expr and comptime std.mem.eql(u8, variant_name, "quote_expr");
+    sampler.bare_metadata = sampler.optional_parts == .left_out;
+
+    const payload: Payload = if (@typeInfo(Payload) == .pointer) blk: {
+        const target = try sampler.allocator.create(@typeInfo(Payload).pointer.child);
+        target.* = try sampler.make(@typeInfo(Payload).pointer.child);
+        break :blk target;
+    } else try sampler.make(Payload);
+
+    var node = @unionInit(Node, variant_name, payload);
+    if (Node == ast.StructItem) try sampler.matchVisibility(&node);
+    if (Node == ast.Stmt and node == .attribute) node.attribute = try sampler.settingAttribute(node.attribute);
+    return node;
+}
+
+/// Whether every value that a node of this kind can have in its fields comes
+/// back from the codec. Prints the first one that does not.
+fn syntaxNodeSurvives(comptime Node: type, comptime variant_name: []const u8) !bool {
+    for (std.enums.values(SyntaxSampler.OptionalParts)) |optional_parts| {
+        for (0..SyntaxSampler.choice_count) |choice| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            var interner = ast.StringInterner.init(alloc);
+            var sampler = SyntaxSampler{ .allocator = alloc, .interner = &interner, .optional_parts = optional_parts, .choice = choice };
+            // Position 0 is written by leaving it out.
+            _ = try sampler.name("first");
+
+            const node = try sampleSyntaxNode(Node, variant_name, &sampler);
+            var store = AllocationStore{};
+            const encoded = try syntaxNodeToCtValue(Node, alloc, &interner, &store, &node);
+            const comparison = if (ctValueToSyntaxNode(Node, alloc, &interner, encoded)) |decoded|
+                expectCarried(Node, node, decoded)
+            else |err|
+                err;
+            comparison catch |err| {
+                std.debug.print("lost: {s}.{s} with its optional parts {t}, choice {d}: {s}\n\n", .{ @typeName(Node), variant_name, optional_parts, choice, @errorName(err) });
+                return false;
+            };
+        }
+    }
+    return true;
+}
+
+test "every field of every syntax node survives the round trip through macro data" {
+    var lost: usize = 0;
+    inline for (.{ ast.Expr, ast.Pattern, ast.TypeExpr, ast.Stmt, ast.StructItem }) |Node| {
+        inline for (@typeInfo(Node).@"union".fields) |variant| {
+            // An expression among the items of a struct is an expression, and a
+            // computed type only stands in a quote. Both are tested as those.
+            const elsewhere = comptime (Node == ast.StructItem and std.mem.eql(u8, variant.name, "struct_level_expr")) or
+                (Node == ast.TypeExpr and std.mem.eql(u8, variant.name, "unquote_expr"));
+            if (!elsewhere and !try syntaxNodeSurvives(Node, variant.name)) lost += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), lost);
+}
