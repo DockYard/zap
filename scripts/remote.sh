@@ -39,11 +39,6 @@
 #   git config zap.zigFork <path>           (default: ~/projects/zig)
 # Setup, once on the build machine:
 #   loginctl enable-linger                  (commands outlive the connection)
-#   LLVM's disassembler, which reads the machine code of every target, for `test`:
-#     cd "$(mktemp -d)" && apt-get download llvm-20 libllvm20
-#     for package in *.deb; do dpkg -x "$package" .; done
-#     install -D -t ~/zap-build/toolchains/llvm-objdump-20/bin usr/lib/llvm-20/bin/llvm-objdump
-#     install -D -t ~/zap-build/toolchains/llvm-objdump-20/lib usr/lib/*/libLLVM.so.20.1
 #
 # ZAP_REMOTE_TIMEOUT=<seconds> limits `run` (default 1800).
 # ZAP_REMOTE_LEASE=<seconds> is how long a command goes on without a sign of this

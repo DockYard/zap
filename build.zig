@@ -1083,13 +1083,9 @@ pub fn build(b: *std.Build) void {
     zir_test_step.dependOn(b.getInstallStep());
 }
 
-/// The stack probing gate, tools/fiber_stack_probing_gate_test.zig. It reads
-/// machine code, which is compiled and disassembled here.
+/// The stack probing gate, tools/fiber_stack_probing_gate_test.zig, with the
+/// assembly that it reads.
 fn addStackProbingGate(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step {
-    // On macOS, `objdump` is LLVM's. Elsewhere it may be GNU's, which reads the
-    // machine code of few systems.
-    const default_objdump = if (builtin.os.tag == .macos) "objdump" else "llvm-objdump";
-    const llvm_objdump = b.option([]const u8, "llvm-objdump", "LLVM's disassembler, for the stack probing gate (default: " ++ default_objdump ++ ")") orelse default_objdump;
     const gate_module = b.createModule(.{
         .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
         .target = target,
@@ -1105,67 +1101,33 @@ fn addStackProbingGate(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     const macos: std.Target.Query = .{ .cpu_arch = .aarch64, .os_tag = .macos };
     for ([_]struct { []const u8, std.Target.Query }{ .{ "linux", linux }, .{ "linux-sve", linux_sve }, .{ "macos", macos } }) |kernel_target| {
         const system, const query = kernel_target;
-        const kernel = b.addObject(.{
-            .name = b.fmt("kernel-{s}", .{system}),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(concurrency_driver.KERNEL_UNIT_RELATIVE_DIR ++ "/" ++ concurrency_driver.KERNEL_ROOT_BASENAME),
-                .target = b.resolveTargetQuery(query),
-                .optimize = .ReleaseFast,
-                .link_libc = isOn(concurrency_driver.KERNEL_OBJECT_LINK_LIBC),
-                .stack_check = isOn(concurrency_driver.KERNEL_OBJECT_STACK_CHECK),
-            }),
+        addAssembly(b, gate_module, b.fmt("kernel-{s}", .{system}), .{
+            .root_source_file = b.path(concurrency_driver.KERNEL_UNIT_RELATIVE_DIR ++ "/" ++ concurrency_driver.KERNEL_ROOT_BASENAME),
+            .target = b.resolveTargetQuery(query),
+            .optimize = .ReleaseFast,
+            .link_libc = isOn(concurrency_driver.KERNEL_OBJECT_LINK_LIBC),
+            .stack_check = isOn(concurrency_driver.KERNEL_OBJECT_STACK_CHECK),
         });
-        addListing(b, gate_module, kernel.name, llvm_objdump, &.{kernel});
     }
 
-    // Functions with deep frames, of which the gate has to accept those with
-    // probes and to find those without.
+    // Functions of which the gate has to accept those with probes and to find
+    // those without.
     for ([_]struct { []const u8, []const u8, bool }{
         .{ "frames", "tools/p014_frame_fixture.zig", true },
         .{ "frames-without-probes", "tools/p014_frame_fixture.zig", false },
         .{ "jump-tables", "tools/p014_jump_table_fixture.zig", true },
         .{ "jump-tables-without-probes", "tools/p014_jump_table_fixture.zig", false },
-    }) |frames_kind| {
-        const kind, const source, const has_probes = frames_kind;
+    }) |fixture| {
+        const name, const source, const has_probes = fixture;
         for ([_]std.Target.Query{ linux, macos }) |query| {
-            const frames = b.addObject(.{
-                .name = b.fmt("{s}-{t}", .{ kind, query.os_tag.? }),
-                .root_module = b.createModule(.{
-                    .root_source_file = b.path(source),
-                    .target = b.resolveTargetQuery(query),
-                    .optimize = .ReleaseFast,
-                    .stack_check = has_probes,
-                }),
+            addAssembly(b, gate_module, b.fmt("{s}-{t}", .{ name, query.os_tag.? }), .{
+                .root_source_file = b.path(source),
+                .target = b.resolveTargetQuery(query),
+                .optimize = .ReleaseFast,
+                .stack_check = has_probes,
             });
-            addListing(b, gate_module, frames.name, llvm_objdump, &.{frames});
         }
     }
-
-    // Functions for the decoder of x86 code, for processors for which LLVM
-    // spells the same frames differently.
-    var x86_objects: std.ArrayList(*std.Build.Step.Compile) = .empty;
-    for ([_]struct { std.Target.Cpu.Arch, *const std.Target.Cpu.Model, std.builtin.OptimizeMode }{
-        // They set the stack pointer with `lea`.
-        .{ .x86_64, &std.Target.x86.cpu.atom, .ReleaseFast },
-        .{ .x86_64, &std.Target.x86.cpu.bonnell, .ReleaseFast },
-        .{ .x86_64, &std.Target.x86.cpu.atom, .Debug },
-        .{ .x86_64, &std.Target.x86.cpu.x86_64, .ReleaseFast },
-        .{ .x86_64, &std.Target.x86.cpu.x86_64_v3, .ReleaseSmall },
-        .{ .x86, &std.Target.x86.cpu.atom, .ReleaseFast },
-        .{ .x86, &std.Target.x86.cpu.i686, .ReleaseFast },
-    }) |variant| {
-        const architecture, const processor, const mode = variant;
-        x86_objects.append(b.allocator, b.addObject(.{
-            .name = b.fmt("x86-corpus-{t}-{s}-{t}", .{ architecture, processor.name, mode }),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("tools/p014_x86_corpus.zig"),
-                .target = b.resolveTargetQuery(.{ .cpu_arch = architecture, .os_tag = .linux, .abi = .gnu, .cpu_model = .{ .explicit = processor } }),
-                .optimize = mode,
-                .stack_check = true,
-            }),
-        })) catch @panic("OOM");
-    }
-    addListing(b, gate_module, "x86-corpus", llvm_objdump, x86_objects.items);
 
     return &b.addRunArtifact(b.addTest(.{ .root_module = gate_module })).step;
 }
@@ -1180,12 +1142,12 @@ fn isOn(decision: anytype) ?bool {
     };
 }
 
-/// Lets `module` embed the machine code of `objects` as `name`. When there is no
-/// disassembler or it cannot read them, the build fails with its message.
-fn addListing(b: *std.Build, module: *std.Build.Module, name: []const u8, llvm_objdump: []const u8, objects: []const *std.Build.Step.Compile) void {
-    const disassemble = b.addSystemCommand(&.{ llvm_objdump, "--disassemble", "--no-show-raw-insn" });
-    for (objects) |object| disassemble.addFileArg(object.getEmittedBin());
-    module.addAnonymousImport(name, .{ .root_source_file = disassemble.captureStdOut(.{ .basename = name }) });
+/// Lets `module` embed the assembly of an object. Its instructions are those of
+/// the object only because nothing asks for both at once: LLVM would generate the
+/// code twice from one module, and the first time changes it.
+fn addAssembly(b: *std.Build, module: *std.Build.Module, name: []const u8, options: std.Build.Module.CreateOptions) void {
+    const object = b.addObject(.{ .name = name, .root_module = b.createModule(options) });
+    module.addAnonymousImport(name, .{ .root_source_file = object.getEmittedAsm() });
 }
 
 /// The names of the tests in a source file of this repository.

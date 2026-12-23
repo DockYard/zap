@@ -10,7 +10,6 @@
 #   zap-build/lanes/<worktree>/tree        what commands run in
 #   zap-build/lanes/<worktree>/{cache,install,steps,mac,home,logs}
 #   zap-build/toolchains/llvm-21.1.8/<target>-baseline
-#   zap-build/toolchains/llvm-objdump-20/bin/llvm-objdump
 #   zap-build/toolchains/fork/<commit>/{linux,macos,src}
 set -euo pipefail
 
@@ -113,8 +112,7 @@ use_toolchain() {
   fork_flags=(-Dzig-fork-root="$toolchain/src" -Dzig-lib-dir="$toolchain/src/lib"
     --cache-dir "$lane_dir/cache/local" --global-cache-dir "$lane_dir/cache/global")
   linux_flags=("${fork_flags[@]}" -Dzap-compiler-lib="$toolchain/linux/lib/libzap_compiler.a"
-    -Dllvm-lib-path="$llvm/aarch64-linux-gnu-baseline/lib"
-    -Dllvm-objdump="$build_root/toolchains/llvm-objdump-20/bin/llvm-objdump")
+    -Dllvm-lib-path="$llvm/aarch64-linux-gnu-baseline/lib")
   export ZAP_ZIG_LIB_DIR=$toolchain/src/lib
 }
 
