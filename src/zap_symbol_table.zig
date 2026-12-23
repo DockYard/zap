@@ -78,6 +78,9 @@ pub const magic: [4]u8 = .{ 'Z', 'S', 'Y', 'M' };
 /// compiled against — there is no on-disk forward-compat policy yet.
 pub const format_version: u32 = 2;
 
+/// Bytes before the string blob: the magic and three `u32`s.
+const header_size: usize = magic.len + @sizeOf(u32) * 3;
+
 /// One entry in the in-memory builder. Built up incrementally during
 /// ZIR emission, sorted and serialized to the persistent format by
 /// `Builder.encode`.
@@ -338,7 +341,6 @@ pub const Builder = struct {
         }
 
         const entries_bytes: usize = packed_entries.len * @sizeOf(PackedEntry);
-        const header_size: usize = magic.len + @sizeOf(u32) * 3;
         const total: usize = header_size + blob.items.len + entries_bytes;
         const out = try gpa.alloc(u8, total);
         errdefer gpa.free(out);
@@ -383,25 +385,31 @@ pub const Reader = struct {
     /// a `Reader` whose lifetime is tied to `bytes` — the caller
     /// must keep the backing buffer alive for the reader's lifetime.
     pub fn init(bytes: []const u8) ParseError!Reader {
-        const header_size: usize = magic.len + @sizeOf(u32) * 3;
         if (bytes.len < header_size) return error.TruncatedBlob;
         if (!std.mem.eql(u8, bytes[0..magic.len], &magic)) return error.BadMagic;
         const version = std.mem.readInt(u32, bytes[magic.len..][0..4], .little);
         if (version != format_version) return error.UnsupportedVersion;
         const entry_count = std.mem.readInt(u32, bytes[magic.len + 4 ..][0..4], .little);
         const blob_size = std.mem.readInt(u32, bytes[magic.len + 8 ..][0..4], .little);
-        // Checked: on a 32-bit host (`wasm32`) untrusted header counts
-        // could otherwise wrap `usize` past the bounds check.
-        const entries_offset = std.math.add(usize, header_size, blob_size) catch return error.TruncatedBlob;
-        const entries_bytes = std.math.mul(usize, entry_count, packed_entry_size) catch return error.TruncatedBlob;
-        const entries_end = std.math.add(usize, entries_offset, entries_bytes) catch return error.TruncatedBlob;
-        if (bytes.len < entries_end) return error.TruncatedBlob;
+        const entries = entriesRange(usize, blob_size, entry_count) orelse return error.TruncatedBlob;
+        if (bytes.len < entries.end) return error.TruncatedBlob;
         return .{
             .bytes = bytes,
             .entry_count = entry_count,
-            .string_blob = bytes[header_size..entries_offset],
-            .entries_offset = entries_offset,
+            .string_blob = bytes[header_size..entries.start],
+            .entries_offset = entries.start,
         };
+    }
+
+    /// Where the packed entries behind a header with these counts start and
+    /// end, or null when that does not fit in `Size`, the host's `usize`. The
+    /// counts are untrusted, and a 32-bit `usize` (`wasm32`) that wrapped here
+    /// would pass the bounds check.
+    fn entriesRange(comptime Size: type, blob_size: u32, entry_count: u32) ?struct { start: Size, end: Size } {
+        const start = std.math.add(Size, header_size, blob_size) catch return null;
+        const entries_bytes = std.math.mul(Size, entry_count, packed_entry_size) catch return null;
+        const end = std.math.add(Size, start, entries_bytes) catch return null;
+        return .{ .start = start, .end = end };
     }
 
     /// Resolve a packed string reference into a slice of the blob.
@@ -650,6 +658,29 @@ test "Reader.init rejects truncated blob, bad magic, wrong version" {
     try std.testing.expectError(error.UnsupportedVersion, Reader.init(&fake_bad_version));
 }
 
+test "a header whose counts do not fit a 32-bit usize is refused" {
+    // Header counts whose table would end past 4 GiB: the start of the entries
+    // wraps, then their size, then the sum of both.
+    const wrapping_counts = [_]struct { blob_size: u32, entry_count: u32 }{
+        .{ .blob_size = std.math.maxInt(u32), .entry_count = 0 },
+        .{ .blob_size = 0, .entry_count = std.math.maxInt(u32) / Reader.packed_entry_size + 1 },
+        .{ .blob_size = std.math.maxInt(u32) - header_size - Reader.packed_entry_size + 1, .entry_count = 1 },
+    };
+    for (wrapping_counts) |counts| {
+        try std.testing.expect(Reader.entriesRange(u32, counts.blob_size, counts.entry_count) == null);
+        var header: [header_size]u8 = undefined;
+        @memcpy(header[0..magic.len], &magic);
+        std.mem.writeInt(u32, header[magic.len..][0..4], format_version, .little);
+        std.mem.writeInt(u32, header[magic.len + 4 ..][0..4], counts.entry_count, .little);
+        std.mem.writeInt(u32, header[magic.len + 8 ..][0..4], counts.blob_size, .little);
+        try std.testing.expectError(error.TruncatedBlob, Reader.init(&header));
+    }
+
+    const largest = Reader.entriesRange(u32, std.math.maxInt(u32) - header_size - Reader.packed_entry_size, 1).?;
+    try std.testing.expectEqual(std.math.maxInt(u32) - Reader.packed_entry_size, largest.start);
+    try std.testing.expectEqual(std.math.maxInt(u32), largest.end);
+}
+
 // ---------------------------------------------------------------------------
 // os-seam--01 (audit RT-08): the canonical `Reader.stringAt` must validate
 // every per-entry (offset, length) string reference against the string blob
@@ -666,7 +697,6 @@ test "Reader.init rejects truncated blob, bad magic, wrong version" {
 /// Offset within an encoded blob to the first packed entry's start. Mirrors
 /// `Reader.init`'s `header_size + blob_size`.
 fn testEntriesOffset(blob: []const u8) usize {
-    const header_size: usize = magic.len + @sizeOf(u32) * 3;
     const blob_size = std.mem.readInt(u32, blob[magic.len + 8 ..][0..4], .little);
     return header_size + blob_size;
 }

@@ -17758,18 +17758,25 @@ const ZapSymbolReader = struct {
         if (version != ZSYM_FORMAT_VERSION) return null;
         const entry_count = std.mem.readInt(u32, bytes[ZSYM_MAGIC.len + 4 ..][0..4], .little);
         const blob_size = std.mem.readInt(u32, bytes[ZSYM_MAGIC.len + 8 ..][0..4], .little);
-        // Checked: on a 32-bit target (`wasm32`) untrusted header counts
-        // could otherwise wrap `usize` past the bounds check.
-        const entries_offset = std.math.add(usize, ZSYM_HEADER_SIZE, blob_size) catch return null;
-        const entries_bytes = std.math.mul(usize, entry_count, ZSYM_PACKED_ENTRY_SIZE) catch return null;
-        const entries_end = std.math.add(usize, entries_offset, entries_bytes) catch return null;
-        if (bytes.len < entries_end) return null;
+        const entries = entriesRange(usize, blob_size, entry_count) orelse return null;
+        if (bytes.len < entries.end) return null;
         return .{
             .bytes = bytes,
             .entry_count = entry_count,
-            .string_blob = bytes[ZSYM_HEADER_SIZE..entries_offset],
-            .entries_offset = entries_offset,
+            .string_blob = bytes[ZSYM_HEADER_SIZE..entries.start],
+            .entries_offset = entries.start,
         };
+    }
+
+    /// Where the packed entries behind a header with these counts start and
+    /// end, or null when that does not fit in `Size`, the target's `usize`.
+    /// The counts are untrusted, and a 32-bit `usize` (`wasm32`) that wrapped
+    /// here would pass the bounds check.
+    fn entriesRange(comptime Size: type, blob_size: u32, entry_count: u32) ?struct { start: Size, end: Size } {
+        const start = std.math.add(Size, ZSYM_HEADER_SIZE, blob_size) catch return null;
+        const entries_bytes = std.math.mul(Size, entry_count, ZSYM_PACKED_ENTRY_SIZE) catch return null;
+        const end = std.math.add(Size, start, entries_bytes) catch return null;
+        return .{ .start = start, .end = end };
     }
 
     // os-seam--01 (audit RT-08): kept byte-identical to the canonical
@@ -35276,6 +35283,29 @@ test "ZapSymbolReader.init rejects bad magic, wrong version, truncated blob" {
     std.mem.writeInt(u32, truncated[8..][0..4], 1, .little); // entry_count = 1
     std.mem.writeInt(u32, truncated[12..][0..4], 0, .little); // blob_size = 0
     try std.testing.expect(ZapSymbolReader.init(&truncated) == null);
+}
+
+test "ZapSymbolReader refuses a header whose counts do not fit a 32-bit usize" {
+    // Header counts whose table would end past 4 GiB: the start of the entries
+    // wraps, then their size, then the sum of both.
+    const wrapping_counts = [_]struct { blob_size: u32, entry_count: u32 }{
+        .{ .blob_size = std.math.maxInt(u32), .entry_count = 0 },
+        .{ .blob_size = 0, .entry_count = std.math.maxInt(u32) / ZSYM_PACKED_ENTRY_SIZE + 1 },
+        .{ .blob_size = std.math.maxInt(u32) - ZSYM_HEADER_SIZE - ZSYM_PACKED_ENTRY_SIZE + 1, .entry_count = 1 },
+    };
+    for (wrapping_counts) |counts| {
+        try std.testing.expect(ZapSymbolReader.entriesRange(u32, counts.blob_size, counts.entry_count) == null);
+        var header: [ZSYM_HEADER_SIZE]u8 = undefined;
+        @memcpy(header[0..ZSYM_MAGIC.len], &ZSYM_MAGIC);
+        std.mem.writeInt(u32, header[ZSYM_MAGIC.len..][0..4], ZSYM_FORMAT_VERSION, .little);
+        std.mem.writeInt(u32, header[ZSYM_MAGIC.len + 4 ..][0..4], counts.entry_count, .little);
+        std.mem.writeInt(u32, header[ZSYM_MAGIC.len + 8 ..][0..4], counts.blob_size, .little);
+        try std.testing.expect(ZapSymbolReader.init(&header) == null);
+    }
+
+    const largest = ZapSymbolReader.entriesRange(u32, std.math.maxInt(u32) - ZSYM_HEADER_SIZE - ZSYM_PACKED_ENTRY_SIZE, 1).?;
+    try std.testing.expectEqual(std.math.maxInt(u32) - ZSYM_PACKED_ENTRY_SIZE, largest.start);
+    try std.testing.expectEqual(std.math.maxInt(u32), largest.end);
 }
 
 test "ZapSymbolReader decodes from a misaligned buffer" {

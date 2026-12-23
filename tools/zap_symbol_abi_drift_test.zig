@@ -117,7 +117,8 @@ test "header arithmetic is checked on both readers so a 32-bit host cannot wrap 
     // The header's `blob_size` and `entry_count` are untrusted u32s. On a
     // 32-bit `usize` (`wasm32`), `header + blob_size`, `entry_count * entry
     // size` and their sum could wrap and pass the truncation check, so both
-    // readers compute them with checked `std.math` arithmetic and reject an
+    // readers compute them in one function with checked `std.math` arithmetic
+    // (`entriesRange`, whose unit tests run it for a 32-bit size) and reject an
     // overflowing header as truncated.
     const allocator = std.testing.allocator;
 
@@ -126,15 +127,16 @@ test "header arithmetic is checked on both readers so a 32-bit host cannot wrap 
     const runtime = try readRepoFile(allocator, "src/runtime.zig");
     defer allocator.free(runtime);
 
-    try std.testing.expect(std.mem.indexOf(u8, canonical, "std.math.add(usize, header_size, blob_size)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runtime, "std.math.add(usize, ZSYM_HEADER_SIZE, blob_size)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, canonical, "std.math.mul(usize, entry_count, packed_entry_size)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runtime, "std.math.mul(usize, entry_count, ZSYM_PACKED_ENTRY_SIZE)") != null);
-    const checked_end = "std.math.add(usize, entries_offset, entries_bytes)";
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "std.math.add(Size, header_size, blob_size) catch return null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "std.math.add(Size, ZSYM_HEADER_SIZE, blob_size) catch return null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "std.math.mul(Size, entry_count, packed_entry_size) catch return null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "std.math.mul(Size, entry_count, ZSYM_PACKED_ENTRY_SIZE) catch return null") != null);
+    const checked_end = "std.math.add(Size, start, entries_bytes) catch return null";
     try std.testing.expect(std.mem.indexOf(u8, canonical, checked_end) != null);
     try std.testing.expect(std.mem.indexOf(u8, runtime, checked_end) != null);
 
-    // Neither reader keeps the unchecked forms.
-    try std.testing.expect(std.mem.indexOf(u8, canonical, "bytes.len < entries_offset + entries_bytes") == null);
-    try std.testing.expect(std.mem.indexOf(u8, runtime, "bytes.len < entries_offset + entries_bytes") == null);
+    // Each reader takes the range from that function, in its own `usize`.
+    const checked_range = "const entries = entriesRange(usize, blob_size, entry_count) orelse return";
+    try std.testing.expect(std.mem.indexOf(u8, canonical, checked_range) != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, checked_range) != null);
 }
