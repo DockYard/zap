@@ -86,6 +86,14 @@ const RuntimeOs = struct {
         pub const supports_termios: bool = true;
         pub const supports_backtrace: bool = std.debug.SelfInfo != void;
         pub const console_handle: type = std.posix.fd_t;
+        pub const supports_thread_stack_bounds: bool =
+            rootQueriesAvailable(builtin.target.os.tag, builtin.target.abi);
+        pub const supports_image_global_ranges: bool =
+            rootQueriesAvailable(builtin.target.os.tag, builtin.target.abi);
+        pub fn rootQueriesAvailable(os_tag: std.Target.Os.Tag, abi_tag: std.Target.Abi) bool {
+            if (os_tag.isDarwin()) return true;
+            return os_tag == .linux and (abi_tag == .gnu or abi_tag == .musl);
+        }
     };
 
     pub const stdout_handle: caps.console_handle = std.posix.STDOUT_FILENO;
@@ -3976,6 +3984,91 @@ const ZMEM_MAGIC_NATIVE: u32 = switch (builtin.target.cpu.arch.endian()) {
 // both modes so post-shutdown dispatch remains diagnosed.
 // ----------------------------------------------------------------
 
+/// Traced-heap admission at startup (P0-09, user decision Q1): defense in
+/// depth behind the build-time driver (`src/memory/driver.zig`
+/// `admitManagerSelection`).
+///
+/// A tracing collector frees whatever it cannot reach from its roots, so a
+/// TRACED manager is sound only when every root class has a provider for the
+/// execution context that owns its heap. The runtime provides three of the
+/// four classes; the fourth, the registers, is the manager's own spill
+/// inside its collect frame. This namespace is the runtime's pure mirror of
+/// the canonical table (`src/memory/abi.zig` `tracedRootSupport`) restricted
+/// to those three classes; `src/memory/traced_root_matrix_test.zig` pins it
+/// to the canonical table. The runtime is a standalone source unit that
+/// cannot import the table.
+pub const TracedRootAdmission = struct {
+    /// Mirror of `src/memory/abi.zig` `RootClass`.
+    pub const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots };
+    /// A set of root classes.
+    pub const RootClassSet = std.EnumSet(RootClass);
+    /// Mirror of `src/memory/abi.zig` `ExecutionModel`.
+    pub const ExecutionModel = enum { image_thread, process_fibers };
+
+    /// The execution model this binary was built for.
+    pub const current_execution_model: ExecutionModel =
+        if (runtime_concurrency_active) .process_fibers else .image_thread;
+
+    /// The classes the runtime itself provides on this binary's target
+    /// under `execution_model`. Process fibers have no execution-stack
+    /// provider until P0-09 CP3 publishes the running fiber's segment.
+    pub fn runtimeProvidedRootClasses(comptime execution_model: ExecutionModel) RootClassSet {
+        var classes = RootClassSet.initOne(.runtime_roots);
+        switch (execution_model) {
+            .image_thread => if (RuntimeOs.caps.supports_thread_stack_bounds) classes.insert(.execution_stack),
+            .process_fibers => {},
+        }
+        if (RuntimeOs.caps.supports_image_global_ranges) classes.insert(.image_globals);
+        return classes;
+    }
+
+    /// The runtime-provided classes missing on this binary's target under
+    /// `execution_model`.
+    fn missingRuntimeClasses(comptime execution_model: ExecutionModel) RootClassSet {
+        const runtime_classes = comptime RootClassSet.init(.{
+            .execution_stack = true,
+            .image_globals = true,
+            .runtime_roots = true,
+        });
+        return runtime_classes.differenceWith(runtimeProvidedRootClasses(execution_model));
+    }
+
+    /// The startup refusal for a manifest manager declaring `declared_caps`
+    /// under `execution_model`, or null when it is admitted: a manager that
+    /// does not declare TRACED always is, and a TRACED one is when every
+    /// runtime-provided class exists. The message names the execution model
+    /// and the missing classes.
+    pub fn manifestRefusal(declared_caps: u64, comptime execution_model: ExecutionModel) ?[]const u8 {
+        if (decodeReclamationModel(declared_caps) != .traced) return null;
+        const missing = comptime missingRuntimeClasses(execution_model);
+        if (comptime missing.count() == 0) return null;
+        return comptime refusalMessage("the manifest memory manager", execution_model, missing);
+    }
+
+    /// The startup refusal the kernel's `manager_root_classes_missing`
+    /// registration status stands for: a per-spawn manager that declares
+    /// TRACED, refused for process fibers.
+    pub const per_spawn_refusal: []const u8 =
+        refusalMessage("a per-spawn memory manager", .process_fibers, missingRuntimeClasses(.process_fibers));
+
+    fn refusalMessage(comptime subject: []const u8, comptime execution_model: ExecutionModel, comptime missing: RootClassSet) []const u8 {
+        comptime {
+            var classes: []const u8 = "";
+            for (std.enums.values(RootClass)) |class| {
+                if (!missing.contains(class)) continue;
+                classes = classes ++ (if (classes.len == 0) "" else ", ") ++ @tagName(class);
+            }
+            const concurrency_word = switch (execution_model) {
+                .image_thread => "off",
+                .process_fibers => "on",
+            };
+            return "zap runtime: " ++ subject ++ " declares TRACED, but this binary has no root provider for " ++
+                classes ++ " with concurrency " ++ concurrency_word ++
+                "; select a manager whose reclamation model is not TRACED";
+        }
+    }
+};
+
 fn zapMemoryStartup() void {
     if (active_manager_state.started) return;
 
@@ -4008,6 +4101,12 @@ fn zapMemoryStartup() void {
     }
     if (core.size > 8 * @sizeOf(AbiV1.ZapMemoryManagerCoreV1)) {
         @panic("zap runtime: active memory manager's core vtable exceeds v1.x upper bound (corrupt binary?)");
+    }
+    // P0-09: a TRACED manifest manager whose execution model has no root
+    // provider in this binary never gets a heap — refused here, before
+    // `init` and before any user code.
+    if (TracedRootAdmission.manifestRefusal(core.declared_caps, TracedRootAdmission.current_execution_model)) |refusal| {
+        @panic(refusal);
     }
 
     // `ZapInitOptions` plumbing: a Phase 5.x build-manifest extension
@@ -4428,6 +4527,10 @@ const ZapConcurrencyKernel = struct {
     // core into a registry slot, and spawn a process under a chosen slot. Slot
     // 0 is the manifest default (also `zap_proc_bind_manager`/`zap_proc_spawn`).
     extern fn zap_proc_register_manager(manager_index: u32, core_vtable: *const anyopaque) callconv(.c) i32;
+    /// `ZapProcStatus.manager_root_classes_missing` mirror (P0-09): the
+    /// registered core declares TRACED and process fibers have no provider
+    /// for some root class on this target.
+    const manager_root_classes_missing: i32 = -8;
     extern fn zap_proc_spawn_at(entry: ProcEntry, argument: ?*anyopaque, manager_index: u32) callconv(.c) u64;
     // P5-J2 ergonomic spawn: atomically link/monitor the caller to the child
     // BEFORE it is admitted (Erlang spawn_link/spawn_monitor atomicity — the
@@ -4903,6 +5006,12 @@ fn concurrencyStartupForEntry() void {
         const registry = @import("zap_manager_registry");
         inline for (registry.entries) |entry| {
             const register_status = ZapConcurrencyKernel.zap_proc_register_manager(entry.index, entry.core);
+            // P0-09: registration runs here, before user code, so a traced
+            // per-spawn manager with no process-fiber root provider stops
+            // the image before any process exists.
+            if (register_status == ZapConcurrencyKernel.manager_root_classes_missing) {
+                @panic(TracedRootAdmission.per_spawn_refusal);
+            }
             if (register_status != 0) {
                 @panic("zap: concurrency runtime failed to register a per-spawn memory manager");
             }
@@ -35910,5 +36019,31 @@ test "BinaryHelpers.utf8Decode returns strict structured results from frame offs
         try std.testing.expectEqual(case.expected.valid, actual.valid);
         try std.testing.expectEqual(case.expected.byte_len, actual.byte_len);
         try std.testing.expectEqual(case.expected.codepoint, actual.codepoint);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P0-09 — traced-heap admission at startup (spec `p0-09-spec.md` §5.1,
+// invariant I6; user decision Q1). Defense in depth behind the build-time
+// driver: a TRACED manifest manager whose execution model has no root
+// provider in this binary stops before user code.
+// ---------------------------------------------------------------------------
+
+test "P0-09 startup: a TRACED manifest without a root provider for its execution model stops before user code" {
+    const admission = TracedRootAdmission;
+    const traced_caps: u64 = 0x4;
+    // Process fibers have no execution-stack provider until CP3.
+    const fiber_refusal = admission.manifestRefusal(traced_caps, .process_fibers) orelse
+        return error.TracedManifestAdmittedOnProcessFibers;
+    try std.testing.expect(std.mem.indexOf(u8, fiber_refusal, "execution_stack") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fiber_refusal, "concurrency on") != null);
+    // A non-TRACED manifest is never refused.
+    try std.testing.expect(admission.manifestRefusal(0x1, .process_fibers) == null);
+    try std.testing.expect(admission.manifestRefusal(0x0, .process_fibers) == null);
+    // The image thread on a darwin or linux libc host provides every class.
+    const host_has_image_providers = builtin.target.os.tag.isDarwin() or
+        (builtin.target.os.tag == .linux and (builtin.target.abi == .gnu or builtin.target.abi == .musl));
+    if (host_has_image_providers) {
+        try std.testing.expect(admission.manifestRefusal(traced_caps, .image_thread) == null);
     }
 }

@@ -697,7 +697,7 @@ fn selfExecutablePath(buffer: *[std.fs.max_path_bytes]u8) ![]const u8 {
     if (comptime builtin.os.tag == .linux) {
         const linux = std.os.linux;
         const readlink_result = linux.readlink("/proc/self/exe", buffer, buffer.len);
-        if (linux.E.init(readlink_result) != .SUCCESS) return error.SelfExePathUnavailable;
+        if (linux.errno(readlink_result) != .SUCCESS) return error.SelfExePathUnavailable;
         return buffer[0..readlink_result];
     }
     comptime unreachable; // harness_supported gates the callers

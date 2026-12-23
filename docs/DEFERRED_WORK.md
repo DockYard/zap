@@ -112,9 +112,9 @@ those steps is duplicated.
 
 - `compileForCtfe` runs a *second* type-check pass after CTFE
   evaluation (lines 738–742); the per-struct path doesn't.
-- `compileStructByStruct` *intentionally* skips `checkUnusedBindings`
-  (compiler.zig:1018–1024) due to false positives in shared-scope-graph
-  mode.
+- `compileStructByStruct` *intentionally* skips `checkUnusedBindings`,
+  because the check covers the whole program rather than one struct.
+  Ordinary files are not checked for unused variables yet (#348).
 - Three CTFE evaluator entry points exist
   (`evaluateStructAttributesInOrder`,
   `evaluateComputedAttributes`,

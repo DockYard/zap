@@ -6709,10 +6709,11 @@ fn appendImmediateSubdirectoryRootsFromOpenDir(
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     root_name: []const u8,
     root_path: []const u8,
-    dir: *std.Io.Dir,
+    dir: std.Io.Dir,
 ) !void {
-    var it = dir.iterate();
-    while (try it.next(global_io)) |entry| {
+    const listing = try zap.directory_listing.sorted(alloc, global_io, dir);
+    defer listing.deinit();
+    for (listing.entries) |entry| {
         if (entry.kind != .directory) continue;
         if (entry.name.len > 0 and entry.name[0] == '.') continue;
         const subdir = try std.fs.path.join(alloc, &.{ root_path, entry.name });
@@ -6728,7 +6729,7 @@ fn appendImmediateSubdirectoryRoots(
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(global_io, root_path, .{ .iterate = true });
     defer dir.close(global_io);
-    try appendImmediateSubdirectoryRootsFromOpenDir(alloc, source_roots, root_name, root_path, &dir);
+    try appendImmediateSubdirectoryRootsFromOpenDir(alloc, source_roots, root_name, root_path, dir);
 }
 
 fn appendOptionalSourceRoot(
@@ -6760,7 +6761,7 @@ fn appendOptionalSourceRootWithSubdirs(
     defer dir.close(global_io);
 
     try source_roots.append(alloc, .{ .name = root_name, .path = root_path });
-    try appendImmediateSubdirectoryRootsFromOpenDir(alloc, source_roots, root_name, root_path, &dir);
+    try appendImmediateSubdirectoryRootsFromOpenDir(alloc, source_roots, root_name, root_path, dir);
     return null;
 }
 
@@ -7031,8 +7032,9 @@ fn appendImmediateProjectZapFiles(
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(global_io, root_path, .{ .iterate = true });
     defer dir.close(global_io);
-    var it = dir.iterate();
-    while (try it.next(global_io)) |entry| {
+    const listing = try zap.directory_listing.sorted(alloc, global_io, dir);
+    defer listing.deinit();
+    for (listing.entries) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
         if (std.mem.eql(u8, entry.name, "build.zap")) continue;
@@ -8324,6 +8326,10 @@ fn compileAndLink(
         // agrees on the target machine. Null/"" ⇒ default CPU.
         .cpu = compile_cpu,
         .progress = progress,
+        // P0-09 admission evaluates a TRACED manager against the root
+        // classes the build's execution model provides on the target. The
+        // per-spawn template below inherits it.
+        .execution_model = zap.memory_abi.ExecutionModel.fromConcurrencyGate(config.runtime_concurrency),
     };
 
     var manager_source_node = ScopedProgressNode.start(progress, compile_parent_node, "Manager source");
@@ -8762,9 +8768,11 @@ fn compileAndLink(
 /// scope-graph adapter resolution (`builder.evaluateMemoryManagerAdapterFromSources`)
 /// → package backend + `.zapmem` validation (`memory_driver.resolve`) →
 /// `declared_caps` → `memory_elision.reclamationModel` — so the compiler never
-/// hardcodes a manager name. Per-spawn managers resolve with
-/// `gate_target_support = false` (unsound target×model combos stay LINKABLE; the
-/// soundness check becomes a runtime spawn error). The DISTINCT non-manifest
+/// hardcodes a manager name. Per-spawn managers pass the same admission as the
+/// manifest manager (P0-09 `admitManagerSelection`, against the build's
+/// execution model): a selection with no root provider is a compile error AT
+/// THE SPAWN SITE, carried through `SpawnManagerResolveFailure` so the user
+/// sees one located message. The DISTINCT non-manifest
 /// managers accumulate into `registrations` (registry indices 1..; the manifest
 /// default is index 0 = `zap_active_manager`), which the ZIR backend turns into
 /// the linked `zap_spawn_manager_<index>` sibling modules + the
@@ -8806,14 +8814,27 @@ const SpawnManagerAccumulator = struct {
     fn resolveCallback(
         context: *anyopaque,
         manager_type_name: []const u8,
+        failure: *zap.monomorphize.SpawnManagerResolveFailure,
     ) zap.monomorphize.SpawnManagerResolveError!zap.monomorphize.ResolvedSpawnManager {
         const self: *SpawnManagerAccumulator = @ptrCast(@alignCast(context));
-        return self.resolveManager(manager_type_name);
+        return self.resolveManager(manager_type_name, failure);
+    }
+
+    /// Record the refusal the spawn site reports for `manager_type_name`.
+    fn refuse(
+        self: *SpawnManagerAccumulator,
+        failure: *zap.monomorphize.SpawnManagerResolveFailure,
+        comptime format: []const u8,
+        arguments: anytype,
+    ) zap.monomorphize.SpawnManagerResolveError {
+        failure.message = std.fmt.allocPrint(self.alloc, format, arguments) catch return error.OutOfMemory;
+        return error.ManagerResolutionFailed;
     }
 
     fn resolveManager(
         self: *SpawnManagerAccumulator,
         manager_type_name: []const u8,
+        failure: *zap.monomorphize.SpawnManagerResolveFailure,
     ) zap.monomorphize.SpawnManagerResolveError!zap.monomorphize.ResolvedSpawnManager {
         // Dedup: a manager seen at a prior spawn site is resolved exactly once.
         for (self.resolved.items) |entry| {
@@ -8833,42 +8854,26 @@ const SpawnManagerAccumulator = struct {
             self.target_name,
             self.build_opts,
         ) catch |err| {
-            std.debug.print(
-                "Error: could not resolve adapter for per-spawn memory manager '{s}': {s}\n",
-                .{ manager_type_name, @errorName(err) },
-            );
-            return error.ManagerResolutionFailed;
+            return self.refuse(failure, "could not resolve the adapter for per-spawn memory manager '{s}': {s}", .{ manager_type_name, @errorName(err) });
         };
         const adapter = adapter_eval.manager orelse {
-            std.debug.print(
-                "Error: per-spawn memory manager '{s}' does not implement Memory.Manager\n",
-                .{manager_type_name},
-            );
-            return error.ManagerResolutionFailed;
+            return self.refuse(failure, "per-spawn memory manager '{s}' does not implement Memory.Manager", .{manager_type_name});
         };
         const adapter_source_path = adapter.adapter_source_path orelse {
-            std.debug.print(
-                "Error: per-spawn memory manager '{s}' has no resolvable adapter source path\n",
-                .{manager_type_name},
-            );
-            return error.ManagerResolutionFailed;
+            return self.refuse(failure, "per-spawn memory manager '{s}' has no resolvable adapter source path", .{manager_type_name});
         };
 
-        // Package backend + `.zapmem` validation → declared_caps. The unsound
-        // target×model gate is disabled here (§10.5): the backend stays linkable
-        // and a bad combo faults only if a process actually spawns it.
+        // Package backend + `.zapmem` validation → declared_caps, then the
+        // same admission the manifest manager passed (the template carries the
+        // build's target and execution model).
         var driver_diag_buffer: [4096]u8 = undefined;
         var driver_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &driver_diag_buffer };
         var options = self.driver_options_template;
         options.adapter = .{ .type_name = adapter.type_name, .adapter_source_path = adapter_source_path };
-        options.gate_target_support = false;
 
         const resolved_manager = zap.memory_driver.resolve(self.alloc, options, &driver_diag) catch |err| {
-            std.debug.print(
-                "Error: per-spawn memory manager '{s}' resolution failed: {s}\n  {s}\n",
-                .{ manager_type_name, @errorName(err), driver_diag.text() },
-            );
-            return error.ManagerResolutionFailed;
+            if (driver_diag.text().len > 0) return self.refuse(failure, "{s}", .{driver_diag.text()});
+            return self.refuse(failure, "per-spawn memory manager '{s}' resolution failed: {s}", .{ manager_type_name, @errorName(err) });
         };
 
         const model = zap.memory_elision.reclamationModel(resolved_manager.declared_caps);
@@ -10143,11 +10148,9 @@ test "collectWatchEntriesRecursive propagates missing required root" {
     );
 }
 
-/// Recursively collect all .zap files under a directory using the
-/// std.Io.Dir.Walker API (Zig 0.16) for efficient selective tree traversal.
-/// Skips hidden directories (starting with '.') and non-.zap files.
-/// Recursively walk `dir_path` and append every `.zap` file (except
-/// `build.zap`) that isn't already in `discovered`. Used to surface
+/// Append every `.zap` file under `dir_path` (except `build.zap`) that isn't
+/// already in `discovered`, each directory's entries in name order, without
+/// entering hidden directories (starting with '.'). Used to surface
 /// stdlib files in nested directories — including protocol/impl files
 /// that have no struct declaration and therefore aren't reachable
 /// through the import-driven file graph.
@@ -10159,19 +10162,22 @@ fn scanZapFilesRecursive(
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(global_io, dir_path, .{ .iterate = true });
     defer dir.close(global_io);
-    var walker = try std.Io.Dir.walk(dir, allocator);
-    defer walker.deinit();
+    const listing = try zap.directory_listing.sorted(allocator, global_io, dir);
+    defer listing.deinit();
 
-    while (try walker.next(global_io)) |entry| {
-        if (entry.basename.len > 0 and entry.basename[0] == '.') {
-            if (entry.kind == .directory) walker.leave(global_io);
+    for (listing.entries) |entry| {
+        if (entry.name[0] == '.') continue;
+        if (entry.kind == .directory) {
+            const subdir_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
+            defer allocator.free(subdir_path);
+            try scanZapFilesRecursive(allocator, subdir_path, results, discovered);
             continue;
         }
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".zap")) continue;
-        if (std.mem.eql(u8, entry.basename, "build.zap")) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
+        if (std.mem.eql(u8, entry.name, "build.zap")) continue;
 
-        const full_path = try std.fs.path.join(allocator, &.{ dir_path, entry.path });
+        const full_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
         _ = try appendUniqueOwnedSourcePath(allocator, results, discovered, full_path);
     }
 }
@@ -11022,6 +11028,7 @@ const IncrementalWatchState = struct {
                 .target = compile_target,
                 .cpu = compile_cpu,
                 .progress = progress,
+                .execution_model = zap.memory_abi.ExecutionModel.fromConcurrencyGate(config.runtime_concurrency),
             },
             &driver_diag,
         ) catch |err| {
@@ -11452,6 +11459,7 @@ const IncrementalWatchState = struct {
                 .target = self.target,
                 .cpu = config.cpu,
                 .progress = progress,
+                .execution_model = zap.memory_abi.ExecutionModel.fromConcurrencyGate(self.runtime_concurrency),
             },
             .manifest_backend_source_path = self.active_manager_source_path,
         };
@@ -16238,8 +16246,8 @@ const EmbeddedZigLibSyncRecorder = struct {
     mutex: std.Io.Mutex = .init,
     syncs: std.ArrayListUnmanaged(Sync) = .empty,
     fault_injected: bool = false,
-    /// The first failure of the recorder itself. It fails the flush it was
-    /// recording, and tests check it is null.
+    /// The first failure of a real flush or of the recorder itself, injected
+    /// faults aside. It fails that flush, and tests check it is null.
     recorder_failure: ?anyerror = null,
 
     const Sync = struct {
@@ -16299,7 +16307,7 @@ const EmbeddedZigLibSyncRecorder = struct {
                 return error.InputOutput;
             },
         }
-        return file.sync(io);
+        file.sync(io) catch |err| return recorder.fail(err);
     }
 
     fn fail(recorder: *EmbeddedZigLibSyncRecorder, err: anyerror) std.Io.File.SyncError {
@@ -20769,6 +20777,58 @@ test "required project source scans free duplicate owned paths" {
     try testing.expectEqual(@as(usize, 0), source_files.items.len);
 }
 
+fn expectPathsUnder(root_path: []const u8, expected_sub_paths: []const []const u8, paths: []const []const u8) !void {
+    try testing.expectEqual(expected_sub_paths.len, paths.len);
+    for (expected_sub_paths, paths) |expected_sub_path, path| {
+        try testing.expect(std.mem.startsWith(u8, path, root_path));
+        try testing.expectEqualStrings(expected_sub_path, path[root_path.len + 1 ..]);
+    }
+}
+
+test "project source roots and source files are collected in name order" {
+    // Enough entries, created out of order, that no filesystem lists them in
+    // name order by chance.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for ([_][]const u8{ "foxtrot", "bravo", "echo", "alpha", "delta", "charlie" }) |name| {
+        try tmp_dir.dir.createDirPath(global_io, name);
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}.zap", .{name}), .data = "" });
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/leaf.zap", .{name}), .data = "" });
+    }
+    const root_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+
+    var source_roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
+    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path);
+    var source_root_paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (source_roots.items) |source_root| try source_root_paths.append(allocator, source_root.path);
+    try expectPathsUnder(root_path, &.{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot" }, source_root_paths.items);
+
+    var immediate_files: std.ArrayListUnmanaged([]const u8) = .empty;
+    var immediate_seen = std.StringHashMap(void).init(allocator);
+    try appendImmediateProjectZapFiles(allocator, root_path, &immediate_files, &immediate_seen);
+    try expectPathsUnder(root_path, &.{ "alpha.zap", "bravo.zap", "charlie.zap", "delta.zap", "echo.zap", "foxtrot.zap" }, immediate_files.items);
+
+    const recursive_order = [_][]const u8{
+        "alpha/leaf.zap",   "alpha.zap",
+        "bravo/leaf.zap",   "bravo.zap",
+        "charlie/leaf.zap", "charlie.zap",
+        "delta/leaf.zap",   "delta.zap",
+        "echo/leaf.zap",    "echo.zap",
+        "foxtrot/leaf.zap", "foxtrot.zap",
+    };
+    var scanned_files: std.ArrayListUnmanaged([]const u8) = .empty;
+    var scanned_seen = std.StringHashMap(void).init(allocator);
+    try scanZapFilesRecursive(allocator, root_path, &scanned_files, &scanned_seen);
+    try expectPathsUnder(root_path, &recursive_order, scanned_files.items);
+
+    var globbed_files: std.ArrayListUnmanaged([]const u8) = .empty;
+    try globCollectFiles(allocator, root_path, "**/*.zap", &globbed_files);
+    try expectPathsUnder(root_path, &recursive_order, globbed_files.items);
+}
+
 fn exerciseAppendImmediateProjectZapFilesAllocationFailures(
     allocator: std.mem.Allocator,
     project_root: []const u8,
@@ -21786,9 +21846,10 @@ fn walkAndMatch(
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(global_io, dir_path, .{ .iterate = true });
     defer dir.close(global_io);
-    var iter = dir.iterate();
+    const listing = try zap.directory_listing.sorted(alloc, global_io, dir);
+    defer listing.deinit();
 
-    while (try iter.next(global_io)) |entry| {
+    for (listing.entries) |entry| {
         const full_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
         var full_path_owned = true;
         defer if (full_path_owned) alloc.free(full_path);
@@ -22228,8 +22289,20 @@ const EmbeddedZigLibDurability = struct {
         };
     }
 
+    /// Flushes the file or directory at `sub_path` under `directory`; syncing
+    /// a directory makes the entries in it durable. Both are opened as files:
+    /// a `std.Io.Dir` cannot always be flushed, because on Linux one not
+    /// opened for iteration is an `O_PATH` descriptor, which `fsync` rejects.
+    fn syncPath(durability: EmbeddedZigLibDurability, io: Io, directory: std.Io.Dir, sub_path: []const u8) EmbeddedZigLibError!void {
+        const file = directory.openFile(io, sub_path, .{}) catch |err| {
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
+        };
+        defer file.close(io);
+        return durability.sync(io, file);
+    }
+
     fn syncDirectory(durability: EmbeddedZigLibDurability, io: Io, directory: std.Io.Dir) EmbeddedZigLibError!void {
-        return durability.sync(io, embeddedZigLibDirectoryAsFile(directory));
+        return durability.syncPath(io, directory, ".");
     }
 
     fn syncToStableStorage(context: ?*anyopaque, io: Io, file: std.Io.File) std.Io.File.SyncError!void {
@@ -22237,13 +22310,6 @@ const EmbeddedZigLibDurability = struct {
         return file.sync(io);
     }
 };
-
-/// `directory` viewed as a file, so it can be flushed: syncing a directory
-/// makes the entries in it durable. `std.Io.Threaded` stats a directory
-/// through the same view.
-fn embeddedZigLibDirectoryAsFile(directory: std.Io.Dir) std.Io.File {
-    return .{ .handle = directory.handle, .flags = .{ .nonblocking = false } };
-}
 
 /// A published embedded Zig lib generation and the shared lease that keeps it
 /// from being reclaimed while held.
@@ -22786,7 +22852,7 @@ fn syncEmbeddedZigLibTreeContents(
     }
     const directories = inventory.directories.items;
 
-    try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .file, inventory.file_paths.items);
+    try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, inventory.file_paths.items);
 
     // One depth at a time, deepest first: a directory is flushed only after
     // every directory beneath it.
@@ -22798,7 +22864,7 @@ fn syncEmbeddedZigLibTreeContents(
         const level_depth = directories[level_start].depth;
         var level_end = level_start + 1;
         while (level_end < directories.len and directories[level_end].depth == level_depth) level_end += 1;
-        try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .directory, directory_paths[level_start..level_end]);
+        try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, directory_paths[level_start..level_end]);
         level_start = level_end;
     }
 }
@@ -22841,23 +22907,19 @@ const EmbeddedZigLibTreeInventory = struct {
     }
 };
 
-const EmbeddedZigLibTreeEntryKind = enum { file, directory };
-
-/// Flushes the entries of `kind` at `entry_paths` under `tree_dir`, with up
+/// Flushes the files or directories at `entry_paths` under `tree_dir`, with up
 /// to `max_embedded_zig_lib_concurrent_syncs` flushes in flight through
 /// `io`, and returns once every one is durable or with the first failure.
 fn syncEmbeddedZigLibTreeEntries(
     io: Io,
     tree_dir: std.Io.Dir,
     durability: EmbeddedZigLibDurability,
-    kind: EmbeddedZigLibTreeEntryKind,
     entry_paths: []const []const u8,
 ) EmbeddedZigLibError!void {
     var batch: EmbeddedZigLibSyncBatch = .{
         .io = io,
         .tree_dir = tree_dir,
         .durability = durability,
-        .kind = kind,
         .entry_paths = entry_paths,
     };
     var workers: [max_embedded_zig_lib_concurrent_syncs]EmbeddedZigLibSyncBatch.Worker = undefined;
@@ -22879,7 +22941,6 @@ const EmbeddedZigLibSyncBatch = struct {
     io: Io,
     tree_dir: std.Io.Dir,
     durability: EmbeddedZigLibDurability,
-    kind: EmbeddedZigLibTreeEntryKind,
     entry_paths: []const []const u8,
     next_entry: std.atomic.Value(usize) = .init(0),
     failed: std.atomic.Value(bool) = .init(false),
@@ -22893,7 +22954,7 @@ const EmbeddedZigLibSyncBatch = struct {
             while (!batch.failed.load(.acquire)) {
                 const entry_index = batch.next_entry.fetchAdd(1, .monotonic);
                 if (entry_index >= batch.entry_paths.len) return;
-                batch.syncEntry(batch.entry_paths[entry_index]) catch |err| {
+                batch.durability.syncPath(batch.io, batch.tree_dir, batch.entry_paths[entry_index]) catch |err| {
                     worker.failure = err;
                     batch.failed.store(true, .release);
                     return;
@@ -22901,25 +22962,6 @@ const EmbeddedZigLibSyncBatch = struct {
             }
         }
     };
-
-    fn syncEntry(batch: *const EmbeddedZigLibSyncBatch, entry_path: []const u8) EmbeddedZigLibError!void {
-        switch (batch.kind) {
-            .file => {
-                const file = batch.tree_dir.openFile(batch.io, entry_path, .{}) catch |err| {
-                    return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
-                };
-                defer file.close(batch.io);
-                try batch.durability.sync(batch.io, file);
-            },
-            .directory => {
-                var directory = batch.tree_dir.openDir(batch.io, entry_path, .{}) catch |err| {
-                    return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
-                };
-                defer directory.close(batch.io);
-                try batch.durability.syncDirectory(batch.io, directory);
-            },
-        }
-    }
 };
 
 /// Reclaims what no live process owns: private trees abandoned by crashed

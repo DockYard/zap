@@ -38,6 +38,16 @@ pub const Backend = struct {
 
         /// WASI addresses streams by preview1 file descriptor (`i32`).
         pub const console_handle: type = std.os.wasi.fd_t;
+
+        /// wasm has no addressable machine stack (its call stack lives
+        /// outside linear memory), so a traced heap has no execution-stack
+        /// root provider on WASI (P0-09).
+        pub const supports_thread_stack_bounds: bool = false;
+
+        /// No image walk exists for a wasm module's linear-memory data
+        /// segments, so a traced heap has no image-globals root provider on
+        /// WASI (P0-09).
+        pub const supports_image_global_ranges: bool = false;
     };
 
     /// Preview1 fixes the standard streams to descriptors 0/1/2.

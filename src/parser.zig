@@ -4152,7 +4152,7 @@ pub const Parser = struct {
                 .struct_expr = .{
                     .meta = .{ .span = ast.SourceSpan.merge(start, self.previousSpan()) },
                     .struct_name = type_name,
-                    .update_source = null,
+                    .update_source = update_source,
                     .fields = try struct_fields.toOwnedSlice(self.allocator),
                 },
             });

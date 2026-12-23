@@ -14,24 +14,26 @@
 # Running to completion with the expected output is the proof.
 #
 # Matrix (per `docs/capability-driven-memory-model-plan.md`):
-#   ARC      REFCOUNTED               representative program runs (corpus 942/0 asserted by `zap test`)
+#   ARC      REFCOUNTED               representative program runs (the corpus is asserted by `zap test`)
 #   Arena    BULK_OR_NEVER            runs, no refcount panic, zero retain/release reachable
 #   NoOp     BULK_OR_NEVER            non-alloc runs; alloc -> documented OOM (not a refcount panic)
 #   Leak     BULK_OR_NEVER            runs; no refcount panic
 #   Tracking INDIVIDUAL_NO_REFCOUNT   runs, leak-gated clean
-#   GC       TRACED                   runs, no refcount panic (TRACED == BULK_OR_NEVER codegen);
-#                                      collector reclaims => bounded RSS vs unbounded Leak;
-#                                      corpus result == Arena's (both 942/0 — the value-semantic
-#                                      COW test now passes under both via the capability-aware
-#                                      mutationMayMoveInPlace, Phase 6) — proves codegen parity
+#   GC       TRACED                   concurrency off: runs, no refcount panic (TRACED ==
+#                                      BULK_OR_NEVER codegen); collector reclaims => bounded RSS vs
+#                                      unbounded Leak; the COW suite's result == Arena's — proves
+#                                      codegen parity.
+#                                      concurrency on: REFUSED before user code (P0-09 traced-heap
+#                                      admission: process fibers have no execution-stack root
+#                                      provider yet) — `run_gc_root_proof.sh` runs every refusal cell
 #   custom   declared caps            BulkArena == Arena ; TrackingPool == Tracking (caps-only)
 #
 # Usage: script_fixtures/run_custom_manager_proof.sh
-# Requires `zig-out/bin/zap` freshly built.
+# Uses `$ZAP` when set, else `zig-out/bin/zap` (freshly built).
 set -u
 cd "$(dirname "$0")/.."
 
-ZAP=$(pwd)/zig-out/bin/zap
+ZAP=${ZAP:-$(pwd)/zig-out/bin/zap}
 PROOF_DIR=$(pwd)/script_fixtures/custom_manager_proof
 unset ZAP_ZIG_LIB_DIR ZIG_LIB_DIR ZAP_ERROR_FORMAT ZAP_LEAKS_FATAL
 
@@ -69,7 +71,7 @@ echo " Phase 4 — capability-driven memory model verification matrix"
 echo "============================================================"
 
 # ---------------------------------------------------------------------------
-# ARC (REFCOUNTED) — representative program runs. The full corpus 942/0 + V8
+# ARC (REFCOUNTED) — representative program runs. The full corpus + V8
 # verifier is asserted by `zap test` / `zig build test`, not duplicated here.
 # This cheap sanity run is FIRST, before the memory-heavy GC/Leak bounded-RSS
 # measurement (the Leak loop intentionally allocates several GiB), so a transient
@@ -142,16 +144,23 @@ refute       "no refcount panic under Leak" "$LEAK_OUT" "does not implement REFC
 # ---------------------------------------------------------------------------
 # GC (TRACED) — the conservative tracing collector. TRACED reuses the
 # BULK_OR_NEVER codegen (zero retain/release/free emitted, no ArcHeader), so the
-# collector is the only new behaviour. Two contracts: (1) a GC build runs to
+# collector is the only new behaviour. Every GC cell names the concurrency gate:
+# a collector is sound only where every root class has a provider for the
+# execution context that owns its heap (P0-09). With concurrency OFF the image
+# thread provides all four, and two contracts hold: (1) a GC build runs to
 # completion with correct output and no refcount panic; (2) the headline payoff
 # — a long allocate-and-drop loop stays BOUNDED in resident memory under GC
 # (the collector reclaims) while the SAME program under Leak grows without
 # bound. RSS is measured on the produced program binary, isolated from the
-# compiler, by building the script binary once then timing it directly.
+# compiler, by building the script binary once then timing it directly. With
+# concurrency ON process fibers have no execution-stack provider yet, so every
+# GC selection is REFUSED before user code — asserted here for the manifest
+# cells, and in full (per spawn, cross targets, the warm daemon) by
+# `run_gc_root_proof.sh` below.
 echo
-echo "== Memory.GC (TRACED) — conservative mark-sweep =="
+echo "== Memory.GC (TRACED) — conservative mark-sweep, concurrency off =="
 rm -rf "${HOME}/.cache/zap/scripts" 2>/dev/null || true
-GC_OUT=$("$ZAP" run -Dmemory=Memory.GC -Doptimize=ReleaseFast script_fixtures/custom_manager_alloc.zap 2>&1); RC=$?
+GC_OUT=$("$ZAP" run -Dmemory=Memory.GC -Druntime-concurrency=off -Doptimize=ReleaseFast script_fixtures/custom_manager_alloc.zap 2>&1); RC=$?
 check        "GC allocating program ran to completion" "$GC_OUT" "10"
 expect_exit  "GC exit 0"                                "$RC" 0
 refute       "no refcount panic-stub fired under GC (TRACED elides refcount)" "$GC_OUT" "does not implement REFCOUNT_V1"
@@ -161,19 +170,32 @@ refute       "no refcount panic-stub fired under GC (TRACED elides refcount)" "$
 # dropping a 500-node chain). A single mis-traced live node corrupts the sum or
 # segfaults; the exact sum 125250 (= 500*501/2) proves no live object was freed.
 rm -rf "${HOME}/.cache/zap/scripts" 2>/dev/null || true
-GC_STRESS=$("$ZAP" run -Dmemory=Memory.GC -Doptimize=ReleaseFast script_fixtures/gc_live_graph_stress.zap 2>&1); RC=$?
+GC_STRESS=$("$ZAP" run -Dmemory=Memory.GC -Druntime-concurrency=off -Doptimize=ReleaseFast script_fixtures/gc_live_graph_stress.zap 2>&1); RC=$?
 check        "GC preserves a live deep graph across collections (no premature free)" "$GC_STRESS" "125250"
 expect_exit  "GC live-graph stress exit 0"                                            "$RC" 0
 refute       "GC live-graph stress did not segfault"                                  "$GC_STRESS" "segmentation"
 
+echo
+echo "== Memory.GC (TRACED) — concurrency on: refused before user code =="
+GC_HOST_TRIPLE="$(uname -m | sed 's/^arm64$/aarch64/')-$( [ "$(uname -s)" = Darwin ] && echo macos-none || echo linux-gnu )"
+GC_REFUSAL="Memory.GC cannot be selected for ${GC_HOST_TRIPLE} with concurrency on: no root provider for execution_stack; select a manager whose reclamation model is not TRACED"
+for gc_script in custom_manager_alloc gc_live_graph_stress; do
+  rm -rf "${HOME}/.cache/zap/scripts" 2>/dev/null || true
+  GC_ON_OUT=$("$ZAP" run -Dmemory=Memory.GC -Druntime-concurrency=on -Doptimize=ReleaseFast "script_fixtures/${gc_script}.zap" 2>&1); RC=$?
+  check        "GC ${gc_script} refused with concurrency on (no execution-stack root provider)" "$GC_ON_OUT" "$GC_REFUSAL"
+  expect_exit  "GC ${gc_script} refused with concurrency on"                                    "$RC" 1
+done
+
 # Build the bounded-RSS loop binary under each manager, then time the binary
 # alone (compiler RSS excluded). Returns peak-RSS bytes via global RSS_BYTES.
+# Both managers run with concurrency off: the GC cell needs it, and the Leak
+# comparison is only fair under the same gate.
 peak_rss_of_loop() { # peak_rss_of_loop <manager>
   local manager="$1"
   rm -rf "${HOME}/.cache/zap/scripts" 2>/dev/null || true
   # Build + cache the binary (and prove it runs correctly).
   local out
-  out=$("$ZAP" run -Dmemory="$manager" -Doptimize=ReleaseFast script_fixtures/gc_bounded_rss_loop.zap 2>&1)
+  out=$("$ZAP" run -Dmemory="$manager" -Druntime-concurrency=off -Doptimize=ReleaseFast script_fixtures/gc_bounded_rss_loop.zap 2>&1)
   LOOP_OUT="$out"
   LOOP_RC=$?
   local bin
@@ -212,11 +234,11 @@ else
 fi
 rm -rf "${HOME}/.cache/zap/scripts" 2>/dev/null || true
 
-# Corpus parity: GC's whole-corpus result must EQUAL Arena's, because TRACED
-# reuses the BULK_OR_NEVER codegen contract verbatim. As of Phase 6 both are
-# 942/0 — `zap test -Dmemory=Memory.GC` and `-Dmemory=Memory.Arena` are fully
-# green. The previously-failing test (`generic_list_test.zap` "copy-on-write
-# preserves aliased original string list") now PASSES under both: the
+# Corpus parity: GC's result on the copy-on-write suite must EQUAL Arena's,
+# because TRACED reuses the BULK_OR_NEVER codegen contract verbatim. Both run
+# with concurrency off (GC is refused with it on, above). The previously-failing
+# test (`generic_list_test.zap` "copy-on-write preserves aliased original
+# string list") now PASSES under both: the
 # capability-aware `mutationMayMoveInPlace` returns `false` under bulk_or_never/
 # traced (no runtime uniqueness signal; clone-on-share comptime-dead), so a
 # not-statically-proven aliased `List.set` falls back to a value-semantic clone
@@ -229,8 +251,8 @@ echo
 echo "== Memory.GC corpus parity with Memory.Arena (TRACED == BULK_OR_NEVER codegen) =="
 COW_TEST="test/generic_list_test.zap"
 COW_NAME="copy-on-write preserves aliased original string list"
-GC_CORPUS=$("$ZAP" test -Dmemory=Memory.GC -Doptimize=ReleaseFast "$COW_TEST" 2>&1)
-ARENA_CORPUS=$("$ZAP" test -Dmemory=Memory.Arena -Doptimize=ReleaseFast "$COW_TEST" 2>&1)
+GC_CORPUS=$("$ZAP" test -Dmemory=Memory.GC -Druntime-concurrency=off -Doptimize=ReleaseFast "$COW_TEST" 2>&1)
+ARENA_CORPUS=$("$ZAP" test -Dmemory=Memory.Arena -Druntime-concurrency=off -Doptimize=ReleaseFast "$COW_TEST" 2>&1)
 GC_FAILS=$(printf '%s\n' "$GC_CORPUS" | grep -cE '^[0-9]+\) ')
 ARENA_FAILS=$(printf '%s\n' "$ARENA_CORPUS" | grep -cE '^[0-9]+\) ')
 # The COW test name must NOT appear in a failure block under either manager.
@@ -238,14 +260,26 @@ refute "GC: value-semantic COW test no longer fails (capability-aware in-place g
        "$GC_CORPUS" "$COW_NAME"
 refute "Arena: value-semantic COW test no longer fails (capability-aware in-place gate)" \
        "$ARENA_CORPUS" "$COW_NAME"
-check  "GC corpus is fully green (942 tests, 0 failures)"    "$GC_CORPUS"    "0 failures"
-check  "Arena corpus is fully green (942 tests, 0 failures)" "$ARENA_CORPUS" "0 failures"
+check  "GC COW suite is fully green (0 failures)"    "$GC_CORPUS"    "0 failures"
+check  "Arena COW suite is fully green (0 failures)" "$ARENA_CORPUS" "0 failures"
 if [ "$GC_FAILS" = "$ARENA_FAILS" ] && [ "${GC_FAILS:-1}" -eq 0 ]; then
   echo "  PASS: GC and Arena report the IDENTICAL failure count (${GC_FAILS} = 0) — corpus parity, both fully green"
 else
-  echo "  FAIL: GC failures (${GC_FAILS}) != Arena failures (${ARENA_FAILS}) or non-zero — expected both 942/0"; fail=1
+  echo "  FAIL: GC failures (${GC_FAILS}) != Arena failures (${ARENA_FAILS}) or non-zero — expected both 0"; fail=1
 fi
 rm -rf "${HOME}/.cache/zap/scripts" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# P0-09 traced-heap admission: every Memory.GC refusal cell (manifest and per
+# spawn, cross targets, concurrency on, the warm daemon) and the concurrency-off
+# admission control.
+echo
+echo "== Memory.GC traced-heap admission (run_gc_root_proof.sh) =="
+if ZAP="$ZAP" script_fixtures/run_gc_root_proof.sh; then
+  echo "  PASS: traced-heap admission proof"
+else
+  echo "  FAIL: traced-heap admission proof (see above)"; fail=1
+fi
 
 echo
 echo "============================================================"
