@@ -502,45 +502,6 @@ fn isVoidLikeZigType(zig_type: ZigType) bool {
     };
 }
 
-/// Map a primitive type's source name to the matching IR
-/// `ZigType` shape. Mirrors `TypeStore.resolveTypeName` so the
-/// protocol-vtable populator (which resolves AST `TypeNameExpr`
-/// nodes directly) and the rest of the type checker agree on
-/// which names are primitives.
-///
-/// Used by the Phase 1.2.5.a protocol-vtable populator —
-/// `astTypeExprToZigTypeForProtocol` — to lower `fn message(e) ->
-/// String` to a function pointer whose return type is `.string`.
-/// Returns `null` for non-primitives (the caller falls back to a
-/// `.struct_ref` lookup for nominal types).
-fn primitiveNameToZigType(name: []const u8) ?ZigType {
-    if (std.mem.eql(u8, name, "Bool")) return .bool_type;
-    if (std.mem.eql(u8, name, "String")) return .string;
-    if (std.mem.eql(u8, name, "Atom")) return .atom;
-    if (std.mem.eql(u8, name, "Nil")) return .nil;
-    if (std.mem.eql(u8, name, "Void")) return .void;
-    if (std.mem.eql(u8, name, "Never")) return .never;
-    if (std.mem.eql(u8, name, "Term")) return .term;
-    if (std.mem.eql(u8, name, "i128")) return .i128;
-    if (std.mem.eql(u8, name, "i64")) return .i64;
-    if (std.mem.eql(u8, name, "i32")) return .i32;
-    if (std.mem.eql(u8, name, "i16")) return .i16;
-    if (std.mem.eql(u8, name, "i8")) return .i8;
-    if (std.mem.eql(u8, name, "u128")) return .u128;
-    if (std.mem.eql(u8, name, "u64")) return .u64;
-    if (std.mem.eql(u8, name, "u32")) return .u32;
-    if (std.mem.eql(u8, name, "u16")) return .u16;
-    if (std.mem.eql(u8, name, "u8")) return .u8;
-    if (std.mem.eql(u8, name, "f128")) return .f128;
-    if (std.mem.eql(u8, name, "f80")) return .f80;
-    if (std.mem.eql(u8, name, "f64")) return .f64;
-    if (std.mem.eql(u8, name, "f32")) return .f32;
-    if (std.mem.eql(u8, name, "f16")) return .f16;
-    if (std.mem.eql(u8, name, "usize")) return .usize;
-    if (std.mem.eql(u8, name, "isize")) return .isize;
-    return null;
-}
-
 /// Borrow-shape mangled name for a `ZigType` used as a parametric
 /// type argument. Mirrors `types_mod.typeIdMangledNameBorrowed`'s
 /// component-name encoding so per-instantiation synthetic source
@@ -3357,7 +3318,6 @@ const IrStructuralBudgetContext = enum {
     error_pipe_try_lowering,
     local_reservation_scan,
     raising_closure_scan,
-    zig_type_mangling,
 };
 
 const RecursiveStructuralBudget = struct {
@@ -6250,6 +6210,83 @@ pub const IrBuilder = struct {
     /// unit tests).
     callable_instantiation_raises: std.StringHashMap([]bool) = undefined,
 
+    /// What the program's vtables are built from (`registerProtocolVTables`).
+    protocol_vtables: ProtocolVTableRegistry,
+    /// The whole program's registry when this builder lowers one struct of
+    /// it, so that a per-struct build resolves none of these types again.
+    program_protocol_vtables: ?*const ProtocolVTableRegistry = null,
+
+    /// The types in the signature of a protocol method.
+    pub const ProtocolMethodTypes = struct {
+        /// Of the parameters after the receiver.
+        extra_params: []const ZigType,
+        result: ZigType,
+    };
+
+    /// An impl with a concrete target of a protocol with type parameters:
+    /// `impl Sink(i64) for Printer`, and the `impl Callable` of a closure.
+    pub const ParametricProtocolImpl = struct {
+        /// In `ScopeGraph.impls`.
+        impl_index: usize,
+        type_args: []const hir_mod.TypeId,
+        /// The protocol instantiation's name, `Sink_i64`: the one a boxed
+        /// value's `.protocol_box` carries.
+        family_name: []const u8,
+        /// What the impl's own functions return, in the order of the
+        /// protocol's methods; null for a method the impl does not have.
+        function_results: []const ?ZigType,
+    };
+
+    /// What the vtables of a program are built from: the types in the
+    /// signatures of its protocols' methods, and the impls that belong to one
+    /// instantiation of a protocol. Owns all of it but what the ZigTypes
+    /// point at, which lives as long as the TypeStore.
+    pub const ProtocolVTableRegistry = struct {
+        allocator: std.mem.Allocator,
+        /// The types of a protocol's methods, in the order it declares them.
+        method_types: std.HashMapUnmanaged(
+            Instantiation,
+            []const ProtocolMethodTypes,
+            InstantiationContext,
+            std.hash_map.default_max_load_percentage,
+        ) = .empty,
+        parametric_impls: std.ArrayListUnmanaged(ParametricProtocolImpl) = .empty,
+
+        /// A protocol without type parameters (no type arguments), or one
+        /// instantiation of a protocol with them. The TypeStore gives equal
+        /// types one id, so equal instantiations have equal keys.
+        const Instantiation = struct {
+            protocol: *const ast.ProtocolDecl,
+            type_args: []const hir_mod.TypeId,
+        };
+
+        const InstantiationContext = struct {
+            pub fn hash(_: InstantiationContext, key: Instantiation) u64 {
+                return std.hash.Wyhash.hash(@intFromPtr(key.protocol), std.mem.sliceAsBytes(key.type_args));
+            }
+
+            pub fn eql(_: InstantiationContext, left: Instantiation, right: Instantiation) bool {
+                return left.protocol == right.protocol and std.mem.eql(hir_mod.TypeId, left.type_args, right.type_args);
+            }
+        };
+
+        fn deinit(self: *ProtocolVTableRegistry) void {
+            var instantiations = self.method_types.iterator();
+            while (instantiations.next()) |entry| {
+                self.allocator.free(entry.key_ptr.type_args);
+                for (entry.value_ptr.*) |method| self.allocator.free(method.extra_params);
+                self.allocator.free(entry.value_ptr.*);
+            }
+            self.method_types.deinit(self.allocator);
+            for (self.parametric_impls.items) |parametric_impl| {
+                self.allocator.free(parametric_impl.type_args);
+                self.allocator.free(parametric_impl.family_name);
+                self.allocator.free(parametric_impl.function_results);
+            }
+            self.parametric_impls.deinit(self.allocator);
+        }
+    };
+
     /// One precomputed entry per concrete `.applied { base, args }`
     /// TypeId observed in the TypeStore. See `applied_specializations`
     /// for why this data is precomputed.
@@ -6375,6 +6412,7 @@ pub const IrBuilder = struct {
             .known_function_names = std.StringHashMap(?FunctionId).init(allocator),
             .synthesized_type_defs = .empty,
             .union_dispatches = UnionDispatchRegistry.init(allocator),
+            .protocol_vtables = .{ .allocator = allocator },
             .try_variant_names = std.StringHashMap(void).init(allocator),
             .applied_specializations = .empty,
             .applied_id_to_spec = std.AutoHashMap(types_mod.TypeId, usize).init(allocator),
@@ -6400,6 +6438,7 @@ pub const IrBuilder = struct {
         self.current_param_locals.deinit();
         self.synthesized_type_defs.deinit(self.allocator);
         self.union_dispatches.deinit();
+        self.protocol_vtables.deinit();
         self.known_function_names.deinit();
         self.function_groups_by_id.deinit(self.allocator);
         self.try_variant_names.deinit();
@@ -6485,7 +6524,6 @@ pub const IrBuilder = struct {
             .error_pipe_try_lowering => "IR lowering is too structurally complex: error-pipe try lowering budget exceeded",
             .local_reservation_scan => "IR lowering is too structurally complex: local-reservation scan budget exceeded",
             .raising_closure_scan => "IR lowering is too structurally complex: raising-closure scan budget exceeded",
-            .zig_type_mangling => "IR lowering is too structurally complex: ZigType mangling budget exceeded",
         };
         try self.errors.append(self.allocator, .{
             .message = message,
@@ -7830,17 +7868,10 @@ pub const IrBuilder = struct {
         // through; the dirty flag makes the repeated per-struct calls cheap.
         if (self.type_store) |store| try @constCast(store).closeRaisesFixpoint();
 
-        // Intern any parametric type a protocol method signature names
-        // (e.g. `Error.code(e) -> Option(Atom)`) into the shared
-        // TypeStore BEFORE the specialization table is built. These
-        // instantiations are reachable only through the protocol vtable's
-        // method-slot types, which `populateProtocolVTables` emits by
-        // mangled name; without the matching `.applied` TypeId in the
-        // store, `populateAppliedSpecializations` would never emit the
-        // per-instantiation union module the vtable references (the
-        // `no module named 'Option_Atom'` failure in the whole-stdlib
-        // `zap test` build). See `internProtocolSignatureInstantiations`.
-        try self.internProtocolSignatureInstantiations();
+        // Resolve the types that the program's vtables name, which interns
+        // the parametric types among them, BEFORE the specialization table is
+        // built from the TypeStore. See `registerProtocolVTables`.
+        if (self.program_protocol_vtables == null) try self.registerProtocolVTables();
 
         // Precompute the per-instantiation specialization table for
         // every concrete `.applied { base, args }` TypeId in the
@@ -16613,20 +16644,11 @@ pub const IrBuilder = struct {
     /// `buildProgram` start so box-local classification during function
     /// lowering agrees with the vtables emitted at the end.
     fn collectParametricVTableInstantiations(self: *IrBuilder) !void {
-        const graph = self.scope_graph orelse return;
-        for (graph.impls.items) |impl_entry| {
-            const proto_entry = graph.findProtocol(impl_entry.protocol_name) orelse continue;
-            if (proto_entry.decl.type_params.len == 0) continue;
-            if (impl_entry.decl.type_params.len != 0) continue;
-            const mangled_proto = (try self.mangledParametricProtocolName(
-                proto_entry,
-                impl_entry.decl.protocol_type_args,
-            )) orelse continue;
-            if (self.parametric_vtable_instantiations.contains(mangled_proto)) {
-                self.allocator.free(mangled_proto);
-                continue;
-            }
-            try self.parametric_vtable_instantiations.put(self.allocator, mangled_proto, {});
+        for (self.parametricProtocolImpls()) |parametric_impl| {
+            if (self.parametric_vtable_instantiations.contains(parametric_impl.family_name)) continue;
+            const family_name = try cloneBytes(self.allocator, parametric_impl.family_name);
+            errdefer self.allocator.free(family_name);
+            try self.parametric_vtable_instantiations.put(self.allocator, family_name, {});
         }
         for (self.boxed_impl_specs) |spec| {
             if (self.parametric_vtable_instantiations.contains(spec.protocol_instantiation)) continue;
@@ -16788,39 +16810,201 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// Intern every parametric type referenced by a non-parametric
-    /// protocol's method signatures (param + return positions) into the
-    /// shared TypeStore as a concrete `.applied` TypeId. `Error.code(e)
-    /// -> Option(Atom)` is the motivating case: `Option(Atom)` is
-    /// reachable ONLY through the protocol method signature, never
-    /// through a struct field or call site, so the type-checker's
-    /// signature traversal is the only thing that interns it. In the
-    /// whole-program compile path that traversal runs and the `.applied`
-    /// lands in the store, so `populateAppliedSpecializations` emits the
-    /// `Option_Atom` per-instantiation union module that `ErrorVTable`'s
-    /// `code` slot type references. The incremental-daemon per-struct
-    /// compile path does not type-check protocol method signatures the
-    /// same way, so the `.applied` was missing and the ZIR backend's
-    /// `@import("Option_Atom")` failed with "no module named 'Option_Atom'".
-    /// Running this intern pass before `populateAppliedSpecializations`
-    /// makes both paths emit the same per-instantiation modules for every
-    /// type a protocol vtable signature names, independent of how the
-    /// TypeStore was otherwise populated.
-    fn internProtocolSignatureInstantiations(self: *IrBuilder) TypeWalkError!void {
+    /// Record what the program's vtables are built from in
+    /// `protocol_vtables`: the types of the methods of every protocol without
+    /// type parameters, of every instantiation that an impl supplies and of
+    /// every one in `boxed_impl_specs`; and the impls with a concrete target
+    /// of protocols with type parameters. Run once per program: a per-struct
+    /// build reads the result through `program_protocol_vtables`.
+    ///
+    /// The types go through the resolver of function signatures, so a slot of
+    /// a vtable and the function of an impl have the same ones. Resolving
+    /// them interns the parametric types among them. It has to happen before
+    /// `populateAppliedSpecializations`, which gives a definition to every
+    /// parametric type in the TypeStore: a type may be named by nothing but
+    /// a protocol's signature, as `Option(Atom)` is by `Error.code`, and the
+    /// vtable would name a module that no definition makes.
+    pub fn registerProtocolVTables(self: *IrBuilder) !void {
         const graph = self.scope_graph orelse return;
+        const store = self.type_store orelse return;
+
         for (graph.protocols.items) |proto_entry| {
-            if (proto_entry.decl.type_params.len != 0) continue;
-            for (proto_entry.decl.functions) |fn_sig| {
-                for (fn_sig.params) |param| {
-                    if (param.type_annotation) |annotation| {
-                        _ = try self.resolveConcreteAppliedTypeId(annotation);
-                    }
-                }
-                if (fn_sig.return_type) |return_type| {
-                    _ = try self.resolveConcreteAppliedTypeId(return_type);
-                }
-            }
+            if (proto_entry.decl.type_params.len == 0) _ = try self.protocolMethodTypes(proto_entry.decl, &.{});
         }
+
+        var resolver = protocolTypeResolver(self.interner, graph, store);
+        defer resolver.deinit();
+        for (graph.impls.items, 0..) |impl_entry, impl_index| {
+            const proto_entry = graph.findProtocol(impl_entry.protocol_name) orelse continue;
+            if (proto_entry.decl.type_params.len == 0) continue;
+            // The instantiations of an impl with type parameters are in
+            // `boxed_impl_specs`.
+            if (impl_entry.decl.type_params.len != 0) continue;
+
+            const impl_types = resolver.resolveImplProtocolTypeData(impl_entry.decl) catch |err|
+                return self.protocolTypeResolutionError(&resolver, err);
+            // An impl whose arguments name a type variable of the code around
+            // it (a closure in a generic function) belongs to no instantiation.
+            if (try typeArgsAreGeneric(store, impl_types.protocol_type_args)) continue;
+            _ = try self.protocolMethodTypes(proto_entry.decl, impl_types.protocol_type_args);
+
+            const family_name = try self.protocolInstantiationName(proto_entry, impl_types.protocol_type_args, store);
+            errdefer self.allocator.free(family_name);
+            const function_results = try self.allocator.alloc(?ZigType, proto_entry.decl.functions.len);
+            errdefer self.allocator.free(function_results);
+            for (function_results, proto_entry.decl.functions) |*function_result, signature| {
+                function_result.* = null;
+                const function = self.findImplFunctionDecl(&impl_entry, self.interner.get(signature.name), @intCast(signature.params.len)) orelse continue;
+                const return_type = function.clauses[0].return_type orelse continue;
+                const result_type_id = resolver.resolveTypeExpr(return_type) catch |err|
+                    return self.protocolTypeResolutionError(&resolver, err);
+                function_result.* = try typeIdToZigTypeWithStore(result_type_id, store);
+            }
+            const type_args = try self.allocator.dupe(hir_mod.TypeId, impl_types.protocol_type_args);
+            errdefer self.allocator.free(type_args);
+            try self.protocol_vtables.parametric_impls.append(self.allocator, .{
+                .impl_index = impl_index,
+                .type_args = type_args,
+                .family_name = family_name,
+                .function_results = function_results,
+            });
+        }
+
+        for (self.boxed_impl_specs) |spec| {
+            const protocol_id = graph.protocol_name_to_id.get(spec.protocol_name) orelse continue;
+            _ = try self.protocolMethodTypes(graph.protocols.items[protocol_id].decl, spec.protocol_arg_type_ids);
+        }
+    }
+
+    /// The impls `registerProtocolVTables` recorded, for this build's program.
+    fn parametricProtocolImpls(self: *const IrBuilder) []const ParametricProtocolImpl {
+        const registry = self.program_protocol_vtables orelse &self.protocol_vtables;
+        return registry.parametric_impls.items;
+    }
+
+    /// The types in the signatures of the methods of `protocol`, in the order
+    /// it declares them, with its formal type parameters bound to `type_args`:
+    /// `Callable`'s `args` and `result` are the argument tuple and the result
+    /// of the closure's own type.
+    ///
+    /// Whatever needs a type of a protocol's method takes it from here: the
+    /// method's slot in the vtable type, the adapters that the impls put in
+    /// the slot (both `protocolVTableSlot`) and the calls through it
+    /// (`findProtocolMethodSlotForReceiver`). They have to agree, since the
+    /// backend emits each of them with the types its record names.
+    ///
+    /// Needs the scope graph and the TypeStore. A build without them (a unit
+    /// test's bare `Program`) has no protocols.
+    fn protocolMethodTypes(
+        self: *IrBuilder,
+        protocol: *const ast.ProtocolDecl,
+        type_args: []const hir_mod.TypeId,
+    ) TypeWalkError![]const ProtocolMethodTypes {
+        const instantiation: ProtocolVTableRegistry.Instantiation = .{ .protocol = protocol, .type_args = type_args };
+        if (self.program_protocol_vtables) |registry| {
+            if (registry.method_types.get(instantiation)) |method_types| return method_types;
+        }
+        if (self.protocol_vtables.method_types.get(instantiation)) |method_types| return method_types;
+
+        const store = self.type_store.?;
+        var resolver = protocolTypeResolver(self.interner, self.scope_graph.?, store);
+        defer resolver.deinit();
+
+        const method_types = try self.allocator.alloc(ProtocolMethodTypes, protocol.functions.len);
+        errdefer self.allocator.free(method_types);
+        var resolved: usize = 0;
+        errdefer for (method_types[0..resolved]) |method| self.allocator.free(method.extra_params);
+        for (method_types, protocol.functions) |*method, *signature| {
+            const types = resolver.resolveProtocolMethodSignature(protocol.type_params, type_args, signature) catch |err|
+                return self.protocolTypeResolutionError(&resolver, err);
+            defer resolver.allocator.free(types.params);
+            const extra_params = try self.allocator.alloc(ZigType, types.params.len -| 1);
+            errdefer self.allocator.free(extra_params);
+            for (extra_params, 1..) |*extra_param, param_index| {
+                extra_param.* = try typeIdToZigTypeWithStore(types.params[param_index], store);
+            }
+            method.* = .{
+                .extra_params = extra_params,
+                .result = try typeIdToZigTypeWithStore(types.result, store),
+            };
+            resolved += 1;
+        }
+        const owned_type_args = try self.allocator.dupe(hir_mod.TypeId, type_args);
+        errdefer self.allocator.free(owned_type_args);
+        try self.protocol_vtables.method_types.put(
+            self.allocator,
+            .{ .protocol = protocol, .type_args = owned_type_args },
+            method_types,
+        );
+        return method_types;
+    }
+
+    /// The resolver of the type expressions in protocol and impl
+    /// declarations. The TypeStore keeps what it allocates for the types it
+    /// interns, so it allocates where the TypeStore does.
+    fn protocolTypeResolver(
+        interner: *const ast.StringInterner,
+        graph: *const scope_mod.ScopeGraph,
+        store: *const types_mod.TypeStore,
+    ) hir_mod.HirBuilder {
+        return hir_mod.HirBuilder.init(store.allocator, interner, graph, @constCast(store));
+    }
+
+    /// The error of a build in which `resolver` failed with `err`, after
+    /// taking over what the resolver reported.
+    fn protocolTypeResolutionError(
+        self: *IrBuilder,
+        resolver: *const hir_mod.HirBuilder,
+        err: hir_mod.HirTypeExprResolveError,
+    ) TypeWalkError {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.HirTypeExprResolutionBudgetExceeded => {
+                for (resolver.errors.items) |reported| {
+                    self.errors.append(self.allocator, .{
+                        .message = reported.message,
+                        .span = reported.span,
+                        .label = reported.label,
+                        .help = reported.help,
+                    }) catch return error.OutOfMemory;
+                }
+                return error.IrStructuralBudgetExceeded;
+            },
+        }
+    }
+
+    /// Whether some type of `type_args` is not known, or names a type
+    /// variable.
+    fn typeArgsAreGeneric(store: *const types_mod.TypeStore, type_args: []const hir_mod.TypeId) !bool {
+        for (type_args) |type_arg| {
+            if (type_arg == types_mod.TypeStore.UNKNOWN) return true;
+            if (try @constCast(store).containsTypeVars(type_arg)) return true;
+        }
+        return false;
+    }
+
+    /// The name of the instantiation of `proto_entry` with `type_args`:
+    /// `Callable` with `{i64}` and `i64` is `Callable_Tuple_i64_i64`. It is
+    /// the name that `typeIdMangledName` gives the instantiation's own type,
+    /// so the one in the `.protocol_box` of a boxed value. The caller owns it.
+    fn protocolInstantiationName(
+        self: *IrBuilder,
+        proto_entry: *const scope_mod.ProtocolEntry,
+        type_args: []const hir_mod.TypeId,
+        store: *const types_mod.TypeStore,
+    ) TypeWalkError![]const u8 {
+        const protocol_type_name = try self.declarationTypeName(proto_entry.name);
+        defer protocol_type_name.deinit(self.allocator);
+        var name: std.ArrayListUnmanaged(u8) = .empty;
+        defer name.deinit(self.allocator);
+        try name.appendSlice(self.allocator, protocol_type_name.bytes());
+        for (type_args) |type_arg| {
+            const type_arg_name = try types_mod.typeIdMangledName(self.allocator, store, type_arg);
+            defer self.allocator.free(type_arg_name);
+            try name.append(self.allocator, '_');
+            try name.appendSlice(self.allocator, type_arg_name);
+        }
+        return name.toOwnedSlice(self.allocator);
     }
 
     fn populateAppliedSpecializations(self: *IrBuilder) !void {
@@ -16907,31 +17091,22 @@ pub const IrBuilder = struct {
     /// unit tests have no protocol/`raises` surface).
     fn computeCallableInstantiationRaises(self: *IrBuilder) !void {
         const graph = self.scope_graph orelse return;
-        if (self.type_store == null) return;
-        for (graph.impls.items) |impl_entry| {
+        // Only PARAMETRIC protocols carry per-instantiation vtables (the
+        // effect-bearing `Callable` family); bare protocols dispatch
+        // through a fixed-shape vtable and are out of scope here. Concrete
+        // impl targets only — parametric-target impls
+        // (`impl Callable({t}, t) for Box(t)`) are a later concern and
+        // never reach the closure boxing path.
+        for (self.parametricProtocolImpls()) |parametric_impl| {
+            const impl_entry = &graph.impls.items[parametric_impl.impl_index];
             const proto_entry = graph.findProtocol(impl_entry.protocol_name) orelse continue;
-            // Only PARAMETRIC protocols carry per-instantiation vtables (the
-            // effect-bearing `Callable` family); bare protocols dispatch
-            // through a fixed-shape vtable and are out of scope here.
-            if (proto_entry.decl.type_params.len == 0) continue;
-            // Concrete impl targets only — parametric-target impls
-            // (`impl Callable({t}, t) for Box(t)`) are a later concern and
-            // never reach the closure boxing path.
-            if (impl_entry.decl.type_params.len != 0) continue;
-
-            const mangled_proto = (try self.mangledParametricProtocolName(
-                proto_entry,
-                impl_entry.decl.protocol_type_args,
-            )) orelse continue;
-            defer self.allocator.free(mangled_proto);
             const target_prefix = try self.structNameToPrefix(impl_entry.target_type);
             defer self.allocator.free(target_prefix);
 
-            const gop = try self.callable_instantiation_raises.getOrPut(mangled_proto);
+            const gop = try self.callable_instantiation_raises.getOrPut(parametric_impl.family_name);
             if (!gop.found_existing) {
-                // The stored key must outlive this iteration's freed
-                // `mangled_proto`, so clone it for the map to own.
-                gop.key_ptr.* = try cloneBytes(self.allocator, mangled_proto);
+                // The map owns its keys (`deinit` frees them).
+                gop.key_ptr.* = try cloneBytes(self.allocator, parametric_impl.family_name);
                 gop.value_ptr.* = try self.allocator.alloc(bool, proto_entry.decl.functions.len);
                 @memset(gop.value_ptr.*, false);
             }
@@ -16965,9 +17140,9 @@ pub const IrBuilder = struct {
     ///     adapters reach each method's packed local symbol through
     ///     the defining struct's module (`impl_module`).
     ///
-    /// Silently no-ops when `scope_graph` is null — the IR builder is
-    /// used by unrelated unit tests that don't construct the full
-    /// collect pipeline; those tests must still build a coherent
+    /// Silently no-ops when `scope_graph` or `type_store` is null — the IR
+    /// builder is used by unrelated unit tests that don't construct the
+    /// full collect pipeline; those tests must still build a coherent
     /// `Program` without protocol surfaces.
     ///
     /// Phase 1.2.5.b lifts the parametric-impl guard from 1.2.5.a's
@@ -16981,6 +17156,7 @@ pub const IrBuilder = struct {
         type_defs: *std.ArrayList(TypeDef),
     ) !void {
         const graph = self.scope_graph orelse return;
+        if (self.type_store == null) return;
 
         // ── 3.7.a: per-protocol vtable struct types ──────────────
         // Walk every `ProtocolEntry` and emit a
@@ -16998,7 +17174,7 @@ pub const IrBuilder = struct {
 
             const protocol_type_name = try self.declarationTypeName(proto_entry.name);
             defer protocol_type_name.deinit(self.allocator);
-            try self.emitProtocolVTableDef(type_defs, proto_entry, protocol_type_name.bytes(), .{ .type_ids = &.{} });
+            try self.emitProtocolVTableDef(type_defs, proto_entry, protocol_type_name.bytes(), &.{});
         }
 
         // ── 3.7.b: per-impl vtable instance constants ────────────
@@ -17082,15 +17258,15 @@ pub const IrBuilder = struct {
         // signatures depend on the protocol's type arguments
         // (`Callable.call` returns `result` and takes an `args` tuple).
         // Each `impl Callable({A}, R) for T` supplies concrete type args
-        // via `decl.protocol_type_args`; bind the protocol's formal names
-        // (`args`, `result`) to those concrete AST type expressions, then
-        // emit one `<Proto>_<arg0>_<arg1>VTable` struct (deduped by
-        // instantiation across impls that share the same args) plus one
-        // `<...>VTable_for_<Target>` instance per impl. The mangled
-        // instantiation name matches `typeIdMangledName` so the
-        // construction site (`box_as_protocol`) and the dispatch site
-        // (`protocol_dispatch`) — both keyed on the `.protocol_box` name
-        // produced by `typeIdToZigTypeWithStore` — resolve to it.
+        // (`ParametricProtocolImpl.type_args`), which stand for the protocol's
+        // formal names (`args`, `result`). Emit one
+        // `<Proto>_<arg0>_<arg1>VTable` struct (deduped by instantiation
+        // across impls that share the same args) plus one
+        // `<...>VTable_for_<Target>` instance per impl. The instantiation's
+        // name is `typeIdMangledName`'s, so the construction site
+        // (`box_as_protocol`) and the dispatch site (`protocol_dispatch`) —
+        // both keyed on the `.protocol_box` name produced by
+        // `typeIdToZigTypeWithStore` — resolve to it.
         // Phase 4 (effect by inference) — the per-instantiation `raises`
         // JOIN was precomputed once (`computeCallableInstantiationRaises`,
         // before function-body lowering) into
@@ -17107,47 +17283,22 @@ pub const IrBuilder = struct {
             }
             emitted_parametric_vtables.deinit();
         }
-        for (graph.impls.items) |impl_entry| {
+        for (self.parametricProtocolImpls()) |*parametric_impl| {
+            const impl_entry = &graph.impls.items[parametric_impl.impl_index];
             const proto_entry = graph.findProtocol(impl_entry.protocol_name) orelse continue;
-            if (proto_entry.decl.type_params.len == 0) continue; // bare protocol: handled above
-            // Parametric-target impls combined with parametric protocols
-            // (`impl Callable({t}, t) for Box(t)`) are a Phase-3 concern;
-            // Phase 1 covers concrete impl targets (the closure structs
-            // `__closure_N` and hand-written concrete impls).
-            if (impl_entry.decl.type_params.len != 0) continue;
-
-            const mangled_proto = (try self.mangledParametricProtocolName(
-                proto_entry,
-                impl_entry.decl.protocol_type_args,
-            )) orelse continue;
-            defer self.allocator.free(mangled_proto);
-            const target_name_prefix = try self.declarationTypeName(impl_entry.target_type);
-            defer target_name_prefix.deinit(self.allocator);
-            const target_name = target_name_prefix.bytes();
 
             // Emit the per-instantiation vtable struct once.
-            if (!emitted_parametric_vtables.contains(mangled_proto)) {
+            if (!emitted_parametric_vtables.contains(parametric_impl.family_name)) {
                 {
-                    const emitted_key = try cloneBytes(self.allocator, mangled_proto);
+                    const emitted_key = try cloneBytes(self.allocator, parametric_impl.family_name);
                     errdefer self.allocator.free(emitted_key);
                     try emitted_parametric_vtables.put(emitted_key, {});
                 }
-                try self.emitProtocolVTableDef(
-                    type_defs,
-                    proto_entry,
-                    mangled_proto,
-                    .{ .ast_exprs = impl_entry.decl.protocol_type_args },
-                );
+                try self.emitProtocolVTableDef(type_defs, proto_entry, parametric_impl.family_name, parametric_impl.type_args);
             }
 
             // Emit the per-impl instance.
-            try self.emitParametricProtocolVTableInstance(
-                type_defs,
-                proto_entry,
-                &impl_entry,
-                mangled_proto,
-                target_name,
-            );
+            try self.emitParametricProtocolVTableInstance(type_defs, proto_entry, impl_entry, parametric_impl);
         }
 
         // ── 3.7.d: boxed parametric-TARGET impl instances ─────────
@@ -17179,12 +17330,7 @@ pub const IrBuilder = struct {
                     errdefer self.allocator.free(emitted_key);
                     try emitted_parametric_vtables.put(emitted_key, {});
                 }
-                try self.emitProtocolVTableDef(
-                    type_defs,
-                    proto_entry,
-                    spec.protocol_instantiation,
-                    .{ .type_ids = spec.protocol_arg_type_ids },
-                );
+                try self.emitProtocolVTableDef(type_defs, proto_entry, spec.protocol_instantiation, spec.protocol_arg_type_ids);
             }
             try self.emitBoxedParametricTargetInstance(
                 type_defs,
@@ -17235,12 +17381,7 @@ pub const IrBuilder = struct {
 
         const methods = try self.allocator.alloc(ProtocolVTableInstanceMethod, proto_entry.decl.functions.len);
         for (methods, 0..) |*method, method_index| {
-            const slot = try self.protocolVTableSlot(
-                proto_entry,
-                method_index,
-                spec.protocol_instantiation,
-                .{ .type_ids = spec.protocol_arg_type_ids },
-            );
+            const slot = try self.protocolVTableSlot(proto_entry, method_index, spec.protocol_instantiation, spec.protocol_arg_type_ids);
             const receiver_consuming = protocolMethodConsumesReceiver(proto_entry, method_index);
 
             // The force-specialized method's published symbol and its
@@ -17299,45 +17440,6 @@ pub const IrBuilder = struct {
         return try store.functionRaises(target_prefix, method_name, arity);
     }
 
-    fn mangledNameForProtocolArg(
-        self: *IrBuilder,
-        arg: *const ast.TypeExpr,
-    ) TypeWalkError!?[]const u8 {
-        const arg_zig = try self.astTypeExprToZigTypeForProtocol(arg);
-        return mangledNameForArgZigType(self.allocator, arg_zig) catch |err| switch (err) {
-            error.IrStructuralBudgetExceeded => {
-                try self.reportIrStructuralBudgetExceeded(.zig_type_mangling, arg.getMeta().span);
-                return error.IrStructuralBudgetExceeded;
-            },
-            else => return err,
-        };
-    }
-
-    /// Compose the per-instantiation mangled name for a parametric
-    /// protocol from an impl's `protocol_type_args` — e.g. `Callable` +
-    /// `[{i64}, i64]` -> `Callable_Tuple_i64_i64`. Mirrors
-    /// `typeIdMangledName`'s `protocol_constraint` arm so the name lines
-    /// up with the `.protocol_box` ZigType the construction/dispatch
-    /// sites carry. Returns null when an argument cannot be mangled.
-    fn mangledParametricProtocolName(
-        self: *IrBuilder,
-        proto_entry: *const scope_mod.ProtocolEntry,
-        protocol_type_args: []const *const ast.TypeExpr,
-    ) TypeWalkError!?[]const u8 {
-        const proto_name_prefix = try self.declarationTypeName(proto_entry.name);
-        defer proto_name_prefix.deinit(self.allocator);
-        const proto_name = proto_name_prefix.bytes();
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer buf.deinit(self.allocator);
-        try buf.appendSlice(self.allocator, proto_name);
-        for (protocol_type_args) |arg| {
-            try buf.append(self.allocator, '_');
-            const arg_name = (try self.mangledNameForProtocolArg(arg)) orelse return null;
-            try buf.appendSlice(self.allocator, arg_name);
-        }
-        return try buf.toOwnedSlice(self.allocator);
-    }
-
     /// Emit the `protocol_vtable_def` of the protocol family
     /// `family_name`: a protocol without type parameters (its type name),
     /// or one instantiation of a protocol with type parameters (its mangled
@@ -17347,7 +17449,7 @@ pub const IrBuilder = struct {
         type_defs: *std.ArrayList(TypeDef),
         proto_entry: *const scope_mod.ProtocolEntry,
         family_name: []const u8,
-        type_args: ProtocolFormalBindings.Args,
+        type_args: []const hir_mod.TypeId,
     ) !void {
         const vtable_type_name = try protocolVTableTypeName(self.allocator, family_name);
         const methods = try self.allocator.alloc(ProtocolVTableMethod, proto_entry.decl.functions.len);
@@ -17372,59 +17474,16 @@ pub const IrBuilder = struct {
         proto_entry: *const scope_mod.ProtocolEntry,
         method_index: usize,
         family_name: []const u8,
-        type_args: ProtocolFormalBindings.Args,
+        type_args: []const hir_mod.TypeId,
     ) TypeWalkError!ProtocolVTableMethod {
         const signature = &proto_entry.decl.functions[method_index];
-        const method_types = try self.protocolMethodTypes(proto_entry, signature, type_args);
+        const method_types = (try self.protocolMethodTypes(proto_entry.decl, type_args))[method_index];
         return .{
             .name = try cloneBytes(self.allocator, self.interner.get(signature.name)),
             .arity = @intCast(signature.params.len),
-            .extra_param_types = method_types.extra_params,
+            .extra_param_types = try cloneZigTypeSlice(self.allocator, method_types.extra_params),
             .return_type = method_types.result,
             .raises = self.callableInstantiationMethodRaises(family_name, @intCast(method_index)),
-        };
-    }
-
-    /// The types in the signature of a protocol method.
-    const ProtocolMethodTypes = struct {
-        /// Of the parameters after the receiver.
-        extra_params: []const ZigType,
-        result: ZigType,
-    };
-
-    /// Lower the types in `signature`, a method of `proto_entry`, with the
-    /// protocol's formal type parameters bound to `type_args`: `Callable`'s
-    /// `args` and `result` become the argument tuple and the result of the
-    /// closure's own type.
-    ///
-    /// Whatever needs a type of a protocol method takes it from here: the
-    /// method's slot in the vtable type, the adapters the impls put in the
-    /// slot (both `protocolVTableSlot`) and the calls through it
-    /// (`findProtocolMethodSlotForReceiver`). They have to agree, since the
-    /// backend emits each of them with the types its record names.
-    ///
-    /// An unannotated parameter lowers to `.any`, an absent return type to
-    /// `.void`.
-    fn protocolMethodTypes(
-        self: *IrBuilder,
-        proto_entry: *const scope_mod.ProtocolEntry,
-        signature: *const ast.ProtocolFunctionSig,
-        type_args: ProtocolFormalBindings.Args,
-    ) TypeWalkError!ProtocolMethodTypes {
-        const bindings: ProtocolFormalBindings = .{ .names = proto_entry.decl.type_params, .args = type_args };
-        const extra_params = try self.allocator.alloc(ZigType, signature.params.len -| 1);
-        for (extra_params, 1..) |*extra_param, param_index| {
-            extra_param.* = if (signature.params[param_index].type_annotation) |annotation|
-                try self.astTypeExprToZigTypeForProtocolBound(annotation, bindings)
-            else
-                .any;
-        }
-        return .{
-            .extra_params = extra_params,
-            .result = if (signature.return_type) |return_type|
-                try self.astTypeExprToZigTypeForProtocolBound(return_type, bindings)
-            else
-                .void,
         };
     }
 
@@ -17435,46 +17494,32 @@ pub const IrBuilder = struct {
         return params.len > 0 and params[0].ownership == .unique;
     }
 
-    /// Emit a `protocol_vtable_instance_def` for a parametric protocol
-    /// instantiation's impl. Same shape as `emitProtocolVTableInstance`
-    /// but with the mangled instantiation name as the protocol key and
-    /// formal-substituted method types. `impl_entry` supplies the
-    /// impl's own declared method signatures, from which the adapter's
-    /// return-bridging glue (`VTableReturnGlue`) is computed: wherever
-    /// the substituted protocol slot carries a protocol existential and
-    /// the impl returns a concrete type, the adapter must box.
+    /// Emit the `protocol_vtable_instance_def` of an impl of one
+    /// instantiation of a protocol with type parameters. Same shape as
+    /// `emitProtocolVTableInstance`, but with the instantiation's name as the
+    /// protocol key. What the impl's own functions return gives the
+    /// adapter's return-bridging glue (`VTableReturnGlue`): wherever the slot
+    /// carries a protocol existential and the function returns a concrete
+    /// type, the adapter must box.
     fn emitParametricProtocolVTableInstance(
         self: *IrBuilder,
         type_defs: *std.ArrayList(TypeDef),
         proto_entry: *const scope_mod.ProtocolEntry,
         impl_entry: *const scope_mod.ImplEntry,
-        mangled_proto: []const u8,
-        target_name: []const u8,
+        parametric_impl: *const ParametricProtocolImpl,
     ) !void {
-        const instance_type_name = try protocolVTableInstanceName(self.allocator, mangled_proto, target_name);
+        const target_type_name = try self.declarationTypeName(impl_entry.target_type);
+        defer target_type_name.deinit(self.allocator);
+        const target_name = target_type_name.bytes();
+        const instance_type_name = try protocolVTableInstanceName(self.allocator, parametric_impl.family_name, target_name);
         const methods = try self.allocator.alloc(ProtocolVTableInstanceMethod, proto_entry.decl.functions.len);
         for (methods, 0..) |*method, method_index| {
-            const slot = try self.protocolVTableSlot(
-                proto_entry,
-                method_index,
-                mangled_proto,
-                .{ .ast_exprs = impl_entry.decl.protocol_type_args },
-            );
+            const slot = try self.protocolVTableSlot(proto_entry, method_index, parametric_impl.family_name, parametric_impl.type_args);
             const receiver_consuming = protocolMethodConsumesReceiver(proto_entry, method_index);
-            // Resolve the IMPL's declared return type for this method
-            // (the concrete shape the monomorphized impl function
-            // actually returns) and derive the adapter's bridging plan
-            // against the substituted slot type.
-            const impl_return_zig_type: ?ZigType = blk: {
-                const impl_fn = self.findImplFunctionDecl(impl_entry, slot.name, slot.arity) orelse break :blk null;
-                if (impl_fn.clauses.len == 0) break :blk null;
-                const impl_return_annotation = impl_fn.clauses[0].return_type orelse break :blk null;
-                break :blk try self.astTypeExprToZigTypeForProtocol(impl_return_annotation);
-            };
             var reuse_claimed = false;
             const return_glue = try self.computeVTableReturnGlue(
                 slot.return_type,
-                impl_return_zig_type,
+                parametric_impl.function_results[method_index],
                 target_name,
                 receiver_consuming,
                 &reuse_claimed,
@@ -17491,7 +17536,7 @@ pub const IrBuilder = struct {
         try type_defs.append(self.allocator, .{
             .name = instance_type_name,
             .kind = .{ .protocol_vtable_instance_def = .{
-                .protocol_name = try cloneBytes(self.allocator, mangled_proto),
+                .protocol_name = try cloneBytes(self.allocator, parametric_impl.family_name),
                 .target_type_name = try cloneBytes(self.allocator, target_name),
                 .impl_module = impl_module,
                 .methods = methods,
@@ -17520,9 +17565,8 @@ pub const IrBuilder = struct {
 
     /// Structurally compare a substituted protocol slot type against
     /// the impl method's concrete declared type and derive the
-    /// adapter's return-bridging plan. The recursion mirrors the type
-    /// shapes `astTypeExprToZigTypeForProtocolBound` can produce:
-    /// wherever the slot carries a `.protocol_box` and the impl a
+    /// adapter's return-bridging plan. Wherever the slot carries a
+    /// `.protocol_box` and the impl a
     /// concrete type, the adapter boxes that position; tuples recurse
     /// elementwise; everything else coerces directly.
     ///
@@ -17642,7 +17686,7 @@ pub const IrBuilder = struct {
             proto_entry.decl.functions.len,
         );
         for (methods, 0..) |*method, method_index| {
-            method.* = .{ .slot = try self.protocolVTableSlot(proto_entry, method_index, protocol_name, .{ .type_ids = &.{} }) };
+            method.* = .{ .slot = try self.protocolVTableSlot(proto_entry, method_index, protocol_name, &.{}) };
         }
 
         try type_defs.append(self.allocator, .{
@@ -17730,37 +17774,6 @@ pub const IrBuilder = struct {
         return offset;
     }
 
-    /// Phase 1.2.5.d consumption-site dispatch helper. Look up the
-    /// `(method_index, arity, return_type)` for a named method on a
-    /// named protocol by walking the scope graph's `ProtocolEntry`
-    /// list. Mirrors the slot layout `populateProtocolVTables`
-    /// produces for the corresponding `ProtocolVTableDef`, but is
-    /// callable during function-body lowering — before
-    /// `populateProtocolVTables` has written its TypeDefs — because
-    /// the data source (declaration order on the source `ProtocolDecl`)
-    /// is the same.
-    ///
-    /// Returns `null` when the scope graph isn't wired (unit tests
-    /// for unrelated shapes), the protocol isn't registered, or the
-    /// method name doesn't match a declared method.
-    fn findProtocolMethodSlotByScope(
-        self: *IrBuilder,
-        protocol_name_text: []const u8,
-        method_name_text: []const u8,
-    ) TypeWalkError!?ProtocolMethodSlot {
-        return try self.findProtocolMethodSlotForReceiver(
-            protocol_name_text,
-            method_name_text,
-            types_mod.TypeStore.UNKNOWN,
-        );
-    }
-
-    /// Look up a protocol method's `(method_index, arity, return_type)`
-    /// slot. For a BARE protocol the return type is resolved directly. For
-    /// a PARAMETRIC protocol the formal type-params are bound to the
-    /// `receiver_type_id`'s `protocol_constraint` type arguments first, so
-    /// `Callable.call`'s `result` return resolves to the instantiation's
-    /// concrete return type (`i64`) rather than a formal type-var.
     /// FCC unified model: lower an implicit closure call `f(args...)` whose
     /// callee is a boxed `Callable({A...}, R)` existential to a
     /// `protocol_dispatch` through the box vtable `call` slot. The `Callable`
@@ -17950,6 +17963,18 @@ pub const IrBuilder = struct {
         return row[method_index];
     }
 
+    /// Look up the `(method_index, arity, return_type)` slot of the method
+    /// `method_name_text` of the protocol `protocol_name_text`, for a
+    /// receiver of type `receiver_type_id`. Callable during function-body
+    /// lowering, before `populateProtocolVTables` writes the vtable's
+    /// TypeDef: both read the method's types from `protocolMethodTypes`. For
+    /// a PARAMETRIC protocol the receiver's `protocol_constraint` carries the
+    /// type arguments, so `Callable.call`'s `result` is the instantiation's
+    /// concrete return type (`i64`) rather than a formal type-var.
+    ///
+    /// Returns `null` when the scope graph or the TypeStore isn't wired
+    /// (unit tests for unrelated shapes), the protocol isn't registered, or
+    /// the method name doesn't match a declared method.
     fn findProtocolMethodSlotForReceiver(
         self: *IrBuilder,
         protocol_name_text: []const u8,
@@ -17957,6 +17982,7 @@ pub const IrBuilder = struct {
         receiver_type_id: hir_mod.TypeId,
     ) TypeWalkError!?ProtocolMethodSlot {
         const graph = self.scope_graph orelse return null;
+        const store = self.type_store orelse return null;
         for (graph.protocols.items) |*proto_entry| {
             // `protocol_name_text` is the protocol's type name
             // (`declarationTypeName`), as `.protocol_box` names carry it.
@@ -17967,7 +17993,6 @@ pub const IrBuilder = struct {
             // a parametric protocol method's formal-typed return.
             const receiver_type_args: []const hir_mod.TypeId = blk: {
                 if (proto_entry.decl.type_params.len == 0) break :blk &.{};
-                const store = self.type_store orelse break :blk &.{};
                 if (receiver_type_id >= store.types.items.len) break :blk &.{};
                 const rt = store.getType(receiver_type_id);
                 if (rt != .protocol_constraint) break :blk &.{};
@@ -17977,7 +18002,7 @@ pub const IrBuilder = struct {
             for (proto_entry.decl.functions, 0..) |*fn_sig, idx| {
                 const fn_name = self.interner.get(fn_sig.name);
                 if (!std.mem.eql(u8, fn_name, method_name_text)) continue;
-                const method_types = try self.protocolMethodTypes(proto_entry, fn_sig, .{ .type_ids = receiver_type_args });
+                const method_types = try self.protocolMethodTypes(proto_entry.decl, receiver_type_args);
                 const return_type_id = if (proto_entry.decl.type_params.len == 0)
                     try self.protocolReturnTypeId(fn_sig.return_type)
                 else
@@ -17989,7 +18014,7 @@ pub const IrBuilder = struct {
                 return .{
                     .method_index = @intCast(idx),
                     .arity = @intCast(fn_sig.params.len),
-                    .return_type = method_types.result,
+                    .return_type = method_types[idx].result,
                     .return_type_id = return_type_id,
                     .receiver_consuming = protocolMethodConsumesReceiver(proto_entry, idx),
                 };
@@ -18028,224 +18053,6 @@ pub const IrBuilder = struct {
             if (idx < receiver_type_args.len) return receiver_type_args[idx];
         }
         return try self.protocolReturnTypeId(ret);
-    }
-
-    /// Minimal AST `TypeExpr` → IR `ZigType` resolver for protocol
-    /// vtable emission. Handles the cases that actually appear in
-    /// protocol signatures (primitive names, parametric
-    /// applications, tuple/list/map containers); anything outside
-    /// the supported set falls back to `.any`. Phase 1.2.5.b
-    /// replaces this with a full resolution against the type
-    /// store, once `protocol_constraint` materializes as a
-    /// concrete TypeId backed by `ProtocolBox`.
-    fn astTypeExprToZigTypeForProtocol(
-        self: *IrBuilder,
-        type_expr: *const ast.TypeExpr,
-    ) TypeWalkError!ZigType {
-        return try self.astTypeExprToZigTypeForProtocolBound(type_expr, null);
-    }
-
-    /// Bindings from a parametric protocol's formal type-parameter
-    /// names to one instantiation's concrete types. The concrete side
-    /// is either the impl's AST type-argument expressions (vtable
-    /// def/instance emission binds `element` -> the `i64` TypeExpr of
-    /// `impl Enumerable(i64) for Range`) or the receiver's HIR
-    /// type-argument ids (dispatch-site return resolution binds
-    /// `element` -> the receiver `protocol_constraint`'s arg TypeId).
-    const ProtocolFormalBindings = struct {
-        names: []const ast.StringId,
-        args: Args,
-
-        const Args = union(enum) {
-            ast_exprs: []const *const ast.TypeExpr,
-            type_ids: []const hir_mod.TypeId,
-        };
-    };
-
-    /// Recursive body of `astTypeExprToZigTypeForProtocol` with an
-    /// optional formal-substitution environment. Every recursion step
-    /// first checks whether the (sub-)expression is a reference to a
-    /// bound formal type-parameter name and, if so, resolves it to the
-    /// instantiation's concrete type at the matching position — so
-    /// formals nested arbitrarily deep in composite annotations
-    /// (`{Atom, element, Enumerable(element)}`, `[output]`,
-    /// `[{Atom, element}]`, `Option(element)`) substitute concretely
-    /// instead of degrading to `.any`/`anytype`.
-    fn astTypeExprToZigTypeForProtocolBound(
-        self: *IrBuilder,
-        type_expr: *const ast.TypeExpr,
-        bindings: ?ProtocolFormalBindings,
-    ) TypeWalkError!ZigType {
-        // A reference to a bound formal — a lowercase `.variable`
-        // (`element`) or an uppercase nullary `.name` — resolves to the
-        // concrete type argument at the matching position. The concrete
-        // argument comes from the impl/receiver side and contains no
-        // protocol formals itself, so it resolves with no bindings in
-        // scope.
-        if (bindings) |bound| {
-            if (formalTypeParamIndex(type_expr, bound.names)) |idx| {
-                switch (bound.args) {
-                    .ast_exprs => |arg_exprs| if (idx < arg_exprs.len) {
-                        return try self.astTypeExprToZigTypeForProtocolBound(arg_exprs[idx], null);
-                    },
-                    .type_ids => |arg_type_ids| if (idx < arg_type_ids.len) {
-                        return try typeIdToZigTypeWithStore(arg_type_ids[idx], self.type_store);
-                    },
-                }
-            }
-        }
-        return switch (type_expr.*) {
-            .name => |name_expr| blk: {
-                const text = self.interner.get(name_expr.name);
-                // Primitive name? Map directly. Mirrors
-                // `TypeStore.resolveTypeName` so we don't drift
-                // from the type checker's recognized name set.
-                if (primitiveNameToZigType(text)) |prim| break :blk prim;
-                // A protocol name lowers to the protocol-box
-                // existential carrier — `protocol_box(name)`. The
-                // ZIR backend emits the receiver as
-                // `zap_runtime.ProtocolBox` so the dispatch site can
-                // run through the vtable without committing to a
-                // concrete impl target. Phase 1.2.5.b is what makes
-                // this resolve consistently across struct fields,
-                // function params, and return types.
-                //
-                // A PARAMETRIC protocol application
-                // (`Enumerable(element)` in the protocol's own method
-                // signatures) keys the box on the per-instantiation
-                // mangled name with the bound formals substituted into
-                // the arguments (`Enumerable_i64`), matching
-                // `typeIdToZigTypeWithStore`'s `protocol_constraint`
-                // mangling so the construction site, the dispatch
-                // site, and the vtable family all resolve one name. A
-                // BARE protocol keys on its own name.
-                if (self.scope_graph) |graph| {
-                    for (graph.protocols.items) |proto_entry| {
-                        if (proto_entry.name.parts.len > 0 and
-                            std.mem.eql(u8, self.interner.get(proto_entry.name.parts[proto_entry.name.parts.len - 1]), text))
-                        {
-                            if (name_expr.args.len > 0) {
-                                if (try self.composeMangledAppliedName(name_expr, bindings)) |mangled| {
-                                    break :blk .{ .protocol_box = mangled };
-                                }
-                            }
-                            break :blk .{ .protocol_box = try self.allocator.dupe(u8, text) };
-                        }
-                    }
-                }
-                // Parametric application: lower to a per-
-                // instantiation mangled name (`Option(Error)` ->
-                // `Option_Error`, `Option(i64)` -> `Option_i64`).
-                // Per the file-IS-the-struct emission model the
-                // resulting synthetic source file is the canonical
-                // ZIR identity for the instantiation, so the
-                // `@import("<Mangled>").<Mangled>` reference in
-                // protocol vtable type signatures and adapter
-                // function returns resolves to the right type.
-                //
-                // We pick `.tagged_union` for the result kind because
-                // every parametric type currently exposed at the Zap
-                // surface that flows through a protocol signature is
-                // a tagged union (`Option(T)`, `Result(T, E)` in
-                // Phase 1.3). `emitVTableTypeRef` emits
-                // `.tagged_union` as `@import("X").X` — the type
-                // expression Sema actually accepts in signatures —
-                // whereas `.struct_ref` renders as `@import("X")`,
-                // a namespace value Sema rejects with "expected
-                // pointer, found 'type'".
-                if (name_expr.args.len > 0) {
-                    if (try self.composeMangledAppliedName(name_expr, bindings)) |mangled| {
-                        // Determine whether the base is a tagged
-                        // union or struct. Parametric protocol-
-                        // signature args reachable today (Option,
-                        // future Result) are tagged unions, so
-                        // default to that. The scope graph lets us
-                        // double-check when the base resolves.
-                        break :blk .{ .tagged_union = mangled };
-                    }
-                    // Fall back to the bare base name — keeps the
-                    // diagnostic surfaced ("unknown declaration X")
-                    // honest instead of silently dropping the args.
-                    break :blk .{ .struct_ref = try self.allocator.dupe(u8, text) };
-                }
-                // Bare nominal — treat as struct ref.
-                break :blk .{ .struct_ref = try self.allocator.dupe(u8, text) };
-            },
-            // A tuple type expression (`{i64}`, `{i64, String}`, `{}`) is
-            // the arity-as-tuple `args` parameter of a `Callable` method
-            // or a composite return (`{Atom, element, Enumerable(element)}`).
-            // Lower each element recursively into a `.tuple` ZigType so
-            // `emitVTableTypeRef` emits it as a Zig anonymous tuple
-            // `struct { ... }` in the vtable slot signature.
-            .tuple => |tuple_expr| blk: {
-                const elems = try self.allocator.alloc(ZigType, tuple_expr.elements.len);
-                for (tuple_expr.elements, 0..) |elem, idx| {
-                    elems[idx] = try self.astTypeExprToZigTypeForProtocolBound(elem, bindings);
-                }
-                break :blk .{ .tuple = elems };
-            },
-            // A list type expression (`[element]`, `[{Atom, element}]`)
-            // lowers to the runtime flat-buffer list of the recursively
-            // resolved element type.
-            .list => |list_expr| blk: {
-                const elem_ptr = try self.allocator.create(ZigType);
-                elem_ptr.* = try self.astTypeExprToZigTypeForProtocolBound(list_expr.element, bindings);
-                break :blk .{ .list = elem_ptr };
-            },
-            // A map type expression's annotation form is the single
-            // `%{K -> V}` entry; multi-entry map type expressions do not
-            // appear in protocol signatures (fall through to `.any`).
-            .map => |map_expr| blk: {
-                if (map_expr.fields.len != 1) break :blk .any;
-                const key_ptr = try self.allocator.create(ZigType);
-                key_ptr.* = try self.astTypeExprToZigTypeForProtocolBound(map_expr.fields[0].key, bindings);
-                const value_ptr = try self.allocator.create(ZigType);
-                value_ptr.* = try self.astTypeExprToZigTypeForProtocolBound(map_expr.fields[0].value, bindings);
-                break :blk .{ .map = .{ .key = key_ptr, .value = value_ptr } };
-            },
-            .paren => |paren_expr| try self.astTypeExprToZigTypeForProtocolBound(paren_expr.inner, bindings),
-            .variable => .any,
-            else => .any,
-        };
-    }
-
-    /// Compose the per-instantiation mangled name for a parametric
-    /// AST type-name like `Option(Error)` -> `Option_Error`, with any
-    /// bound protocol formals substituted into the arguments first
-    /// (`Option(element)` with `element -> i64` -> `Option_i64`).
-    /// Returns null when an argument fails to render (an unresolved
-    /// identifier, a higher-kinded form we don't yet support in
-    /// protocol signatures, etc.) so the caller can fall back to the
-    /// bare base name.
-    ///
-    /// The mangling mirrors `types_mod.typeIdMangledName`: each arg
-    /// is recursively mangled, joined with `_` separators. Protocol
-    /// constraints render as their bare name (the protocol's own
-    /// name), matching how `types.typeIdMangledNameBorrowed` mangles
-    /// `protocol_constraint(Error)` -> `Error` so per-instantiation
-    /// synthetic source file names line up across the IR pipeline.
-    fn composeMangledAppliedName(
-        self: *IrBuilder,
-        name_expr: ast.TypeNameExpr,
-        bindings: ?ProtocolFormalBindings,
-    ) TypeWalkError!?[]const u8 {
-        const base_text = self.interner.get(name_expr.name);
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer buf.deinit(self.allocator);
-        try buf.appendSlice(self.allocator, base_text);
-        for (name_expr.args) |arg| {
-            try buf.append(self.allocator, '_');
-            const arg_zig = try self.astTypeExprToZigTypeForProtocolBound(arg, bindings);
-            const arg_name = (mangledNameForArgZigType(self.allocator, arg_zig) catch |err| switch (err) {
-                error.IrStructuralBudgetExceeded => {
-                    try self.reportIrStructuralBudgetExceeded(.zig_type_mangling, arg.getMeta().span);
-                    return error.IrStructuralBudgetExceeded;
-                },
-                else => return err,
-            }) orelse return null;
-            try buf.appendSlice(self.allocator, arg_name);
-        }
-        return try buf.toOwnedSlice(self.allocator);
     }
 
     /// Build the per-instantiation specialization data for one
@@ -27168,10 +26975,13 @@ test "P4J2 protocol vtable name join OOM propagates" {
         .decl = &protocol_decl,
     });
 
+    var store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var builder = IrBuilder.init(failing_allocator.allocator(), &interner);
     defer builder.deinit();
     builder.scope_graph = &graph;
+    builder.type_store = &store;
 
     var type_defs: std.ArrayList(TypeDef) = .empty;
     failing_allocator.fail_index = failing_allocator.alloc_index;
@@ -27237,9 +27047,11 @@ test "IR emits full multi-segment protocol vtable names" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
+    var store = try types_mod.TypeStore.init(alloc, &interner);
     var builder = IrBuilder.init(alloc, &interner);
     defer builder.deinit();
     builder.scope_graph = &graph;
+    builder.type_store = &store;
 
     var type_defs: std.ArrayList(TypeDef) = .empty;
     try builder.populateProtocolVTables(&type_defs);
@@ -28346,8 +28158,7 @@ test "IR vtable emission survives Program.clone (deep-copy correctness)" {
 // Phase 1.2.5.b: TypeStore + IR plumbing for protocol_constraint
 // — `ZigType.protocol_box` representation, mangler routing,
 // applied-specialization filter promotion, parametric vtable
-// enumeration, and `astTypeExprToZigTypeForProtocol`'s protocol-
-// existential lowering.
+// enumeration, and protocol-existential lowering.
 // ============================================================
 
 test "typeIdMangledName lowers protocol_constraint to its protocol bare name" {
