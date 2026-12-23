@@ -2861,9 +2861,10 @@ pub const Desugarer = struct {
     }
 
     /// Write an update (`%Name{source | field: value}`) out as a literal that
-    /// sets every field of the struct, the ones the update leaves alone to the
-    /// source's. An update of a struct that is not found stays an update, which
-    /// the type checker refuses.
+    /// sets every field of the struct: the new values as they are written, which
+    /// is the order they run in, then copies of the source's other fields. An
+    /// update of a struct that is not found stays an update, which the type
+    /// checker refuses.
     fn desugarStructUpdate(
         self: *Desugarer,
         original: ast.StructExpr,
@@ -2882,25 +2883,18 @@ pub const Desugarer = struct {
 
         var all_fields: std.ArrayList(ast.StructField) = .empty;
         errdefer all_fields.deinit(self.allocator);
+        try all_fields.appendSlice(self.allocator, override_fields);
         for (declared.fields) |field| {
-            const value = for (override_fields) |override| {
-                if (override.name == field.name) break override.value;
-            } else try self.create(ast.Expr, .{
-                .field_access = .{ .meta = original.meta, .object = source, .field = field.name },
+            const is_set = for (override_fields) |override| {
+                if (override.name == field.name) break true;
+            } else false;
+            if (is_set) continue;
+            try all_fields.append(self.allocator, .{
+                .name = field.name,
+                .value = try self.create(ast.Expr, .{
+                    .field_access = .{ .meta = original.meta, .object = source, .field = field.name },
+                }),
             });
-            try all_fields.append(self.allocator, .{ .name = field.name, .value = value });
-        }
-
-        // An override that the loop did not take names no field of the struct,
-        // or one that is set already: the type checker reports it.
-        for (override_fields, 0..) |override, index| {
-            const is_declared = for (declared.fields) |field| {
-                if (field.name == override.name) break true;
-            } else false;
-            const is_repeated = for (override_fields[0..index]) |earlier| {
-                if (earlier.name == override.name) break true;
-            } else false;
-            if (!is_declared or is_repeated) try all_fields.append(self.allocator, override);
         }
 
         literal.update_source = null;
@@ -5319,6 +5313,27 @@ test "a struct update sets every field of the struct that its full name names" {
                 if (std.mem.eql(u8, name, copied)) break;
             } else return error.TestUnexpectedField;
         }
+    }
+}
+
+test "a struct update sets its new values as they are written and copies the other fields after them" {
+    const cases = [_]struct { base_type: []const u8, update: []const u8, order: []const []const u8 }{
+        .{ .base_type = "Box", .update = "%Box{base | weight: 3, height: 4}", .order = &.{ "weight", "height" } },
+        .{ .base_type = "Shapes.Box", .update = "%Shapes.Box{base | height: 3, width: 4}", .order = &.{ "height", "width" } },
+        .{ .base_type = "Shapes.Box", .update = "(%{base | height: 3, width: 4} :: Shapes.Box)", .order = &.{ "height", "width" } },
+        .{ .base_type = "Child", .update = "%Child{base | age: 3, height: 4}", .order = &.{ "age", "height", "weight" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in {s}\n", .{case.update});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const checked = try desugarAndCheckForTest(arena.allocator(), try structUpdateSourceForTest(arena.allocator(), case.base_type, case.update));
+        try std.testing.expectEqual(@as(usize, 0), checked.checker.errors.items.len);
+
+        const structs = checked.desugared.structs;
+        const fields = structs[structs.len - 1].items[0].function.clauses[0].body.?[0].assignment.value.struct_expr.fields;
+        try std.testing.expectEqual(case.order.len, fields.len);
+        for (case.order, fields) |name, field| try std.testing.expectEqualStrings(name, checked.interner.get(field.name));
     }
 }
 
