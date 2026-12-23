@@ -480,7 +480,9 @@ case $command in
       suites) run_suites "$@" ;;
       kernel) run_build_step kernel test-kernel 4 1800 ;;
       unit) run_build_step unit test-unit 2 5400 ${1:+"-Dtest-filter=$1"} ;;
-      test) run_build_step test test 8 7200 ;;
+      # The tests that drive an installed zap run many compiles, so they get the
+      # ReleaseSafe one: it takes half the time of the Debug one.
+      test) build_zap && run_build_step test test 8 7200 "-Dzap-under-test=$zap" ;;
       zir-test) run_zir_tests "$@" ;;
       accept) run_acceptance "$@" ;;
       run) run_command "$@" ;;

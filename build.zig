@@ -901,39 +901,35 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "src/runtime/concurrency",
     });
 
-    const cache_correctness_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/cache_correctness_test.zig"),
+    // Tests that drive an installed zap: the manifest cache and its daemon, and
+    // `zap addr2line`, which symbolizes a crashing script in several optimize
+    // modes. Each test runs one compile after another and waits for it, so it
+    // gets a process of its own and the tests run side by side.
+    const zap_under_test = b.option([]const u8, "zap-under-test", "Run the tests that drive an installed zap with this one instead of building one");
+    for ([_][]const u8{ "tools/cache_correctness_test.zig", "tools/zap_addr2line_test.zig" }) |test_file| {
+        const installed_zap_tests_module = b.createModule(.{
+            .root_source_file = b.path(test_file),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-        }),
-    });
-    // Reads the symbol table that a build installs beside its binary.
-    cache_correctness_tests.root_module.addAnonymousImport("zap_symbol_table", .{
-        .root_source_file = b.path("src/zap_symbol_table.zig"),
-    });
-    const run_cache_correctness_tests = b.addRunArtifact(cache_correctness_tests);
-    run_cache_correctness_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));
-    run_cache_correctness_tests.step.dependOn(b.getInstallStep());
-    test_step.dependOn(&run_cache_correctness_tests.step);
-
-    // `zap addr2line` offline-symbolization integration test (Phase 2.e).
-    // Drives the installed `zap` CLI to build a crashing script across
-    // optimize modes and symbolize a known address against the produced
-    // binary + its split-debug artifact + `.zap-symbols` sidecar.
-    const zap_addr2line_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/zap_addr2line_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    const run_zap_addr2line_tests = b.addRunArtifact(zap_addr2line_tests);
-    run_zap_addr2line_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));
-    run_zap_addr2line_tests.step.dependOn(b.getInstallStep());
-    test_step.dependOn(&run_zap_addr2line_tests.step);
+        });
+        // The daemon tests read the symbol table that a build installs beside
+        // its binary.
+        installed_zap_tests_module.addAnonymousImport("zap_symbol_table", .{
+            .root_source_file = b.path("src/zap_symbol_table.zig"),
+        });
+        for (testNames(b, test_file)) |test_name| {
+            const installed_zap_test = b.addTest(.{
+                .root_module = installed_zap_tests_module,
+                .filters = &.{test_name},
+            });
+            const run_installed_zap_test = b.addRunArtifact(installed_zap_test);
+            run_installed_zap_test.has_side_effects = true; // it tests a zap that Zig does not track
+            run_installed_zap_test.setEnvironmentVariable("ZAP_BINARY", zap_under_test orelse b.getInstallPath(.bin, "zap"));
+            if (zap_under_test == null) run_installed_zap_test.step.dependOn(b.getInstallStep());
+            test_step.dependOn(&run_installed_zap_test.step);
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Run step
@@ -1108,6 +1104,21 @@ pub fn build(b: *std.Build) void {
     const zir_test_step = b.step("zir-test", "Run ZIR integration tests");
     zir_test_step.dependOn(&run_zir_tests.step);
     zir_test_step.dependOn(b.getInstallStep());
+}
+
+/// The names of the tests in a source file of this repository.
+fn testNames(b: *std.Build, path: []const u8) []const []const u8 {
+    const source = b.build_root.handle.readFileAlloc(b.graph.io, path, b.allocator, .unlimited) catch |read_error|
+        std.debug.panic("cannot read {s}: {t}", .{ path, read_error });
+    var names: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        const name_and_rest = std.mem.cutPrefix(u8, line, "test \"") orelse continue;
+        const name = std.mem.cutSuffix(u8, name_and_rest, "\" {") orelse
+            std.debug.panic("{s}: the name of a test must end its line: {s}", .{ path, line });
+        names.append(b.allocator, name) catch @panic("OOM");
+    }
+    return names.items;
 }
 
 /// Register every regular file under each embedded zig-lib `entry` (relative to

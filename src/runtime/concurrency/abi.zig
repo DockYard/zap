@@ -7277,19 +7277,32 @@ fn closeNotifyServerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.
     if (probe.close_explicitly) _ = zap_socket_close(process, pending_bits);
 }
 
-/// The client (a plain thread): connect, complete the handshake (verification
-/// off — the self-signed fixture), then read until the server ends the
-/// connection and record how it ended.
+/// The client (a plain thread): connect, complete the handshake, then read
+/// until the server ends the connection and record how it ended.
 fn closeNotifyClient(probe: *CloseNotifyProbe) void {
+    const fd = closeNotifyClientConnect(probe) orelse return;
+    defer concurrency.socket_io.closeFd(fd);
+    closeNotifyClientSession(probe, fd);
+}
+
+/// Connect to the server process once it listens. Null, with the reason
+/// recorded, when that failed.
+fn closeNotifyClientConnect(probe: *CloseNotifyProbe) ?concurrency.socket_io.Fd {
     var port = probe.listener_port.load(.acquire);
     while (port == 0) : (port = probe.listener_port.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
     const connected = concurrency.socket_io.connectIp4(.{ 127, 0, 0, 1 }, port, 5000, null);
     if (connected.reason != .ok) {
         probe.client_reason.store(@intFromEnum(connected.reason), .release);
-        return;
+        return null;
     }
-    defer concurrency.socket_io.closeFd(connected.fd);
-    const session = concurrency.socket_io.tlsSessionCreate(connected.fd, 5000, null) orelse {
+    return connected.fd;
+}
+
+/// Complete the handshake over `fd` (verification off — the self-signed
+/// fixture), then read until the server ends the connection and record how it
+/// ended.
+fn closeNotifyClientSession(probe: *CloseNotifyProbe, fd: concurrency.socket_io.Fd) void {
+    const session = concurrency.socket_io.tlsSessionCreate(fd, 5000, null) orelse {
         probe.client_reason.store(@intFromEnum(concurrency.socket_io.Reason.out_of_memory), .release);
         return;
     };
@@ -7418,6 +7431,9 @@ test "abi: closing TLS connections while another thread reuses each freed fd num
 // handshake) holds the core until the pool thread has pushed the victim onto
 // the core's re-attach stack: the handshake is complete, and its continuation
 // cannot run while the holder holds the only core. Then it kills the victim.
+// The peer answers the handshake only once the holder has the core. Otherwise
+// a handshake that finished while the operating system kept the core's thread
+// waiting would let the victim continue before the holder saw it park.
 // ---------------------------------------------------------------------------
 
 /// Where a window holder kills its victim, and what it saw.
@@ -7427,6 +7443,9 @@ const HandshakeKillWindow = struct {
     /// the holder tells the handshake offload from an earlier one (an accept
     /// or a connect).
     victim_entering_handshake: std.atomic.Value(bool) = .init(false),
+    /// Set by the holder once it has the core and the victim is parked in the
+    /// handshake offload.
+    holder_has_core: std.atomic.Value(bool) = .init(false),
     /// `true`: kill once the handshake is complete and the victim re-attached,
     /// before its continuation. `false`: kill as soon as the victim parks in
     /// the handshake offload, which the kill flag then aborts.
@@ -7435,6 +7454,13 @@ const HandshakeKillWindow = struct {
     /// Set by the victim if its handshake export returned: the kill missed
     /// the window and the cell proves nothing.
     victim_continued: std.atomic.Value(bool) = .init(false),
+
+    /// Called by the peer (a plain thread) before its part of the handshake. A
+    /// victim whose export returned without the peer's answer ends the wait
+    /// too, so the cell fails instead of hanging.
+    fn awaitHolder(window: *const HandshakeKillWindow) void {
+        while (!window.holder_has_core.load(.acquire) and !window.victim_continued.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
+    }
 };
 
 fn handshakeKillWindowHolderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
@@ -7448,6 +7474,7 @@ fn handshakeKillWindowHolderEntry(process: *anyopaque, argument: ?*anyopaque) ca
         }
         context.yieldNow();
     }
+    window.holder_has_core.store(true, .release);
     if (window.kill_after_handshake) {
         // Hold the only core: the pool thread pushes the victim onto THIS
         // core's re-attach stack when its blocking phase ends, and only this
@@ -7523,8 +7550,8 @@ fn killedClientHandshakeVictimEntry(process: *anyopaque, argument: ?*anyopaque) 
 }
 
 /// The plain-thread TLS SERVER peer of the client-role victims: accept one
-/// connection, complete the server handshake, then read until the victim's
-/// end closes and record how it ended.
+/// connection, complete the server handshake once the holder has the core,
+/// then read until the victim's end closes and record how it ended.
 fn killedHandshakeServerPeer(probe: *KilledHandshakeProbe) void {
     const listened = concurrency.socket_io.listenIp4(.{ 127, 0, 0, 1 }, 0, 4);
     if (listened.reason != .ok) {
@@ -7550,30 +7577,29 @@ fn killedHandshakeServerPeer(probe: *KilledHandshakeProbe) void {
         return;
     };
     defer concurrency.socket_io.tlsFreeSession(session);
+    probe.window.awaitHolder();
     const reason = concurrency.socket_io.tlsServerHandshake(session, config, concurrency.socket_io.absoluteDeadline(5000), null);
     probe.peer.client_reason.store(@intFromEnum(reason), .release);
     if (reason != .ok) return;
     probe.peer.peer_observation.store(@intFromEnum(concurrency.socket_io.observePeerCloseForTest(session, 5000)), .release);
 }
 
-/// The TLS CLIENT peer of the server-role victims (`closeNotifyClient`).
+/// The TLS CLIENT peer of the server-role victims: `closeNotifyClient`, with
+/// its handshake held back until the holder has the core.
 fn killedHandshakeClientPeer(probe: *KilledHandshakeProbe) void {
-    closeNotifyClient(&probe.peer);
+    const fd = closeNotifyClientConnect(&probe.peer) orelse return;
+    defer concurrency.socket_io.closeFd(fd);
+    probe.window.awaitHolder();
+    closeNotifyClientSession(&probe.peer, fd);
 }
 
 /// The silent peer of a kill DURING an upgrade's handshake: connect plainly,
 /// never send a byte, and wait (bounded) for the victim's end to close.
 fn killedHandshakeSilentPeer(probe: *KilledHandshakeProbe) void {
-    var port = probe.peer.listener_port.load(.acquire);
-    while (port == 0) : (port = probe.peer.listener_port.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
-    const connected = concurrency.socket_io.connectIp4(.{ 127, 0, 0, 1 }, port, 5000, null);
-    if (connected.reason != .ok) {
-        probe.peer.client_reason.store(@intFromEnum(connected.reason), .release);
-        return;
-    }
-    defer concurrency.socket_io.closeFd(connected.fd);
+    const fd = closeNotifyClientConnect(&probe.peer) orelse return;
+    defer concurrency.socket_io.closeFd(fd);
     probe.peer.client_reason.store(@intFromEnum(concurrency.socket_io.Reason.ok), .release);
-    const received = concurrency.socket_io.recv(testing.allocator, connected.fd, 0, 1024, 10_000, null) catch return;
+    const received = concurrency.socket_io.recv(testing.allocator, fd, 0, 1024, 10_000, null) catch return;
     testing.allocator.free(received.buffer);
 }
 
