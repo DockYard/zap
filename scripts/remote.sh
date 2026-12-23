@@ -16,7 +16,8 @@
 #   kernel                  concurrency kernel tests, Debug and ReleaseFast
 #   unit [FILTER]           unit tests of the compiler and the CLI
 #   test                    the whole of `zig build test`
-#   zir-test [FILTER]       `zig build zir-test`
+#   zir-test [FILTER]       the ZIR integration tests, one shard per core;
+#                           `log zir-test/shard-N` shows one
 #   accept [NAME...]        acceptance scripts, script_fixtures/run_NAME.sh
 #   run CMD...              any command, in the copied tree
 #   log [NAME]              print a log of the last runs, or list them
@@ -64,6 +65,7 @@ exec 3<> "$stdin_pipe"
 rm -f "$stdin_pipe"
 
 sync_tree() {
+  ssh "${ssh_options[@]}" "$host" "mkdir -p $lane_dir/tree"
   rsync --archive --compress --mkpath --link-dest=../../tree/ -e "ssh ${ssh_options[*]}" \
     --exclude-from=scripts/remote-excludes.txt \
     ./ "$host:$incoming/"

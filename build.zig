@@ -203,6 +203,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_fiber_stack_probing_gate_tests = b.addRunArtifact(fiber_stack_probing_gate_tests);
@@ -304,6 +305,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/runtime_os/posix.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_runtime_os_posix_tests = b.addRunArtifact(runtime_os_posix_tests);
@@ -390,6 +392,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/target_capability_audit.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "stdlib_sources", .module = stdlib_sources_module },
             },
@@ -869,6 +872,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/cache_correctness_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_cache_correctness_tests = b.addRunArtifact(cache_correctness_tests);
@@ -885,6 +889,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/zap_addr2line_test.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     const run_zap_addr2line_tests = b.addRunArtifact(zap_addr2line_tests);
@@ -1046,10 +1051,20 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/zir_integration_tests.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true, // std.c.getenv; Linux does not link libc on its own
         }),
         .filters = if (zir_test_filter) |f| &.{f} else &.{},
+        .test_runner = .{ .path = b.path("tools/sharded_test_runner.zig"), .mode = .simple },
     });
+    // The tests run zap one after another and mostly wait for it. This step
+    // gives a caller the binary, to run its shards side by side.
+    const install_zir_tests = b.addInstallArtifact(zir_tests, .{ .dest_sub_path = "zir-tests" });
+    const zir_test_binary_step = b.step("zir-test-binary", "Build the ZIR integration tests and zap without running the tests");
+    zir_test_binary_step.dependOn(&install_zir_tests.step);
+    zir_test_binary_step.dependOn(b.getInstallStep());
+
     const run_zir_tests = b.addRunArtifact(zir_tests);
+    run_zir_tests.has_side_effects = true; // it tests the installed zap, which Zig does not track
     run_zir_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));
     run_zir_tests.step.dependOn(b.getInstallStep());
     const zir_test_step = b.step("zir-test", "Run ZIR integration tests");
