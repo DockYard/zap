@@ -9305,14 +9305,12 @@ pub const TypeChecker = struct {
         }
         switch (clause.pattern.*) {
             .struct_pattern => |sp| {
-                // Resolve the struct name (its last dotted segment) as a
-                // named type. Errors desugar to structs, so this yields the
-                // nominal error type.
+                // Resolve the struct name as a named type. Errors desugar to
+                // structs, so this yields the nominal error type.
                 if (sp.struct_name.parts.len == 0) return null;
-                const last_part = sp.struct_name.parts[sp.struct_name.parts.len - 1];
                 const name_expr = ast.TypeExpr{ .name = .{
                     .meta = .{ .span = sp.meta.span },
-                    .name = last_part,
+                    .name = try self.internDottedStructName(sp.struct_name),
                     .args = &.{},
                 } };
                 const resolved = try self.resolveTypeExpr(&name_expr);

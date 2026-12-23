@@ -9149,7 +9149,7 @@ pub const HirBuilder = struct {
                 .body = arm_body,
                 .bindings = bindings,
             });
-            const discriminator = self.rescueDiscriminatorForClause(clause);
+            const discriminator = try self.rescueDiscriminatorForClause(clause);
             // A guard makes even a catch-all-shaped arm conditional, so it
             // can never be the total fallback; only an unguarded catch-all
             // discharges the re-raise obligation.
@@ -9261,13 +9261,13 @@ pub const HirBuilder = struct {
     ///     checker, which types `e` as `ConcreteError`.
     ///   * `%ConcreteError{...}` struct pattern                 -> concrete,
     ///     needs_unbox (its fields are read off the downcast concrete value).
-    fn rescueDiscriminatorForClause(self: *HirBuilder, clause: ast.CaseClause) RescueDiscriminator {
+    fn rescueDiscriminatorForClause(self: *HirBuilder, clause: ast.CaseClause) !RescueDiscriminator {
         // A struct pattern always names a concrete type and binds fields off
         // the concrete value, so it requires the downcast.
         if (clause.pattern.* == .struct_pattern) {
             const sp = clause.pattern.struct_pattern;
             if (sp.struct_name.parts.len > 0) {
-                const target = self.interner.get(sp.struct_name.parts[sp.struct_name.parts.len - 1]);
+                const target = self.interner.get(try self.internDottedStructName(sp.struct_name));
                 return .{ .concrete = .{ .target_type_name = target, .needs_unbox = true } };
             }
             return .catch_all;
