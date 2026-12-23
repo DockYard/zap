@@ -58,6 +58,47 @@ pub struct GenericCounter(t) {
   step :: i64 = 1
 }
 
+## `Parcel` is also how the name `StructTest.Parcel` ends. Each of the two has a
+## field that the other one lacks.
+pub struct StructTest.Parcel {
+  width :: i64 = 1
+  height :: i64 = 2
+  label :: String = "none"
+}
+
+pub struct Parcel {
+  height :: i64 = 7
+  weight :: i64 = 8
+}
+
+pub struct StructTest.Counter(t) {
+  value :: t
+  step :: i64 = 1
+}
+
+## The parent's name is also how the child's name starts.
+pub struct Shape.Prism extends Shape {
+  depth :: i64 = 3
+}
+
+pub struct StructTestShelf {
+  struct ShelfSlot {
+    left :: i64 = 1
+    right :: i64 = 2
+  }
+
+  pub fn update_by_own_name() -> i64 {
+    slot = %ShelfSlot{left: 10, right: 20}
+    moved = %ShelfSlot{slot | right: 30}
+    moved.left * 100 + moved.right
+  }
+
+  pub fn update_by_qualified_name() -> i64 {
+    slot = %StructTestShelf.ShelfSlot{left: 11, right: 21}
+    moved = %StructTestShelf.ShelfSlot{slot | right: 31}
+    moved.left * 100 + moved.right
+  }
+}
 
 pub struct StructTest {
   use Zest.Case
@@ -277,6 +318,56 @@ pub struct StructTest {
       original = make_point(5, 6)
       _updated = update_x(original, 99)
       assert(original.x == 5)
+    }
+
+    test("an update of a struct with a dotted name keeps the fields it does not set") {
+      parcel = %StructTest.Parcel{width: 10, height: 20, label: "lamp"}
+
+      taller = %StructTest.Parcel{parcel | height: 30}
+      assert(taller.width == 10)
+      assert(taller.height == 30)
+      assert(taller.label == "lamp")
+
+      wider = (%{parcel | width: 11} :: StructTest.Parcel)
+      assert(wider.width == 11)
+      assert(wider.height == 20)
+      assert(wider.label == "lamp")
+    }
+
+    test("an update of a struct whose name another struct's name ends in keeps its own fields") {
+      parcel = %Parcel{height: 20, weight: 5}
+
+      taller = %Parcel{parcel | height: 30}
+      assert(taller.height == 30)
+      assert(taller.weight == 5)
+
+      heavier = (%{parcel | weight: 6} :: Parcel)
+      assert(heavier.height == 20)
+      assert(heavier.weight == 6)
+    }
+
+    test("an update of a generic struct with a dotted name keeps the fields it does not set") {
+      counter = %StructTest.Counter(i64){value: 5, step: 9}
+
+      typed = %StructTest.Counter(i64){counter | value: 6}
+      assert(typed.value == 6)
+      assert(typed.step == 9)
+
+      untyped = %StructTest.Counter{counter | value: 7}
+      assert(untyped.value == 7)
+      assert(untyped.step == 9)
+    }
+
+    test("an update of a struct with a dotted name keeps the fields of its parent") {
+      prism = %Shape.Prism{sides: 5, depth: 6}
+      deeper = %Shape.Prism{prism | depth: 7}
+      assert(deeper.sides == 5)
+      assert(deeper.depth == 7)
+    }
+
+    test("a nested struct is updated by its own name and by its qualified name") {
+      assert(StructTestShelf.update_by_own_name() == 1030)
+      assert(StructTestShelf.update_by_qualified_name() == 1131)
     }
   }
 
