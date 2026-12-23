@@ -63,11 +63,12 @@ lease=${ZAP_REMOTE_LEASE:-300}
 lane=$(git symbolic-ref --quiet --short HEAD || basename "$PWD")
 lane=$(printf '%s' "$lane" | tr -c 'A-Za-z0-9._-' '-')
 lane_dir=zap-build/lanes/$lane
-ssh_options=(-o BatchMode=yes -o ConnectTimeout=20 -o ControlMaster=auto -o ControlPersist=1800
+local_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-remote.XXXXXX")
+ssh_log=$local_dir/ssh.log # what ssh itself says, apart from a command's errors
+ssh_options=(-E "$ssh_log" -o BatchMode=yes -o ConnectTimeout=20 -o ControlMaster=auto -o ControlPersist=1800
   -o "ControlPath=$HOME/.ssh/zap-$(printf '%s %s' "$host" "$PWD" | cksum | cut -d' ' -f1)"
   -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 
-local_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-remote.XXXXXX")
 running="" # what this script waits for now, see `run`
 heartbeat=""
 job_unit=""
@@ -131,7 +132,7 @@ reach() {
       waiting_since=$SECONDS
       echo "the build machine does not answer; trying again" >&2
     elif [ $((SECONDS - waiting_since)) -ge "$lease" ]; then
-      echo "error: the build machine has not answered for $lease s: $(tail -1 "$log")" >&2
+      echo "error: the build machine has not answered for $lease s: $(cat "$log" "$ssh_log" | tail -1)" >&2
       return 255
     fi
     run sleep 3
@@ -156,8 +157,7 @@ follow() {
   {
     {
       local status=0
-      ssh "${ssh_options[@]}" -E "$local_dir/ssh.log" "$host" \
-        "bash $job_copy/scripts/remote-worker.sh --follow $(size "$local_dir/out") $(size "$local_dir/err")" <&3 || status=$?
+      remote "bash $job_copy/scripts/remote-worker.sh --follow $(size "$local_dir/out") $(size "$local_dir/err")" <&3 || status=$?
       echo "$status" > "$local_dir/status"
     } 2>&1 >&4 | { tee -a "$local_dir/err" >&2 || kill 0; }
   } 4>&1 | { tee -a "$local_dir/out" || kill 0; }
@@ -271,7 +271,7 @@ case $command in
     run_job toolchain
     ;;
   disconnect)
-    ssh -O exit "${ssh_options[@]}" "$host" 2> /dev/null
+    remote -O exit 2> /dev/null || { echo "there is no connection to drop" >&2 && exit 1; }
     ;;
   clean)
     # Extracted Zig libraries are read-only, which stops a plain rm.
