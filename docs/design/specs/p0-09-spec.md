@@ -134,6 +134,7 @@ Assumptions:
 | Core and driver OS stacks | No for process heaps (scheduler frames hold PCB pointers). Yes for the bootstrap heap on the driver thread. | `scheduler.zig:3954-3999` | — | Driver execution segment, for the bootstrap heap only |
 | Image writable segments | Yes for the image heap: the gate-off `ImageRaiseRecord.box` (`runtime.zig:1840-1843`). No known process-heap reference. | `gc/manager.zig:801-896` | Mach-O and glibc ELF only, silent otherwise | Image globals, from runtime-provided ranges, mandatory |
 | Thread-locals | None today. The 10 definitions are budgets, counters, static vtable pointers, a binding pointer, a PCB pointer, a scheduler pointer and a dead-letter reason. | `process.zig:190`, `202`, `245`, `693`; `scheduler.zig:2518`; `abi.zig:1883`; `runtime.zig:9860`, `11142-11143`, `23564` | Never scanned | A guard test forbids heap references (§5.5) |
+| List and map buffers | Yes: every element | `runtime.zig` `List.bufferAlloc`, `Map.bufferAlloc` | Gate on: heap tracing, because they are objects of the heap. Gate off: no, they come from the C allocator (#508) | Heap tracing; a root class of its own, so that a build without it is refused |
 | PCB / `ProcessRecord` (kernel memory) | Yes: `raise_record.box` | `process.zig:860`; `scheduler.zig:898-` | Never (T7) | Runtime roots: enumerated ranges, plus a field-classification guard |
 | Mailbox, envelopes, the custody slot (`held_envelope`) | No. Payloads are copied bytes in pool or ledger memory, and flights are kernel Blob/Socket objects. A traced heap never adopts a region (P1-PROG-03a: no REFC means no relocation admission). | `mailbox.zig` (Fragment); `relocation_domain_test.zap:55-60`; `abi.zig:663-670` | — | Classified "no heap reference" |
 | TLS and socket state | No. `TlsServerConfig` owns copies of the cert, key and ALPN, `TlsSession` owns its buffers, and receive chunks live in the per-process `socket_recv_arena` (c_allocator). | `socket_io.zig:4077-4100`; `process.zig` `socket_recv_arena` field doc | — | Classified |
@@ -149,14 +150,15 @@ scanned for that heap in the execution context that owns it. If any class cannot
 does not sweep. The runtime then ends the offending execution context through the refusal policy (Q2). There is
 no narrowed root set and no unbounded non-sweeping mode.
 
-The four root classes, each mandatory:
+The root classes, each mandatory:
 
 | Class | Who provides it | What it is |
 |---|---|---|
 | **Execution stack** | runtime provider | The exact mapped segment `[low, high)` of the stack the current execution context runs on. The collector requires `low <= SP < high` and scans `[SP, high)`. |
 | **Registers** | the manager, inside its collect frame | Every live register value, spilled into the frame being scanned. |
 | **Image globals** | runtime provider | Every writable segment of the main image, discovered once at startup. |
-| **Runtime roots** | runtime provider | Enumerated ranges of runtime memory that can reference the heap: today the owning process's raise record (gate-on) or the image raise record (gate-off). |
+| **Runtime roots** | runtime provider | Enumerated ranges of runtime memory that belong to the owning context and can reference the heap: the process's raise record (gate-on) or the image raise record (gate-off). |
+| **List and map buffers** | runtime provider | The buffers of lists and maps. With the gate on they are objects of the process's heap. With it off they came from the C allocator, where no collector finds what they hold (#508); until that is fixed the class has no provider there and the selection is refused. |
 
 **II. Admission before execution.** A traced manager is selectable for a target and execution model only when
 both of these hold:
@@ -250,7 +252,7 @@ returns to the user with the evidence (Q7a). It does not grow into B or C silent
 The canonical table lives in `src/memory/abi.zig`:
 
 ```zig
-pub const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots };
+pub const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots, list_and_map_buffers };
 pub const RootClassSet = std.EnumSet(RootClass);
 pub const ExecutionModel = enum { image_thread, process_fibers }; // gate off / gate on
 pub const traced_root_contract_abi_minor: u16 = 2;
@@ -265,8 +267,9 @@ pub fn tracedRootSupport(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag, abi: 
 | registers | aarch64 or x86_64 (the spill of §4.2) |
 | image_globals | darwin (Mach-O main-image load commands) or linux (`dl_iterate_phdr` over the main object's `PF_W` `PT_LOAD` segments, pending SP-5) |
 | runtime_roots | always |
+| list_and_map_buffers | `process_fibers`: always. `image_thread`: when the buffers come from the manager's heap (#508) |
 
-A TRACED selection is admitted only when all four classes are present **and** the manager's `abi_minor` is at
+A TRACED selection is admitted only when every class is present **and** the manager's `abi_minor` is at
 least `traced_root_contract_abi_minor`.
 - Rejected: windows (no TIB stack bounds, no COFF image walk), wasi (no machine stack), freestanding (no
   thread-stack query, no image walk), every other architecture.
@@ -496,7 +499,7 @@ fn collect(gc: *GcContext) void {
 
 Each part:
 - **`CompleteRootCoverage`** has one private field. Its only constructor is `RootCoverage.complete()`, which
-  returns null unless all four classes are present. `sweep(gc, proof: CompleteRootCoverage)` is the only code that
+  returns null unless every class is present. `sweep(gc, proof: CompleteRootCoverage)` is the only code that
   frees a record. A guard test checks both facts (G9), and G2 runs every one of the 16 coverage subsets.
 - **Inclusive end.**
   - Records gain `requested_size`.

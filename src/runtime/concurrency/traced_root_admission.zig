@@ -25,6 +25,8 @@ pub const RootClass = enum(u5) {
     image_globals,
     /// Enumerated runtime memory that can reference the heap.
     runtime_roots,
+    /// The buffers of lists and maps, as objects of the heap.
+    list_and_map_buffers,
 };
 
 /// A set of root classes.
@@ -36,7 +38,7 @@ pub const RootClassSet = std.EnumSet(RootClass);
 /// is admitted only with the collector that consumes it (CP4), so no target
 /// provides the execution stack yet.
 pub fn processFiberRootSupport(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag, abi: std.Target.Abi) RootClassSet {
-    var classes = RootClassSet.initOne(.runtime_roots);
+    var classes = RootClassSet.initMany(&.{ .runtime_roots, .list_and_map_buffers });
     if (arch == .aarch64 or arch == .x86_64) classes.insert(.registers);
     if (os.isDarwin() or (os == .linux and (abi == .gnu or abi == .musl))) classes.insert(.image_globals);
     return classes;

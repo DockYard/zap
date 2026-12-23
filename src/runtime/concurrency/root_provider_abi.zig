@@ -3,7 +3,7 @@
 //! `src/memory/abi.zig`).
 //!
 //! A tracing collector finds every live reference into its heap by scanning
-//! four root classes. The runtime owns three of them and hands them to the
+//! root classes. The runtime knows all but the registers and tells the
 //! collector through a root provider. The kernel takes part in two ways:
 //!
 //!   * every process heap is created with `ZapInitOptions` carrying the

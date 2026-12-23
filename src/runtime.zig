@@ -4295,16 +4295,15 @@ const ZMEM_MAGIC_NATIVE: u32 = switch (builtin.target.cpu.arch.endian()) {
 ///
 /// A tracing collector frees whatever it cannot reach from its roots, so a
 /// TRACED manager is sound only when every root class has a provider for the
-/// execution context that owns its heap. The runtime provides three of the
-/// four classes; the fourth, the registers, is the manager's own spill
-/// inside its collect frame. This namespace is the runtime's pure mirror of
-/// the canonical table (`src/memory/abi.zig` `tracedRootSupport`) restricted
-/// to those three classes; `src/memory/traced_root_matrix_test.zig` pins it
-/// to the canonical table. The runtime is a standalone source unit that
-/// cannot import the table.
+/// execution context that owns its heap. The runtime provides every class
+/// except the registers, which the manager itself spills inside its collect
+/// frame. This namespace is the runtime's pure mirror of the canonical table
+/// (`src/memory/abi.zig` `tracedRootSupport`) without that class;
+/// `src/memory/traced_root_matrix_test.zig` pins it to the canonical table. The
+/// runtime is a standalone source unit that cannot import the table.
 pub const TracedRootAdmission = struct {
     /// Mirror of `src/memory/abi.zig` `RootClass`.
-    pub const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots };
+    pub const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots, list_and_map_buffers };
     /// A set of root classes.
     pub const RootClassSet = std.EnumSet(RootClass);
     /// Mirror of `src/memory/abi.zig` `ExecutionModel`.
@@ -4322,8 +4321,10 @@ pub const TracedRootAdmission = struct {
     pub fn runtimeProvidedRootClasses(comptime execution_model: ExecutionModel) RootClassSet {
         var classes = RootClassSet.initOne(.runtime_roots);
         switch (execution_model) {
+            // The buffers of lists and maps come from the C allocator, where no
+            // collector finds what they hold (`List.bufferAlloc`; #508).
             .image_thread => if (RuntimeOs.caps.supports_thread_stack_bounds) classes.insert(.execution_stack),
-            .process_fibers => {},
+            .process_fibers => classes.insert(.list_and_map_buffers),
         }
         if (RuntimeOs.caps.supports_image_global_ranges) classes.insert(.image_globals);
         return classes;
@@ -4336,6 +4337,7 @@ pub const TracedRootAdmission = struct {
             .execution_stack = true,
             .image_globals = true,
             .runtime_roots = true,
+            .list_and_map_buffers = true,
         });
         return runtime_classes.differenceWith(runtimeProvidedRootClasses(execution_model));
     }
@@ -4572,6 +4574,8 @@ pub const RootProvider = struct {
             const answer = ZapConcurrencyKernel.zap_proc_execution_roots(manager_context, roots);
             if (answer != kernel_execution_roots_resolved) return refusalFromKernel(answer);
             addImageGlobals(ImageExecution.published, roots);
+            // Every buffer of a list or map is an object of the process's heap.
+            roots.provided |= rootClassBit(.list_and_map_buffers);
             return null;
         }
         var stack_marker: u8 = 0;

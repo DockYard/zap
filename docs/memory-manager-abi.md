@@ -659,16 +659,17 @@ A tracing collector (a manager whose `declared_caps` Axis A is `TRACED`) frees w
 | execution stack | the runtime | The exact mapped segment `[low, high)` of the stack the current execution context runs on. The collector requires `low <= SP < high` and scans `[SP, high)`. |
 | registers | the manager | Every live register value, spilled into the frame the collector scans. |
 | image globals | the runtime | Every writable segment of the main image, discovered once at startup. |
-| runtime roots | the runtime | The runtime memory, owned by the execution context, that can reference the heap: a process's raise record, or the image raise record with concurrency off. |
+| runtime roots | the runtime | The raise record of the execution context: a process's, or the image's with concurrency off. |
+| list and map buffers | the runtime | The buffers of lists and maps, which hold references to the values in them. A process's buffers are objects of its heap, so the collector finds what they hold. With concurrency off they come from the C allocator, and no provider exists yet (#508). |
 
-The runtime hands its three classes to the collector through a **root provider**, which it passes in `ZapInitOptions.root_provider` (section 4.1) to every `init` it performs:
+The runtime tells the collector about its classes through a **root provider**, which it passes in `ZapInitOptions.root_provider` (section 4.1) to every `init` it performs:
 
 ```zig
 pub const ZapRootRangeV1 = extern struct { low: usize, high: usize };
 
 pub const ZapRootSetV1 = extern struct {
     size: u32,                               // @sizeOf as the collector built it
-    provided: u32,                           // assigned by the provider; bit @intFromEnum(class): execution_stack 0, registers 1, image_globals 2, runtime_roots 3
+    provided: u32,                           // assigned by the provider; bit @intFromEnum(class): execution_stack 0, registers 1, image_globals 2, runtime_roots 3, list_and_map_buffers 4
     execution_stack: ZapRootRangeV1,
     image_globals: [*]const ZapRootRangeV1,  // immutable after startup
     image_global_count: usize,
@@ -1739,8 +1740,7 @@ single-manager pipeline into an indexed **manager registry**:
   comptime-bound `active_manager` direct calls (zero-cost, unchanged).
 
 - **Traced-heap admission (P0-09).** A tracing collector is sound only when
-  every root class (execution stack, registers, image globals, runtime roots)
-  has a provider for the execution context that owns its heap. One canonical
+  every root class (section 4.8) has a provider for the execution context that owns its heap. One canonical
   table, `tracedRootSupport` in `src/memory/abi.zig`, decides which classes
   exist for a target and execution model (`image_thread` with concurrency off,
   `process_fibers` with it on); the kernel, the runtime and the runtime_os

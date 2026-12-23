@@ -322,9 +322,8 @@ comptime {
 // Root-provider ABI (core ABI 1.3; P0-09, `docs/memory-manager-abi.md` §4.8).
 //
 // A tracing collector finds every live reference into its heap by scanning
-// four root classes (`RootClass`). The runtime owns three of them — the
-// execution stack, the image globals and the runtime roots — and hands them
-// to the collector through the root provider it passes in `ZapInitOptions`.
+// the root classes (`RootClass`). The runtime knows all but the registers and
+// tells the collector through the root provider it passes in `ZapInitOptions`.
 // The provider answers for the CURRENT execution context and refuses when
 // that context does not own the heap being collected.
 // ===========================================================================
@@ -357,8 +356,7 @@ pub const ZapRootSetV1 = extern struct {
     image_globals: [*]const ZapRootRangeV1,
     /// The number of `image_globals` ranges.
     image_global_count: usize,
-    /// The runtime memory that can reference the heap, owned by the
-    /// execution context that owns the heap (today its raise record).
+    /// The raise record of the execution context that owns the heap.
     runtime_roots: [*]const ZapRootRangeV1,
     /// The number of `runtime_roots` ranges.
     runtime_root_count: usize,
@@ -880,7 +878,7 @@ comptime {
 //
 // A tracing collector frees whatever it cannot reach from its roots, so it is
 // sound only when it scans EVERY place a live reference into its heap can be.
-// There are four such places, the root classes below. A TRACED selection
+// The root classes below are all such places. A TRACED selection
 // (`declared_caps` Axis A == `RECLAMATION_TRACED`) is admitted for a target
 // and execution model only when every class has a provider there. This table
 // is the single source of truth: the build driver consults it directly, and
@@ -903,9 +901,14 @@ pub const RootClass = enum(u5) {
     /// Every writable segment of the main image (initialised data and bss).
     /// Provided by the runtime.
     image_globals,
-    /// Enumerated runtime memory that can reference the heap, such as the
-    /// owning context's raise record. Provided by the runtime.
+    /// Enumerated runtime memory that belongs to the owning context and can
+    /// reference the heap: its raise record. Provided by the runtime.
     runtime_roots,
+    /// The buffers of lists and maps, which hold references to the values in
+    /// them. The class is provided where every buffer is an object of the heap,
+    /// so that the collector finds what it holds like the contents of any other
+    /// object.
+    list_and_map_buffers,
 };
 
 /// A set of root classes.
@@ -949,6 +952,7 @@ pub fn tracedRootContractAttested(abi_minor: u16) bool {
 /// | registers       | aarch64 or x86_64 (the manager's clobber-all spill) |
 /// | image_globals   | darwin, or linux with a gnu or musl libc (the main-image segment walk) |
 /// | runtime_roots   | always |
+/// | list_and_map_buffers | `process_fibers`: always, because a process's buffers come from its heap. `image_thread`: not yet; they come from the C allocator, and nothing finds what they hold (#508). |
 pub fn tracedRootSupport(
     arch: std.Target.Cpu.Arch,
     os: std.Target.Os.Tag,
@@ -959,12 +963,13 @@ pub fn tracedRootSupport(
     const platform_queries = platformRootQueriesAvailable(os, abi);
     switch (execution_model) {
         .image_thread => if (platform_queries) classes.insert(.execution_stack),
-        // The kernel publishes every fiber's stack segment (P0-09 CP3), but
+        // The buffers of lists and maps are objects of the process's heap. The
+        // kernel publishes every fiber's stack segment (P0-09 CP3), but
         // no first-party collector consumes it before Memory.GC attests core
         // ABI 1.3 (CP4). Admitting the class now would hand fiber heaps to a
         // collector that still bounds its scan by an OS thread (T1); CP4
         // flips this entry with the ABI 1.3 requirement.
-        .process_fibers => {},
+        .process_fibers => classes.insert(.list_and_map_buffers),
     }
     if (arch == .aarch64 or arch == .x86_64) classes.insert(.registers);
     if (platform_queries) classes.insert(.image_globals);
@@ -1011,6 +1016,7 @@ test "P0-09 roots: the root-provider ABI locks its 64-bit layouts and class bits
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(ZapRootProviderV1));
     try std.testing.expectEqual(@as(u32, 0b0001), rootClassBit(.execution_stack));
     try std.testing.expectEqual(@as(u32, 0b0010), rootClassBit(.registers));
+    try std.testing.expectEqual(@as(u32, 0b10000), rootClassBit(.list_and_map_buffers));
     try std.testing.expectEqual(@as(u32, 0b0100), rootClassBit(.image_globals));
     try std.testing.expectEqual(@as(u32, 0b1000), rootClassBit(.runtime_roots));
 }

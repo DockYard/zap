@@ -149,7 +149,7 @@ test "traced_root_matrix_test.zig: every mirror agrees with tracedRootSupport" {
 
     // The runtime's startup set, evaluated for the host this test runs on:
     // the canonical row restricted to the runtime-provided classes.
-    const runtime_classes = abi.RootClassSet.init(.{ .execution_stack = true, .image_globals = true, .runtime_roots = true });
+    const runtime_classes = abi.RootClassSet.initOne(.registers).complement();
     const host_tuple: SupportedTuple = .{ .arch = builtin.target.cpu.arch, .os = builtin.target.os.tag, .abi = builtin.target.abi };
     inline for (.{ .image_thread, .process_fibers }) |execution_model| {
         const canonical = abi.tracedRootSupport(host_tuple.arch, host_tuple.os, host_tuple.abi, execution_model).intersectWith(runtime_classes);
