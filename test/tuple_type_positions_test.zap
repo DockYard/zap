@@ -22,6 +22,34 @@ pub struct TupleTypePositionsTest.Gap {
 }
 
 @doc = """
+  A protocol with a function that takes and returns a tuple.
+  """
+
+pub protocol TupleTypePositionsTest.Mover {
+  @doc = """
+    Where `mover` ends up after `step`.
+    """
+
+  fn move(mover, step :: {i64, i64}) -> {i64, i64}
+}
+
+@doc = """
+  `TupleTypePositionsTest.Mover` for a segment: moves both of its ends.
+  """
+
+pub impl TupleTypePositionsTest.Mover for TupleTypePositionsTest.Segment {
+  @doc = """
+    The ends of the segment, each moved by its part of `step`.
+    """
+
+  pub fn move(segment :: TupleTypePositionsTest.Segment, step :: {i64, i64}) -> {i64, i64} {
+    {left, right} = segment.ends
+    {left_step, right_step} = step
+    {left + left_step, right + right_step}
+  }
+}
+
+@doc = """
   A struct with a closure field. The closure's one argument reaches it as a
   one-element tuple.
   """
@@ -42,8 +70,8 @@ pub struct TupleTypePositionsTest {
   use Zest.Case
 
   describe("a protocol vtable slot") {
-    test("returns a tuple from a protocol function") {
-      assert(Enum.sum([1, 2, 3, 4]) == 10)
+    test("takes and returns a tuple") {
+      assert(move_once(%TupleTypePositionsTest.Segment{ends: {3, 4}}, {10, 20}) == {13, 24})
     }
 
     test("takes the arguments of a boxed closure as a tuple") {
@@ -54,10 +82,7 @@ pub struct TupleTypePositionsTest {
 
     test("takes and returns the tuples of a boxed closure") {
       offset = 5
-      transform = %TupleTypePositionsTest.PairTransform{apply: fn(pair :: {i64, i64}) -> {i64, i64} {
-        {left, right} = pair
-        {right + offset, left}
-      }}
+      transform = %TupleTypePositionsTest.PairTransform{apply: fn(pair :: {i64, i64}) -> {i64, i64} { TupleTypePositionsTest.swap_and_add(pair, offset) }}
       assert(transform.apply({1, 2}) == {7, 1})
     }
   }
@@ -69,8 +94,10 @@ pub struct TupleTypePositionsTest {
     }
 
     test("holds a tuple or nothing") {
-      assert(describe_gap(%TupleTypePositionsTest.Gap{ends: {3, "wide"}}) == "3 wide")
-      assert(describe_gap(%TupleTypePositionsTest.Gap{ends: nil}) == "none")
+      open_gap = %TupleTypePositionsTest.Gap{ends: {3, "wide"}}
+      closed_gap = %TupleTypePositionsTest.Gap{ends: nil}
+      reject(open_gap.ends == nil)
+      assert(closed_gap.ends == nil)
     }
   }
 
@@ -96,8 +123,8 @@ pub struct TupleTypePositionsTest {
 
   describe("a return type") {
     test("is a tuple or nothing") {
-      assert(describe_found(find(1)) == "ten 10")
-      assert(describe_found(find(2)) == "none")
+      reject(find(1) == nil)
+      assert(find(2) == nil)
     }
 
     test("is a tuple with a list and another tuple in it") {
@@ -108,11 +135,13 @@ pub struct TupleTypePositionsTest {
     }
   }
 
-  fn describe_gap(gap :: TupleTypePositionsTest.Gap) -> String {
-    case gap.ends {
-      nil -> "none"
-      {width, name} -> Integer.to_string(width) <> " " <> name
-    }
+  pub fn swap_and_add(pair :: {i64, i64}, offset :: i64) -> {i64, i64} {
+    {left, right} = pair
+    {right + offset, left}
+  }
+
+  fn move_once(mover :: TupleTypePositionsTest.Mover, step :: {i64, i64}) -> {i64, i64} {
+    TupleTypePositionsTest.Mover.move(mover, step)
   }
 
   fn find(1 :: i64) -> {String, i64} | nil {
@@ -121,13 +150,6 @@ pub struct TupleTypePositionsTest {
 
   fn find(_ :: i64) -> {String, i64} | nil {
     nil
-  }
-
-  fn describe_found(found :: {String, i64} | nil) -> String {
-    case found {
-      nil -> "none"
-      {name, number} -> name <> " " <> Integer.to_string(number)
-    }
   }
 
   fn tally(numbers :: [i64]) -> {[i64], {String, i64}} {

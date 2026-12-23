@@ -230,7 +230,6 @@ extern "c" fn zir_builder_emit_this_type(handle: ?*ZirBuilderHandle) u32;
 extern "c" fn zir_builder_set_tuple_return_type(handle: ?*ZirBuilderHandle, types_ptr: [*]const u32, types_len: u32) i32;
 extern "c" fn zir_builder_set_tuple_return_type_with_body(handle: ?*ZirBuilderHandle, inst_indices_ptr: [*]const u32, inst_indices_len: u32, types_ptr: [*]const u32, types_len: u32) i32;
 extern "c" fn zir_builder_get_body_inst_count(handle: ?*ZirBuilderHandle) u32;
-extern "c" fn zir_builder_emit_tuple_decl_untracked(handle: ?*ZirBuilderHandle, types_ptr: [*]const u32, types_len: u32) u32;
 extern "c" fn zir_builder_ref_to_inst_index(handle: ?*ZirBuilderHandle, ref: u32) u32;
 extern "c" fn zir_builder_get_tuple_return_type(handle: ?*ZirBuilderHandle) u32;
 extern "c" fn zir_builder_emit_struct_init_typed(handle: ?*ZirBuilderHandle, struct_type: u32, names_ptrs: [*]const [*]const u8, names_lens: [*]const u32, values_ptr: [*]const u32, fields_len: u32) u32;
@@ -313,13 +312,6 @@ extern "c" fn zir_builder_begin_const_decl_typed(handle: ?*ZirBuilderHandle, nam
 
 // `@offsetOf(type_ref, field_name)` — the vtable layout guard's probe.
 extern "c" fn zir_builder_emit_offset_of(handle: ?*ZirBuilderHandle, type_ref: u32, field_name: [*:0]const u8) u32;
-
-// Append an already-emitted instruction to the active body's recorded
-// instruction list. Used to drain tuple_decl instructions (emitted
-// untracked by `mapTupleElementType` into `pending_ret_ty_untracked`)
-// into the synthetic type body that must carry them — a union variant's
-// payload body, a named-struct field's type body.
-extern "c" fn zir_builder_track_body_inst(handle: ?*ZirBuilderHandle, inst_index: u32) i32;
 
 extern "c" fn zir_compilation_set_root_debug_source(ctx: ?*ZirContext, source_path_ptr: [*]const u8, source_path_len: u32) i32;
 extern "c" fn zir_compilation_set_struct_debug_source(ctx: ?*ZirContext, name_ptr: [*]const u8, name_len: u32, source_path_ptr: [*]const u8, source_path_len: u32) i32;
@@ -1002,14 +994,6 @@ pub const ZirDriver = struct {
     /// When > 0, struct_init_typed can't be used because struct_init_field_type
     /// instructions (emitted via addInst) don't enter captured bodies.
     capture_depth: u32 = 0,
-    /// Raw instruction indices of nested tuple_decls emitted untracked
-    /// while constructing a tuple return type's element types. The outer
-    /// `emitComplexReturnType` `.tuple` branch drains this list into the
-    /// `support_inst_indices` it forwards to
-    /// `set_tuple_return_type_with_body`. Without this, inner tuple_decls
-    /// are emitted with no body membership and Sema can't find them when
-    /// resolving the outer tuple_decl's operand refs.
-    pending_ret_ty_untracked: std.ArrayListUnmanaged(u32) = .empty,
     /// Instruction index within the current block.
     current_instr_index: u32 = 0,
     current_block_instructions: []const ir.Instruction = &.{},
@@ -1213,7 +1197,6 @@ pub const ZirDriver = struct {
         self.reuse_backed_union_locals.deinit(self.allocator);
         self.reuse_backed_tuple_locals.deinit(self.allocator);
         self.capture_param_refs.deinit(self.allocator);
-        self.pending_ret_ty_untracked.deinit(self.allocator);
         if (self.type_rewrite_arena) |*arena| arena.deinit();
         if (self.symbol_table_builder) |*sym| sym.deinit();
     }
@@ -1447,52 +1430,24 @@ pub const ZirDriver = struct {
 
     // -- Helpers --------------------------------------------------------------
 
-    /// Map an IR ZigType to a ZIR Ref, recursively emitting tuple_decl for nested tuples.
-    /// Used for declaration-body tuple_decl (param-like instructions). Falls
-    /// back to the full `emitImportedTypeRef` path for complex non-tuple
-    /// types (lists, maps, struct_ref, etc.) — without that fallback,
-    /// `mapReturnType` returns 0 for complex types, leaving the outer
-    /// tuple_decl with a null operand that crashes Sema's `resolveInst`.
-    fn mapTupleElementType(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
-        if (zig_type == .tuple) {
-            // The zero-element tuple resolves to the canonical
-            // `zap_runtime.EmptyTuple` named type (one shared nominal
-            // identity), not a fresh 0-field `tuple_decl`. Track the
-            // import-field's inst index so the caller hoists it into the
-            // surrounding ret_ty/param support body, mirroring the
-            // non-empty tuple_decl tracking below.
-            if (zig_type.tuple.len == 0) {
-                const empty_ref = try self.emitEmptyTupleTypeRef();
-                const idx = zir_builder_ref_to_inst_index(self.handle, empty_ref);
-                if (idx != 0xFFFFFFFF) {
-                    try self.pending_ret_ty_untracked.append(self.allocator, idx);
-                }
-                return empty_ref;
-            }
-            var inner_refs: std.ArrayListUnmanaged(u32) = .empty;
-            defer inner_refs.deinit(self.allocator);
-            for (zig_type.tuple) |inner_elem| {
-                try inner_refs.append(self.allocator, try self.mapTupleElementType(inner_elem));
-            }
-            // Emit *untracked* — `zir_builder_emit_tuple_decl` would
-            // append to `param_inst_indices`, which then makes Sema's
-            // generic-call param resolver hit `unreachable` because the
-            // param body now has a `.extended` instruction where it
-            // expects `.param*` tags. The outer call routes the resulting
-            // tuple_decl Ref into the ret_ty body via
-            // `set_tuple_return_type_with_body`. Track the raw inst index
-            // so the caller can include it in support_inst_indices.
-            const ref = zir_builder_emit_tuple_decl_untracked(self.handle, inner_refs.items.ptr, @intCast(inner_refs.items.len));
-            if (ref == error_ref) return error.EmitFailed;
-            const idx = zir_builder_ref_to_inst_index(self.handle, ref);
-            if (idx != 0xFFFFFFFF) {
-                try self.pending_ret_ty_untracked.append(self.allocator, idx);
-            }
-            return ref;
+    /// Emit the type of a tuple with these element types. Its instructions go
+    /// to the body being emitted, each after the ones it names, like those of
+    /// every other type (`emitImportedTypeRef`). A type that belongs in another
+    /// body, such as that of a parameter, is moved there as a whole with
+    /// `captureBodyInsts`.
+    fn emitTupleTypeRef(self: *ZirDriver, elements: []const ir.ZigType) BuildError!u32 {
+        // The zero-element tuple is the canonical `zap_runtime.EmptyTuple`
+        // named type in every position (one shared nominal identity), not a
+        // fresh 0-field `tuple_decl`.
+        if (elements.len == 0) return self.emitEmptyTupleTypeRef();
+        var element_refs: std.ArrayListUnmanaged(u32) = .empty;
+        defer element_refs.deinit(self.allocator);
+        for (elements) |element| {
+            try element_refs.append(self.allocator, try self.emitImportedTypeRef(element));
         }
-        const simple = mapReturnType(zig_type);
-        if (simple != 0) return simple;
-        return try self.emitImportedTypeRef(zig_type);
+        const ref = zir_builder_emit_tuple_decl_body(self.handle, element_refs.items.ptr, @intCast(element_refs.items.len));
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
     }
 
     /// Collect nested tuple types in DFS post-order (inner-first).
@@ -1505,33 +1460,6 @@ pub const ZirDriver = struct {
         }
         // Then add this tuple type
         try self.tuple_type_stack.append(self.allocator, zig_type);
-    }
-
-    /// Emit a body-local tuple_decl, recursively handling nested tuples.
-    /// Returns the Ref to the emitted tuple_decl instruction. Falls back to
-    /// `emitImportedTypeRef` for complex non-tuple types so list/map/struct_ref
-    /// elements get a real ZIR ref instead of `mapReturnType`'s 0 fallback.
-    fn emitBodyLocalTupleType(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
-        if (zig_type != .tuple) {
-            const simple = mapReturnType(zig_type);
-            if (simple != 0) return simple;
-            return try self.emitImportedTypeRef(zig_type);
-        }
-        // The zero-element tuple resolves to the canonical
-        // `zap_runtime.EmptyTuple` named type so a body-local empty tuple
-        // shares the same nominal identity as the param/return/vtable
-        // positions.
-        if (zig_type.tuple.len == 0) {
-            return try self.emitEmptyTupleTypeRef();
-        }
-        var inner_refs: std.ArrayListUnmanaged(u32) = .empty;
-        defer inner_refs.deinit(self.allocator);
-        for (zig_type.tuple) |inner_elem| {
-            try inner_refs.append(self.allocator, try self.emitBodyLocalTupleType(inner_elem));
-        }
-        const ref = zir_builder_emit_tuple_decl_body(self.handle, inner_refs.items.ptr, @intCast(inner_refs.items.len));
-        if (ref == error_ref) return error.EmitFailed;
-        return ref;
     }
 
     fn setLocal(self: *ZirDriver, local: ir.LocalId, ref: u32) !void {
@@ -1729,7 +1657,7 @@ pub const ZirDriver = struct {
 
     fn emitTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
         return switch (zig_type) {
-            .tuple => try self.emitBodyLocalTupleType(zig_type),
+            .tuple => |elements| try self.emitTupleTypeRef(elements),
             // A closure type lowers to `*const fn(P...) Ret` — the
             // runtime representation of a non-capturing closure value.
             .function => |fn_type| try self.emitFuncPtrTypeRef(fn_type),
@@ -2001,7 +1929,7 @@ pub const ZirDriver = struct {
                 if (ref == error_ref) return error.EmitFailed;
                 return ref;
             },
-            .tuple => return try self.mapTupleElementType(zig_type),
+            .tuple => |elements| return try self.emitTupleTypeRef(elements),
             .struct_ref => |name| return try self.emitStructTypeRef(name),
             .term => return try self.emitTermTypeRef(),
             .protocol_box => return try self.emitProtocolBoxTypeRef(),
@@ -2565,14 +2493,12 @@ pub const ZirDriver = struct {
                     // tuple, list, map, optional, fn-ptr, protocol box):
                     // build the payload type through type instructions in
                     // a transient field-type body.
-                    self.pending_ret_ty_untracked.clearRetainingCapacity();
                     if (zir_builder_begin_union_decl_field_body(module_handle, variant.name.ptr, @intCast(variant.name.len)) != 0)
                         return error.EmitFailed;
                     const payload_ref = self.emitImportedTypeRef(payload_type) catch |err| {
                         _ = zir_builder_end_union_decl_field_body(module_handle, @intFromEnum(Zir.Inst.Ref.void_value));
                         return err;
                     };
-                    try self.trackPendingUntrackedIntoActiveBody();
                     if (zir_builder_end_union_decl_field_body(module_handle, payload_ref) != 0)
                         return error.EmitFailed;
                 }
@@ -2609,43 +2535,15 @@ pub const ZirDriver = struct {
     // string_bytes; types cross only as type instructions.
     // -------------------------------------------------------------------
 
-    /// Track every untracked type-construction instruction recorded by
-    /// `mapTupleElementType` into `pending_ret_ty_untracked` (tuple_decl
-    /// instructions, emitted untracked by design) into the
-    /// currently-active synthetic body, then clear the pending list.
-    /// Required wherever a synthetic type body's terminating break
-    /// transitively references those instructions — a union variant's
-    /// payload body or a named-struct field's type body — or Sema's
-    /// per-body `inst_map` cannot resolve them.
-    fn trackPendingUntrackedIntoActiveBody(self: *ZirDriver) BuildError!void {
-        for (self.pending_ret_ty_untracked.items) |idx| {
-            if (zir_builder_track_body_inst(self.handle, idx) != 0)
-                return error.EmitFailed;
-        }
-        self.pending_ret_ty_untracked.clearRetainingCapacity();
-    }
-
-    /// Append the pending untracked indices to an explicit support list
-    /// (param-type bodies and custom ret_ty bodies hand the fork an
-    /// explicit instruction list rather than tracking into the active
-    /// body), then clear the pending list.
-    fn appendPendingUntrackedTo(self: *ZirDriver, support: *std.ArrayListUnmanaged(u32)) BuildError!void {
-        try support.appendSlice(self.allocator, self.pending_ret_ty_untracked.items);
-        self.pending_ret_ty_untracked.clearRetainingCapacity();
-    }
-
     /// Declare a compound (instruction-computed) return type on the
-    /// active function: emit the type, harvest its instructions plus any
-    /// pending untracked tuple_decls into the ret_ty body, and route
-    /// through `set_custom_return_type`.
+    /// active function: emit the type, harvest its instructions into the
+    /// ret_ty body, and route through `set_custom_return_type`.
     fn setSyntheticCustomReturnType(self: *ZirDriver, zig_type: ir.ZigType) BuildError!void {
         var support: std.ArrayListUnmanaged(u32) = .empty;
         defer support.deinit(self.allocator);
-        self.pending_ret_ty_untracked.clearRetainingCapacity();
         const before = zir_builder_get_body_inst_count(self.handle);
         const type_ref = try self.emitImportedTypeRef(zig_type);
         try self.captureBodyInsts(before, &support);
-        try self.appendPendingUntrackedTo(&support);
         const result_inst = zir_builder_ref_to_inst_index(self.handle, type_ref);
         if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
         if (zir_builder_set_custom_return_type(
@@ -2776,11 +2674,9 @@ pub const ZirDriver = struct {
         }
         var support: std.ArrayListUnmanaged(u32) = .empty;
         defer support.deinit(self.allocator);
-        self.pending_ret_ty_untracked.clearRetainingCapacity();
         const before = zir_builder_get_body_inst_count(self.handle);
         const type_ref = try self.emitVTableTypeRef(zig_type);
         try self.captureBodyInsts(before, &support);
-        try self.appendPendingUntrackedTo(&support);
         const ref = zir_builder_emit_param_type_body(
             self.handle,
             name.ptr,
@@ -2927,7 +2823,6 @@ pub const ZirDriver = struct {
         }
         const slot_type = zir_builder_emit_func_ptr_type(self.handle, param_refs.items.ptr, @intCast(param_refs.items.len), return_ref);
         if (slot_type == error_ref) return error.EmitFailed;
-        try self.trackPendingUntrackedIntoActiveBody();
         return slot_type;
     }
 
@@ -3724,11 +3619,9 @@ pub const ZirDriver = struct {
         {
             var support: std.ArrayListUnmanaged(u32) = .empty;
             defer support.deinit(self.allocator);
-            self.pending_ret_ty_untracked.clearRetainingCapacity();
             const before = zir_builder_get_body_inst_count(self.handle);
             const target_type = try self.emitVTableTargetTypeRef(inst_def);
             try self.captureBodyInsts(before, &support);
-            try self.appendPendingUntrackedTo(&support);
             const result_inst = zir_builder_ref_to_inst_index(self.handle, target_type);
             if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
             if (zir_builder_set_custom_return_type(
@@ -5018,16 +4911,10 @@ pub const ZirDriver = struct {
             // fat-pointer carrier. Without this arm `emitListCellRef`
             // returns null and the list literal fails to emit.
             .protocol_box => return try self.emitProtocolBoxTypeRef(),
-            .tuple => {
-                // Tuple element types (e.g. keyword lists `[{Atom, String}]`):
-                // emit the tuple type body inline so the runtime container
-                // generic uses it verbatim. `emitBodyLocalTupleType` recurses
-                // for nested tuples and falls back to `emitImportedTypeRef`
-                // for each component type — so `[{Atom, String}]` resolves
-                // to a proper `tuple{u32, []const u8}`-keyed `List`.
-                const ref = try self.emitBodyLocalTupleType(zig_type);
-                return ref;
-            },
+            // Tuple element types (e.g. keyword lists `[{Atom, String}]`):
+            // emit the tuple type body inline so the runtime container
+            // generic uses it verbatim, a `List` of `tuple{u32, []const u8}`.
+            .tuple => |elements| return try self.emitTupleTypeRef(elements),
             // A bare `fn(P...) -> R` value type — `*const fn(P...) R`. Reached
             // when a FUNCTION is the message type of a `receive`: the walker
             // decode `ProcessRuntime.receiveMessage(T)` is monomorphized on
@@ -5337,80 +5224,13 @@ pub const ZirDriver = struct {
         }
     }
 
-    fn emitTupleParam(self: *ZirDriver, param: ir.Param, elements: []const ir.ZigType) !u32 {
-        // The zero-element tuple `{}` (a zero-argument closure's `args`)
-        // is the single canonical `zap_runtime.EmptyTuple` named type, not
-        // a fresh anonymous 0-field `tuple_decl` (which would get a
-        // distinct nominal identity per emission and never unify with the
-        // vtable slot / call-site value). Hoist the import-field's support
-        // instructions into the param's type body, exactly like
-        // `emitProtocolBoxParam`.
-        if (elements.len == 0) {
-            var support_inst_indices: std.ArrayListUnmanaged(u32) = .empty;
-            defer support_inst_indices.deinit(self.allocator);
-            const before = zir_builder_get_body_inst_count(self.handle);
-            const empty_ref = try self.emitEmptyTupleTypeRef();
-            try self.captureBodyInsts(before, &support_inst_indices);
-            const ref = zir_builder_emit_param_type_body(
-                self.handle,
-                param.name.ptr,
-                @intCast(param.name.len),
-                support_inst_indices.items.ptr,
-                @intCast(support_inst_indices.items.len),
-                empty_ref,
-            );
-            if (ref == error_ref) return error.EmitFailed;
-            return ref;
-        }
-
-        var support_inst_indices: std.ArrayListUnmanaged(u32) = .empty;
-        defer support_inst_indices.deinit(self.allocator);
-        var tuple_type_refs: std.ArrayListUnmanaged(u32) = .empty;
-        defer tuple_type_refs.deinit(self.allocator);
-
-        self.pending_ret_ty_untracked.clearRetainingCapacity();
-        for (elements) |element_type| {
-            const before = zir_builder_get_body_inst_count(self.handle);
-            const untracked_before = self.pending_ret_ty_untracked.items.len;
-            const ref = try self.mapTupleElementType(element_type);
-            try self.captureBodyInsts(before, &support_inst_indices);
-            if (self.pending_ret_ty_untracked.items.len > untracked_before) {
-                for (self.pending_ret_ty_untracked.items[untracked_before..]) |idx| {
-                    try support_inst_indices.append(self.allocator, idx);
-                }
-            }
-            try tuple_type_refs.append(self.allocator, ref);
-        }
-
-        const tuple_ref = zir_builder_emit_tuple_decl_untracked(
-            self.handle,
-            tuple_type_refs.items.ptr,
-            @intCast(tuple_type_refs.items.len),
-        );
-        if (tuple_ref == error_ref) return error.EmitFailed;
-        const tuple_idx = zir_builder_ref_to_inst_index(self.handle, tuple_ref);
-        if (tuple_idx == 0xFFFFFFFF) return error.EmitFailed;
-        try support_inst_indices.append(self.allocator, tuple_idx);
-
-        const ref = zir_builder_emit_param_type_body(
-            self.handle,
-            param.name.ptr,
-            @intCast(param.name.len),
-            support_inst_indices.items.ptr,
-            @intCast(support_inst_indices.items.len),
-            tuple_ref,
-        );
-        if (ref == error_ref) return error.EmitFailed;
-        return ref;
-    }
-
     /// Emit a parameter typed `zap_runtime.ProtocolBox` for a
     /// `protocol_constraint(P)` (existential) parameter. The box type is
     /// produced by `emitProtocolBoxTypeRef` (an `@import("zap_runtime")`
     /// + `.ProtocolBox` field access), whose support instructions must be
     /// hoisted into the param's type body so the streaming
     /// `param_type_body` API can replay them when materializing the
-    /// parameter type. Modeled on `emitTupleParam`.
+    /// parameter type.
     fn emitProtocolBoxParam(self: *ZirDriver, param: ir.Param) BuildError!u32 {
         var support_inst_indices: std.ArrayListUnmanaged(u32) = .empty;
         defer support_inst_indices.deinit(self.allocator);
@@ -5824,7 +5644,7 @@ pub const ZirDriver = struct {
             return ref;
         }
         if (std.meta.activeTag(param.type_expr) == .tuple) {
-            return try self.emitTupleParam(param, param.type_expr.tuple);
+            return try self.emitParamOfZigType(param.name, param.type_expr);
         }
         // Optional params (`?T`) need an explicit type body so the
         // dispatcher (and any downstream null-check) sees the param as
@@ -5964,74 +5784,23 @@ pub const ZirDriver = struct {
                 try self.setContainerReturnTypeWithSupport("Map", &type_args, support.items);
             },
             .tuple => |elements| {
-                // Capture every body instruction emitted while constructing
-                // each tuple element's type ref. Complex elements (struct_ref,
-                // map, list, nested tuple) emit `import` / `field_val` /
-                // `call_ref` / `typeof` instructions that, if left in the
-                // declaration body, are invisible to Sema when it resolves
-                // the tuple_decl's operands inside the ret_ty body — that's
-                // the root cause of the `inst_map.get(i).?` panic for
-                // tuple-returning functions like `Map.next`.
-                var tuple_type_refs: std.ArrayListUnmanaged(u32) = .empty;
-                defer tuple_type_refs.deinit(self.allocator);
-                var support_inst_indices: std.ArrayListUnmanaged(u32) = .empty;
-                defer support_inst_indices.deinit(self.allocator);
-                // Reset the untracked-tuple-decls collector for this scope.
-                self.pending_ret_ty_untracked.clearRetainingCapacity();
-
-                for (elements) |elem_type| {
-                    const before = zir_builder_get_body_inst_count(self.handle);
-                    // Snapshot the untracked list before so nested tuple
-                    // decls collected by mapTupleElementType are appended in
-                    // emission order.
-                    const untracked_before = self.pending_ret_ty_untracked.items.len;
-                    const ref = try self.emitImportedTypeRef(elem_type);
-                    // Capture this element's OWN support instructions FIRST —
-                    // the `@import`/`field_val`/`call_ref`/`typeof` chain a
-                    // list/map/struct element emits into the body — so they
-                    // precede any nested `tuple_decl`s that reference them.
-                    // `mapTupleElementType` emits nested tuple_decls *untracked*
-                    // (they never enter the body-inst count) and records their
-                    // indices in `pending_ret_ty_untracked`; those decls take
-                    // the just-captured support refs (e.g. a `List(T)` `typeof`)
-                    // as their field types, so they MUST come AFTER them in the
-                    // ret_ty body. Appending the untracked decls before their
-                    // operands is exactly what left the inner `List(i64)`
-                    // `typeof` unresolved and panicked Sema's `inst_map.get(i).?`
-                    // for a tuple-returning function whose element is a tuple
-                    // embedding a list (`Transform`'s `{Atom, {[T], i64}, Self}`
-                    // when `output = {[i64], i64}`). This mirrors the order
-                    // `emitTupleParam` already uses on the parameter side.
-                    const after = zir_builder_get_body_inst_count(self.handle);
-                    if (after > before) {
-                        const num_added = after - before;
-                        var captured: std.ArrayListUnmanaged(u32) = .empty;
-                        defer captured.deinit(self.allocator);
-                        var pop_remaining = num_added;
-                        while (pop_remaining > 0) : (pop_remaining -= 1) {
-                            const idx = zir_builder_pop_body_inst(self.handle);
-                            try captured.append(self.allocator, idx);
-                        }
-                        var rev_i: usize = captured.items.len;
-                        while (rev_i > 0) {
-                            rev_i -= 1;
-                            try support_inst_indices.append(self.allocator, captured.items[rev_i]);
-                        }
-                    }
-                    if (self.pending_ret_ty_untracked.items.len > untracked_before) {
-                        for (self.pending_ret_ty_untracked.items[untracked_before..]) |idx| {
-                            try support_inst_indices.append(self.allocator, idx);
-                        }
-                    }
-                    try tuple_type_refs.append(self.allocator, ref);
+                // The instructions of the element types belong in the ret_ty
+                // body, ahead of the tuple type that names them.
+                var element_refs: std.ArrayListUnmanaged(u32) = .empty;
+                defer element_refs.deinit(self.allocator);
+                var support: std.ArrayListUnmanaged(u32) = .empty;
+                defer support.deinit(self.allocator);
+                const before = zir_builder_get_body_inst_count(self.handle);
+                for (elements) |element| {
+                    try element_refs.append(self.allocator, try self.emitImportedTypeRef(element));
                 }
-
+                try self.captureBodyInsts(before, &support);
                 if (zir_builder_set_tuple_return_type_with_body(
                     self.handle,
-                    support_inst_indices.items.ptr,
-                    @intCast(support_inst_indices.items.len),
-                    tuple_type_refs.items.ptr,
-                    @intCast(tuple_type_refs.items.len),
+                    support.items.ptr,
+                    @intCast(support.items.len),
+                    element_refs.items.ptr,
+                    @intCast(element_refs.items.len),
                 ) != 0) {
                     return error.EmitFailed;
                 }
@@ -9095,10 +8864,9 @@ pub const ZirDriver = struct {
                 // would not coerce into the named `EmptyTuple` the boxed
                 // `Callable` `call` slot / impl param expect. This is the
                 // construction-site half of the empty-tuple
-                // canonicalization (the type positions are handled in
-                // `emitTupleParam` / `mapTupleElementType` /
-                // `emitImportedTypeRef`). A zero-element tuple holds no
-                // values, so it never participates in Perceus reuse.
+                // canonicalization (`emitTupleTypeRef` is the half for the
+                // type positions). A zero-element tuple holds no values, so
+                // it never participates in Perceus reuse.
                 if (ti.elements.len == 0) {
                     const empty_ty = try self.emitEmptyTupleTypeRef();
                     const ref = zir_builder_emit_struct_init_empty(self.handle, empty_ty);
@@ -15862,17 +15630,14 @@ test "ZirDriver local ref materialization propagates emission failures" {
 
 test "ZirDriver tuple type emission helpers propagate failures at source level" {
     const source = @embedFile("zir_builder.zig");
-    const start = std.mem.indexOf(u8, source, "fn mapTupleElementType") orelse return error.TestUnexpectedResult;
+    const start = std.mem.indexOf(u8, source, "fn emitTupleTypeRef") orelse return error.TestUnexpectedResult;
     const end = std.mem.indexOfPos(u8, source, start, "fn setLocal") orelse return error.TestUnexpectedResult;
     const helper_source = source[start..end];
 
-    try std.testing.expect(std.mem.indexOf(u8, helper_source, "fn mapTupleElementType(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, helper_source, "fn emitTupleTypeRef(self: *ZirDriver, elements: []const ir.ZigType) BuildError!u32") != null);
     try std.testing.expect(std.mem.indexOf(u8, helper_source, "fn collectNestedTupleTypes(self: *ZirDriver, zig_type: ir.ZigType) BuildError!void") != null);
-    try std.testing.expect(std.mem.indexOf(u8, helper_source, "fn emitBodyLocalTupleType(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, helper_source, "try self.pending_ret_ty_untracked.append") != null);
-    try std.testing.expect(std.mem.indexOf(u8, helper_source, "try inner_refs.append(self.allocator, try self.mapTupleElementType(inner_elem))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, helper_source, "try element_refs.append(self.allocator, try self.emitImportedTypeRef(element))") != null);
     try std.testing.expect(std.mem.indexOf(u8, helper_source, "try self.tuple_type_stack.append") != null);
-    try std.testing.expect(std.mem.indexOf(u8, helper_source, "try inner_refs.append(self.allocator, try self.emitBodyLocalTupleType(inner_elem))") != null);
     try std.testing.expect(std.mem.indexOf(u8, helper_source, "return error.EmitFailed") != null);
     try std.testing.expect(std.mem.indexOf(u8, helper_source, "catch return 0") == null);
     try std.testing.expect(std.mem.indexOf(u8, helper_source, "catch {}") == null);
