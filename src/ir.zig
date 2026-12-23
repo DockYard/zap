@@ -143,6 +143,8 @@ pub const UnionVariant = struct {
 /// vtable struct field at this slot is a function pointer with
 /// the receiver type-erased to `?*anyopaque` and the remaining
 /// params plus return type lowered to their declared `ZigType`s.
+/// `IrBuilder.protocolVTableSlot` builds it, for the vtable type and
+/// for every instance of the vtable.
 pub const ProtocolVTableMethod = struct {
     /// The protocol method's source-level name (e.g. `message`,
     /// `kind`). Used as the field name on the generated
@@ -163,9 +165,8 @@ pub const ProtocolVTableMethod = struct {
     /// `?*anyopaque` in the lowered function pointer. An empty
     /// slice means the method takes only the receiver.
     extra_param_types: []const ZigType,
-    /// The method's return type. `void` represents a sentinel-
-    /// only signature (no value flows back); every other return
-    /// shape lowers to its declared `ZigType` form.
+    /// The method's return type, lowered to its declared `ZigType`
+    /// form; `void` when the method declares none.
     return_type: ZigType,
     /// Phase 4 (effect by inference) — true when this method's vtable
     /// slot must surface the recoverable-raise error union
@@ -253,40 +254,16 @@ pub const VTableReturnGlue = union(enum) {
 /// instance constant. The ZIR backend uses this to populate one
 /// `.<method> = &<adapter>` field on the constant; the adapter calls the
 /// impl method by `impl_local_symbol` (or the packed local symbol of
-/// `method_name`/`arity` when that is null).
+/// the slot's name and arity when that is null).
 pub const ProtocolVTableInstanceMethod = struct {
-    /// Protocol method name (matches a slot in the corresponding
-    /// `ProtocolVTableDef.methods`). Lets the ZIR backend emit
-    /// `.message = ...` rather than positional initializers,
-    /// which is more robust against ordering drift between the
-    /// vtable type and the instance constant.
-    method_name: []const u8,
-    /// The number of source-level arguments on the impl method,
-    /// including the receiver. Mirrors the protocol's arity for
-    /// the matching slot. Used by the ZIR backend to emit the
-    /// correct callconv on the cast.
-    arity: u32,
-    /// Non-receiver parameter types on the impl method, in
-    /// source declaration order. Must match the protocol's
-    /// `extra_param_types` at the same slot (the type checker
-    /// enforces this at impl registration time); recorded here
-    /// so the ZIR backend can emit the `@ptrCast` signature
-    /// without a second lookup.
-    extra_param_types: []const ZigType,
-    /// The impl method's return type. Must match the protocol's
-    /// return type at the same slot.
-    return_type: ZigType,
-    /// Phase 4 (effect by inference) — true when this adapter must
-    /// surface the recoverable-raise error union
-    /// (`error{ZapRaise}!<return_type>`, rendered `anyerror!T`). It is
-    /// the JOIN over the whole instantiation: set whenever ANY impl
-    /// bound to this protocol instantiation raises (matching the shared
-    /// vtable slot's `ProtocolVTableMethod.raises`), NOT just when this
-    /// particular impl raises — so every adapter for a mixed
-    /// instantiation has the same error-union return as its slot. A
-    /// pure impl whose adapter is widened this way returns its payload
-    /// value, which coerces into the error union for free.
-    raises: bool = false,
+    /// The vtable slot this entry fills (the same slot of the
+    /// corresponding `ProtocolVTableDef.methods`). The adapter behind
+    /// the entry has the slot's own parameter types, return type and
+    /// `raises`, so the constant always has the vtable's type. An impl
+    /// that does not raise still gets a raising adapter when its slot
+    /// does (another impl of the instantiation raises): the payload it
+    /// returns coerces into the error union.
+    slot: ProtocolVTableMethod,
     /// True when the protocol declares the receiver parameter as
     /// consuming (`state :: unique Enumerable(element)`). Drives the
     /// adapter's inner-cell handling: a consuming receiver's cell is
@@ -296,7 +273,7 @@ pub const ProtocolVTableInstanceMethod = struct {
     receiver_consuming: bool = false,
     /// Complete published local symbol of the impl function inside the
     /// impl module's emitted file, when it is not the packed local symbol
-    /// of `method_name` at `arity` (`ir.qualifiedFunctionSymbol`:
+    /// of the slot's name at its arity (`ir.qualifiedFunctionSymbol`:
     /// `display_label/1` is `display__label__1`) — the monomorphized
     /// parametric-target case, whose specialization-mangled group name is
     /// packed the same way (`List_next__i64` at arity 1 is
@@ -771,15 +748,19 @@ fn cloneProtocolVTableMethods(
     if (methods.len == 0) return &.{};
     const cloned = try allocator.alloc(ProtocolVTableMethod, methods.len);
     for (methods, 0..) |method, index| {
-        cloned[index] = .{
-            .name = try cloneBytes(allocator, method.name),
-            .arity = method.arity,
-            .extra_param_types = try cloneZigTypeSlice(allocator, method.extra_param_types),
-            .return_type = try cloneZigType(allocator, method.return_type),
-            .raises = method.raises,
-        };
+        cloned[index] = try cloneProtocolVTableMethod(allocator, method);
     }
     return cloned;
+}
+
+fn cloneProtocolVTableMethod(allocator: std.mem.Allocator, method: ProtocolVTableMethod) CloneError!ProtocolVTableMethod {
+    return .{
+        .name = try cloneBytes(allocator, method.name),
+        .arity = method.arity,
+        .extra_param_types = try cloneZigTypeSlice(allocator, method.extra_param_types),
+        .return_type = try cloneZigType(allocator, method.return_type),
+        .raises = method.raises,
+    };
 }
 
 fn cloneProtocolVTableInstanceMethods(
@@ -790,11 +771,7 @@ fn cloneProtocolVTableInstanceMethods(
     const cloned = try allocator.alloc(ProtocolVTableInstanceMethod, methods.len);
     for (methods, 0..) |method, index| {
         cloned[index] = .{
-            .method_name = try cloneBytes(allocator, method.method_name),
-            .arity = method.arity,
-            .extra_param_types = try cloneZigTypeSlice(allocator, method.extra_param_types),
-            .return_type = try cloneZigType(allocator, method.return_type),
-            .raises = method.raises,
+            .slot = try cloneProtocolVTableMethod(allocator, method.slot),
             .receiver_consuming = method.receiver_consuming,
             .impl_local_symbol = try cloneOptionalBytes(allocator, method.impl_local_symbol),
             .return_glue = try cloneVTableReturnGlue(allocator, method.return_glue),
@@ -17016,45 +16993,12 @@ pub const IrBuilder = struct {
         // arguments each `impl` supplies. The per-protocol pass here
         // handles only BARE protocols (`Error`, `Stringable`), whose
         // vtable shape is fixed.
-        for (graph.protocols.items) |proto_entry| {
+        for (graph.protocols.items) |*proto_entry| {
             if (proto_entry.decl.type_params.len != 0) continue;
 
             const protocol_type_name = try self.declarationTypeName(proto_entry.name);
             defer protocol_type_name.deinit(self.allocator);
-            const protocol_name = protocol_type_name.bytes();
-            const vtable_type_name = try protocolVTableTypeName(self.allocator, protocol_name);
-
-            const methods = try self.allocator.alloc(
-                ProtocolVTableMethod,
-                proto_entry.decl.functions.len,
-            );
-            for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
-                const method_name = self.interner.get(fn_sig.name);
-                const arity: u32 = @intCast(fn_sig.params.len);
-                // Extra params are everything past the receiver — index 0.
-                const extra_count = if (fn_sig.params.len > 0) fn_sig.params.len - 1 else 0;
-                const extra_param_types = try self.allocator.alloc(ZigType, extra_count);
-                if (extra_count > 0) {
-                    for (fn_sig.params[1..], 0..) |param, param_index| {
-                        extra_param_types[param_index] = try self.protocolParamTypeToZigType(param.type_annotation);
-                    }
-                }
-                const return_zig_type = try self.protocolReturnTypeToZigType(fn_sig.return_type);
-                methods[method_index] = .{
-                    .name = try cloneBytes(self.allocator, method_name),
-                    .arity = arity,
-                    .extra_param_types = extra_param_types,
-                    .return_type = return_zig_type,
-                };
-            }
-
-            try type_defs.append(self.allocator, .{
-                .name = vtable_type_name,
-                .kind = .{ .protocol_vtable_def = .{
-                    .protocol_name = try cloneBytes(self.allocator, protocol_name),
-                    .methods = methods,
-                } },
-            });
+            try self.emitProtocolVTableDef(type_defs, proto_entry, protocol_type_name.bytes(), .{ .type_ids = &.{} });
         }
 
         // ── 3.7.b: per-impl vtable instance constants ────────────
@@ -17151,10 +17095,10 @@ pub const IrBuilder = struct {
         // JOIN was precomputed once (`computeCallableInstantiationRaises`,
         // before function-body lowering) into
         // `self.callable_instantiation_raises`, keyed by the same mangled
-        // instantiation name used below. Reading the shared map here keeps
-        // the vtable slot/adapter/dispatch error-union rendering in
-        // lockstep with the dispatch-site unwrap decision (single source of
-        // truth — no recomputation, no drift).
+        // instantiation name used below. `protocolVTableSlot` reads the
+        // shared map, which keeps the vtable slot/adapter/dispatch
+        // error-union rendering in lockstep with the dispatch-site unwrap
+        // decision (single source of truth — no recomputation, no drift).
         var emitted_parametric_vtables = std.StringHashMap(void).init(self.allocator);
         defer {
             var emitted_key_iter = emitted_parametric_vtables.keyIterator();
@@ -17181,8 +17125,6 @@ pub const IrBuilder = struct {
             defer target_name_prefix.deinit(self.allocator);
             const target_name = target_name_prefix.bytes();
 
-            const raises_row: ?[]const bool = self.callable_instantiation_raises.get(mangled_proto);
-
             // Emit the per-instantiation vtable struct once.
             if (!emitted_parametric_vtables.contains(mangled_proto)) {
                 {
@@ -17190,12 +17132,11 @@ pub const IrBuilder = struct {
                     errdefer self.allocator.free(emitted_key);
                     try emitted_parametric_vtables.put(emitted_key, {});
                 }
-                try self.emitParametricProtocolVTableDef(
+                try self.emitProtocolVTableDef(
                     type_defs,
                     proto_entry,
                     mangled_proto,
                     .{ .ast_exprs = impl_entry.decl.protocol_type_args },
-                    raises_row,
                 );
             }
 
@@ -17206,8 +17147,6 @@ pub const IrBuilder = struct {
                 &impl_entry,
                 mangled_proto,
                 target_name,
-                impl_entry.decl.protocol_type_args,
-                raises_row,
             );
         }
 
@@ -17234,26 +17173,23 @@ pub const IrBuilder = struct {
             // `StructName` of it names no multi-part protocol.
             const protocol_id = graph.protocol_name_to_id.get(spec.protocol_name) orelse continue;
             const proto_entry = &graph.protocols.items[protocol_id];
-            const raises_row: ?[]const bool = self.callable_instantiation_raises.get(spec.protocol_instantiation);
             if (!emitted_parametric_vtables.contains(spec.protocol_instantiation)) {
                 {
                     const emitted_key = try cloneBytes(self.allocator, spec.protocol_instantiation);
                     errdefer self.allocator.free(emitted_key);
                     try emitted_parametric_vtables.put(emitted_key, {});
                 }
-                try self.emitParametricProtocolVTableDef(
+                try self.emitProtocolVTableDef(
                     type_defs,
                     proto_entry,
                     spec.protocol_instantiation,
                     .{ .type_ids = spec.protocol_arg_type_ids },
-                    raises_row,
                 );
             }
             try self.emitBoxedParametricTargetInstance(
                 type_defs,
                 proto_entry,
                 spec,
-                raises_row,
                 &emitted_boxed_instances,
             );
         }
@@ -17271,7 +17207,6 @@ pub const IrBuilder = struct {
         type_defs: *std.ArrayList(TypeDef),
         proto_entry: *const scope_mod.ProtocolEntry,
         spec: hir_mod.BoxedImplSpec,
-        raises_row: ?[]const bool,
         emitted_instances: *std.StringHashMap(void),
     ) !void {
         const target_zig_type = try typeIdToZigTypeWithStore(spec.target_type_id, self.type_store);
@@ -17299,55 +17234,36 @@ pub const IrBuilder = struct {
             null;
 
         const methods = try self.allocator.alloc(ProtocolVTableInstanceMethod, proto_entry.decl.functions.len);
-        for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
-            const method_name = self.interner.get(fn_sig.name);
-            const arity: u32 = @intCast(fn_sig.params.len);
-            const extra_count = if (fn_sig.params.len > 0) fn_sig.params.len - 1 else 0;
-            const extra_param_types = try self.allocator.alloc(ZigType, extra_count);
-            if (extra_count > 0) {
-                for (fn_sig.params[1..], 0..) |param, param_index| {
-                    extra_param_types[param_index] = try self.protocolMethodTypeBound(
-                        param.type_annotation,
-                        proto_entry.decl.type_params,
-                        .{ .type_ids = spec.protocol_arg_type_ids },
-                        .any,
-                    );
-                }
-            }
-            const return_zig_type = try self.protocolMethodTypeBound(
-                fn_sig.return_type,
-                proto_entry.decl.type_params,
+        for (methods, 0..) |*method, method_index| {
+            const slot = try self.protocolVTableSlot(
+                proto_entry,
+                method_index,
+                spec.protocol_instantiation,
                 .{ .type_ids = spec.protocol_arg_type_ids },
-                .void,
             );
-            const method_raises = if (raises_row) |row| (method_index < row.len and row[method_index]) else false;
-            const receiver_consuming = fn_sig.params.len > 0 and fn_sig.params[0].ownership == .unique;
+            const receiver_consuming = protocolMethodConsumesReceiver(proto_entry, method_index);
 
             // The force-specialized method's published symbol and its
             // concrete return type, matched by name + arity.
             var impl_local_symbol: ?[]const u8 = null;
             var impl_return_zig_type: ?ZigType = null;
             for (spec.methods) |method_spec| {
-                if (method_spec.arity != arity) continue;
-                if (!std.mem.eql(u8, method_spec.method_name, method_name)) continue;
+                if (method_spec.arity != slot.arity) continue;
+                if (!std.mem.eql(u8, method_spec.method_name, slot.name)) continue;
                 impl_local_symbol = try cloneBytes(self.allocator, method_spec.local_symbol);
                 impl_return_zig_type = try typeIdToZigTypeWithStore(method_spec.return_type_id, self.type_store);
                 break;
             }
             var reuse_claimed = false;
             const return_glue = try self.computeVTableReturnGlue(
-                return_zig_type,
+                slot.return_type,
                 impl_return_zig_type,
                 target_name,
                 receiver_consuming,
                 &reuse_claimed,
             );
-            methods[method_index] = .{
-                .method_name = try cloneBytes(self.allocator, method_name),
-                .arity = arity,
-                .extra_param_types = extra_param_types,
-                .return_type = return_zig_type,
-                .raises = method_raises,
+            method.* = .{
+                .slot = slot,
                 .receiver_consuming = receiver_consuming,
                 .impl_local_symbol = impl_local_symbol,
                 .return_glue = return_glue,
@@ -17422,60 +17338,101 @@ pub const IrBuilder = struct {
         return try buf.toOwnedSlice(self.allocator);
     }
 
-    /// Emit a `protocol_vtable_def` for a parametric protocol
-    /// instantiation. The method param/return ZigTypes are resolved with
-    /// the protocol's formal type-param names bound to the
-    /// instantiation's concrete types (`protocol_args` — either the
-    /// impl's AST type-argument expressions or the instantiation's HIR
-    /// TypeIds), so the `call` slot's `args` tuple and `result` return
-    /// render concretely.
-    fn emitParametricProtocolVTableDef(
+    /// Emit the `protocol_vtable_def` of the protocol family
+    /// `family_name`: a protocol without type parameters (its type name),
+    /// or one instantiation of a protocol with type parameters (its mangled
+    /// name), whose type arguments are `type_args`.
+    fn emitProtocolVTableDef(
         self: *IrBuilder,
         type_defs: *std.ArrayList(TypeDef),
         proto_entry: *const scope_mod.ProtocolEntry,
-        mangled_proto: []const u8,
-        protocol_args: ProtocolFormalBindings.Args,
-        raises_row: ?[]const bool,
+        family_name: []const u8,
+        type_args: ProtocolFormalBindings.Args,
     ) !void {
-        const vtable_type_name = try protocolVTableTypeName(self.allocator, mangled_proto);
+        const vtable_type_name = try protocolVTableTypeName(self.allocator, family_name);
         const methods = try self.allocator.alloc(ProtocolVTableMethod, proto_entry.decl.functions.len);
-        for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
-            const method_name = self.interner.get(fn_sig.name);
-            const arity: u32 = @intCast(fn_sig.params.len);
-            const extra_count = if (fn_sig.params.len > 0) fn_sig.params.len - 1 else 0;
-            const extra_param_types = try self.allocator.alloc(ZigType, extra_count);
-            if (extra_count > 0) {
-                for (fn_sig.params[1..], 0..) |param, param_index| {
-                    extra_param_types[param_index] = try self.protocolMethodTypeBound(
-                        param.type_annotation,
-                        proto_entry.decl.type_params,
-                        protocol_args,
-                        .any,
-                    );
-                }
-            }
-            const return_zig_type = try self.protocolMethodTypeBound(
-                fn_sig.return_type,
-                proto_entry.decl.type_params,
-                protocol_args,
-                .void,
-            );
-            const method_raises = if (raises_row) |row| (method_index < row.len and row[method_index]) else false;
-            methods[method_index] = .{
-                .name = try cloneBytes(self.allocator, method_name),
-                .arity = arity,
-                .extra_param_types = extra_param_types,
-                .return_type = return_zig_type,
-                .raises = method_raises,
-            };
+        for (methods, 0..) |*method, method_index| {
+            method.* = try self.protocolVTableSlot(proto_entry, method_index, family_name, type_args);
         }
         try type_defs.append(self.allocator, .{
             .name = vtable_type_name,
             .kind = .{ .protocol_vtable_def = .{
-                .protocol_name = try cloneBytes(self.allocator, mangled_proto),
+                .protocol_name = try cloneBytes(self.allocator, family_name),
                 .methods = methods,
             } },
         });
+    }
+
+    /// The slot of the method at `method_index` of `proto_entry` in the
+    /// vtable of the protocol family `family_name` (see
+    /// `emitProtocolVTableDef`). The vtable type and every instance of it
+    /// are built from this slot.
+    fn protocolVTableSlot(
+        self: *IrBuilder,
+        proto_entry: *const scope_mod.ProtocolEntry,
+        method_index: usize,
+        family_name: []const u8,
+        type_args: ProtocolFormalBindings.Args,
+    ) TypeWalkError!ProtocolVTableMethod {
+        const signature = &proto_entry.decl.functions[method_index];
+        const method_types = try self.protocolMethodTypes(proto_entry, signature, type_args);
+        return .{
+            .name = try cloneBytes(self.allocator, self.interner.get(signature.name)),
+            .arity = @intCast(signature.params.len),
+            .extra_param_types = method_types.extra_params,
+            .return_type = method_types.result,
+            .raises = self.callableInstantiationMethodRaises(family_name, @intCast(method_index)),
+        };
+    }
+
+    /// The types in the signature of a protocol method.
+    const ProtocolMethodTypes = struct {
+        /// Of the parameters after the receiver.
+        extra_params: []const ZigType,
+        result: ZigType,
+    };
+
+    /// Lower the types in `signature`, a method of `proto_entry`, with the
+    /// protocol's formal type parameters bound to `type_args`: `Callable`'s
+    /// `args` and `result` become the argument tuple and the result of the
+    /// closure's own type.
+    ///
+    /// Whatever needs a type of a protocol method takes it from here: the
+    /// method's slot in the vtable type, the adapters the impls put in the
+    /// slot (both `protocolVTableSlot`) and the calls through it
+    /// (`findProtocolMethodSlotForReceiver`). They have to agree, since the
+    /// backend emits each of them with the types its record names.
+    ///
+    /// An unannotated parameter lowers to `.any`, an absent return type to
+    /// `.void`.
+    fn protocolMethodTypes(
+        self: *IrBuilder,
+        proto_entry: *const scope_mod.ProtocolEntry,
+        signature: *const ast.ProtocolFunctionSig,
+        type_args: ProtocolFormalBindings.Args,
+    ) TypeWalkError!ProtocolMethodTypes {
+        const bindings: ProtocolFormalBindings = .{ .names = proto_entry.decl.type_params, .args = type_args };
+        const extra_params = try self.allocator.alloc(ZigType, signature.params.len -| 1);
+        for (extra_params, 1..) |*extra_param, param_index| {
+            extra_param.* = if (signature.params[param_index].type_annotation) |annotation|
+                try self.astTypeExprToZigTypeForProtocolBound(annotation, bindings)
+            else
+                .any;
+        }
+        return .{
+            .extra_params = extra_params,
+            .result = if (signature.return_type) |return_type|
+                try self.astTypeExprToZigTypeForProtocolBound(return_type, bindings)
+            else
+                .void,
+        };
+    }
+
+    /// Whether the method at `method_index` of `proto_entry` declares its
+    /// receiver as consuming (`state :: unique Enumerable(element)`).
+    fn protocolMethodConsumesReceiver(proto_entry: *const scope_mod.ProtocolEntry, method_index: usize) bool {
+        const params = proto_entry.decl.functions[method_index].params;
+        return params.len > 0 and params[0].ownership == .unique;
     }
 
     /// Emit a `protocol_vtable_instance_def` for a parametric protocol
@@ -17493,76 +17450,50 @@ pub const IrBuilder = struct {
         impl_entry: *const scope_mod.ImplEntry,
         mangled_proto: []const u8,
         target_name: []const u8,
-        protocol_type_args: []const *const ast.TypeExpr,
-        raises_row: ?[]const bool,
     ) !void {
         const instance_type_name = try protocolVTableInstanceName(self.allocator, mangled_proto, target_name);
         const methods = try self.allocator.alloc(ProtocolVTableInstanceMethod, proto_entry.decl.functions.len);
-        for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
-            const method_name = self.interner.get(fn_sig.name);
-            const arity: u32 = @intCast(fn_sig.params.len);
-            const extra_count = if (fn_sig.params.len > 0) fn_sig.params.len - 1 else 0;
-            const extra_param_types = try self.allocator.alloc(ZigType, extra_count);
-            if (extra_count > 0) {
-                for (fn_sig.params[1..], 0..) |param, param_index| {
-                    extra_param_types[param_index] = try self.protocolMethodTypeWithFormals(
-                        param.type_annotation,
-                        proto_entry.decl.type_params,
-                        protocol_type_args,
-                        .any,
-                    );
-                }
-            }
-            const return_zig_type = try self.protocolMethodTypeWithFormals(
-                fn_sig.return_type,
-                proto_entry.decl.type_params,
-                protocol_type_args,
-                .void,
+        for (methods, 0..) |*method, method_index| {
+            const slot = try self.protocolVTableSlot(
+                proto_entry,
+                method_index,
+                mangled_proto,
+                .{ .ast_exprs = impl_entry.decl.protocol_type_args },
             );
-            // The adapter's error-union return is the INSTANTIATION JOIN
-            // (the shared vtable slot's `raises`), not this impl's own
-            // effect — so a pure impl's adapter in a mixed instantiation
-            // still matches its slot type (its payload coerces into the
-            // union). Keyed by protocol-method index, matching the slot.
-            const method_raises = if (raises_row) |row| (method_index < row.len and row[method_index]) else false;
-            const receiver_consuming = fn_sig.params.len > 0 and fn_sig.params[0].ownership == .unique;
+            const receiver_consuming = protocolMethodConsumesReceiver(proto_entry, method_index);
             // Resolve the IMPL's declared return type for this method
             // (the concrete shape the monomorphized impl function
             // actually returns) and derive the adapter's bridging plan
             // against the substituted slot type.
             const impl_return_zig_type: ?ZigType = blk: {
-                const impl_fn = self.findImplFunctionDecl(impl_entry, method_name, arity) orelse break :blk null;
+                const impl_fn = self.findImplFunctionDecl(impl_entry, slot.name, slot.arity) orelse break :blk null;
                 if (impl_fn.clauses.len == 0) break :blk null;
                 const impl_return_annotation = impl_fn.clauses[0].return_type orelse break :blk null;
                 break :blk try self.astTypeExprToZigTypeForProtocol(impl_return_annotation);
             };
             var reuse_claimed = false;
             const return_glue = try self.computeVTableReturnGlue(
-                return_zig_type,
+                slot.return_type,
                 impl_return_zig_type,
                 target_name,
                 receiver_consuming,
                 &reuse_claimed,
             );
-            methods[method_index] = .{
-                .method_name = try cloneBytes(self.allocator, method_name),
-                .arity = arity,
-                .extra_param_types = extra_param_types,
-                .return_type = return_zig_type,
-                .raises = method_raises,
+            method.* = .{
+                .slot = slot,
                 .receiver_consuming = receiver_consuming,
                 .return_glue = return_glue,
             };
         }
+        // The impl's groups are spliced onto its concrete target struct, so
+        // its methods are emitted with that struct's packed prefix.
+        const impl_module = try self.structNameToPrefix(impl_entry.target_type);
         try type_defs.append(self.allocator, .{
             .name = instance_type_name,
             .kind = .{ .protocol_vtable_instance_def = .{
                 .protocol_name = try cloneBytes(self.allocator, mangled_proto),
                 .target_type_name = try cloneBytes(self.allocator, target_name),
-                // The impl's groups are spliced onto its concrete target
-                // struct, so its methods are emitted with that struct's
-                // packed prefix.
-                .impl_module = try self.structNameToPrefix(impl_entry.target_type),
+                .impl_module = impl_module,
                 .methods = methods,
             } },
         });
@@ -17652,47 +17583,6 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// Resolve a parametric protocol method's param/return type
-    /// annotation to a `ZigType`, substituting every reference to a
-    /// formal type-parameter name (`args`, `result`, `element`) with the
-    /// impl's concrete type-argument AST expression at the matching
-    /// position — recursively, through composite annotations (tuples,
-    /// list/map element types, parametric applications, nested
-    /// parametric-protocol applications). `fallback` is returned for an
-    /// absent annotation (`.any` for params, `.void` for returns),
-    /// matching the non-parametric helpers.
-    fn protocolMethodTypeWithFormals(
-        self: *IrBuilder,
-        type_annotation: ?*const ast.TypeExpr,
-        formal_names: []const ast.StringId,
-        protocol_type_args: []const *const ast.TypeExpr,
-        fallback: ZigType,
-    ) TypeWalkError!ZigType {
-        return try self.protocolMethodTypeBound(
-            type_annotation,
-            formal_names,
-            .{ .ast_exprs = protocol_type_args },
-            fallback,
-        );
-    }
-
-    /// `protocolMethodTypeWithFormals` generalized over the concrete
-    /// side of the substitution: AST type-argument expressions (impl
-    /// declarations) or HIR TypeIds (store-discovered instantiations).
-    fn protocolMethodTypeBound(
-        self: *IrBuilder,
-        type_annotation: ?*const ast.TypeExpr,
-        formal_names: []const ast.StringId,
-        protocol_args: ProtocolFormalBindings.Args,
-        fallback: ZigType,
-    ) TypeWalkError!ZigType {
-        const ann = type_annotation orelse return fallback;
-        return try self.astTypeExprToZigTypeForProtocolBound(ann, .{
-            .names = formal_names,
-            .args = protocol_args,
-        });
-    }
-
     /// If `type_expr` is a bare reference to one of `formal_names` (a
     /// lowercase `.variable` or an uppercase nullary `.name`), return its
     /// index in the formal list. Used to substitute a parametric
@@ -17751,23 +17641,8 @@ pub const IrBuilder = struct {
             ProtocolVTableInstanceMethod,
             proto_entry.decl.functions.len,
         );
-        for (proto_entry.decl.functions, 0..) |proto_fn_sig, method_index| {
-            const method_name = self.interner.get(proto_fn_sig.name);
-            const arity: u32 = @intCast(proto_fn_sig.params.len);
-            const extra_count = if (proto_fn_sig.params.len > 0) proto_fn_sig.params.len - 1 else 0;
-            const extra_param_types = try self.allocator.alloc(ZigType, extra_count);
-            if (extra_count > 0) {
-                for (proto_fn_sig.params[1..], 0..) |param, param_index| {
-                    extra_param_types[param_index] = try self.protocolParamTypeToZigType(param.type_annotation);
-                }
-            }
-            const return_zig_type = try self.protocolReturnTypeToZigType(proto_fn_sig.return_type);
-            methods[method_index] = .{
-                .method_name = try cloneBytes(self.allocator, method_name),
-                .arity = arity,
-                .extra_param_types = extra_param_types,
-                .return_type = return_zig_type,
-            };
+        for (methods, 0..) |*method, method_index| {
+            method.* = .{ .slot = try self.protocolVTableSlot(proto_entry, method_index, protocol_name, .{ .type_ids = &.{} }) };
         }
 
         try type_defs.append(self.allocator, .{
@@ -18082,7 +17957,7 @@ pub const IrBuilder = struct {
         receiver_type_id: hir_mod.TypeId,
     ) TypeWalkError!?ProtocolMethodSlot {
         const graph = self.scope_graph orelse return null;
-        for (graph.protocols.items) |proto_entry| {
+        for (graph.protocols.items) |*proto_entry| {
             // `protocol_name_text` is the protocol's type name
             // (`declarationTypeName`), as `.protocol_box` names carry it.
             if (!self.protocolNameEqualsText(proto_entry.name, protocol_name_text)) continue;
@@ -18099,17 +17974,10 @@ pub const IrBuilder = struct {
                 break :blk rt.protocol_constraint.type_params;
             };
 
-            for (proto_entry.decl.functions, 0..) |fn_sig, idx| {
+            for (proto_entry.decl.functions, 0..) |*fn_sig, idx| {
                 const fn_name = self.interner.get(fn_sig.name);
                 if (!std.mem.eql(u8, fn_name, method_name_text)) continue;
-                const return_zig_type = if (proto_entry.decl.type_params.len == 0)
-                    try self.protocolReturnTypeToZigType(fn_sig.return_type)
-                else
-                    try self.protocolReturnTypeWithFormalTypeIds(
-                        fn_sig.return_type,
-                        proto_entry.decl.type_params,
-                        receiver_type_args,
-                    );
+                const method_types = try self.protocolMethodTypes(proto_entry, fn_sig, .{ .type_ids = receiver_type_args });
                 const return_type_id = if (proto_entry.decl.type_params.len == 0)
                     try self.protocolReturnTypeId(fn_sig.return_type)
                 else
@@ -18121,32 +17989,14 @@ pub const IrBuilder = struct {
                 return .{
                     .method_index = @intCast(idx),
                     .arity = @intCast(fn_sig.params.len),
-                    .return_type = return_zig_type,
+                    .return_type = method_types.result,
                     .return_type_id = return_type_id,
-                    .receiver_consuming = fn_sig.params.len > 0 and fn_sig.params[0].ownership == .unique,
+                    .receiver_consuming = protocolMethodConsumesReceiver(proto_entry, idx),
                 };
             }
             return null;
         }
         return null;
-    }
-
-    /// Resolve a parametric protocol method's return type, substituting
-    /// every reference to a formal type-param name with the receiver's
-    /// concrete type-argument TypeId (mapped through
-    /// `typeIdToZigTypeWithStore`) — recursively, through composite
-    /// annotations, mirroring `protocolMethodTypeWithFormals`.
-    fn protocolReturnTypeWithFormalTypeIds(
-        self: *IrBuilder,
-        return_type: ?*const ast.TypeExpr,
-        formal_names: []const ast.StringId,
-        receiver_type_args: []const hir_mod.TypeId,
-    ) TypeWalkError!ZigType {
-        const ret = return_type orelse return .void;
-        return normalizeProtocolReturnZigType(try self.astTypeExprToZigTypeForProtocolBound(ret, .{
-            .names = formal_names,
-            .args = .{ .type_ids = receiver_type_args },
-        }));
     }
 
     /// Resolve a protocol method's return type to the HIR TypeId used by
@@ -18163,7 +18013,7 @@ pub const IrBuilder = struct {
         return try self.resolveConcreteAppliedTypeId(ret);
     }
 
-    /// HIR-TypeId counterpart of `protocolReturnTypeWithFormalTypeIds`.
+    /// `protocolReturnTypeId` for a method of a parametric protocol.
     /// Handles the common parametric-protocol return shape where the method
     /// returns one of the protocol's formal type parameters, e.g.
     /// `Callable(args, result).call -> result`.
@@ -18178,40 +18028,6 @@ pub const IrBuilder = struct {
             if (idx < receiver_type_args.len) return receiver_type_args[idx];
         }
         return try self.protocolReturnTypeId(ret);
-    }
-
-    /// Convert a protocol method's parameter or return type
-    /// annotation to a `ZigType` suitable for use in the vtable's
-    /// function-pointer field type. Phase 1.2.5.a handles primitive
-    /// names (`i64`, `String`, `Atom`, `Bool`, etc.); structured
-    /// types (`Option(T)`, optional, list, etc.) fall back to a
-    /// `.struct_ref` of the spelled-out name so the ZIR backend
-    /// emits an `@import("<Name>").<Name>` lookup. Phase 1.2.5.b
-    /// extends this to the full type-store path (including
-    /// `protocol_constraint`) once the type-store plumbing lands.
-    ///
-    /// Unannotated parameters (rare — only `(self)` style sugars)
-    /// fall back to `.any`, which becomes Zig's `anytype` at the
-    /// emission layer; the dispatch site is still well-typed
-    /// because the box transports a concrete pointer regardless.
-    fn protocolParamTypeToZigType(
-        self: *IrBuilder,
-        type_annotation: ?*const ast.TypeExpr,
-    ) TypeWalkError!ZigType {
-        const ann = type_annotation orelse return .any;
-        return try self.astTypeExprToZigTypeForProtocol(ann);
-    }
-
-    fn protocolReturnTypeToZigType(
-        self: *IrBuilder,
-        return_type: ?*const ast.TypeExpr,
-    ) TypeWalkError!ZigType {
-        const ret = return_type orelse return .void;
-        return normalizeProtocolReturnZigType(try self.astTypeExprToZigTypeForProtocol(ret));
-    }
-
-    fn normalizeProtocolReturnZigType(zig_type: ZigType) ZigType {
-        return if (zig_type == .nil) .void else zig_type;
     }
 
     /// Minimal AST `TypeExpr` → IR `ZigType` resolver for protocol
@@ -27959,9 +27775,9 @@ test "IR emits protocol_vtable_instance_def for every reachable pub impl" {
     try std.testing.expectEqualStrings("Friendly", inst_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), inst_def.methods.len);
 
-    // The slot's `method_name` matches the protocol's.
-    const slot = inst_def.methods[0];
-    try std.testing.expectEqualStrings("hello", slot.method_name);
+    // The entry fills the protocol's slot.
+    const slot = inst_def.methods[0].slot;
+    try std.testing.expectEqualStrings("hello", slot.name);
     try std.testing.expectEqual(@as(u32, 1), slot.arity);
     try std.testing.expectEqual(@as(usize, 0), slot.extra_param_types.len);
     try std.testing.expectEqual(ZigType.string, slot.return_type);
@@ -28381,7 +28197,7 @@ test "IR vtable emission survives Program.clone (deep-copy correctness)" {
     try std.testing.expectEqualStrings("Counter", inst_def.protocol_name);
     try std.testing.expectEqualStrings("Tick", inst_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), inst_def.methods.len);
-    try std.testing.expectEqualStrings("current", inst_def.methods[0].method_name);
+    try std.testing.expectEqualStrings("current", inst_def.methods[0].slot.name);
 }
 
 // ============================================================
@@ -28911,7 +28727,7 @@ test "IR emits per-instantiation vtables for parametric impls" {
     try std.testing.expectEqualStrings("Mark", inst_def.protocol_name);
     try std.testing.expectEqualStrings("Tag_i64", inst_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), inst_def.methods.len);
-    try std.testing.expectEqualStrings("label", inst_def.methods[0].method_name);
+    try std.testing.expectEqualStrings("label", inst_def.methods[0].slot.name);
 }
 
 test "ZigType.protocol_box round-trips through cloneZigType / cloneProgram" {
@@ -29269,7 +29085,7 @@ test "IR emits protocol_dispatch when method call's receiver is a protocol_box" 
 test "protocol_dispatch Nil return leaves destination ownership trivial" {
     // Regression for `Enumerable.dispose/1`: protocol dispatch carries both a
     // Zig ABI return type and HIR ownership metadata. A method returning `Nil`
-    // lowers to Zig `void`; its destination local must stay trivial even when
+    // is Zig `void` in the backend; its destination local must stay trivial even when
     // the receiver is an ARC-managed parametric protocol box. Otherwise drop
     // insertion schedules a release that the ZIR backend lowers to
     // `ArcRuntime.releaseAny(void)`.
@@ -29305,7 +29121,7 @@ test "protocol_dispatch Nil return leaves destination ownership trivial" {
             for (block.instructions) |instr| {
                 if (instr != .protocol_dispatch) continue;
                 const dispatch = instr.protocol_dispatch;
-                try std.testing.expect(dispatch.return_type == .void);
+                try std.testing.expect(dispatch.return_type == .nil);
                 try std.testing.expect(dispatch.dest < func.local_ownership.len);
                 try std.testing.expectEqual(
                     OwnershipClass.trivial,

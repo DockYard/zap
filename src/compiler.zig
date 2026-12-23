@@ -7819,13 +7819,7 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             if (!std.mem.eql(u8, left_vt.protocol_name, right_vt.protocol_name)) break :blk false;
             if (left_vt.methods.len != right_vt.methods.len) break :blk false;
             for (left_vt.methods, right_vt.methods) |left_method, right_method| {
-                if (!std.mem.eql(u8, left_method.name, right_method.name)) break :blk false;
-                if (left_method.arity != right_method.arity) break :blk false;
-                if (left_method.extra_param_types.len != right_method.extra_param_types.len) break :blk false;
-                for (left_method.extra_param_types, right_method.extra_param_types) |left_param, right_param| {
-                    if (!zigTypeEqual(left_param, right_param)) break :blk false;
-                }
-                if (!zigTypeEqual(left_method.return_type, right_method.return_type)) break :blk false;
+                if (!protocolVTableSlotEqual(left_method, right_method)) break :blk false;
             }
             break :blk true;
         },
@@ -7842,18 +7836,22 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             if (!std.mem.eql(u8, left_inst.target_type_name, right_inst.target_type_name)) break :blk false;
             if (left_inst.methods.len != right_inst.methods.len) break :blk false;
             for (left_inst.methods, right_inst.methods) |left_method, right_method| {
-                if (!std.mem.eql(u8, left_method.method_name, right_method.method_name)) break :blk false;
                 if (!optionalStringEql(left_method.impl_local_symbol, right_method.impl_local_symbol)) break :blk false;
-                if (left_method.arity != right_method.arity) break :blk false;
-                if (left_method.extra_param_types.len != right_method.extra_param_types.len) break :blk false;
-                for (left_method.extra_param_types, right_method.extra_param_types) |left_param, right_param| {
-                    if (!zigTypeEqual(left_param, right_param)) break :blk false;
-                }
-                if (!zigTypeEqual(left_method.return_type, right_method.return_type)) break :blk false;
+                if (!protocolVTableSlotEqual(left_method.slot, right_method.slot)) break :blk false;
             }
             break :blk true;
         },
     };
+}
+
+fn protocolVTableSlotEqual(left: ir.ProtocolVTableMethod, right: ir.ProtocolVTableMethod) bool {
+    if (!std.mem.eql(u8, left.name, right.name)) return false;
+    if (left.arity != right.arity) return false;
+    if (left.extra_param_types.len != right.extra_param_types.len) return false;
+    for (left.extra_param_types, right.extra_param_types) |left_param, right_param| {
+        if (!zigTypeEqual(left_param, right_param)) return false;
+    }
+    return zigTypeEqual(left.return_type, right.return_type);
 }
 
 fn zigTypeEqual(left: ir.ZigType, right: ir.ZigType) bool {

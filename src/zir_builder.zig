@@ -1685,25 +1685,9 @@ pub const ZirDriver = struct {
         var param_refs: std.ArrayListUnmanaged(u32) = .empty;
         defer param_refs.deinit(self.allocator);
         for (fn_type.params) |param_type| {
-            try param_refs.append(self.allocator, try self.emitClosureSignatureTypeRef(param_type));
+            try param_refs.append(self.allocator, try self.emitSignatureTypeRef(param_type));
         }
-        const payload_ret_ref = try self.emitClosureSignatureTypeRef(fn_type.return_type.*);
-        // Phase 4 — a RAISING devirtualized closure's bare-fn-ptr type renders
-        // `*const fn(P...) anyerror!T`: wrap the payload return in the
-        // recoverable-raise error union so the lifted `call` method's actual
-        // `anyerror!T` return matches the slot and the call site unwraps. A
-        // pure closure (`raises == false`) keeps the plain payload return — no
-        // spurious error union, the zero-overhead devirtualized shape is
-        // unchanged.
-        const ret_ref = if (fn_type.raises) blk: {
-            const eu = zir_builder_emit_error_union_type(
-                self.handle,
-                @intFromEnum(Zir.Inst.Ref.anyerror_type),
-                payload_ret_ref,
-            );
-            if (eu == error_ref) return error.EmitFailed;
-            break :blk eu;
-        } else payload_ret_ref;
+        const ret_ref = try self.emitReturnTypeRef(fn_type.return_type.*, fn_type.raises);
         const ref = zir_builder_emit_func_ptr_type(
             self.handle,
             param_refs.items.ptr,
@@ -1714,26 +1698,47 @@ pub const ZirDriver = struct {
         return ref;
     }
 
-    /// Resolve a single closure-signature component (a parameter type or
-    /// the return type) to a ZIR type Ref. Primitives map to well-known
-    /// Refs; a bare `void` return maps to the well-known `void_type` Ref
-    /// (a `fn() -> i64`-style closure always has a concrete return, but a
-    /// nested `void` element must still resolve); everything else is
-    /// emitted inline via `emitImportedTypeRef` so its support
-    /// instructions land in the func-ptr type's body.
+    /// The return type of a function that returns a value of `zig_type`
+    /// and, when `raises`, may raise instead. A raising function returns the
+    /// recoverable-raise error union `anyerror!T`, so everything that names
+    /// its type (a closure type, a vtable slot) wraps the payload the same
+    /// way and the caller unwraps it. A function that cannot raise keeps the
+    /// plain payload.
+    fn emitReturnTypeRef(self: *ZirDriver, zig_type: ir.ZigType, raises: bool) BuildError!u32 {
+        const payload_ref = try self.emitSignatureTypeRef(zig_type);
+        if (!raises) return payload_ref;
+        const ref = zir_builder_emit_error_union_type(self.handle, @intFromEnum(Zir.Inst.Ref.anyerror_type), payload_ref);
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
+    }
+
+    /// The type in which a function takes or returns a value of `zig_type`.
+    /// Whatever names a function's signature is built from it: a closure
+    /// type, a vtable slot, the functions behind the slot, and the function's
+    /// own declaration for the types that differ (`emitTypedParam`,
+    /// `emitComplexReturnType`). It is `emitImportedTypeRef`'s type but for
+    /// the values that functions pass in a form of their own:
     ///
-    /// Zap's `Nil` is that same `void`: an ordinary Zap function declared
-    /// `-> Nil` gets `mapReturnType`'s `0` and so is emitted with an
-    /// INFERRED (`void`) Zig return. A `fn(..) -> Nil` VALUE must therefore
-    /// resolve to `*const fn(..) void` — without this arm `Nil` fell through
-    /// to `emitImportedTypeRef`, which has no `.nil` case, so every concrete
-    /// `fn(..) -> Nil` type position (a `receive fn() -> Nil`, a container
-    /// element) failed to emit.
-    fn emitClosureSignatureTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
+    ///   - `Nil`, the result of a function that returns nothing: Zig's
+    ///     `void`.
+    ///   - An enum (a union without payloads): its variant's atom, a `u32`.
+    ///     Variant values, `case` dispatch and the `:zig.` bridges all use
+    ///     the atom; no value ever has the declared enum type.
+    ///   - A recursive struct: a pointer to it (`boxRecursiveZigType`).
+    ///
+    /// Any support instructions land in the active body.
+    fn emitSignatureTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
+        if (self.wellKnownSignatureTypeRef(zig_type)) |ref| return ref;
+        return self.emitImportedTypeRef(try self.boxRecursiveZigType(zig_type));
+    }
+
+    /// `emitSignatureTypeRef` for the types that need no instruction; null
+    /// for the others.
+    fn wellKnownSignatureTypeRef(self: *const ZirDriver, zig_type: ir.ZigType) ?u32 {
         if (zig_type == .void or zig_type == .nil) return @intFromEnum(Zir.Inst.Ref.void_type);
+        if (self.zigTypeIsEnum(zig_type)) return @intFromEnum(Zir.Inst.Ref.u32_type);
         const simple = mapReturnType(zig_type);
-        if (simple != 0) return simple;
-        return try self.emitImportedTypeRef(zig_type);
+        return if (simple != 0) simple else null;
     }
 
     fn emitClosureEnvParam(self: *ZirDriver, captures: []const ir.Capture) BuildError!u32 {
@@ -2535,14 +2540,13 @@ pub const ZirDriver = struct {
     // string_bytes; types cross only as type instructions.
     // -------------------------------------------------------------------
 
-    /// Declare a compound (instruction-computed) return type on the
-    /// active function: emit the type, harvest its instructions into the
-    /// ret_ty body, and route through `set_custom_return_type`.
-    fn setSyntheticCustomReturnType(self: *ZirDriver, zig_type: ir.ZigType) BuildError!void {
+    /// Make `type_ref` the return type of the open function. The
+    /// instructions emitted since the body held `before` of them build the
+    /// type; they move into the function's return type body, which Sema
+    /// analyzes on its own.
+    fn setReturnTypeFromBody(self: *ZirDriver, before: u32, type_ref: u32) BuildError!void {
         var support: std.ArrayListUnmanaged(u32) = .empty;
         defer support.deinit(self.allocator);
-        const before = zir_builder_get_body_inst_count(self.handle);
-        const type_ref = try self.emitImportedTypeRef(zig_type);
         try self.captureBodyInsts(before, &support);
         const result_inst = zir_builder_ref_to_inst_index(self.handle, type_ref);
         if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
@@ -2633,58 +2637,54 @@ pub const ZirDriver = struct {
         return ref;
     }
 
-    /// A type ref usable at vtable slot/return/param positions. Handles
-    /// the shapes `emitImportedTypeRef` rejects (void / nil / noreturn)
-    /// with the same spellings the deleted text renderer used; `any`
-    /// lowers to the generic `anytype` ref (`.none`) — at fn-pointer
-    /// positions the fork emits an untyped (`param_anytype`) parameter
-    /// or a generic (`-> anytype`) return for it.
-    fn emitVTableTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
+    /// The type of a parameter that takes a value of `zig_type`
+    /// (`emitSignatureTypeRef`), in a vtable slot and in a function. `any` is
+    /// an untyped (`anytype`) parameter, the `.none` ref. A `Nil` argument is
+    /// Zig's `null` or `void`, by whether it is a literal or a function's
+    /// result; `?void` takes both.
+    fn emitParamTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
         switch (zig_type) {
-            .void => return @intFromEnum(Zir.Inst.Ref.void_type),
-            .never => return @intFromEnum(Zir.Inst.Ref.noreturn_type),
             .any => return @intFromEnum(Zir.Inst.Ref.none),
             .nil => {
                 const opt_ref = zir_builder_emit_optional_type(self.handle, @intFromEnum(Zir.Inst.Ref.void_type));
                 if (opt_ref == error_ref) return error.EmitFailed;
                 return opt_ref;
             },
-            else => return self.emitImportedTypeRef(zig_type),
+            else => return self.emitSignatureTypeRef(zig_type),
         }
     }
 
-    /// Emit a function parameter whose type may be instruction-computed.
-    /// Compound type instructions are harvested into the param's own
-    /// (self-contained) type body so Nav analysis resolves them before
-    /// the runtime body exists — the same contract `emitTypedParam`
-    /// follows.
+    /// The return type of the vtable slot `slot`. `any` is an inferred
+    /// return type, the `.none` ref: the legal typed shape of a slot whose
+    /// type Zig cannot spell (`Concatenable.concat`). It has the errors the
+    /// function raises in it already.
+    fn emitVTableReturnTypeRef(self: *ZirDriver, slot: ir.ProtocolVTableMethod) BuildError!u32 {
+        if (slot.return_type == .any) return @intFromEnum(Zir.Inst.Ref.none);
+        return self.emitReturnTypeRef(slot.return_type, slot.raises);
+    }
+
+    /// Emit a function parameter that takes a value of `zig_type`
+    /// (`emitParamTypeRef`). The instructions that build the type go into
+    /// the parameter's own (self-contained) type body, so Nav analysis
+    /// resolves them before the runtime body exists.
     fn emitParamOfZigType(self: *ZirDriver, name: []const u8, zig_type: ir.ZigType) BuildError!u32 {
-        // `any` — an untyped (`anytype`) parameter: the fork's `addParam`
-        // treats `.none` as anytype directly, no type body needed.
-        if (zig_type == .any) {
-            const ref = zir_builder_emit_param(self.handle, name.ptr, @intCast(name.len), @intFromEnum(Zir.Inst.Ref.none));
-            if (ref == error_ref) return error.EmitFailed;
-            return ref;
-        }
-        const simple = mapReturnType(zig_type);
-        if (simple != 0) {
-            const ref = zir_builder_emit_param(self.handle, name.ptr, @intCast(name.len), simple);
-            if (ref == error_ref) return error.EmitFailed;
-            return ref;
-        }
         var support: std.ArrayListUnmanaged(u32) = .empty;
         defer support.deinit(self.allocator);
         const before = zir_builder_get_body_inst_count(self.handle);
-        const type_ref = try self.emitVTableTypeRef(zig_type);
+        const type_ref = try self.emitParamTypeRef(zig_type);
         try self.captureBodyInsts(before, &support);
-        const ref = zir_builder_emit_param_type_body(
-            self.handle,
-            name.ptr,
-            @intCast(name.len),
-            support.items.ptr,
-            @intCast(support.items.len),
-            type_ref,
-        );
+        const ref = if (support.items.len == 0)
+            // A well-known type, or `anytype`.
+            zir_builder_emit_param(self.handle, name.ptr, @intCast(name.len), type_ref)
+        else
+            zir_builder_emit_param_type_body(
+                self.handle,
+                name.ptr,
+                @intCast(name.len),
+                support.items.ptr,
+                @intCast(support.items.len),
+                type_ref,
+            );
         if (ref == error_ref) return error.EmitFailed;
         return ref;
     }
@@ -2715,44 +2715,34 @@ pub const ZirDriver = struct {
         return ref;
     }
 
-    /// Declare the return type of a synthetic vtable helper/adapter:
-    /// primitives ride the scalar ref passed to `begin_func`; compound
-    /// types are captured into the ret_ty body via
-    /// `set_custom_return_type`; `raises` wraps the established payload
-    /// in the recoverable-raise error union (`anyerror!T` at the ZIR
-    /// level) exactly as the deleted text renderer spelled it.
-    fn setSyntheticReturnType(self: *ZirDriver, zig_type: ir.ZigType, raises: bool) BuildError!void {
-        if (zig_type == .any) {
-            // `-> anytype` — a generic (inferred) return, the legal typed
-            // shape for the generic protocol slots the text renderer
-            // spelled as `anytype` (Concatenable.concat). The fn-ptr
-            // slots carry the same genericity through `.none` refs; an
-            // inferred-error-union wrap over a generic payload has no
-            // consumer (no raising generic-return protocol method
-            // exists), so `raises` composes nothing here.
-            if (zir_builder_set_generic_return_type(self.handle) != 0)
-                return error.EmitFailed;
+    /// Open the function `name`, which an instance puts in the vtable slot
+    /// `slot` or which calls through the slot, with the slot's return type.
+    fn beginVTableSlotFunc(self: *ZirDriver, name: []const u8, slot: ir.ProtocolVTableMethod) BuildError!void {
+        // A function takes a well-known return type when it begins; any
+        // other is built inside it.
+        const well_known_ref = if (slot.raises) null else self.wellKnownSignatureTypeRef(slot.return_type);
+        if (zir_builder_begin_func(self.handle, name.ptr, @intCast(name.len), well_known_ref orelse 0) != 0)
+            return error.EmitFailed;
+        if (well_known_ref != null) return;
+
+        const before = zir_builder_get_body_inst_count(self.handle);
+        const return_ref = try self.emitVTableReturnTypeRef(slot);
+        if (return_ref == @intFromEnum(Zir.Inst.Ref.none)) {
+            if (zir_builder_set_generic_return_type(self.handle) != 0) return error.EmitFailed;
             return;
         }
-        if (zig_type == .nil) {
-            // `?void` — the text renderer's spelling of a nil return.
-            if (zir_builder_set_optional_return_type(self.handle) != 0)
-                return error.EmitFailed;
-        } else if (zig_type != .void and mapReturnType(zig_type) == 0) {
-            try self.setSyntheticCustomReturnType(zig_type);
-        }
-        if (raises) {
-            const err_name = "ZapRaise";
-            if (zir_builder_set_error_union_return_type(self.handle, err_name.ptr, @intCast(err_name.len)) != 0)
-                return error.EmitFailed;
-        }
+        try self.setReturnTypeFromBody(before, return_ref);
     }
 
-    /// Open a synthetic vtable function with its return type declared.
-    fn beginSyntheticFunc(self: *ZirDriver, name: []const u8, ret: ir.ZigType, raises: bool) BuildError!void {
-        if (zir_builder_begin_func(self.handle, name.ptr, @intCast(name.len), mapReturnType(ret)) != 0)
-            return error.EmitFailed;
-        try self.setSyntheticReturnType(ret, raises);
+    /// Emit the parameters of a function opened by `beginVTableSlotFunc`
+    /// after its first one, with the slot's parameter types. Appends their
+    /// refs to `arg_refs`.
+    fn emitVTableSlotParams(self: *ZirDriver, slot: ir.ProtocolVTableMethod, arg_refs: *std.ArrayListUnmanaged(u32)) BuildError!void {
+        for (slot.extra_param_types, 0..) |param_type, param_index| {
+            const arg_name = try std.fmt.allocPrint(self.allocator, "arg{d}", .{param_index});
+            defer self.allocator.free(arg_name);
+            try arg_refs.append(self.allocator, try self.emitParamOfZigType(arg_name, param_type));
+        }
     }
 
     /// Emit the `const zap_runtime = @import("zap_runtime");` namespace
@@ -2809,18 +2799,14 @@ pub const ZirDriver = struct {
     /// `*const fn (data_ptr: ?*anyopaque, arg0: T0, ...) RT` — one
     /// vtable method-slot type (default calling convention; see the
     /// plain-struct rationale in `emitProtocolVTableDeclaration`).
-    fn emitVTableSlotFnPtrType(self: *ZirDriver, method: ir.ProtocolVTableMethod) BuildError!u32 {
+    fn emitVTableSlotFnPtrType(self: *ZirDriver, slot: ir.ProtocolVTableMethod) BuildError!u32 {
         var param_refs: std.ArrayListUnmanaged(u32) = .empty;
         defer param_refs.deinit(self.allocator);
         try param_refs.append(self.allocator, try self.emitErasedReceiverType());
-        for (method.extra_param_types) |param_zt| {
-            try param_refs.append(self.allocator, try self.emitVTableTypeRef(param_zt));
+        for (slot.extra_param_types) |param_type| {
+            try param_refs.append(self.allocator, try self.emitParamTypeRef(param_type));
         }
-        var return_ref = try self.emitVTableTypeRef(method.return_type);
-        if (method.raises) {
-            return_ref = zir_builder_emit_error_union_type(self.handle, @intFromEnum(Zir.Inst.Ref.anyerror_type), return_ref);
-            if (return_ref == error_ref) return error.EmitFailed;
-        }
+        const return_ref = try self.emitVTableReturnTypeRef(slot);
         const slot_type = zir_builder_emit_func_ptr_type(self.handle, param_refs.items.ptr, @intCast(param_refs.items.len), return_ref);
         if (slot_type == error_ref) return error.EmitFailed;
         return slot_type;
@@ -3042,31 +3028,27 @@ pub const ZirDriver = struct {
     /// `dispatch_<method>(box, args...)` — one consumption-site helper
     /// per protocol method: recover the typed vtable and invoke the
     /// indirect slot with `box.data_ptr` as the implicit receiver.
-    fn emitVTableDispatchHelper(self: *ZirDriver, module_name: []const u8, method: ir.ProtocolVTableMethod) BuildError!void {
+    fn emitVTableDispatchHelper(self: *ZirDriver, module_name: []const u8, slot: ir.ProtocolVTableMethod) BuildError!void {
         // pub fn dispatch_<m>(box: zap_runtime.ProtocolBox, arg0: T0, ...) RT {
         //     const vt: *const <Name> = @ptrCast(@alignCast(box.vtable.?));
         //     return vt.<m>(box.data_ptr, arg0, ...);
         // }
-        const helper_name = try std.fmt.allocPrint(self.allocator, "dispatch_{s}", .{method.name});
+        const helper_name = try std.fmt.allocPrint(self.allocator, "dispatch_{s}", .{slot.name});
         defer self.allocator.free(helper_name);
 
-        try self.beginSyntheticFunc(helper_name, method.return_type, method.raises);
+        try self.beginVTableSlotFunc(helper_name, slot);
 
         const box_ref = try self.emitVTableBoxParam("box");
         var arg_refs: std.ArrayListUnmanaged(u32) = .empty;
         defer arg_refs.deinit(self.allocator);
-        for (method.extra_param_types, 0..) |param_zt, param_index| {
-            const arg_name = try std.fmt.allocPrint(self.allocator, "arg{d}", .{param_index});
-            defer self.allocator.free(arg_name);
-            try arg_refs.append(self.allocator, try self.emitParamOfZigType(arg_name, param_zt));
-        }
+        try self.emitVTableSlotParams(slot, &arg_refs);
 
         const box_vtable = try self.emitFieldValOf(box_ref, "vtable");
         const vt_erased = zir_builder_emit_optional_payload_unsafe(self.handle, box_vtable);
         if (vt_erased == error_ref) return error.EmitFailed;
         const vtable_ptr_type = try self.emitConstPtrToDeclType(module_name);
         const vt = try self.emitPtrAlignCast(vtable_ptr_type, vt_erased);
-        const slot_fn = try self.emitFieldValOf(vt, method.name);
+        const slot_fn = try self.emitFieldValOf(vt, slot.name);
         const data_ptr = try self.emitFieldValOf(box_ref, "data_ptr");
 
         var call_args: std.ArrayListUnmanaged(u32) = .empty;
@@ -3218,7 +3200,7 @@ pub const ZirDriver = struct {
     /// caller owns the returned slice.
     fn implMethodLocalSymbol(allocator: std.mem.Allocator, method: ir.ProtocolVTableInstanceMethod) std.mem.Allocator.Error![]const u8 {
         if (method.impl_local_symbol) |impl_local_symbol| return allocator.dupe(u8, impl_local_symbol);
-        return ir.qualifiedFunctionSymbol(allocator, .{ .function_name = method.method_name, .arity = method.arity });
+        return ir.qualifiedFunctionSymbol(allocator, .{ .function_name = method.slot.name, .arity = method.slot.arity });
     }
 
     /// Emit a reference to the impl method inside its publishing module
@@ -3348,20 +3330,16 @@ pub const ZirDriver = struct {
         const adapter_name = try std.fmt.allocPrint(
             self.allocator,
             "__vtable_adapter__{s}__{s}__{d}",
-            .{ inst_def.target_type_name, method.method_name, method.arity },
+            .{ inst_def.target_type_name, method.slot.name, method.slot.arity },
         );
         defer self.allocator.free(adapter_name);
 
-        try self.beginSyntheticFunc(adapter_name, method.return_type, method.raises);
+        try self.beginVTableSlotFunc(adapter_name, method.slot);
 
         const data_ptr_ref = try self.emitErasedDataPtrParam();
         var arg_refs: std.ArrayListUnmanaged(u32) = .empty;
         defer arg_refs.deinit(self.allocator);
-        for (method.extra_param_types, 0..) |param_zt, param_index| {
-            const arg_name = try std.fmt.allocPrint(self.allocator, "arg{d}", .{param_index});
-            defer self.allocator.free(arg_name);
-            try arg_refs.append(self.allocator, try self.emitParamOfZigType(arg_name, param_zt));
-        }
+        try self.emitVTableSlotParams(method.slot, &arg_refs);
 
         // `const inner: *<const> <T> = @ptrCast(@alignCast(data_ptr.?));`
         // — MUTABLE when the return glue reuses the receiver's cell.
@@ -3394,7 +3372,7 @@ pub const ZirDriver = struct {
         // when the method raises), write back reuse positions, dispose a
         // consumed receiver's cell per the impl's inferred convention,
         // and return the glued shape.
-        const bound_result = if (method.raises) blk: {
+        const bound_result = if (method.slot.raises) blk: {
             const unwrapped = zir_builder_emit_try(self.handle, impl_result);
             if (unwrapped == error_ref) return error.EmitFailed;
             break :blk unwrapped;
@@ -3539,13 +3517,13 @@ pub const ZirDriver = struct {
             const adapter_name = try std.fmt.allocPrint(
                 self.allocator,
                 "__vtable_adapter__{s}__{s}__{d}",
-                .{ inst_def.target_type_name, method.method_name, method.arity },
+                .{ inst_def.target_type_name, method.slot.name, method.slot.arity },
             );
             defer self.allocator.free(adapter_name);
             const adapter_ref = zir_builder_emit_decl_ref(self.handle, adapter_name.ptr, @intCast(adapter_name.len));
             if (adapter_ref == error_ref) return error.EmitFailed;
-            try slot_names.append(self.allocator, method.method_name.ptr);
-            try slot_lens.append(self.allocator, @intCast(method.method_name.len));
+            try slot_names.append(self.allocator, method.slot.name.ptr);
+            try slot_lens.append(self.allocator, @intCast(method.slot.name.len));
             try slot_values.append(self.allocator, adapter_ref);
         }
 
@@ -3962,6 +3940,16 @@ pub const ZirDriver = struct {
             return type_def.kind == .enum_def;
         }
         return false;
+    }
+
+    /// Whether `zig_type` names an enum: a union without payloads.
+    fn zigTypeIsEnum(self: *const ZirDriver, zig_type: ir.ZigType) bool {
+        return zig_type == .struct_ref and self.findEnumDef(zig_type.struct_ref);
+    }
+
+    /// Whether `zig_type` names a union with payloads.
+    fn zigTypeIsUnion(self: *const ZirDriver, zig_type: ir.ZigType) bool {
+        return zig_type == .struct_ref and self.findUnionDef(zig_type.struct_ref) != null;
     }
 
     /// Check if a type name corresponds to any known type definition (struct, enum, or union).
@@ -5468,32 +5456,22 @@ pub const ZirDriver = struct {
     }
 
     fn emitTypedParam(self: *ZirDriver, param: ir.Param) !u32 {
-        // Recursive struct types are uniformly boxed at parameter
-        // boundaries: `Tree` becomes `*const Tree`, `?Tree` becomes
-        // `?*const Tree`. Routing through the streaming body API lets
-        // `emitImportedTypeRef` emit the `optional + single_const_ptr +
-        // struct_ref` chain inside the param's type body, so Sema sees
-        // every operand without falling out of the body slice. See
-        // `boxRecursiveZigType` for why this is correct (preserves the
-        // source-Arc pointer through every call so deep release
-        // observes a real allocation).
-        if (self.zigTypeIsRecursiveStruct(param.type_expr)) {
-            const boxed = try self.boxRecursiveZigType(param.type_expr);
-            var support: std.ArrayListUnmanaged(u32) = .empty;
-            defer support.deinit(self.allocator);
-            const before = zir_builder_get_body_inst_count(self.handle);
-            const type_ref = try self.emitImportedTypeRef(boxed);
-            try self.captureBodyInsts(before, &support);
-            const ref = zir_builder_emit_param_type_body(
-                self.handle,
-                param.name.ptr,
-                @intCast(param.name.len),
-                support.items.ptr,
-                @intCast(support.items.len),
-                type_ref,
-            );
-            if (ref == error_ref) return error.EmitFailed;
-            return ref;
+        // A recursive struct, an enum, a union with payloads and a tuple
+        // have one concrete type, which `emitParamOfZigType` builds inside
+        // the parameter's type body. None of them may be `anytype`: an
+        // `anytype` parameter makes the whole function GENERIC, and a
+        // generic function has no pointer representation. A closure over
+        // such a parameter that is called through the runtime's bare-fn
+        // bridge (`Kernel.callCallableN` -> `callBareN`'s
+        // `@call(.auto, &callable, .{...})`) is then rejected ("generic
+        // function being called must be comptime-known"), as is a method
+        // called through a vtable slot.
+        if (self.zigTypeIsRecursiveStruct(param.type_expr) or
+            self.zigTypeIsEnum(param.type_expr) or
+            self.zigTypeIsUnion(param.type_expr) or
+            param.type_expr == .tuple)
+        {
+            return try self.emitParamOfZigType(param.name, param.type_expr);
         }
         // Struct params: dispatch to the right param-emission API
         // based on where the type lives. The CRITICAL constraint is
@@ -5564,88 +5542,6 @@ pub const ZirDriver = struct {
                 }
             }
         }
-        // A concrete UNION or ENUM parameter is ALSO a `.struct_ref` (Zap has
-        // no distinct `union_ref`/`enum_ref` — every nominal type is referenced
-        // by name), but the `.struct_ref` branch above only accepts names that
-        // resolve via `findStructDef` (i.e. `struct_def`s). A union/enum name
-        // slips past it and reaches the `mapParamType` fallback below, which
-        // emits the parameter as `anytype`. An `anytype` parameter makes the
-        // whole function GENERIC — and a generic function has no pointer
-        // representation, so when such a closure is dispatched INDIRECTLY
-        // through the runtime bare-fn bridge (`Kernel.callCallableN` ->
-        // `callBareN`'s `@call(.auto, &callable, .{...})`), Sema rejects it:
-        // "generic function being called must be comptime-known". A user
-        // callback whose element parameter is a union (e.g. `Result(String, e)`
-        // — every `Socket.chunks` element) therefore fails to compile in
-        // project mode through `Enum.reduce`/`each`, while `for`/`take`/
-        // `to_list` (which never route the element through `callCallableN`) work.
-        // The declared type is a concrete nominal type, so it must be emitted
-        // EXACTLY — but the emission SHAPE differs by whether the type carries a
-        // payload, because Zap represents the two families differently:
-        //
-        //   * A PAYLOADLESS union / enum (`IO.Mode { Raw, Normal }`, `Color
-        //     { Red, Green }`) has NO nominal ZIR type at all. The frontend
-        //     registers it as an `enum_def`; its variant VALUES lower to `u32`
-        //     ATOM IDs (`.enum_literal` -> `atomIntern`), `case` dispatch
-        //     compares those atoms, a payloadless-union RETURN type maps to
-        //     `u32`, `List`/`Map` elements of it use `u32`, and the `:zig.`
-        //     runtime boundary (`IO.set_terminal_mode(mode: u32)`) receives the
-        //     atom as `u32`. The parameter's canonical type is therefore `u32`.
-        //     Routing it through `emitStructTypeRef` instead is WRONG in two
-        //     distinct ways: a top-level DOTTED enum (`IO.Mode`) emits
-        //     `@import("IO").Mode`, but the function-bearing `IO` file-struct
-        //     never re-exports the `Mode` leaf (namespace re-export is skipped
-        //     for function-bearing parents), so Sema rejects it ("root source
-        //     file struct 'IO' has no member named 'Mode'"); a non-dotted enum
-        //     (`Color`) emits the nominal `Color.Color`, which mismatches the
-        //     `u32` atom the caller actually materializes ("expected type
-        //     'Color.Color', found 'u32'"). Emit the `u32` atom type directly —
-        //     the single representation every other enum position already uses.
-        //
-        //   * A PAYLOAD-CARRYING union (`Result(String, e)`, `Option(i64)`) is a
-        //     genuine `union_def`. Its per-instantiation specialization is
-        //     emitted as a synthetic `pub const <Name> = union(enum) {...}`
-        //     top-level file, so `emitStructTypeRef` resolves it exactly as
-        //     `@import(<Name>).<Name>` — the concrete nominal union the boxed
-        //     `Result`-element callback (`Socket.chunks` -> `Enum.reduce`) needs.
-        //     Emit that nominal type through the streaming param-type body; its
-        //     support instructions MUST live INSIDE the param body, because
-        //     Sema's `analyzeInlineBody` walks only the body slice and a Ref
-        //     pointing outside it fails to resolve in `inst_map`.
-        if (std.meta.activeTag(param.type_expr) == .struct_ref and
-            self.findEnumDef(param.type_expr.struct_ref))
-        {
-            const ref = zir_builder_emit_param(
-                self.handle,
-                param.name.ptr,
-                @intCast(param.name.len),
-                @intFromEnum(Zir.Inst.Ref.u32_type),
-            );
-            if (ref == error_ref) return error.EmitFailed;
-            return ref;
-        }
-        if (std.meta.activeTag(param.type_expr) == .struct_ref and
-            self.findUnionDef(param.type_expr.struct_ref) != null)
-        {
-            var support: std.ArrayListUnmanaged(u32) = .empty;
-            defer support.deinit(self.allocator);
-            const before = zir_builder_get_body_inst_count(self.handle);
-            const type_ref = try self.emitImportedTypeRef(param.type_expr);
-            try self.captureBodyInsts(before, &support);
-            const ref = zir_builder_emit_param_type_body(
-                self.handle,
-                param.name.ptr,
-                @intCast(param.name.len),
-                support.items.ptr,
-                @intCast(support.items.len),
-                type_ref,
-            );
-            if (ref == error_ref) return error.EmitFailed;
-            return ref;
-        }
-        if (std.meta.activeTag(param.type_expr) == .tuple) {
-            return try self.emitParamOfZigType(param.name, param.type_expr);
-        }
         // Optional params (`?T`) need an explicit type body so the
         // dispatcher (and any downstream null-check) sees the param as
         // `?T`, not `anytype`. Emit
@@ -5694,65 +5590,37 @@ pub const ZirDriver = struct {
         return ref;
     }
 
+    /// Declare the open function's return type to be `emitSignatureTypeRef`'s
+    /// type for `return_type`, one that instructions build.
+    fn setSignatureReturnType(self: *ZirDriver, return_type: ir.ZigType) BuildError!void {
+        const before = zir_builder_get_body_inst_count(self.handle);
+        try self.setReturnTypeFromBody(before, try self.emitSignatureTypeRef(return_type));
+        self.current_ret_type = 1;
+    }
+
     /// Emit the return type declaration for any type that mapReturnType
     /// cannot handle as a well-known ZIR ref. Every ZigType variant must
     /// have a code path here — the developer explicitly declared the return
     /// type, so the compiler must emit it exactly. If a new type is added
     /// to Zap without a case here, the build fails loudly.
     fn emitComplexReturnType(self: *ZirDriver, return_type: ir.ZigType) !void {
-        // Recursive struct return types are uniformly boxed: a function
-        // declared `-> Tree` returns `*const Tree`, `-> ?Tree` returns
-        // `?*const Tree`. The pointer carries the source-Arc identity
-        // through the return so callers can deep-release the
-        // substructure without aliasing concerns. See
-        // `boxRecursiveZigType` for the full rationale.
-        //
-        // `set_custom_return_type` takes the *instruction index* of the
-        // body's final result, not the ZIR Ref the emit helpers return,
-        // so convert via `ref_to_inst_index` after capturing the body.
-        if (self.zigTypeIsRecursiveStruct(return_type)) {
-            const boxed = try self.boxRecursiveZigType(return_type);
-            var support: std.ArrayListUnmanaged(u32) = .empty;
-            defer support.deinit(self.allocator);
-            const before = zir_builder_get_body_inst_count(self.handle);
-            const type_ref = try self.emitImportedTypeRef(boxed);
-            try self.captureBodyInsts(before, &support);
-            const result_inst = zir_builder_ref_to_inst_index(self.handle, type_ref);
-            if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
-            if (zir_builder_set_custom_return_type(
-                self.handle,
-                support.items.ptr,
-                @intCast(support.items.len),
-                result_inst,
-            ) != 0) return error.EmitFailed;
-            self.current_ret_type = 1;
-            return;
+        // Every named union (a parametric specialization, `Option_i64`, or
+        // a declaration, `Socket.Recv`) is a declaration of its own module
+        // (Step 3.6). A function returns exactly that nominal type:
+        // re-declaring the union inline (`set_union_return_type`) makes a
+        // structurally identical but nominally distinct anonymous union per
+        // function, which Sema flags ("expected 'Option_i64.Option_i64',
+        // found ...") the first time anyone uses the returned value as the
+        // module's union.
+        if (self.zigTypeIsRecursiveStruct(return_type) or self.zigTypeIsUnion(return_type)) {
+            return self.setSignatureReturnType(return_type);
         }
         switch (return_type) {
-            .function => |fn_type| {
-                // A function declared to RETURN a closure type `fn() -> Ret`
-                // returns `*const fn(P...) Ret` — the runtime representation
-                // of the non-capturing closure value it produces. The
-                // func-ptr type's support instructions (the param/func/
-                // break_inline nested inside its block_inline) must live
-                // INSIDE the ret_ty body, so capture them and route through
-                // `set_custom_return_type` (the same mechanism the
-                // recursive-struct return path above uses).
-                var support: std.ArrayListUnmanaged(u32) = .empty;
-                defer support.deinit(self.allocator);
-                const before = zir_builder_get_body_inst_count(self.handle);
-                const type_ref = try self.emitFuncPtrTypeRef(fn_type);
-                try self.captureBodyInsts(before, &support);
-                const result_inst = zir_builder_ref_to_inst_index(self.handle, type_ref);
-                if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
-                if (zir_builder_set_custom_return_type(
-                    self.handle,
-                    support.items.ptr,
-                    @intCast(support.items.len),
-                    result_inst,
-                ) != 0) return error.EmitFailed;
-                self.current_ret_type = 1;
-            },
+            // A closure (`*const fn(P...) Ret`, the runtime representation
+            // of the non-capturing closure value the function returns), an
+            // integer of a width of its own, an optional: none can be
+            // inferred from the body.
+            .function, .int, .optional => return self.setSignatureReturnType(return_type),
             .list => {
                 // emitContainerElementTypeRef may emit support instructions
                 // (e.g. `@import("zap_runtime")`, `field_val Term`) into the
@@ -5784,6 +5652,8 @@ pub const ZirDriver = struct {
                 try self.setContainerReturnTypeWithSupport("Map", &type_args, support.items);
             },
             .tuple => |elements| {
+                // `{}` has the type its values have, the runtime's own.
+                if (elements.len == 0) return self.setSignatureReturnType(return_type);
                 // The instructions of the element types belong in the ret_ty
                 // body, ahead of the tuple type that names them.
                 var element_refs: std.ArrayListUnmanaged(u32) = .empty;
@@ -5807,44 +5677,7 @@ pub const ZirDriver = struct {
                 self.current_ret_type = 1;
             },
             .struct_ref => |name| {
-                if (self.findUnionDef(name) != null) {
-                    // EVERY named union — parametric specializations
-                    // (`Option_i64`, `Result_i64_String`) AND namespaced
-                    // declarations (`Socket.Recv`, `Framer.Error`) — lives
-                    // as `pub const <SanitizedName> = union(enum) {...};`
-                    // inside its own synthetic top-level Zig file emitted
-                    // by Step 3.6. Callers reach it via
-                    // `@import(module).<module>`. A function returning the
-                    // union MUST declare its return type as exactly that
-                    // imported nominal type — re-declaring the union
-                    // inline via `set_union_return_type` creates a
-                    // structurally identical but nominally distinct
-                    // anonymous union per call site, which Sema flags
-                    // ("expected 'Option_i64.Option_i64', found ...") as
-                    // a type mismatch the first time anyone tries to USE
-                    // the function's return value as the synthetic-file
-                    // union. `emitStructTypeRef` resolves the imported
-                    // nominal type for both shapes.
-                    var support: std.ArrayListUnmanaged(u32) = .empty;
-                    defer support.deinit(self.allocator);
-                    const before = zir_builder_get_body_inst_count(self.handle);
-                    const type_ref = try self.emitStructTypeRef(name);
-                    try self.captureBodyInsts(before, &support);
-                    const result_inst = zir_builder_ref_to_inst_index(self.handle, type_ref);
-                    if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
-                    if (zir_builder_set_custom_return_type(
-                        self.handle,
-                        support.items.ptr,
-                        @intCast(support.items.len),
-                        result_inst,
-                    ) != 0) return error.EmitFailed;
-                    self.current_ret_type = 1;
-                    // The construction path (`union_init`'s ZIR
-                    // handler) always calls `emitStructTypeRef(name)`
-                    // itself, which resolves the same imported nominal
-                    // type — the right ref for `@unionInit`.
-                    return;
-                } else if (self.findStructDef(name) != null) {
+                if (self.findStructDef(name) != null) {
                     // Struct return type. Dispatch by classification
                     // against the current emission so the matching
                     // ZIR primitive lands inside the ret_ty body:
@@ -5911,27 +5744,6 @@ pub const ZirDriver = struct {
                         return error.EmitFailed;
                     self.current_ret_type = 1;
                 }
-            },
-            .int, .optional => {
-                // Reified integer types and source optionals have support
-                // instructions that belong inside the ret_ty body. The
-                // shared type emitter preserves exact integer width and
-                // signedness, or constructs the optional's child before
-                // wrapping it; neither return type can be inferred as void.
-                var support: std.ArrayListUnmanaged(u32) = .empty;
-                defer support.deinit(self.allocator);
-                const before = zir_builder_get_body_inst_count(self.handle);
-                const type_ref = try self.emitImportedTypeRef(return_type);
-                try self.captureBodyInsts(before, &support);
-                const result_inst = zir_builder_ref_to_inst_index(self.handle, type_ref);
-                if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
-                if (zir_builder_set_custom_return_type(
-                    self.handle,
-                    support.items.ptr,
-                    @intCast(support.items.len),
-                    result_inst,
-                ) != 0) return error.EmitFailed;
-                self.current_ret_type = 1;
             },
             .protocol_box => {
                 // A function declared `-> <Protocol>` (a protocol
@@ -6165,13 +5977,8 @@ pub const ZirDriver = struct {
         // Functions where a callback param's return type matches the
         // function's return type: use generic return so Zig infers from
         // the callCallableN result. This handles ( -> T) -> T patterns.
-        // Enum return types use u32 atom IDs in Zap's representation
-        if (ret_type == 0 and std.meta.activeTag(func.return_type) == .struct_ref) {
-            const rname = func.return_type.struct_ref;
-            const short = if (std.mem.lastIndexOf(u8, rname, ".")) |di| rname[di + 1 ..] else rname;
-            if (self.findEnumDef(rname) or self.findEnumDef(short))
-                ret_type = @intFromEnum(Zir.Inst.Ref.u32_type);
-        }
+        // An enum is returned as its variant's atom (`emitSignatureTypeRef`).
+        if (self.zigTypeIsEnum(func.return_type)) ret_type = @intFromEnum(Zir.Inst.Ref.u32_type);
 
         self.current_ret_type = ret_type;
 
@@ -12560,12 +12367,12 @@ test "stale-symbols: a vtable adapter names a concrete impl method by the IR's p
     // underscore (`display_label/1`, published as `display__label__1`) was
     // referenced as `display_label__1` — "struct has no member named".
     const allocator = std.testing.allocator;
-    const concrete = ir.ProtocolVTableInstanceMethod{
-        .method_name = "display_label",
+    const concrete = ir.ProtocolVTableInstanceMethod{ .slot = .{
+        .name = "display_label",
         .arity = 1,
         .extra_param_types = &.{},
         .return_type = .string,
-    };
+    } };
     const concrete_symbol = try ZirDriver.implMethodLocalSymbol(allocator, concrete);
     defer allocator.free(concrete_symbol);
     try std.testing.expectEqualStrings("display__label__1", concrete_symbol);
@@ -12888,12 +12695,12 @@ test "CD-16: a vtable instance builds its box header as the runtime header type"
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
 
-    const methods = [_]ir.ProtocolVTableInstanceMethod{.{
-        .method_name = "display_label",
+    const methods = [_]ir.ProtocolVTableInstanceMethod{.{ .slot = .{
+        .name = "display_label",
         .arity = 1,
         .extra_param_types = &.{},
         .return_type = .string,
-    }};
+    } }};
     const inst_def = ir.ProtocolVTableInstanceDef{
         .protocol_name = "Label",
         .target_type_name = "Badge",
