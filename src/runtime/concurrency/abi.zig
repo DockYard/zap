@@ -106,6 +106,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const concurrency = @import("concurrency.zig");
+const traced_root_admission = @import("traced_root_admission.zig");
 
 const process_module = @import("process.zig");
 const envelope_pool_module = @import("envelope_pool.zig");
@@ -210,6 +211,14 @@ pub const ZapProcStatus = struct {
     /// discipline), never a silent no-op. Distinct from the positive
     /// `socket_io.Reason` codes `zap_socket_connect`/`listen` return.
     pub const socket_not_owned: i32 = -7;
+    /// `zap_proc_register_manager` / `zap_proc_bind_manager` was handed a core
+    /// that declares the TRACED reclamation model while some root class has
+    /// no provider for process fibers on this target
+    /// (`traced_root_admission.processFiberRootSupport`, P0-09). The slot is
+    /// left unchanged, so no process can ever get a heap from the core.
+    /// Registration runs at startup, before user code, so the runtime stops
+    /// the image there.
+    pub const manager_root_classes_missing: i32 = -8;
 };
 
 /// The C-ABI process entry shape `zap_proc_spawn` accepts. `process` is
@@ -603,8 +612,9 @@ fn processBinding(manager_state: ?*anyopaque) *ProcessManagerBinding {
 
 /// Mint a FRESH private per-process binding for `core` — the SINGLE mint point
 /// for the per-process manager facts. Decode the reclamation model from the
-/// manager's `declared_caps` and refuse a model unsound on this target (the
-/// plan item 3.5 capability matrix) before any heap exists; then call the
+/// manager's `declared_caps` and refuse a model the process's execution
+/// context cannot run soundly (`processHeapAdmitted`, P0-09) before any heap
+/// exists; then call the
 /// core vtable's `init` to create this process's private heap, wrap
 /// `{core, context}` in a `ProcessManagerBinding` from
 /// `message_and_process_block_allocator` (no OS mapping per spawn), and mint the
@@ -619,11 +629,10 @@ fn createProcessBinding(core: *const ZapMemoryManagerCoreV1) ?process_module.Man
     // Pid model bits (plan §2.4, J3): the reclamation model of the process's
     // OWN manager, decoded from its declared capabilities.
     const model = reclamationModelForCaps(core.declared_caps);
-    // Capability matrix (plan item 3.5): a manager whose model is unsound on
-    // this target (e.g. TRACED on Windows / wasm) never gets a heap. The
-    // backend stays linkable — this is a spawn error, not a compile-time
-    // exclusion — so a DIFFERENT manager can still be selected on the target.
-    if (!managerModelSoundOnTarget(model)) return null;
+    // P0-09 traced-heap admission: a TRACED manager without a provider for
+    // every root class of a process fiber never gets a heap — refused here,
+    // before its `init` runs. Registration refuses the same core first.
+    if (!processHeapAdmitted(model)) return null;
     const context = core.init(null) orelse return null;
     const binding = message_and_process_block_allocator.create(ProcessManagerBinding) catch {
         core.deinit(context);
@@ -795,25 +804,23 @@ fn reclamationModelForCaps(declared_caps: u64) pid_table.ReclamationModel {
     };
 }
 
-/// Capability matrix (plan item 3.5): whether reclamation `model` is SOUND to
-/// run on THIS build's target. Comptime on `builtin.target` — the kernel object
-/// is compiled per user-binary target, so this reflects the final binary's OS.
-///
-/// TRACED (conservative stop-the-world mark-sweep) has no COFF/PE global/stack
-/// scanner on Windows and is architecturally impossible on WebAssembly's
-/// linear-memory model (no raw machine stack to scan). Per the cross-compile
-/// requirement EVERY manager backend must stay PRESENT/linkable in EVERY target
-/// binary (a process might spawn any), so an impossible combo is a RUNTIME
-/// spawn error here — NOT a compile-time exclusion of the backend. Every other
-/// model is sound on every target. The build-time driver
-/// (`enforceManagerTargetSupport`) applies the SAME predicate to reject the
-/// statically-known MANIFEST default early; this is its per-process twin.
-fn managerModelSoundOnTarget(model: pid_table.ReclamationModel) bool {
+/// Traced-heap admission for process heaps (P0-09): whether a manager of
+/// reclamation `model` may own a process heap on THIS build's target.
+/// Comptime on `builtin.target` — the kernel object is compiled per
+/// user-binary target. Every non-TRACED model is admitted. A TRACED one is
+/// admitted only when every root class has a provider for a process fiber
+/// (`traced_root_admission.tracedHeapAdmittedForProcessFibers`, the mirror of
+/// the canonical table); until the running fiber's stack segment is
+/// published, none is. The build-time driver refuses the same selections
+/// before a binary exists, and the runtime's startup refuses a TRACED
+/// manifest; this is the kernel's half.
+fn processHeapAdmitted(model: pid_table.ReclamationModel) bool {
     if (model != .traced) return true;
-    return switch (builtin.target.os.tag) {
-        .windows, .wasi => false,
-        else => true,
-    };
+    return comptime traced_root_admission.tracedHeapAdmittedForProcessFibers(
+        builtin.target.cpu.arch,
+        builtin.target.os.tag,
+        builtin.target.abi,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,9 +1575,10 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
 /// idempotent-friendly (last wins); the runtime binds exactly once. Driver
 /// thread only.
 ///
-/// Returns `ZapProcStatus.ok`, `not_initialized`, or
-/// `manager_abi_unsupported` (the core declares a non-1 ABI major or a
-/// sub-v1.0 `size`).
+/// Returns `ZapProcStatus.ok`, `not_initialized`, `manager_abi_unsupported`
+/// (the core declares a non-1 ABI major or a sub-v1.0 `size`), or
+/// `manager_root_classes_missing` (the core declares TRACED and process
+/// fibers lack a root provider; P0-09).
 export fn zap_proc_bind_manager(core_vtable: *const anyopaque) callconv(.c) i32 {
     return zap_proc_register_manager(0, core_vtable);
 }
@@ -1585,14 +1593,20 @@ export fn zap_proc_bind_manager(core_vtable: *const anyopaque) callconv(.c) i32 
 /// registers each slot exactly once. Driver thread only.
 ///
 /// Returns `ZapProcStatus.ok`, `not_initialized`, `manager_index_out_of_range`
-/// (`manager_index >= MAX_MANAGER_SLOTS`), or `manager_abi_unsupported` (the
-/// core declares a non-1 ABI major or a sub-v1.0 `size`).
+/// (`manager_index >= MAX_MANAGER_SLOTS`), `manager_abi_unsupported` (the
+/// core declares a non-1 ABI major or a sub-v1.0 `size`), or
+/// `manager_root_classes_missing` (the core declares TRACED and process
+/// fibers lack a root provider on this target — `processHeapAdmitted`,
+/// P0-09). A refused core leaves the slot unchanged.
 export fn zap_proc_register_manager(manager_index: u32, core_vtable: *const anyopaque) callconv(.c) i32 {
     if (!runtime_initialized) return ZapProcStatus.not_initialized;
     if (manager_index >= MAX_MANAGER_SLOTS) return ZapProcStatus.manager_index_out_of_range;
     const core: *const ZapMemoryManagerCoreV1 = @ptrCast(@alignCast(core_vtable));
     if (core.abi_major != 1 or core.size < @sizeOf(ZapMemoryManagerCoreV1)) {
         return ZapProcStatus.manager_abi_unsupported;
+    }
+    if (!processHeapAdmitted(reclamationModelForCaps(core.declared_caps))) {
+        return ZapProcStatus.manager_root_classes_missing;
     }
     runtime_state.manager_registry[manager_index] = core;
     return ZapProcStatus.ok;
@@ -12624,4 +12638,64 @@ fn expectAbnormalRootReportsAbnormalCategory() !void {
 
 test "root: an abnormally ended root yields a non-zero image status" {
     return expectAbnormalRootReportsAbnormalCategory();
+}
+
+// ---------------------------------------------------------------------------
+// P0-09 — traced-heap admission in the kernel (spec `p0-09-spec.md` §5.1,
+// §7.3 K8/K9; user decision Q1).
+//
+// A traced heap is sound only when every root class has a provider for the
+// process's execution context. Until CP3 publishes the running fiber's
+// segment, process fibers have no execution-stack provider, so the kernel
+// refuses every TRACED core: at registration (which runs at startup, before
+// user code) and when minting a process binding.
+// ---------------------------------------------------------------------------
+
+/// A TRACED (`declared_caps` Axis A = `0b10`) core at core ABI 1.0, reusing
+/// `TestManagerCore`'s factory thunks so `init_total` observes every heap the
+/// kernel would create for it.
+const p009_traced_core = ZapMemoryManagerCoreV1{
+    .abi_major = 1,
+    .abi_minor = 0,
+    .size = @sizeOf(ZapMemoryManagerCoreV1),
+    .declared_caps = 0x4,
+    .init = TestManagerCore.initThunk,
+    .deinit = TestManagerCore.deinitThunk,
+    .allocate = TestManagerCore.allocateThunk,
+    .deallocate = TestManagerCore.deallocateThunk,
+    .get_capability_desc = TestManagerCore.nullCapabilityLookup,
+};
+
+test "P0-09 admission: a TRACED core never gets a heap and its registration fails while process fibers have no execution-stack provider" {
+    const refused_status = ZapProcStatus.manager_root_classes_missing;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    TestManagerCore.resetAccounting();
+
+    // Registration runs at startup, before user code: a refused slot stops the
+    // image there. Slot 0 (the manifest default) and a per-spawn slot alike.
+    try testing.expectEqual(refused_status, zap_proc_bind_manager(@ptrCast(&p009_traced_core)));
+    try testing.expectEqual(refused_status, zap_proc_register_manager(1, @ptrCast(&p009_traced_core)));
+
+    // Neither slot holds the core, so a spawn under it fails without a heap.
+    try testing.expectEqual(concurrency.Pid.invalid.toBits(), zap_proc_spawn_at(smokeReceiverEntry, null, 0));
+    try testing.expectEqual(concurrency.Pid.invalid.toBits(), zap_proc_spawn_at(smokeReceiverEntry, null, 1));
+
+    // The single binding mint point refuses the core too, before `init`.
+    try testing.expect(createProcessBinding(&p009_traced_core) == null);
+    try testing.expectEqual(@as(usize, 0), TestManagerCore.init_total.load(.monotonic));
+}
+
+test "P0-09 admission: the kernel's class set for process_fibers equals the canonical table" {
+    const admission = traced_root_admission;
+    // The kernel is built only for its supported targets (aarch64/x86_64 on
+    // darwin/linux). There the canonical `process_fibers` row provides the
+    // registers (the manager's spill), the image globals and the runtime
+    // roots, and no execution stack until CP3 lands the fiber publication.
+    const classes = admission.processFiberRootSupport(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi);
+    try testing.expect(!classes.contains(.execution_stack));
+    try testing.expect(classes.contains(.registers));
+    try testing.expect(classes.contains(.image_globals));
+    try testing.expect(classes.contains(.runtime_roots));
+    try testing.expect(!admission.tracedHeapAdmittedForProcessFibers(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi));
 }

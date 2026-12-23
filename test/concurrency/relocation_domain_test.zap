@@ -7,10 +7,13 @@ pub struct Concurrency.RelocationDomainTest {
   # sender's — the same relocation domain. Every other receiver must get an
   # identical COPY (the `Process.send_move` contract). These are the
   # first-party guards the domain work must keep green: no relocation-
-  # unadmitted manager (Tracking, Arena, GC) ever adopts a region, a forged
-  # model claim never reaches a foreign heap, and same-domain ARC→ARC still
-  # moves. The two-custom-manager cross-domain reds live in the script fixture
-  # `script_fixtures/relocation_domain_proof/`.
+  # unadmitted manager (Tracking, Arena) ever adopts a region, a forged model
+  # claim never reaches a foreign heap, and same-domain ARC→ARC still moves.
+  # The two-custom-manager cross-domain reds live in the script fixture
+  # `script_fixtures/relocation_domain_proof/`. A traced (Memory.GC) process
+  # is refused at its spawn site until P0-09 publishes the fiber stack
+  # segment its collector needs (`script_fixtures/run_gc_root_proof.sh`
+  # asserts the refusal); P0-09 CP4 restores the ARC→GC copy case here.
 
   describe("send_move only relocates within one relocation domain") {
     test("ARC→Tracking: a LARGE flat List send_move copies and the Tracking child verifies every element") {
@@ -49,20 +52,6 @@ pub struct Concurrency.RelocationDomainTest {
       }
       assert(Map.size(received) == 400)
       assert(Concurrency.RelocationDomainTest.verify_map(received, 400))
-      assert(RuntimeInfo.region_move_send_count() == moves_before)
-    }
-
-    test("ARC→GC: a LARGE flat List send_move to a traced process copies — a traced heap never adopts a region") {
-      child = Process.spawn(&Concurrency.RelocationDomainTest.list_verifier/0, Memory.GC)
-      _channel = Process.send(child, Process.self())
-      data = List.new_filled(1000, 42 :: i64)
-      moves_before = RuntimeInfo.region_move_send_count()
-      sent = Process.send_move((Pid.of(child.raw) :: Pid([i64])), data)
-      verified = receive Bool {
-        ok -> ok
-      }
-      assert(sent)
-      assert(verified)
       assert(RuntimeInfo.region_move_send_count() == moves_before)
     }
 

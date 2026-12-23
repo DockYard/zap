@@ -71,32 +71,68 @@ Zap is a general-purpose programming language. Features, behaviors, library func
 
 ## Backlog: GitHub Issues Are the Source of Truth
 
-The backlog is the set of open issues in the `0.1` milestone of [DockYard/zap](https://github.com/DockYard/zap/issues) (and any later milestone the maintainers create). There is no other backlog: the security-remediation ledger (`docs/security-remediation/ledger.json`) is retired and must not be recreated. Use the `gh` CLI for every step below.
+The backlog is the open issues of the `0.1` milestone of [DockYard/zap](https://github.com/DockYard/zap/issues), and of any later milestone the maintainers create. There is no other backlog: the security-remediation ledger is retired and must not be recreated.
+
+Work with the `gh` CLI. Load the `github-issues` skill for anything the commands below do not cover, such as advanced searches and bulk edits. Where it differs from this section, this section wins: `gh issue create` and `gh issue edit` accept `--type`, `--parent` and `--blocked-by` directly, no GitHub MCP server is connected, and this project has its own labels and body sections.
+
+### What goes where
+
+Each fact has one place, chosen so that `gh` can filter on it:
+
+- **Type** (always): `Bug` for wrong behavior, `Feature` for new behavior, `Task` for everything else.
+- **`kind:` label** (at most one): `security`, `miscompile`, `performance`, `test`, `docs`, `tooling`, `tech-debt`, `program` or `decision`.
+- **`priority:` label** (exactly one): `P0`, `P1` or `P2`. `P0` includes every critical or high security problem or miscompile, and anything that stops people from building or testing. Do not use the organization's Priority field; `gh` cannot filter on it reliably.
+- **`area:` label** (at least one).
+- **Parent**: the program or tracking issue it belongs to. Do not list it in the parent's body as well.
+- **Blocked by**: the issues that must be finished first. The body says why.
+- **`status:` label** (at most one):
+  - none: free to take, unless something blocks it
+  - `in-progress`: someone is working on it now, on the branch a comment names
+  - `paused`: unfinished work is on the branch a comment names, and nobody is on it
+  - `needs-critic`: finished on a branch, waiting for the independent review
+  - `needs-decision`: waiting for an answer only a maintainer can give
+  - `needs-user-verification`: waiting for something only the user can do; a comment says exactly what
 
 ### Choosing work
 
-- Work only on issues in an open milestone. Take `priority: P0` before `priority: P1` before `priority: P2`; within a priority, unblock other issues first (`status: blocked` issues name their blocker).
-- Before starting, comment on the issue with the branch name and add `status: in-progress`. Remove it if you stop.
-- Remediation programs are `type: program` issues. Their checkpoints are the task list in the body; a checkpoint may get its own sub-issue when it is worked on separately.
+```sh
+gh issue list --milestone 0.1 --limit 200 --label "priority: P0" \
+  --search '-is:blocked -label:"status: in-progress" -label:"status: needs-critic" -label:"status: needs-decision"'
+```
+
+- Take `P0` before `P1` before `P2`. An issue that blocks a `P0` counts as `P0`; `--search 'is:blocking'` lists what others wait for.
+- At equal priority, finish `paused` work first, then take what blocks the most.
+- Before you start, comment with the branch and set `in-progress`. If you stop before it is finished, comment what is done and what comes next, and set `paused`.
+- When a session starts, set every `in-progress` issue that nobody is working on to `paused`.
 
 ### Recording what you find
 
-"Record unrelated findings and move on" means: record them here, never only in a scratch file, memory or a chat reply.
+"Record unrelated findings and move on" means: record them as issues, never only in a scratch file, memory or a chat reply.
 
-1. Search first, open AND closed: `gh issue list --state all --search "<keywords>"`.
-2. If an open issue covers it, add a comment with the new evidence (repro, commit, log excerpt). Do not open a duplicate.
-3. If a closed issue covers it and the problem is back, reopen it, add the `regression` label, and comment with the evidence and the commit where it re-emerged.
-4. Otherwise open a new issue in the current milestone with exactly one `type:` label, exactly one `priority:` label and at least one `area:` label. The body has: **Summary**, **Repro** (command or fixture path), **Expected / Actual**, **Root cause** (file:line, if known), **Acceptance** (what proves it fixed), **Links** (parent program, blocked-by).
-5. Evidence must be durable: never cite an untracked path (`tmp/`, `.scratchpad/`, worktrees). Paste the relevant excerpt, or commit the artifact under `docs/` and link it at a commit SHA.
+1. Search open and closed issues right before you write one, with the most specific word you have (an error text, a symbol, a file name): `gh issue list --state all --search "dsymutil"`.
+2. An open issue covers it: comment with the new evidence. If the cause, severity or scope changed, correct the body too, so that it reads right on its own.
+3. A closed issue covers it and the problem is back: reopen it, add `regression`, and comment with the evidence and the commit where it came back.
+4. Otherwise create one:
+
+```sh
+gh issue create --milestone 0.1 --type Bug --label "priority: P1" --label "area: compiler" \
+  --title "..." --body-file issue.md    # as needed: --label "kind: miscompile" --parent 4 --blocked-by 123
+```
+
+The title states the wrong behavior or the wanted result in at most 72 characters. A bug's body has **Summary**, **Repro** (a command or fixture path), **Expected / Actual**, **Root cause** (file:line, or "not known") and **Acceptance** (what proves it fixed). A feature or task has **Summary**, **Why** and **Acceptance**.
+
+Issues are public and outlive your worktree. Paste the evidence, or link a committed file at a commit SHA; never cite `tmp/`, `.scratchpad/` or a worktree. Never publish host names, addresses, home directories or credentials.
+
+### Decisions and programs
+
+- A `kind: decision` issue states the question, the options and the default that work uses meanwhile. Only a maintainer answers it. When one blocks the work at hand, ask in the conversation instead of waiting for someone to read the issue. Record the answer as a comment, then close it.
+- A `kind: program` issue tracks a large piece of work. Its body lists the checkpoints: tick one when it is on `main` and verified. Its defects are sub-issues. Close it when every checkpoint is ticked and every sub-issue is closed.
 
 ### Commits and closing
 
-- Commit messages reference the issue with `Refs #N`. Never use `Fixes #N`, `Closes #N` or `Resolves #N`: GitHub would close the issue on push, before it is verified.
-- Close an issue only when the fix is on `main` and validated: its red test is green, the regression suites show no new failure, and the independent critic returned VERIFY where the work required one. Close with a comment naming the commit SHA(s), the tests and their results, and the critic verdict.
-- If the remaining proof needs the user (their hardware, an account, a judgement), leave the issue open with `status: needs-user-verification` and say exactly what to do.
-- Implemented but awaiting critic: `status: needs-critic`. Needs a maintainer call: `type: decision` / `status: needs-decision`; only a maintainer answers it, and the answer is recorded as a comment before the decision issue closes.
-- Duplicates and won't-fix items are closed as "not planned" with a one-line reason and a link to the surviving issue.
-- Keep issues current: when new evidence changes the root cause, severity or scope, update the body (not only a comment) so the issue reads correctly on its own.
+- Commit messages say `Refs #N`, never `Fixes`, `Closes` or `Resolves`. GitHub would close the issue on push, before the fix is verified.
+- Close an issue only when the fix is on `main` and verified: its red test is green, no suite newly fails, and the independent critic returned VERIFY where the work needed one. The closing comment names the commits, the tests with their results, and the verdict.
+- Close a duplicate with `gh issue close N --duplicate-of M`, after moving its facts to the issue that stays. Close work that will not be done with `--reason "not planned"` and one line saying why.
 
 ## Building and Testing: On the Build Machine
 
