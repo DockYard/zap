@@ -264,11 +264,11 @@ run_zir_test() {
     124 | 137) result="did not finish: $(sed -n "$1p" "$logs/zir-test/list.log")" ;;
     *) result="crashed: $(sed -n "$1p" "$logs/zir-test/list.log")" ;;
   esac
-  echo "$1 $result" >> "$logs/zir-test/results.txt"
+  echo "$1 $result" >> "$logs/zir-test/results.log"
 }
 
 run_zir_tests() {
-  local start=$SECONDS count results=$logs/zir-test/results.txt
+  local start=$SECONDS count results=$logs/zir-test/results.log
   rm -rf "$logs/zir-test"
   cd "$tree"
   if ! run_logged zir-test/build timeout 1800 "$zig" build zir-test-binary -Doptimize=ReleaseSafe "${linux_flags[@]}" \
