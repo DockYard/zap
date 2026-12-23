@@ -162,16 +162,11 @@
 //! has no resources that require explicit cleanup beyond the chunks
 //! the OS would already reclaim.
 //!
-//! Why `page_allocator` and not `c_allocator`? The fork primitive
-//! `zap_fork_compile_zig_to_object` builds this file with
-//! `link_libc = false` (see `~/projects/zig/src/zir_api.zig`'s
-//! `compileToObjectImpl` — the `Compilation.Config.resolve` call
-//! pins `link_libc = false` for object-mode output). `c_allocator`
-//! requires libc; `page_allocator` makes a direct `mmap` syscall on
-//! POSIX and `NtAllocateVirtualMemory` on Windows, neither of which
-//! depends on libc startup. The previous-phase ARC manager's
-//! `c_allocator` aversion documented this same constraint — Phase 5
-//! follows the same pattern.
+//! Why `page_allocator` and not `c_allocator`? `page_allocator` maps
+//! whole pages straight from the OS (`mmap` on POSIX,
+//! `NtAllocateVirtualMemory` on Windows), so the manager depends on
+//! neither the C heap nor libc startup. The ARC manager follows the
+//! same pattern.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -339,9 +334,8 @@ const SECTION_NAME = switch (builtin.target.ofmt) {
 //
 // The Arena manager owns its chunks directly (see the "Why not
 // `std.heap.ArenaAllocator`" architecture note above). The context
-// struct is page-allocator-owned because the fork primitive's
-// `link_libc = false` configuration forbids `c_allocator`; see the
-// architecture note above for the full rationale.
+// struct is page-allocator-owned too; see the architecture note above
+// for the rationale.
 // ---------------------------------------------------------------------------
 
 /// Size of the first backing chunk. Small scripts that make only a

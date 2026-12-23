@@ -78,21 +78,26 @@ pub const ZapForkResult = enum(c_int) {
 pub const ZapForkLinkLibc = enum(c_int) {
     /// The fork decides: `std.Target.requiresLibC()` targets and all
     /// Windows targets compile with libc, everything else without —
-    /// the historical pre-parameter behavior. Manager validation
-    /// objects pass this (their `.o` is build-time evidence only and
-    /// never linked, so the historical decision remains correct).
+    /// the historical pre-parameter behavior. No Zap object passes this.
     default = 0,
     /// Compile the object with `link_libc = false`.
     off = 1,
-    /// Compile the object with `link_libc = true`. The concurrency
-    /// kernel object passes this: the kernel deliberately reads
+    /// Compile the object with `link_libc = true`, like the final binary,
+    /// which always links libc (`src/zir_backend.zig`
+    /// `link_libc: bool = true`). The concurrency kernel object passes
+    /// this, because the kernel deliberately reads
     /// `std.c.getenv`/`std.c.clock_gettime` (the documented production
-    /// seams) and the final binary always links libc
-    /// (`src/zir_backend.zig` `link_libc: bool = true`), so the kernel
-    /// `.o` must agree — on Linux the fork's internal default would
-    /// otherwise compile it without libc and fail on the `std.c` seams.
+    /// seams), and so do manager validation objects
+    /// (`MANAGER_OBJECT_LINK_LIBC`). On Linux the fork's internal default
+    /// would compile them without libc and fail on each libc `extern`.
     on = 2,
 };
+
+/// The libc posture of a manager validation object. The object itself is
+/// never linked: the final binary compiles the same source, as the
+/// `zap_active_manager` module, with libc. Validation has to accept exactly
+/// what that compile accepts, so it links libc too (#136).
+const MANAGER_OBJECT_LINK_LIBC: ZapForkLinkLibc = .on;
 
 /// Caller's stack-clash protection decision for the fork compile
 /// primitive. Values mirror the fork's `zir_api.StackCheckPolicy`
@@ -1303,17 +1308,12 @@ fn compileManagerSource(
         cache_dir_z.ptr,
         cache_dir_z.ptr,
         if (cpu_z) |p| p.ptr else null,
-        // Manager validation objects keep the fork's internal libc
-        // decision (`requiresLibC()` targets and Windows link libc):
-        // the `.o` is build-time evidence only — never linked into the
-        // final binary — so the historical decision remains correct and
-        // this call site's behavior is unchanged by the libc parameter.
-        .default,
-        // Stack-clash protection likewise. The manager source that ends
-        // up in the shipped binary is compiled by the user-binary path,
-        // which carries the real policy; this object exists only to
-        // prove the source compiles, and pinning a policy here would
-        // slow validation without protecting anything that runs.
+        MANAGER_OBJECT_LINK_LIBC,
+        // Stack-clash protection stays the fork's decision. The manager
+        // source that ends up in the shipped binary is compiled by the
+        // user-binary path, which carries the real policy; this object
+        // exists only to prove the source compiles, and pinning a policy
+        // here would slow validation without protecting anything that runs.
         .default,
     );
 

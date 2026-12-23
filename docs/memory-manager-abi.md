@@ -1609,14 +1609,17 @@ On `CompilationFailed`, the diagnostic buffer is populated with the formatted co
     else with `link_libc = false`. `on`/`off` pin the object's
     `link_libc` exactly — explicit decisions are honored on every
     target, because only the caller knows its final link's libc
-    posture and the object must agree with that link. Zap's manager
-    validation objects pass `default` (the `.o` is build-time evidence
-    only, never linked); Zap's concurrency kernel object passes `on`
-    (the kernel reads `std.c` seams and the final binary always links
-    libc, so an internal-default Linux compile would fail on `std.c`
-    resolution). Note that `off` on a `requiresLibC()`/Windows target
-    will fail to compile any source that touches `std` OS facilities —
-    that contract belongs to the caller, exactly like the final link.
+    posture and the object must agree with that link. Zap passes `on`
+    for both of its objects, because the final binary always links
+    libc. The concurrency kernel object reads `std.c` seams. A manager
+    validation object is never linked itself, but has to accept
+    exactly what the final binary's compile of the same source
+    accepts, a libc `extern` included. With `default`, which leaves
+    libc out on Linux, neither the kernel nor a manager with such an
+    `extern` compiles there. Note that `off` on a
+    `requiresLibC()`/Windows target will fail to compile any source
+    that touches `std` OS facilities — that contract belongs to the
+    caller, exactly like the final link.
 
 The four optional pointers are `?[*:0]const u8` and follow C-string
 conventions: NUL-terminated UTF-8 paths/strings or `null` to request
