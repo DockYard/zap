@@ -59,7 +59,6 @@ pub const addr2line = @import("addr2line.zig");
 pub const DiagnosticEngine = diagnostics.DiagnosticEngine;
 pub const Severity = diagnostics.Severity;
 pub const similarity = @import("similarity.zig");
-pub const project = @import("project.zig");
 pub const compiler = @import("compiler.zig");
 pub const builder = @import("builder.zig");
 pub const build_cache = @import("build_cache.zig");
@@ -202,7 +201,6 @@ test {
     _ = @import("error_codes.zig");
     _ = @import("lints.zig");
     _ = @import("similarity.zig");
-    _ = @import("project.zig");
     _ = @import("compiler.zig");
     _ = @import("frontend_policy.zig");
     _ = @import("incremental_graph.zig");
