@@ -14695,12 +14695,21 @@ fn childDup2(old_fd: std.posix.fd_t, new_fd: std.posix.fd_t) bool {
     }
 }
 
-fn spawnDetachedManifestDaemon(
+/// What a daemon process is started with.
+const ManifestDaemonLaunch = struct {
     exe_path: [:0]const u8,
     endpoint_path: [:0]const u8,
-    stderr_fd: std.posix.fd_t,
+    /// Becomes the daemon's standard error.
+    log_fd: std.posix.fd_t,
+    /// Becomes the daemon's standard input and output.
     dev_null_fd: std.posix.fd_t,
-) !std.posix.pid_t {
+};
+
+/// Starts a daemon process and returns its number. Tests start other
+/// processes in its place.
+const ManifestDaemonLaunchFn = *const fn (ManifestDaemonLaunch) anyerror!std.posix.pid_t;
+
+fn launchManifestDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
     const pid_result = std.posix.system.fork();
     switch (std.posix.errno(pid_result)) {
         .SUCCESS => {},
@@ -14715,21 +14724,21 @@ fn spawnDetachedManifestDaemon(
     defer comptime unreachable;
 
     if (std.posix.errno(std.posix.system.setsid()) != .SUCCESS) std.c._exit(127);
-    if (!childDup2(dev_null_fd, std.posix.STDIN_FILENO)) std.c._exit(127);
-    if (!childDup2(dev_null_fd, std.posix.STDOUT_FILENO)) std.c._exit(127);
-    if (!childDup2(stderr_fd, std.posix.STDERR_FILENO)) std.c._exit(127);
+    if (!childDup2(launch.dev_null_fd, std.posix.STDIN_FILENO)) std.c._exit(127);
+    if (!childDup2(launch.dev_null_fd, std.posix.STDOUT_FILENO)) std.c._exit(127);
+    if (!childDup2(launch.log_fd, std.posix.STDERR_FILENO)) std.c._exit(127);
 
-    if (dev_null_fd > std.posix.STDERR_FILENO) childCloseFd(dev_null_fd);
-    if (stderr_fd > std.posix.STDERR_FILENO and stderr_fd != dev_null_fd) childCloseFd(stderr_fd);
+    if (launch.dev_null_fd > std.posix.STDERR_FILENO) childCloseFd(launch.dev_null_fd);
+    if (launch.log_fd > std.posix.STDERR_FILENO and launch.log_fd != launch.dev_null_fd) childCloseFd(launch.log_fd);
 
     const daemon_arg: [*:0]const u8 = "__manifest-incremental-daemon";
     var argv = [_:null]?[*:0]const u8{
-        exe_path.ptr,
+        launch.exe_path.ptr,
         daemon_arg,
-        endpoint_path.ptr,
+        launch.endpoint_path.ptr,
     };
     const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
-    _ = std.posix.system.execve(exe_path.ptr, &argv, envp);
+    _ = std.posix.system.execve(launch.exe_path.ptr, &argv, envp);
     std.c._exit(127);
 }
 
@@ -14737,6 +14746,7 @@ fn spawnManifestDaemon(
     allocator: std.mem.Allocator,
     endpoint_path: []const u8,
     log_path: []const u8,
+    launch: ManifestDaemonLaunchFn,
 ) !void {
     std.Io.Dir.cwd().deleteFile(global_io, endpoint_path) catch |err| {
         if (!isMissingPathAccessError(err)) return err;
@@ -14757,7 +14767,12 @@ fn spawnManifestDaemon(
     }, 0);
     defer closeFd(dev_null_fd, false);
 
-    const child_pid = try spawnDetachedManifestDaemon(exe_path, endpoint_path_z, log_file.handle, dev_null_fd);
+    const child_pid = try launch(.{
+        .exe_path = exe_path,
+        .endpoint_path = endpoint_path_z,
+        .log_fd = log_file.handle,
+        .dev_null_fd = dev_null_fd,
+    });
 
     const pid_path = manifestDaemonPidPathFromEndpointPath(allocator, endpoint_path) catch |err| {
         std.posix.kill(child_pid, .TERM) catch {};
@@ -14780,6 +14795,7 @@ fn startManifestDaemon(
     invocation_identity: build_cache.InvocationIdentity,
     endpoint_path: []const u8,
     log_path: []const u8,
+    launch: ManifestDaemonLaunchFn,
 ) !void {
     if (try manifestDaemonEndpointIsLive(allocator, endpoint_path)) {
         return;
@@ -14794,7 +14810,7 @@ fn startManifestDaemon(
 
     if (std.Io.Dir.cwd().createDir(global_io, lock_path, .default_dir)) |_| {
         defer std.Io.Dir.cwd().deleteTree(global_io, lock_path) catch {};
-        try spawnManifestDaemon(allocator, endpoint_path, log_path);
+        try spawnManifestDaemon(allocator, endpoint_path, log_path, launch);
         return;
     } else |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -14807,7 +14823,7 @@ fn startManifestDaemon(
     };
     if (std.Io.Dir.cwd().createDir(global_io, lock_path, .default_dir)) |_| {
         defer std.Io.Dir.cwd().deleteTree(global_io, lock_path) catch {};
-        try spawnManifestDaemon(allocator, endpoint_path, log_path);
+        try spawnManifestDaemon(allocator, endpoint_path, log_path, launch);
         return;
     } else |err| switch (err) {
         error.PathAlreadyExists => {
@@ -15013,7 +15029,7 @@ fn warmManifestDaemon(
     const log_path = try manifestDaemonLogPath(allocator, invocation_identity);
     defer allocator.free(log_path);
 
-    try startManifestDaemon(allocator, invocation_identity, endpoint_path, log_path);
+    try startManifestDaemon(allocator, invocation_identity, endpoint_path, log_path, launchManifestDaemon);
     if (try manifestDaemonHasPendingRequest(allocator, invocation_identity, null)) return .pending_request;
     const request_path = try sendManifestDaemonRequest(
         allocator,
@@ -15072,7 +15088,7 @@ fn tryManifestDaemonBuild(
             if (progress_node) |node| node.updateCurrentItem("waiting for background warm daemon");
         },
     }
-    try startManifestDaemon(scratch_allocator, invocation_identity, endpoint_path, log_path);
+    try startManifestDaemon(scratch_allocator, invocation_identity, endpoint_path, log_path, launchManifestDaemon);
     if (progress_path) |path| {
         try truncateManifestDaemonProgress(path);
     }
@@ -18448,27 +18464,10 @@ test "P4J2: manifest daemon fallback cleanup propagates live endpoint terminatio
 }
 
 fn reapedChildPidForManifestDaemonTest() !std.posix.pid_t {
-    const pid_result = std.posix.system.fork();
-    switch (std.posix.errno(pid_result)) {
-        .SUCCESS => {},
-        .AGAIN, .NOMEM => return error.SkipZigTest,
-        else => return error.SkipZigTest,
-    }
-
-    const pid: std.posix.pid_t = @intCast(pid_result);
-    if (pid == 0) {
-        std.c._exit(0);
-    }
-
-    var status: c_int = 0;
-    while (true) {
-        const wait_result = std.c.waitpid(pid, &status, 0);
-        switch (std.posix.errno(wait_result)) {
-            .SUCCESS => return pid,
-            .INTR => continue,
-            else => return error.SkipZigTest,
-        }
-    }
+    const pid = try forkForTest();
+    if (pid == 0) std.c._exit(0);
+    _ = try waitStatusForTest(pid);
+    return pid;
 }
 
 test "P4J2: manifest daemon signal treats ESRCH as an exited-process race" {
@@ -18727,6 +18726,616 @@ test "a stopping manifest daemon removes its endpoint, pid file and link directo
     try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, "identity.link", .{}));
 }
 
+// ---------------------------------------------------------------------------
+// A manifest daemon's start and end, as its clients see them
+//
+// The daemons and the other clients in these tests are forks of the test
+// process, or threads of it. Time is virtual: a sleep only moves the clock,
+// and a hook that runs in it does what the others do in the meantime. So no
+// test waits for time to pass, and what happens in which order does not
+// depend on how busy the machine is.
+// ---------------------------------------------------------------------------
+
+/// The test Io with a clock that only sleeps move, in place of `global_io`.
+const VirtualTimeForTest = struct {
+    var vtable: Io.VTable = undefined;
+    var previous_io: Io = undefined;
+    var during_sleep: *const fn () void = undefined;
+    /// How long everybody together has slept.
+    var slept_ms: std.atomic.Value(i64) = .init(0);
+
+    fn begin(hook: *const fn () void) void {
+        vtable = testing.io.vtable.*;
+        vtable.now = now;
+        vtable.sleep = sleep;
+        during_sleep = hook;
+        slept_ms.store(0, .seq_cst);
+        previous_io = global_io;
+        global_io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn end() void {
+        global_io = previous_io;
+    }
+
+    fn sleptMs() i64 {
+        return slept_ms.load(.seq_cst);
+    }
+
+    fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        if (clock != .awake) return testing.io.vtable.now(userdata, clock);
+        return .fromNanoseconds(@as(i96, sleptMs()) * std.time.ns_per_ms);
+    }
+
+    fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+        _ = userdata;
+        _ = slept_ms.fetchAdd(timeout.duration.raw.toMilliseconds(), .seq_cst);
+        during_sleep();
+    }
+
+    /// Real time, for a hook that waits for another process or thread.
+    fn yield() void {
+        testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+};
+
+/// Forks the test process. The child must end in `std.c._exit`.
+fn forkForTest() !std.posix.pid_t {
+    const pid_result = std.posix.system.fork();
+    if (std.posix.errno(pid_result) != .SUCCESS) return error.SkipZigTest;
+    return @intCast(pid_result);
+}
+
+/// Waits for a child of the test process to end and returns its wait status.
+fn waitStatusForTest(pid: std.posix.pid_t) !u32 {
+    var status: c_int = 0;
+    while (true) {
+        switch (std.posix.errno(std.c.waitpid(pid, &status, 0))) {
+            .SUCCESS => return @bitCast(status),
+            .INTR => continue,
+            else => return error.SkipZigTest,
+        }
+    }
+}
+
+extern "c" fn waitid(id_type: c_int, id: c_uint, info: *std.c.siginfo_t, options: c_int) c_int;
+
+/// Waits for a child of the test process to end, and leaves its status to the
+/// code under test.
+fn awaitChildEndForTest(pid: std.posix.pid_t) void {
+    const process_id_type = 1; // P_PID
+    const ended = 4; // WEXITED
+    const leave_status = if (builtin.os.tag == .linux) 0x01000000 else 0x20; // WNOWAIT
+    var info: std.c.siginfo_t = undefined;
+    while (std.posix.errno(waitid(process_id_type, @intCast(pid), &info, ended | leave_status)) == .INTR) {}
+}
+
+/// Blocks a forked child until somebody kills it.
+fn pauseForTest() noreturn {
+    while (true) _ = std.c.poll(undefined, 0, -1);
+}
+
+/// One build identity, the files of its daemon, and the processes a test has
+/// started. Hooks and launch functions are plain functions, so this is global
+/// state; the tests run one after another.
+const ManifestDaemonSceneForTest = struct {
+    var test_pid: std.posix.pid_t = undefined;
+    var identity: build_cache.InvocationIdentity = undefined;
+    var endpoint_path: []const u8 = undefined;
+    var pid_path: []const u8 = undefined;
+    var log_path: []const u8 = undefined;
+    /// Each byte in this pipe lets one launched daemon get ready.
+    var gate: [2]std.posix.fd_t = undefined;
+    var gate_is_open: bool = undefined;
+    /// What another process has to say to the test.
+    var news: [2]std.posix.fd_t = undefined;
+    var launch_count: std.atomic.Value(u32) = undefined;
+    var last_launched_pid: std.atomic.Value(std.posix.pid_t) = undefined;
+    var processes: [8]std.posix.pid_t = undefined;
+    var process_count: std.atomic.Value(usize) = undefined;
+    var signals_sent: u32 = undefined;
+
+    fn begin(during_sleep: *const fn () void) !void {
+        test_pid = std.c.getpid();
+        testing.io.random(&identity);
+        endpoint_path = try manifestDaemonEndpointPath(testing.allocator, identity);
+        pid_path = try manifestDaemonPidPath(testing.allocator, identity);
+        log_path = try manifestDaemonLogPath(testing.allocator, identity);
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&gate));
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&news));
+        gate_is_open = false;
+        launch_count = .init(0);
+        last_launched_pid = .init(0);
+        process_count = .init(0);
+        signals_sent = 0;
+        try std.Io.Dir.cwd().createDirPath(testing.io, MANIFEST_DAEMON_DIR);
+        VirtualTimeForTest.begin(during_sleep);
+    }
+
+    /// Ends every process of the test and deletes the identity's files.
+    fn end() void {
+        VirtualTimeForTest.end();
+        for (processes[0..process_count.load(.seq_cst)]) |pid| {
+            std.posix.kill(pid, .KILL) catch {};
+            _ = waitStatusForTest(pid) catch {};
+        }
+        for (gate ++ news) |fd| _ = std.c.close(fd);
+        deleteFiles() catch |err| std.debug.print("could not delete the files of a test's daemon: {t}\n", .{err});
+        testing.allocator.free(endpoint_path);
+        testing.allocator.free(pid_path);
+        testing.allocator.free(log_path);
+    }
+
+    fn deleteFiles() !void {
+        const identity_hex = std.fmt.bytesToHex(identity, .lower);
+        var directory = try std.Io.Dir.cwd().openDir(testing.io, MANIFEST_DAEMON_DIR, .{ .iterate = true });
+        defer directory.close(testing.io);
+        var entries = directory.iterate();
+        while (try entries.next(testing.io)) |entry| {
+            if (std.mem.startsWith(u8, entry.name, &identity_hex)) try directory.deleteTree(testing.io, entry.name);
+        }
+    }
+
+    /// Has `end` end the process, unless a test does it before.
+    fn endLater(pid: std.posix.pid_t) void {
+        processes[process_count.fetchAdd(1, .seq_cst)] = pid;
+    }
+
+    /// Whether somebody reads the endpoint.
+    fn endpointIsRead() bool {
+        const write_fd = openManifestDaemonEndpointForWrite(endpoint_path) catch return false;
+        closeFd(write_fd, true);
+        return true;
+    }
+
+    /// Lets the launched daemon get ready, and waits until it is.
+    fn letDaemonGetReady() void {
+        if (gate_is_open) return;
+        gate_is_open = true;
+        _ = std.c.write(gate[1], "x", 1);
+        while (!endpointIsRead()) VirtualTimeForTest.yield();
+    }
+
+    /// The launched process that never got ready has ended.
+    fn awaitLaunchedProcessEnd() void {
+        awaitChildEndForTest(last_launched_pid.load(.seq_cst));
+    }
+
+    fn noteLaunch(pid: std.posix.pid_t) void {
+        last_launched_pid.store(pid, .seq_cst);
+        endLater(pid);
+    }
+
+    /// Starts a real daemon loop that waits at the gate before it gets ready.
+    fn launchGatedDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        _ = launch_count.fetchAdd(1, .seq_cst);
+        const pid = try forkForTest();
+        if (pid != 0) {
+            noteLaunch(pid);
+            return pid;
+        }
+        global_io = testing.io; // A daemon lives in real time.
+        _ = std.c.dup2(launch.log_fd, std.posix.STDERR_FILENO);
+        var pass: [1]u8 = undefined;
+        if (std.c.read(gate[0], &pass, 1) != 1) std.c._exit(100);
+        serveAsDaemonForTest(launch) catch std.c._exit(101);
+        std.c._exit(0);
+    }
+
+    /// Starts a daemon that reports a problem and ends.
+    fn launchBrokenDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        const pid = try forkForTest();
+        if (pid != 0) {
+            noteLaunch(pid);
+            return pid;
+        }
+        const complaint = "the daemon found no room for its files\n";
+        _ = std.c.write(launch.log_fd, complaint, complaint.len);
+        std.c._exit(3);
+    }
+
+    /// A client that gets stuck when it wants to launch its daemon.
+    fn launchNothing(_: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        _ = std.c.write(news[1], "x", 1);
+        pauseForTest();
+    }
+
+    /// Counts signals instead of sending them.
+    fn countSignal(_: std.posix.pid_t, _: std.posix.SIG) anyerror!void {
+        signals_sent += 1;
+    }
+
+    /// Starts another client, which runs `body`, as a process.
+    fn startClientProcess(comptime body: fn () anyerror!void) !std.posix.pid_t {
+        const pid = try forkForTest();
+        if (pid != 0) return pid;
+        body() catch std.c._exit(100);
+        std.c._exit(0);
+    }
+
+    fn killClientProcess(pid: std.posix.pid_t) !void {
+        try std.posix.kill(pid, .KILL);
+        _ = try waitStatusForTest(pid);
+    }
+
+    /// Another client in a thread of the test process.
+    const ClientThread = struct {
+        var body: *const fn () anyerror!void = undefined;
+        var thread: ?std.Thread = undefined;
+        var id: std.atomic.Value(std.Thread.Id) = undefined;
+        /// It waits for something, or has nothing left to do.
+        var waits_or_is_done: std.atomic.Value(bool) = undefined;
+        var outcome: anyerror!void = undefined;
+
+        fn prepare(client_body: *const fn () anyerror!void) void {
+            body = client_body;
+            thread = null;
+            id = .init(0);
+            waits_or_is_done = .init(false);
+        }
+
+        fn run() void {
+            id.store(std.Thread.getCurrentId(), .seq_cst);
+            outcome = body();
+            waits_or_is_done.store(true, .seq_cst);
+        }
+
+        /// The first client sleeps while its daemon starts: the other client
+        /// comes, and only when it can do no more the daemon gets ready.
+        fn comeDuringStart() void {
+            if (std.Thread.getCurrentId() == id.load(.seq_cst)) {
+                waits_or_is_done.store(true, .seq_cst);
+                return VirtualTimeForTest.yield();
+            }
+            if (thread == null) thread = std.Thread.spawn(.{}, run, .{}) catch @panic("no thread for another client");
+            while (!waits_or_is_done.load(.seq_cst)) VirtualTimeForTest.yield();
+            letDaemonGetReady();
+        }
+
+        fn join() !void {
+            thread.?.join();
+            return outcome;
+        }
+    };
+};
+
+/// Runs the daemon's own loop in place of the zap that `launch` names.
+fn serveAsDaemonForTest(launch: ManifestDaemonLaunch) !void {
+    try runManifestIncrementalDaemon(std.heap.smp_allocator, launch.endpoint_path);
+}
+
+/// Has a client start the scene's daemon, or find it.
+fn startManifestDaemonForTest(launch: ManifestDaemonLaunchFn) !void {
+    const Scene = ManifestDaemonSceneForTest;
+    try startManifestDaemon(testing.allocator, Scene.identity, Scene.endpoint_path, Scene.log_path, launch);
+}
+
+/// What a user reads when `launch` starts a daemon that never gets ready.
+fn failedManifestDaemonStartForTest(launch: ManifestDaemonLaunchFn) ![]const u8 {
+    startManifestDaemonForTest(launch) catch |err|
+        return std.fmt.allocPrint(testing.allocator, "error: {t}", .{err});
+    return error.TestUnexpectedResult;
+}
+
+/// Has a client end the daemon that the scene's files name.
+fn endManifestDaemonForTest(signal_process: ManifestDaemonSignalFn) !void {
+    const Scene = ManifestDaemonSceneForTest;
+    try terminateManifestDaemonEndpointWithSignal(testing.allocator, Scene.identity, Scene.endpoint_path, signal_process);
+}
+
+fn shutdownManifestDaemonForTest() anyerror!void {
+    const Scene = ManifestDaemonSceneForTest;
+    try shutdownManifestDaemonEndpoint(testing.allocator, Scene.identity, Scene.endpoint_path);
+}
+
+/// The test process in the role of a ready daemon that does nothing by itself.
+const IdleManifestDaemonForTest = struct {
+    endpoint: ManifestDaemonEndpoint,
+
+    fn begin() !IdleManifestDaemonForTest {
+        const Scene = ManifestDaemonSceneForTest;
+        try writeManifestDaemonPidFile(testing.allocator, Scene.pid_path, std.c.getpid());
+        return .{ .endpoint = try openManifestDaemonEndpointFifoForRead(testing.allocator, Scene.endpoint_path) };
+    }
+
+    fn end(daemon: IdleManifestDaemonForTest) void {
+        daemon.endpoint.deinit();
+    }
+};
+
+/// A client's request to the scene's daemon.
+const ManifestDaemonRequestForTest = struct {
+    request_path: []const u8,
+    response_path: []const u8,
+
+    fn write(mode: ManifestDaemonRequestMode, request_id: u64) !ManifestDaemonRequestForTest {
+        const identity = ManifestDaemonSceneForTest.identity;
+        const request_path = try manifestDaemonRequestPath(testing.allocator, identity, request_id);
+        errdefer testing.allocator.free(request_path);
+        const response_path = try manifestDaemonResponsePath(testing.allocator, identity, request_id);
+        errdefer testing.allocator.free(response_path);
+        try writeManifestDaemonRequestFile(testing.allocator, request_path, mode, identity, response_path, null, ".", "", .empty, .{}, false, false, null);
+        return .{ .request_path = request_path, .response_path = response_path };
+    }
+
+    fn deinit(request: ManifestDaemonRequestForTest) void {
+        testing.allocator.free(request.request_path);
+        testing.allocator.free(request.response_path);
+    }
+
+    fn acknowledge(request: ManifestDaemonRequestForTest) !void {
+        const ack_path = try writeManifestDaemonRequestAckFile(testing.allocator, request.request_path);
+        testing.allocator.free(ack_path);
+    }
+
+    /// What the daemon does at the end of a request.
+    fn finish(request: ManifestDaemonRequestForTest) !void {
+        try writeManifestDaemonErrorFile(testing.allocator, request.response_path, "said the daemon");
+        const ack_path = try manifestDaemonRequestAckPath(testing.allocator, request.request_path);
+        defer testing.allocator.free(ack_path);
+        try deleteManifestDaemonFileIfPresent(ack_path);
+        try deleteManifestDaemonFileIfPresent(request.request_path);
+    }
+
+    fn waitForResponse(request: ManifestDaemonRequestForTest) !ManifestDaemonResponse {
+        const Scene = ManifestDaemonSceneForTest;
+        return waitForManifestDaemonResponse(testing.allocator, testing.allocator, Scene.identity, Scene.endpoint_path, request.request_path, request.response_path, null);
+    }
+};
+
+test "a manifest daemon that needs ten seconds to start is waited for" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn getReadyAfterTenSeconds() void {
+            if (VirtualTimeForTest.sleptMs() >= 10_000) Scene.letDaemonGetReady();
+        }
+    }.getReadyAfterTenSeconds);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expect(VirtualTimeForTest.sleptMs() >= 10_000);
+    try testing.expectEqual(@as(u32, 1), Scene.launch_count.load(.seq_cst));
+}
+
+test "a manifest daemon that ends before it is ready is reported at once, with its log" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.awaitLaunchedProcessEnd);
+    defer Scene.end();
+
+    const report = try failedManifestDaemonStartForTest(Scene.launchBrokenDaemon);
+    defer testing.allocator.free(report);
+    for ([_][]const u8{ "exit code 3", Scene.log_path, "the daemon found no room for its files" }) |expected| {
+        if (std.mem.indexOf(u8, report, expected) != null) continue;
+        std.debug.print("expected the report to contain \"{s}\", but it is: {s}\n", .{ expected, report });
+        return error.TestExpectedReport;
+    }
+    try testing.expect(VirtualTimeForTest.sleptMs() < 1_000);
+}
+
+test "a client killed while it holds a manifest daemon's start lock does not hold up the next one" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            if (Scene.launch_count.load(.seq_cst) > 0) Scene.letDaemonGetReady();
+        }
+    }.hook);
+    defer Scene.end();
+
+    const killed_client = try Scene.startClientProcess(struct {
+        fn getStuck() anyerror!void {
+            try startManifestDaemonForTest(Scene.launchNothing);
+        }
+    }.getStuck);
+    var arrival: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), std.c.read(Scene.news[0], &arrival, 1));
+    try Scene.killClientProcess(killed_client);
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expect(VirtualTimeForTest.sleptMs() < 1_000);
+}
+
+test "a manifest daemon whose client is killed during the start serves the next client" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            if (std.c.getpid() == Scene.test_pid) return Scene.letDaemonGetReady();
+            // The client that launched the daemon waits for it when it is killed.
+            const daemon_pid = Scene.last_launched_pid.load(.seq_cst);
+            _ = std.c.write(Scene.news[1], std.mem.asBytes(&daemon_pid), @sizeOf(std.posix.pid_t));
+            pauseForTest();
+        }
+    }.hook);
+    defer Scene.end();
+
+    const killed_client = try Scene.startClientProcess(struct {
+        fn startDaemon() anyerror!void {
+            try startManifestDaemonForTest(Scene.launchGatedDaemon);
+        }
+    }.startDaemon);
+    var daemon_pid: std.posix.pid_t = undefined;
+    try testing.expectEqual(@as(isize, @sizeOf(std.posix.pid_t)), std.c.read(Scene.news[0], std.mem.asBytes(&daemon_pid), @sizeOf(std.posix.pid_t)));
+    Scene.endLater(daemon_pid);
+    try Scene.killClientProcess(killed_client);
+
+    const next_client = startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expectEqual(@as(u32, 0), Scene.launch_count.load(.seq_cst));
+    try next_client;
+}
+
+test "two clients at once start one manifest daemon" {
+    const Scene = ManifestDaemonSceneForTest;
+    Scene.ClientThread.prepare(struct {
+        fn startDaemon() anyerror!void {
+            try startManifestDaemonForTest(Scene.launchGatedDaemon);
+        }
+    }.startDaemon);
+    try Scene.begin(Scene.ClientThread.comeDuringStart);
+    defer Scene.end();
+
+    const first_client = startManifestDaemonForTest(Scene.launchGatedDaemon);
+    const second_client = Scene.ClientThread.join();
+    try testing.expectEqual(@as(u32, 1), Scene.launch_count.load(.seq_cst));
+    try first_client;
+    try second_client;
+}
+
+test "a shutdown beside a start waits for the new manifest daemon and ends it" {
+    const Scene = ManifestDaemonSceneForTest;
+    Scene.ClientThread.prepare(shutdownManifestDaemonForTest);
+    try Scene.begin(Scene.ClientThread.comeDuringStart);
+    defer Scene.end();
+
+    const start = startManifestDaemonForTest(Scene.launchGatedDaemon);
+    const shutdown = Scene.ClientThread.join();
+    try start;
+    try shutdown;
+    try testing.expect(!Scene.endpointIsRead());
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
+    try testing.expect(!try manifestDaemonPathExists(Scene.pid_path));
+}
+
+test "a process that has the number of an ended manifest daemon is not signalled" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.yield);
+    defer Scene.end();
+
+    const other_process = try forkForTest();
+    if (other_process == 0) pauseForTest();
+    Scene.endLater(other_process);
+    // The daemon was killed, so its files are still there, and its number
+    // has been given to another process since.
+    const daemon = try IdleManifestDaemonForTest.begin();
+    daemon.end();
+    try writeFile(Scene.pid_path, try std.fmt.bufPrint(&struct {
+        var text: [32]u8 = undefined;
+    }.text, "{d}\n", .{other_process}));
+
+    const client = endManifestDaemonForTest(Scene.countSignal);
+    try testing.expectEqual(@as(u32, 0), Scene.signals_sent);
+    try client;
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
+    try testing.expect(!try manifestDaemonPathExists(Scene.pid_path));
+}
+
+test "a client sees the end of a manifest daemon that it started itself" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            if (!Scene.gate_is_open) return Scene.letDaemonGetReady();
+            // Ended, but not reaped: only its parent can do that, and that
+            // is the client which waits for the end.
+            Scene.awaitLaunchedProcessEnd();
+        }
+    }.hook);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try endManifestDaemonForTest(signalManifestDaemonProcess);
+}
+
+test "a client waits while the manifest daemon builds for another client" {
+    const Scene = ManifestDaemonSceneForTest;
+    const requests = struct {
+        var other: ManifestDaemonRequestForTest = undefined;
+        var own: ManifestDaemonRequestForTest = undefined;
+        var answered = false;
+
+        fn finishBothAfterTenSeconds() void {
+            if (answered or VirtualTimeForTest.sleptMs() < 10_000) return;
+            answered = true;
+            other.finish() catch @panic("the other request could not be finished");
+            own.finish() catch @panic("the request could not be finished");
+        }
+    };
+    requests.answered = false;
+    try Scene.begin(requests.finishBothAfterTenSeconds);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    requests.other = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer requests.other.deinit();
+    try requests.other.acknowledge();
+    requests.own = try ManifestDaemonRequestForTest.write(.build, 2);
+    defer requests.own.deinit();
+
+    const response = try requests.own.waitForResponse();
+    defer deinitManifestDaemonResponse(testing.allocator, response);
+    try testing.expectEqualStrings("said the daemon", response.failed);
+}
+
+test "a client sees the end of its manifest daemon although another one has taken its place" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.yield);
+    defer Scene.end();
+
+    const first_daemon = try IdleManifestDaemonForTest.begin();
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+    first_daemon.end();
+    try deleteManifestDaemonFileIfPresent(Scene.pid_path);
+    try deleteManifestDaemonFileIfPresent(Scene.endpoint_path);
+    const second_daemon = try IdleManifestDaemonForTest.begin();
+    defer second_daemon.end();
+
+    try testing.expectError(error.DaemonEndpointUnavailable, request.waitForResponse());
+}
+
+test "a request that the manifest daemon finishes during a client's scan is skipped" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.yield);
+    defer Scene.end();
+
+    // Listed in the directory, but gone when it is opened.
+    const request_path = try manifestDaemonRequestPath(testing.allocator, Scene.identity, 1);
+    defer testing.allocator.free(request_path);
+    try std.Io.Dir.cwd().symLink(testing.io, "gone", request_path, .{});
+
+    try testing.expectEqual(
+        ManifestDaemonPendingRequestStatus.none,
+        try manifestDaemonPendingRequestStatus(testing.allocator, Scene.identity, .warm),
+    );
+}
+
+test "a manifest daemon's log has no hole after a client has cleared it" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.awaitLaunchedProcessEnd);
+    defer Scene.end();
+
+    const report = try failedManifestDaemonStartForTest(struct {
+        fn launch(daemon: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+            for ([_][]const u8{ "the first request\n", "the second request\n" }) |request_output| {
+                try truncateManifestDaemonLog(Scene.log_path);
+                _ = std.c.write(daemon.log_fd, request_output.ptr, request_output.len);
+            }
+            const pid = try forkForTest();
+            if (pid == 0) std.c._exit(0);
+            Scene.noteLaunch(pid);
+            return pid;
+        }
+    }.launch);
+    testing.allocator.free(report);
+    const log = try std.Io.Dir.cwd().readFileAlloc(testing.io, Scene.log_path, testing.allocator, .limited(1024));
+    defer testing.allocator.free(log);
+    try testing.expectEqualStrings("the second request\n", log);
+}
+
+test "a manifest daemon whose files are gone ends" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try Scene.deleteFiles();
+    const daemon_pid = Scene.last_launched_pid.load(.seq_cst);
+    var status: c_int = 0;
+    for (0..30_000) |_| {
+        if (std.c.waitpid(daemon_pid, &status, std.posix.W.NOHANG) == daemon_pid) return;
+        VirtualTimeForTest.yield();
+    }
+    std.debug.print("the daemon still runs after 30 seconds, although no client can reach it\n", .{});
+    return error.TestUnexpectedResult;
+}
+
 test "watch session links into a directory private to its process, apart from the daemons" {
     const allocator = testing.allocator;
 
@@ -18807,26 +19416,12 @@ fn forkedWatchSessionChildStatus(comptime child_body: fn () u8) !u32 {
         _ = std.c.close(fd);
     };
 
-    const pid_result = std.posix.system.fork();
-    switch (std.posix.errno(pid_result)) {
-        .SUCCESS => {},
-        else => return error.SkipZigTest,
-    }
-    const pid: std.posix.pid_t = @intCast(pid_result);
+    const pid = try forkForTest();
     if (pid == 0) {
         if (std.c.dup2(stderr_pipe[1], std.posix.STDERR_FILENO) < 0) std.c._exit(100);
         std.c._exit(child_body());
     }
-
-    var status: c_int = 0;
-    while (true) {
-        const wait_result = std.c.waitpid(pid, &status, 0);
-        switch (std.posix.errno(wait_result)) {
-            .SUCCESS => return @bitCast(status),
-            .INTR => continue,
-            else => return error.SkipZigTest,
-        }
-    }
+    return waitStatusForTest(pid);
 }
 
 test "the watch session stop-signal handler keeps the interrupted code's errno" {
