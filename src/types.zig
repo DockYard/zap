@@ -9308,9 +9308,13 @@ pub const TypeChecker = struct {
                 // Resolve the struct name as a named type. Errors desugar to
                 // structs, so this yields the nominal error type.
                 if (sp.struct_name.parts.len == 0) return null;
+                const scope_type_id = (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), sp.struct_name)) orelse {
+                    try self.reportUnknownTypeReference(sp.struct_name, sp.struct_name.span);
+                    return null;
+                };
                 const name_expr = ast.TypeExpr{ .name = .{
-                    .meta = .{ .span = sp.meta.span },
-                    .name = try self.internDottedStructName(sp.struct_name),
+                    .meta = .{ .span = sp.struct_name.span },
+                    .name = self.graph.types.items[scope_type_id].name,
                     .args = &.{},
                 } };
                 const resolved = try self.resolveTypeExpr(&name_expr);
@@ -25952,13 +25956,7 @@ test "rescueClauseErrorType preserves semantic UNKNOWN as null for struct-patter
         .name = .{ .parts = &pattern_parts, .span = testNodeMeta().span },
         .fields = &.{},
     };
-    try graph.types.append(std.testing.allocator, .{
-        .id = 0,
-        .name = error_name,
-        .scope_id = 0,
-        .kind = .{ .struct_type = &struct_decl },
-        .params = &.{},
-    });
+    _ = try graph.registerType(error_name, graph.prelude_scope, .{ .struct_type = &struct_decl }, &.{}, testNodeMeta().span);
 
     var checker = TypeChecker.initWithSharedStore(std.testing.allocator, &store, &interner, &graph);
     defer checker.deinit();

@@ -9271,11 +9271,13 @@ pub const HirBuilder = struct {
         // the concrete value, so it requires the downcast.
         if (clause.pattern.* == .struct_pattern) {
             const sp = clause.pattern.struct_pattern;
-            if (sp.struct_name.parts.len > 0) {
-                const target = self.interner.get(try self.internDottedStructName(sp.struct_name));
-                return .{ .concrete = .{ .target_type_name = target, .needs_unbox = true } };
-            }
-            return .catch_all;
+            if (sp.struct_name.parts.len == 0) return .catch_all;
+            // The type checker refused a name that no type has.
+            const target = if (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), sp.struct_name)) |scope_type_id|
+                self.graph.types.items[scope_type_id].name
+            else
+                try self.internDottedStructName(sp.struct_name);
+            return .{ .concrete = .{ .target_type_name = self.interner.get(target), .needs_unbox = true } };
         }
 
         // A wildcard `_` matches any box.
