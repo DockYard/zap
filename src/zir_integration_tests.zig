@@ -6044,14 +6044,17 @@ test "CLI script cross: -Dtarget=x86_64-linux-musl builds a foreign x86-64 ELF, 
     try std.testing.expect(std.mem.indexOf(u8, r.file_desc, "Mach-O") == null);
 }
 
+/// A target with the architecture of an arm64 host but another OS, and the
+/// flags that a build for it needs.
+const foreign: struct { target: []const u8, format: []const u8, arch: []const u8, flags: []const []const u8 } =
+    if (@import("builtin").os.tag == .macos)
+        .{ .target = "aarch64-linux-musl", .format = "ELF", .arch = "aarch64", .flags = &.{} }
+    else
+        // Debug symbols for macOS need a tool that only macOS has (#444).
+        .{ .target = "aarch64-macos", .format = "Mach-O", .arch = "arm64", .flags = &.{"-Ddebug-info=none"} };
+
 test "CLI script cross: a target with the host's arch but another OS builds a foreign binary and does not run it" {
     const allocator = std.testing.allocator;
-    const foreign: struct { target: []const u8, format: []const u8, arch: []const u8, flags: []const []const u8 } =
-        if (@import("builtin").os.tag == .macos)
-            .{ .target = "aarch64-linux-musl", .format = "ELF", .arch = "aarch64", .flags = &.{} }
-        else
-            // Debug symbols for macOS need a tool that only macOS has (#444).
-            .{ .target = "aarch64-macos", .format = "Mach-O", .arch = "arm64", .flags = &.{"-Ddebug-info=none"} };
     var r = try runScriptCrossBuild(allocator, foreign.target, foreign.flags);
     defer r.deinit();
 
@@ -6518,14 +6521,17 @@ test "Phase5 script cache: -Dtarget change yields a distinct key (foreign target
         try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
     }
     // Different target ⇒ distinct key, fresh cross build. Neither target
-    // runs on an arm64 macOS or Linux host.
+    // runs on an arm64 macOS or Linux host, and nothing but the target
+    // differs between the two builds.
     {
         var tmp_dir = std.testing.tmpDir(.{});
         defer tmp_dir.cleanup();
-        var r = try runScriptTwiceSharedCache(allocator, &tmp_dir, "t.zap", script, null, &.{"-Dtarget=x86_64-linux-musl"}, &.{"-Dtarget=x86_64-linux-gnu"}, &.{});
+        const first_flags = foreign.flags ++ .{"-Dtarget=x86_64-linux-musl"};
+        const second_flags = foreign.flags ++ .{"-Dtarget=" ++ foreign.target};
+        var r = try runScriptTwiceSharedCache(allocator, &tmp_dir, "t.zap", script, null, first_flags, second_flags, &.{});
         defer r.deinit();
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
-        try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, "Cross-compiled for 'x86_64-linux-gnu'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, "Cross-compiled for '" ++ foreign.target ++ "'") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) == null);
         try std.testing.expectEqual(@as(usize, 2), try countScriptKeyDirs(allocator, &tmp_dir));
     }
