@@ -85,6 +85,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dropping the signal (guaranteed-or-panic). A dropped exit/`DOWN` signal
   could previously leave supervisors and monitors waiting forever; a runtime
   that cannot deliver exit signals has lost supervision soundness.
+- zap unpacks its embedded Zig library into
+  `~/.cache/zap/embedded-zig-lib-v1`. Earlier builds used
+  `~/.cache/zap/zig-lib` and `~/.cache/zap/embedded-zig-lib`, about 290 MB
+  each. zap does not delete those, because an older zap may still compile from
+  them. Delete them by hand once no such zap is left.
 
 ### Fixed
 
