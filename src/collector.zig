@@ -4679,6 +4679,109 @@ fn collectProtocolsFirstForTest(alloc: std.mem.Allocator, source: []const u8) !C
     return collector;
 }
 
+/// Collect `code`, with `name` for its `NAME`, beside a `Shapes.Box`, and
+/// expect one error: that no `kind` has this name, at the name, with `help`. The
+/// collector may report it twice, which a reader does not see.
+fn expectUnknownNameForTest(code: []const u8, kind: []const u8, name: []const u8, help: ?[]const u8) !void {
+    errdefer std.debug.print("in this program, with {s} for NAME:\n{s}\n", .{ name, code });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const program = try std.mem.replaceOwned(u8, alloc, code, "NAME", name);
+    const source = try std.mem.concat(alloc, u8, &.{
+        \\pub struct Shapes.Box {
+        \\  width :: i64 = 1
+        \\}
+        \\
+        \\pub protocol Shapes.Sized {
+        \\  fn size(value) -> i64
+        \\}
+        \\
+        \\
+        ,
+        program,
+    });
+
+    var collector = try collectForDuplicateDeclarationTest(alloc, source);
+    try collector.validateImplConformance();
+    if (collector.errors.items.len == 0) return error.TestExpectedDiagnostic;
+    for (collector.errors.items) |diagnostic| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "I cannot find a {s} named `{s}`", .{ kind, name }), diagnostic.message);
+        try std.testing.expectEqualStrings(name, source[diagnostic.span.start..diagnostic.span.end]);
+        try std.testing.expectEqualStrings(help orelse "", diagnostic.help orelse "");
+    }
+}
+
+test "extends and impl need the full name of a struct and of a protocol" {
+    const programs = [_]struct { code: []const u8, kind: []const u8, short_name: []const u8, help: []const u8 }{
+        .{ .code =
+        \\pub struct Crate extends NAME {
+        \\  height :: i64 = 2
+        \\}
+        , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
+        .{ .code =
+        \\pub struct Crate extends NAME {
+        \\  pub fn size() -> i64 { 2 }
+        \\}
+        , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
+        .{ .code =
+        \\pub struct Outer {
+        \\  struct Inner extends NAME {
+        \\    height :: i64 = 2
+        \\  }
+        \\}
+        , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
+        .{ .code =
+        \\pub impl Shapes.Sized for NAME {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
+        .{ .code =
+        \\pub impl NAME for Shapes.Box {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "protocol", .short_name = "Sized", .help = "did you mean `Shapes.Sized`?" },
+    };
+    var wrong: usize = 0;
+    for (programs) |program| {
+        expectUnknownNameForTest(program.code, program.kind, program.short_name, program.help) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+        expectUnknownNameForTest(program.code, program.kind, "Nope", null) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "a struct extends the struct of its full name" {
+    const source =
+        \\pub struct Shapes.Box {
+        \\  width :: i64 = 1
+        \\
+        \\  pub fn sides() -> i64 { 4 }
+        \\}
+        \\
+        \\pub struct Shapes.Crate extends Shapes.Box {
+        \\  height :: i64 = 2
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+    const crate_scope = collector.graph.findStructScope(program.structs[1].name).?;
+    const sides = scope.FamilyKey{ .name = parser.interner.lookupExisting("sides").?, .arity = 0 };
+    try std.testing.expect(collector.graph.getScope(crate_scope).function_families.contains(sides));
+}
+
 test "P1-02-A N8: a protocol cannot claim a union's type-level name" {
     // A protocol and a type share one type-level namespace: `:: Beta`
     // must name exactly one declaration. Before the shared claim the

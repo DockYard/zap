@@ -5180,8 +5180,8 @@ test "struct update propagates OOM while collecting inherited fields" {
     try std.testing.expect(failing_allocator.has_induced_failure);
 }
 
-/// Everything a struct update needs, desugared and type-checked. All of it
-/// lives in the allocator of `desugarAndCheckForTest`.
+/// A program that is desugared and type-checked. All of it lives in the
+/// allocator of `desugarAndCheckForTest`.
 const CheckedSourceForTest = struct {
     source: []const u8,
     interner: *ast.StringInterner,
@@ -5200,7 +5200,7 @@ const CheckedSourceForTest = struct {
     }
 };
 
-fn desugarAndCheckForTest(arena: std.mem.Allocator, source: []const u8) !CheckedSourceForTest {
+pub fn desugarAndCheckForTest(arena: std.mem.Allocator, source: []const u8) !CheckedSourceForTest {
     const Collector = @import("collector.zig").Collector;
     const TypeChecker = @import("types.zig").TypeChecker;
 
@@ -5354,6 +5354,7 @@ test "a struct update or literal that names no struct is refused where the name 
             errdefer std.debug.print("in {s}\n", .{expression});
             const checked = try desugarAndCheckForTest(alloc, try structUpdateSourceForTest(alloc, "Shapes.Only", expression));
             try checked.expectOnlyError(try std.fmt.allocPrint(alloc, "I cannot find a type named `{s}`", .{name}), name);
+            if (std.mem.eql(u8, name, "Only")) try std.testing.expectEqualStrings("did you mean `Shapes.Only`?", checked.checker.errors.items[0].help orelse "");
         }
     }
 }
@@ -5368,6 +5369,7 @@ test "a rescue arm that names no error is refused where the name is written" {
         const attempt = try std.fmt.allocPrint(alloc, "try {{ base.size }} rescue {{ %{s}{{size: size}} -> size }}", .{name});
         const checked = try desugarAndCheckForTest(alloc, try structUpdateSourceForTest(alloc, "Shapes.Only", attempt));
         try checked.expectOnlyError(try std.fmt.allocPrint(alloc, "I cannot find a type named `{s}`", .{name}), name);
+        if (std.mem.eql(u8, name, "Only")) try std.testing.expectEqualStrings("did you mean `Shapes.Only`?", checked.checker.errors.items[0].help orelse "");
     }
 }
 

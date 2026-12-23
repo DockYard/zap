@@ -71,6 +71,10 @@ pub struct Parcel {
   weight :: i64 = 8
 }
 
+pub struct StructTest.Carton extends StructTest.Parcel {
+  lid :: i64 = 4
+}
+
 pub struct StructTest.Counter(t) {
   value :: t
   step :: i64 = 1
@@ -384,11 +388,38 @@ pub struct StructTest {
       assert(larger.label == "lamp")
     }
 
+    test("a struct extends a struct with a dotted name") {
+      carton = %StructTest.Carton{width: 10, lid: 5}
+      assert(carton.width == 10)
+      assert(carton.height == 2)
+      assert(carton.lid == 5)
+      narrow = %StructTest.Carton{carton | width: 3}
+      assert(narrow.width == 3)
+      assert(narrow.height == 2)
+      assert(narrow.lid == 5)
+    }
+
+    test("a nested struct is a parameter's type by its own name and by its qualified name") {
+      slot = %StructTestShelf.ShelfSlot{left: 3, right: 4}
+      assert(slot_left(slot) == 3)
+      assert(slot_right(slot) == 4)
+      assert(slot_or_text(slot) == "slot 3")
+      assert(slot_or_text("word") == "text word")
+    }
+
     test("a nested struct is updated by its own name and by its qualified name") {
       assert(StructTestShelf.update_by_own_name() == 1030)
       assert(StructTestShelf.update_by_qualified_name() == 1131)
     }
   }
+
+  fn slot_left(slot :: ShelfSlot) -> i64 { slot.left }
+
+  fn slot_right(slot :: StructTestShelf.ShelfSlot) -> i64 { slot.right }
+
+  fn slot_or_text(slot :: StructTestShelf.ShelfSlot) -> String { "slot " <> Integer.to_string(slot.left) }
+
+  fn slot_or_text(text :: String) -> String { "text " <> text }
 
   # Every value in these four raises its own name, so the one that is rescued
   # is the one that ran first. The structs declare their fields the other way

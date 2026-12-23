@@ -19100,6 +19100,270 @@ fn expectTypeErrorForTest(checker: *const TypeChecker, expected_fragment: []cons
     return error.TestExpectedDiagnostic;
 }
 
+/// Check `code`, with `name` for its `TYPE`, beside a `Shapes.Box`, and expect
+/// one error: that no type has this name, at the name, with `help`. The checker
+/// may report it twice, which a reader does not see.
+fn expectUnknownTypeNameForTest(code: []const u8, name: []const u8, help: ?[]const u8) !void {
+    errdefer std.debug.print("in this program, with {s} for TYPE:\n{s}\n", .{ name, code });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const program = try std.mem.replaceOwned(u8, alloc, code, "TYPE", name);
+    const source = try std.mem.concat(alloc, u8, &.{ unknown_type_name_declarations_for_test, program });
+
+    const errors = (try @import("desugar.zig").desugarAndCheckForTest(alloc, source)).checker.errors.items;
+    if (errors.len == 0) return error.TestExpectedDiagnostic;
+    for (errors) |diagnostic| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "I cannot find a type named `{s}`", .{name}), diagnostic.message);
+        try std.testing.expectEqualStrings(name, source[diagnostic.span.start..diagnostic.span.end]);
+        try std.testing.expectEqualStrings(help orelse "", diagnostic.help orelse "");
+    }
+}
+
+const unknown_type_name_declarations_for_test =
+    \\pub struct Shapes.Box {
+    \\  width :: i64 = 1
+    \\}
+    \\
+    \\pub union Shapes.Color {
+    \\  Red,
+    \\  Green
+    \\}
+    \\
+    \\pub protocol Shapes.Sized {
+    \\  fn size(value) -> i64
+    \\}
+    \\
+    \\pub struct Shapes.Maker {
+    \\  pub fn made() -> i64 { 1 }
+    \\}
+    \\
+    \\pub struct Paper.Card {
+    \\  width :: i64 = 1
+    \\}
+    \\
+    \\pub struct Bank.Card {
+    \\  number :: i64 = 1
+    \\}
+    \\
+    \\pub union Maybe(held) {
+    \\  Some :: held,
+    \\  None
+    \\}
+    \\
+    \\pub struct Slot(held) {
+    \\  number :: i64 = 1
+    \\}
+    \\
+    \\pub protocol Holds(item) {
+    \\  fn held(value) -> item
+    \\}
+    \\
+    \\
+;
+
+test "the last word of a type's name is refused wherever a type is written" {
+    const programs = [_][]const u8{
+        \\pub struct Probe {
+        \\  pub fn run(_value :: TYPE) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(value :: i64) -> TYPE { value }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(_values :: [TYPE]) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(_pair :: {TYPE, i64}) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(_values :: %{Atom => TYPE}) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(_values :: %{TYPE => i64}) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(_action :: fn(TYPE) -> i64) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(_action :: fn(i64) -> TYPE) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(_value :: Maybe(TYPE)) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(_value :: TYPE | String) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  type Either = TYPE | String
+        \\
+        \\  pub fn run(_value :: Either) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  opaque Hidden = TYPE
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  value :: TYPE
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  struct Inner {
+        \\    value :: TYPE
+        \\  }
+        \\}
+        ,
+        \\pub union Probe {
+        \\  Full :: TYPE,
+        \\  Empty
+        \\}
+        ,
+        \\pub struct Probe(held = TYPE) {
+        \\  number :: i64 = 1
+        \\}
+        \\
+        \\pub struct User {
+        \\  pub fn run(_probe :: Probe) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 {
+        \\    _action = fn(_value :: TYPE) -> i64 { 1 }
+        \\    1
+        \\  }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 {
+        \\    _action = fn(value :: i64) -> TYPE { value }
+        \\    1
+        \\  }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 {
+        \\    fn inner(_value :: TYPE) -> i64 { 1 }
+        \\    2
+        \\  }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run(value :: i64) -> i64 {
+        \\    _same = (value :: TYPE)
+        \\    1
+        \\  }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 {
+        \\    try { 1 } rescue {
+        \\      _fault :: TYPE -> 2
+        \\    }
+        \\  }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 raises TYPE { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { %Slot(TYPE){number: 2}.number }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 {
+        \\    _empty = Maybe(TYPE).None
+        \\    1
+        \\  }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  @limit :: TYPE = 5
+        \\}
+        ,
+        \\pub protocol Probe {
+        \\  fn weigh(value, other :: TYPE) -> i64
+        \\}
+        ,
+        \\pub protocol Probe {
+        \\  fn copy(value) -> [TYPE]
+        \\}
+        ,
+        \\pub impl Holds(TYPE) for Shapes.Box {
+        \\  pub fn held(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        ,
+        \\pub impl Shapes.Sized for Shapes.Box {
+        \\  pub fn size(_value :: TYPE) -> i64 { 1 }
+        \\}
+        ,
+    };
+    var wrong: usize = 0;
+    for (programs) |program| {
+        expectUnknownTypeNameForTest(program, "Box", "did you mean `Shapes.Box`?") catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+        // A name that no type ends in is refused in the same way.
+        expectUnknownTypeNameForTest(program, "Nope", null) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "the last word of a type's name is refused as the type of a for variable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checked = try @import("desugar.zig").desugarAndCheckForTest(arena.allocator(),
+        \\pub struct Shapes.Box {
+        \\  width :: i64 = 1
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn run() -> [i64] {
+        \\    for _value :: Box <- [1, 2] { 1 }
+        \\  }
+        \\}
+    );
+    // The loop also misses the library's `Enumerable` here.
+    try expectTypeErrorForTest(checked.checker, "I cannot find a type named `Box`");
+}
+
+test "the message about an unknown type names the types that end in the word" {
+    const program =
+        \\pub struct Probe {
+        \\  pub fn run(_value :: TYPE) -> i64 { 1 }
+        \\}
+    ;
+    try expectUnknownTypeNameForTest(program, "Color", "did you mean `Shapes.Color`?");
+    try expectUnknownTypeNameForTest(program, "Sized", "did you mean `Shapes.Sized`?");
+    try expectUnknownTypeNameForTest(program, "Card", "did you mean `Paper.Card` or `Bank.Card`?");
+    try expectUnknownTypeNameForTest(program, "Nope.Color", "did you mean `Shapes.Color`?");
+    try expectUnknownTypeNameForTest(program, "Shapes", null);
+}
+
+test "a struct that only holds functions is not the type of a value" {
+    const program =
+        \\pub struct Probe {
+        \\  pub fn run(_value :: TYPE) -> i64 { 1 }
+        \\}
+    ;
+    try expectUnknownTypeNameForTest(program, "Shapes.Maker", "`Shapes.Maker` holds only functions, so no value has that type");
+}
+
 test "where bound: a local function cannot declare bounds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
