@@ -2262,12 +2262,13 @@ fn displayNameOfZigName(comptime zig_name: []const u8) []const u8 {
     comptime {
         if (declaredTypeSourceName(zig_name)) |source_name| return source_name;
         // Leave out what the type is declared in: everything up to the last
-        // `.` outside its arguments.
+        // `.` outside its arguments. A type declared in a function carries the
+        // function's name, whose brackets need not pair up.
         var name_start: usize = 0;
         var depth: usize = 0;
         for (zig_name, 0..) |byte, index| switch (byte) {
             '(', '{', '[' => depth += 1,
-            ')', '}', ']' => depth -= 1,
+            ')', '}', ']' => depth -|= 1,
             '.' => if (depth == 0) {
                 name_start = index + 1;
             },
@@ -35390,6 +35391,7 @@ test "module-naming: a type declared in Zap is shown by its source name" {
         .{ "zap_runtime.List(i64)", "List(i64)" },
         .{ "zap_runtime.List(i64).Cell", "Cell" },
         .{ "Net.Error__Case.__ClosureEnv_3", "__ClosureEnv_3" },
+        .{ "runtime.test.a) one-sided bracket.Node", "Node" },
         .{ "[]const u8", "[]const u8" },
     };
     inline for (cases) |case| {
