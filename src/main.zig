@@ -18671,6 +18671,7 @@ const ManifestDaemonSceneForTest = struct {
     /// What another process has to say to the test.
     var news: [2]std.posix.fd_t = undefined;
     var launch_count: std.atomic.Value(u32) = undefined;
+    /// Zero when there is none.
     var last_launched_pid: std.atomic.Value(std.posix.pid_t) = undefined;
     var processes: [8]std.posix.pid_t = undefined;
     var process_count: std.atomic.Value(usize) = undefined;
@@ -18721,6 +18722,8 @@ const ManifestDaemonSceneForTest = struct {
 
     /// Has `end` end the process, unless a test does it before.
     fn endLater(pid: std.posix.pid_t) void {
+        // To `kill`, zero and the negative numbers are groups of processes.
+        if (pid <= 0) @panic("this is not the number of a process that the test has started");
         processes[process_count.fetchAdd(1, .seq_cst)] = pid;
     }
 
@@ -18749,6 +18752,14 @@ const ManifestDaemonSceneForTest = struct {
     fn noteLaunch(pid: std.posix.pid_t) void {
         last_launched_pid.store(pid, .seq_cst);
         endLater(pid);
+    }
+
+    /// Kills the daemon that was launched last, unless it has been killed.
+    fn killLaunchedDaemon() void {
+        const pid = last_launched_pid.swap(0, .seq_cst);
+        if (pid == 0) return;
+        std.posix.kill(pid, .KILL) catch {};
+        awaitChildEndForTest(pid);
     }
 
     /// Starts a real daemon loop that waits at the gate before it gets ready.
@@ -19491,12 +19502,7 @@ test "a build does without a manifest daemon that hangs" {
 
 test "a build does without a manifest daemon that ends in the middle of it" {
     const Scene = ManifestDaemonSceneForTest;
-    try Scene.begin(struct {
-        fn endDaemon() void {
-            std.posix.kill(Scene.last_launched_pid.load(.seq_cst), .KILL) catch {};
-            Scene.awaitLaunchedProcessEnd();
-        }
-    }.endDaemon);
+    try Scene.begin(Scene.killLaunchedDaemon);
     defer Scene.end();
     try startManifestDaemonForTest(Scene.launchHangingDaemon);
 
@@ -19507,12 +19513,7 @@ test "a build does without a manifest daemon that ends in the middle of it" {
 
 test "a build clears the manifest daemon's log unless another client may still read it" {
     const Scene = ManifestDaemonSceneForTest;
-    try Scene.begin(struct {
-        fn endDaemon() void {
-            std.posix.kill(Scene.last_launched_pid.load(.seq_cst), .KILL) catch {};
-            Scene.awaitLaunchedProcessEnd();
-        }
-    }.endDaemon);
+    try Scene.begin(Scene.killLaunchedDaemon);
     defer Scene.end();
 
     for ([_]bool{ true, false }) |another_client_waits| {
