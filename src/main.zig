@@ -3413,7 +3413,7 @@ fn cmdInit(allocator: std.mem.Allocator) !void {
         \\    }}
         \\  }}
         \\
-        \\  fn {s}(env :: Zap.Env) -> Zap.Manifest {{
+        \\  fn {s}(_env :: Zap.Env) -> Zap.Manifest {{
         \\    %Zap.Manifest{{
         \\      name: "{s}",
         \\      version: "0.1.0",
@@ -3425,7 +3425,7 @@ fn cmdInit(allocator: std.mem.Allocator) !void {
         \\    }}
         \\  }}
         \\
-        \\  fn test(env :: Zap.Env) -> Zap.Manifest {{
+        \\  fn test(_env :: Zap.Env) -> Zap.Manifest {{
         \\    %Zap.Manifest{{
         \\      name: "{s}_test",
         \\      version: "0.1.0",
