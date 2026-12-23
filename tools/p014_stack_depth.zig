@@ -114,8 +114,13 @@ pub const ListingError = error{
 };
 
 /// Analyzes every function in a listing of `llvm-objdump -d`, with or without
-/// `--no-show-raw-insn`, of an ELF or a Mach-O object.
-pub fn analyze(gpa: std.mem.Allocator, listing: []const u8) (ListingError || std.mem.Allocator.Error)!Report {
+/// `--no-show-raw-insn`, of an ELF or a Mach-O object. `last_line` is the line
+/// that it read last, for a message about an error.
+pub fn analyze(
+    gpa: std.mem.Allocator,
+    listing: []const u8,
+    last_line: *[]const u8,
+) (ListingError || std.mem.Allocator.Error)!Report {
     var report: Report = .{};
     errdefer report.deinit(gpa);
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -128,6 +133,7 @@ pub fn analyze(gpa: std.mem.Allocator, listing: []const u8) (ListingError || std
     var lines = std.mem.splitScalar(u8, listing, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
+        last_line.* = line;
         const next_function = functionLabel(line);
         if (next_function == null and function != null) {
             if (parseInstruction(line)) |instruction| {
@@ -835,7 +841,8 @@ fn expectProblems(expected: []const Problem, code: []const u8) !void {
         try listing.writer.print("{x}:\t{s}\t{s}\n", .{ address, mnemonic, operands });
     }
 
-    var report = try analyze(gpa, listing.written());
+    var last_line: []const u8 = "";
+    var report = try analyze(gpa, listing.written(), &last_line);
     defer report.deinit(gpa);
     var problems: std.ArrayList(Problem) = .empty;
     defer problems.deinit(gpa);
@@ -1285,7 +1292,8 @@ const macho_listing =
 
 test "listings of ELF and Mach-O objects are read" {
     const gpa = std.testing.allocator;
-    var elf = try analyze(gpa, elf_listing);
+    var last_line: []const u8 = "";
+    var elf = try analyze(gpa, elf_listing, &last_line);
     defer elf.deinit(gpa);
     try std.testing.expectEqual(3, elf.functions);
     try std.testing.expectEqual(1, elf.findings.items.len);
@@ -1295,7 +1303,7 @@ test "listings of ELF and Mach-O objects are read" {
         .{elf.findings.items[0]},
     );
 
-    var macho = try analyze(gpa, macho_listing);
+    var macho = try analyze(gpa, macho_listing, &last_line);
     defer macho.deinit(gpa);
     try std.testing.expectEqual(2, macho.functions);
     try std.testing.expectEqual(1, macho.findings.items.len);
@@ -1304,17 +1312,24 @@ test "listings of ELF and Mach-O objects are read" {
 }
 
 test "a listing that is not one of AArch64 functions is an error" {
-    const gpa = std.testing.allocator;
     const header = "kernel.o:\tfile format elf64-littleaarch64\n";
     const function = "0000000000000000 <function>:\n";
     const instruction = "       0:      \tret\n";
-    try std.testing.expectError(error.NoFunctions, analyze(gpa, ""));
-    try std.testing.expectError(error.NoFunctions, analyze(gpa, header ++ "\nDisassembly of section .text:\n"));
-    try std.testing.expectError(error.NoFunctions, analyze(gpa, header ++ function));
-    try std.testing.expectError(error.NotAArch64, analyze(gpa, function ++ instruction));
-    try std.testing.expectError(error.NotAArch64, analyze(gpa, "kernel.o:\tfile format elf64-x86-64\n" ++ function ++ instruction));
-    try std.testing.expectError(error.UnexpectedLine, analyze(gpa, "error: 'kernel.o': No such file or directory\n"));
-    try std.testing.expectError(error.UnexpectedLine, analyze(gpa, header ++ function ++ instruction ++ "\t\t...\n"));
-    // An instruction is missing.
-    try std.testing.expectError(error.UnexpectedLine, analyze(gpa, header ++ function ++ instruction ++ "       8:      \tret\n"));
+    const Case = struct { ListingError, []const u8, []const u8 };
+    for ([_]Case{
+        .{ error.NoFunctions, "", "" },
+        .{ error.NoFunctions, header ++ "\nDisassembly of section .text:\n", "Disassembly of section .text:" },
+        .{ error.NoFunctions, header ++ function, "0000000000000000 <function>:" },
+        .{ error.NotAArch64, function ++ instruction, "0000000000000000 <function>:" },
+        .{ error.NotAArch64, "kernel.o:\tfile format elf64-x86-64\n" ++ function ++ instruction, "0000000000000000 <function>:" },
+        .{ error.UnexpectedLine, "error: 'kernel.o': No such file\n" ++ header, "error: 'kernel.o': No such file" },
+        .{ error.UnexpectedLine, header ++ function ++ instruction ++ "\t\t...\n", "\t\t..." },
+        // The instruction at 4 is missing.
+        .{ error.UnexpectedLine, header ++ function ++ instruction ++ "       8:      \tret\n", "       8:      \tret" },
+    }) |case| {
+        const failure, const listing, const line = case;
+        var last_line: []const u8 = "";
+        try std.testing.expectError(failure, analyze(std.testing.allocator, listing, &last_line));
+        try std.testing.expectEqualStrings(line, last_line);
+    }
 }

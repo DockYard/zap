@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const concurrency_driver = @import("src/concurrency_driver.zig");
 
 // Pre-built dependency version — update when releasing new zap-deps
 const zap_deps_version = "v0.16.0-zap.1";
@@ -189,29 +190,10 @@ pub fn build(b: *std.Build) void {
     const run_collection_index_narrowing_gate_tests = b.addRunArtifact(collection_index_narrowing_gate_tests);
     test_step.dependOn(&run_collection_index_narrowing_gate_tests.step);
 
-    // P0-14 stack-clash gate (security remediation Wave 5): a fiber's
-    // ONLY isolation from its neighbour's live stack is a single
-    // PROT_NONE guard page, and pooled stacks are mapped back-to-back
-    // with zero gap — so the guard holds only while no function can
-    // move SP past it in one step. This gate compiles the concurrency-
-    // kernel unit, disassembles it, and fails the build on any single
-    // SP decrement that exceeds the minimum supported guard length
-    // (4096) — i.e. any prologue that could skip the guard entirely and
-    // store into the adjacent fiber's stack.
-    const fiber_stack_probing_gate_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    const run_fiber_stack_probing_gate_tests = b.addRunArtifact(fiber_stack_probing_gate_tests);
-    // The gate compiles the kernel unit itself, so it needs the running
-    // compiler's path and the build root (its cwd is not guaranteed).
-    run_fiber_stack_probing_gate_tests.setEnvironmentVariable("ZAP_GATE_ZIG_EXE", b.graph.zig_exe);
-    run_fiber_stack_probing_gate_tests.setEnvironmentVariable("ZAP_GATE_REPO_ROOT", b.build_root.path orelse ".");
-    test_step.dependOn(&run_fiber_stack_probing_gate_tests.step);
+    const stack_probing_gate = addStackProbingGate(b, target, optimize);
+    test_step.dependOn(stack_probing_gate);
+    const stack_probing_gate_step = b.step("test-stack-probing", "Check that no function of the concurrency kernel can skip the guard page of a fiber's stack");
+    stack_probing_gate_step.dependOn(stack_probing_gate);
 
     // Cross-check that the byte-keyed slab pool's layout constants in
     // `src/runtime.zig`'s `TestOnlyArcSlabPool` block agree byte-for-
@@ -1099,6 +1081,103 @@ pub fn build(b: *std.Build) void {
     const zir_test_step = b.step("zir-test", "Run ZIR integration tests");
     zir_test_step.dependOn(&run_zir_tests.step);
     zir_test_step.dependOn(b.getInstallStep());
+}
+
+/// The stack probing gate, tools/fiber_stack_probing_gate_test.zig. It reads
+/// machine code, which is compiled and disassembled here.
+fn addStackProbingGate(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step {
+    const llvm_objdump = b.option([]const u8, "llvm-objdump", "LLVM's disassembler, for the stack probing gate (default: llvm-objdump)") orelse "llvm-objdump";
+    const gate_module = b.createModule(.{
+        .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    gate_module.addAnonymousImport("aarch64_cfg", .{ .root_source_file = b.path("src/aarch64_cfg.zig") });
+
+    // The concurrency kernel, compiled as `zap` has it compiled. The length of
+    // an SVE vector is known only to the processor, and so is that of a frame
+    // with vectors in it.
+    const linux: std.Target.Query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu };
+    const linux_sve: std.Target.Query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu, .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a725 } };
+    const macos: std.Target.Query = .{ .cpu_arch = .aarch64, .os_tag = .macos };
+    for ([_]struct { []const u8, std.Target.Query }{ .{ "linux", linux }, .{ "linux-sve", linux_sve }, .{ "macos", macos } }) |kernel_target| {
+        const system, const query = kernel_target;
+        const kernel = b.addObject(.{
+            .name = b.fmt("kernel-{s}", .{system}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(concurrency_driver.KERNEL_UNIT_RELATIVE_DIR ++ "/" ++ concurrency_driver.KERNEL_ROOT_BASENAME),
+                .target = b.resolveTargetQuery(query),
+                .optimize = .ReleaseFast,
+                .link_libc = isOn(concurrency_driver.KERNEL_OBJECT_LINK_LIBC),
+                .stack_check = isOn(concurrency_driver.KERNEL_OBJECT_STACK_CHECK),
+            }),
+        });
+        addListing(b, gate_module, kernel.name, llvm_objdump, &.{kernel});
+    }
+
+    // Functions with deep frames, of which the gate has to accept those with
+    // probes and to find those without.
+    for ([_]struct { []const u8, bool }{ .{ "frames", true }, .{ "frames-without-probes", false } }) |frames_kind| {
+        const kind, const has_probes = frames_kind;
+        for ([_]std.Target.Query{ linux, macos }) |query| {
+            const frames = b.addObject(.{
+                .name = b.fmt("{s}-{t}", .{ kind, query.os_tag.? }),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tools/p014_frame_fixture.zig"),
+                    .target = b.resolveTargetQuery(query),
+                    .optimize = .ReleaseFast,
+                    .stack_check = has_probes,
+                }),
+            });
+            addListing(b, gate_module, frames.name, llvm_objdump, &.{frames});
+        }
+    }
+
+    // Functions for the decoder of x86 code, for processors for which LLVM
+    // spells the same frames differently.
+    var x86_objects: std.ArrayList(*std.Build.Step.Compile) = .empty;
+    for ([_]struct { std.Target.Cpu.Arch, *const std.Target.Cpu.Model, std.builtin.OptimizeMode }{
+        // They set the stack pointer with `lea`.
+        .{ .x86_64, &std.Target.x86.cpu.atom, .ReleaseFast },
+        .{ .x86_64, &std.Target.x86.cpu.bonnell, .ReleaseFast },
+        .{ .x86_64, &std.Target.x86.cpu.atom, .Debug },
+        .{ .x86_64, &std.Target.x86.cpu.x86_64, .ReleaseFast },
+        .{ .x86_64, &std.Target.x86.cpu.x86_64_v3, .ReleaseSmall },
+        .{ .x86, &std.Target.x86.cpu.atom, .ReleaseFast },
+        .{ .x86, &std.Target.x86.cpu.i686, .ReleaseFast },
+    }) |variant| {
+        const architecture, const processor, const mode = variant;
+        x86_objects.append(b.allocator, b.addObject(.{
+            .name = b.fmt("x86-corpus-{t}-{s}-{t}", .{ architecture, processor.name, mode }),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/p014_x86_corpus.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = architecture, .os_tag = .linux, .abi = .gnu, .cpu_model = .{ .explicit = processor } }),
+                .optimize = mode,
+                .stack_check = true,
+            }),
+        })) catch @panic("OOM");
+    }
+    addListing(b, gate_module, "x86-corpus", llvm_objdump, x86_objects.items);
+
+    return &b.addRunArtifact(b.addTest(.{ .root_module = gate_module })).step;
+}
+
+/// What a decision of the concurrency driver, which can leave it to the
+/// compiler, is as an option of a module.
+fn isOn(decision: anytype) ?bool {
+    return switch (decision) {
+        .default => null,
+        .on => true,
+        .off => false,
+    };
+}
+
+/// Lets `module` embed the machine code of `objects` as `name`. When there is no
+/// disassembler or it cannot read them, the build fails with its message.
+fn addListing(b: *std.Build, module: *std.Build.Module, name: []const u8, llvm_objdump: []const u8, objects: []const *std.Build.Step.Compile) void {
+    const disassemble = b.addSystemCommand(&.{ llvm_objdump, "--disassemble", "--no-show-raw-insn" });
+    for (objects) |object| disassemble.addFileArg(object.getEmittedBin());
+    module.addAnonymousImport(name, .{ .root_source_file = disassemble.captureStdOut(.{ .basename = name }) });
 }
 
 /// The names of the tests in a source file of this repository.
