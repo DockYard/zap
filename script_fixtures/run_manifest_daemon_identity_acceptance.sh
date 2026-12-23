@@ -48,6 +48,7 @@
 set -u
 cd "$(dirname "$0")/.."
 repo_root=$(pwd)
+. script_fixtures/manifest_daemons.sh
 
 ZAP=${ZAP:-./zig-out/bin/zap}
 case "$ZAP" in
@@ -60,28 +61,6 @@ unset ZAP_NO_MANIFEST_DAEMON ZAP_ZEST_NO_ISOLATE ZAP_ERROR_FORMAT ZAP_LEAKS_FATA
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-manifest-daemon-identity.XXXXXX")
 project_dirs=()
 watch_pids=()
-
-shutdown_project_daemons() {
-  # shutdown_project_daemons <project dir> — asks every daemon of the project
-  # to exit and waits (up to 10 s) for the processes to end.
-  local project_dir=$1 attempt
-  (cd "$project_dir" && "$ZAP" __manifest-incremental-daemon-shutdown-all >/dev/null 2>&1)
-  for attempt in $(seq 1 100); do
-    [ -z "$(daemon_pids_in "$project_dir")" ] && return 0
-    sleep 0.1
-  done
-  return 1
-}
-
-stop_project_daemons() {
-  # stop_project_daemons <project dir> — shuts the project's daemons down and
-  # kills any that did not exit (a failed run must not leave one running).
-  local project_dir=$1 pid
-  shutdown_project_daemons "$project_dir" && return 0
-  for pid in $(daemon_pids_in "$project_dir"); do
-    kill -KILL "$pid" 2>/dev/null
-  done
-}
 
 cleanup() {
   local project_dir pid
@@ -103,18 +82,6 @@ TARGET=optimize_probe
 fail=0
 output=""
 code=0
-
-daemon_pids_in() {
-  # daemon_pids_in <project dir> — pids of manifest daemons whose working
-  # directory is the project.
-  local project_real pid
-  project_real=$(cd "$1" && pwd -P)
-  for pid in $(pgrep -f -- "__manifest-incremental-daemon" 2>/dev/null); do
-    if lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | grep -qxF -- "n$project_real"; then
-      echo "$pid"
-    fi
-  done
-}
 
 new_project() {
   # new_project <name> — a fresh copy of the probe project; prints its path.
@@ -167,7 +134,7 @@ expect_no_daemon() {
   # expect_no_daemon <description> <project dir> — no daemon process runs in
   # the project and it holds no daemon endpoint, pid file or link directory.
   local description=$1 project_dir=$2 pids leftovers
-  pids=$(daemon_pids_in "$project_dir")
+  pids=$(running_daemons_in "$project_dir")
   leftovers=$(cd "$project_dir" && ls -d .zap-cache/daemon/*.fifo .zap-cache/daemon/*.pid \
     .zap-cache/daemon/*.link 2>/dev/null)
   if [ -z "$pids" ] && [ -z "$leftovers" ]; then
@@ -372,7 +339,7 @@ for build in first second; do
 done
 seen_daemons="$scratch_dir/seen_daemons"
 while kill -0 "${build_pids[@]}" 2>/dev/null; do
-  daemon_pids_in "$together_project" >>"$seen_daemons"
+  running_daemons_in "$together_project" >>"$seen_daemons"
   sleep 0.2
 done
 for build in first second; do
@@ -386,7 +353,7 @@ for build in first second; do
     report_failure "the $build of two builds at once succeeds" "expected exit 0"
   fi
 done
-daemon_pids_in "$together_project" >>"$seen_daemons"
+running_daemons_in "$together_project" >>"$seen_daemons"
 output=$(sort -u "$seen_daemons")
 if [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]; then
   echo "  PASS: one daemon served both"
@@ -468,13 +435,13 @@ replaced_project=$(new_project replaced)
 project_dirs+=("$replaced_project")
 run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
 expect_output "the program runs before zap is replaced" "$WRAPPED_VALUE"
-first_daemon=$(daemon_pids_in "$replaced_project")
+first_daemon=$(running_daemons_in "$replaced_project")
 
 install_again "$ZAP"
 add_from_other_file 2
 run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
 expect_output "a changed program builds after the same zap was installed again" -9223372036854775807
-output=$(daemon_pids_in "$replaced_project")
+output=$(running_daemons_in "$replaced_project")
 if [ -n "$output" ] && [ "$output" = "$first_daemon" ]; then
   echo "  PASS: the first daemon built it"
 else
@@ -497,7 +464,7 @@ install_again "$scratch_dir/other_zap"
 add_from_other_file 3
 run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
 expect_output "a changed program builds after a different zap was installed" -9223372036854775806
-output=$(daemon_pids_in "$replaced_project" | grep -vxF -- "${first_daemon:-none}")
+output=$(running_daemons_in "$replaced_project" | grep -vxF -- "${first_daemon:-none}")
 if [ -n "$output" ]; then
   echo "  PASS: a daemon of its own built it"
 else
