@@ -6046,13 +6046,13 @@ test "CLI script cross: -Dtarget=x86_64-linux-musl builds a foreign x86-64 ELF, 
 
 test "CLI script cross: a target with the host's arch but another OS builds a foreign binary and does not run it" {
     const allocator = std.testing.allocator;
-    const foreign: struct { target: []const u8, format: []const u8, arch: []const u8 } =
+    const foreign: struct { target: []const u8, format: []const u8, arch: []const u8, flags: []const []const u8 } =
         if (@import("builtin").os.tag == .macos)
-            .{ .target = "aarch64-linux-musl", .format = "ELF", .arch = "aarch64" }
+            .{ .target = "aarch64-linux-musl", .format = "ELF", .arch = "aarch64", .flags = &.{} }
         else
-            .{ .target = "aarch64-macos", .format = "Mach-O", .arch = "arm64" };
-    // Debug symbols for macOS need a tool that only macOS has (#444).
-    var r = try runScriptCrossBuild(allocator, foreign.target, &.{"-Ddebug-info=none"});
+            // Debug symbols for macOS need a tool that only macOS has (#444).
+            .{ .target = "aarch64-macos", .format = "Mach-O", .arch = "arm64", .flags = &.{"-Ddebug-info=none"} };
+    var r = try runScriptCrossBuild(allocator, foreign.target, foreign.flags);
     defer r.deinit();
 
     if (r.exit_code != 0) {
