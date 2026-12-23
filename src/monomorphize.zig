@@ -6206,6 +6206,34 @@ test "module-naming: structNameMatchesQualifier compares a qualifier as a packed
     try std.testing.expect(!ctx.structNameMatchesQualifier(underscored_name, "Zap_Entry_Point"));
 }
 
+test "a call runs the generic function of the struct its qualifier names in full" {
+    // The first struct's name ends in the second one's, which the call names
+    // in full. A lookup that took a struct by its last name part specialized
+    // the first struct's function, and the call ran it.
+    inline for (.{ "Pla_in", "Plain" }) |name| {
+        const source = "pub struct Zoo." ++ name ++ " {\n" ++
+            "  pub fn run(_value :: item) -> String { \"other\" }\n" ++
+            "}\n\n" ++
+            "pub struct " ++ name ++ " {\n" ++
+            "  pub fn run(_value :: item) -> String { \"own\" }\n" ++
+            "}\n\n" ++
+            "pub struct Demo {\n" ++
+            "  pub fn demo() -> String { " ++ name ++ ".run(1) }\n" ++
+            "}\n";
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var built = try buildHirForTest(arena.allocator(), source);
+        const result = try monomorphizeForTest(arena.allocator(), &built);
+        try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+        const call = try lastCallOfGroupForTest(built.program, built.interner, "demo");
+        const specialization = for (result.program.structs[2].functions) |*group| {
+            if (group.id == call.kind.call.target.direct.function_group_id) break group;
+        } else return error.TestGroupNotFound;
+        const declaring_struct = try specialization.source_struct.?.toDottedString(arena.allocator(), built.interner);
+        try std.testing.expectEqualStrings(name, declaring_struct);
+    }
+}
+
 test "cloneGroupWithSubs propagates source-qualified name allocation OOM" {
     var interner = ast.StringInterner.init(std.testing.allocator);
     defer interner.deinit();

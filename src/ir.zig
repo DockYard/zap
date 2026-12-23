@@ -27847,6 +27847,40 @@ fn buildIrProgramForProtocolTest(
     return try ir_builder.buildProgram(post_mono);
 }
 
+test "a call's argument is prepared for the function of the struct its qualifier names in full" {
+    // The first struct's name ends in the second one's, which the call names
+    // in full, and only the first one's function takes a boxed `Label`. A
+    // lookup that took a struct by its last name part boxed the argument for
+    // it.
+    inline for (.{ "Pla_in", "Plain" }) |name| {
+        const source = "pub protocol Label {\n" ++
+            "  fn label(labeled) -> String\n" ++
+            "}\n\n" ++
+            "pub struct Card {\n" ++
+            "  title :: String\n" ++
+            "}\n\n" ++
+            "pub impl Label for Card {\n" ++
+            "  pub fn label(card :: Card) -> String { card.title }\n" ++
+            "}\n\n" ++
+            "pub struct Zoo." ++ name ++ " {\n" ++
+            "  pub fn show(labeled :: Label) -> String { Label.label(labeled) }\n" ++
+            "}\n\n" ++
+            "pub struct " ++ name ++ " {\n" ++
+            "  pub fn show(card :: Card) -> String { card.title }\n" ++
+            "}\n\n" ++
+            "pub struct Demo {\n" ++
+            "  pub fn demo(card :: Card) -> String { " ++ name ++ ".show(card) }\n" ++
+            "}\n";
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var interner: *ast.StringInterner = undefined;
+        var graph: *const scope_mod.ScopeGraph = undefined;
+        const program = try buildIrProgramForProtocolTest(arena.allocator(), source, &interner, &graph);
+        const demo = try irFunctionByLocalNameForTest(program, "demo__1");
+        try std.testing.expectEqual(@as(usize, 0), try instructionTagCountForTest(demo.body[0].instructions, .box_as_protocol));
+    }
+}
+
 test "IR emits protocol_vtable_def for every reachable pub protocol" {
     // A `pub protocol Foo { fn m(x) -> i64 }` reachable from the
     // program must produce a `protocol_vtable_def` TypeDef whose

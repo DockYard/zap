@@ -16995,6 +16995,31 @@ test "HIR resolves a generic return type through a dotted, underscored call qual
     try std.testing.expectEqual(types_mod.TypeStore.I64, resolved);
 }
 
+test "a call has the result type of the struct its qualifier names in full" {
+    // The first struct's name ends in the second one's, which the call names
+    // in full. A lookup that took a struct by its last name part gave the call
+    // the first struct's result type.
+    inline for (.{ "Pla_in", "Plain" }) |name| {
+        const source = "pub struct Zoo." ++ name ++ " {\n" ++
+            "  pub fn run(_value :: i64) -> i64 { 1 }\n" ++
+            "}\n\n" ++
+            "pub struct " ++ name ++ " {\n" ++
+            "  pub fn run(_value :: i64) -> String { \"own\" }\n" ++
+            "}\n\n" ++
+            "pub struct Demo {\n" ++
+            "  pub fn demo() -> String { " ++ name ++ ".run(1) }\n" ++
+            "}\n";
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const built = try hirBuildForTest(arena.allocator(), source);
+        try std.testing.expectEqual(@as(usize, 0), built.builder.errors.items.len);
+        const body = built.program.structs[2].functions[0].clauses[0].body;
+        const tail = body.stmts[body.stmts.len - 1];
+        try std.testing.expect(tail == .expr and tail.expr.kind == .call);
+        try std.testing.expectEqual(types_mod.TypeStore.STRING, tail.expr.type_id);
+    }
+}
+
 test "HIR substitutes field-access type for applied parametric struct receiver" {
     // For `obj :: Box(i64)` followed by `obj.value`, the field-access
     // result type must be `i64` (the substituted form of `T`) — not
