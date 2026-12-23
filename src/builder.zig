@@ -3520,6 +3520,419 @@ test "ctfe manifest evaluates the same with the real stdlib's files in the oppos
     try expectMinimalValidManifest(manifest_eval.config);
 }
 
+/// The unused-variable errors of `source`, whose main struct is `Probe`,
+/// compiled as a manifest for `target` (the host when null), each as
+/// "<line>: <variable>". Any other error fails.
+fn unusedVariableErrors(alloc: std.mem.Allocator, source: []const u8, target: ?[]const u8) ![]const []const u8 {
+    var captured_stderr: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &captured_stderr, .allocator = alloc });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    errdefer std.debug.print("{s}\n", .{captured_stderr.items});
+
+    const source_units = [_]compiler.SourceUnit{.{ .file_path = "build.zap", .source = source }};
+    const options: compiler.CompileOptions = .{
+        .show_progress = false,
+        .struct_order = &.{"Probe"},
+        .level_boundaries = &.{1},
+        .ctfe_target = target,
+    };
+    var ctx = try compiler.collectAllFromUnits(alloc, &source_units, options);
+    if (compiler.compileForCtfe(alloc, &ctx, options)) |_| {} else |err| if (err != error.TypeCheckFailed) return err;
+
+    var reports: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (ctx.diag_engine.diagnostics.items) |diagnostic| {
+        if (diagnostic.severity != .@"error") continue;
+        var parts = std.mem.splitScalar(u8, diagnostic.message, '`');
+        if (!std.mem.eql(u8, parts.first(), "variable ")) return error.UnexpectedCompileError;
+        const variable = parts.next().?;
+        if (!std.mem.eql(u8, parts.rest(), " is unused")) return error.UnexpectedCompileError;
+        try reports.append(alloc, try std.fmt.allocPrint(alloc, "{d}: {s}", .{ diagnostic.span.line, variable }));
+    }
+    return reports.items;
+}
+
+fn expectUnusedVariables(source: []const u8, target: ?[]const u8, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const found = try unusedVariableErrors(alloc, source, target);
+    try testing.expectEqualStrings(try std.mem.join(alloc, "\n", expected), try std.mem.join(alloc, "\n", found));
+}
+
+test "manifest variables: one read only in a case guard is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn mode(target :: i64, wanted :: Bool) -> Atom {
+        \\    case target {
+        \\      1 if wanted -> :release_safe
+        \\      _ -> :debug
+        \\    }
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one that is only pinned is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn in_an_arm(target :: Atom, release :: Atom) -> Atom {
+        \\    case target {
+        \\      ^release -> :release_safe
+        \\      _ -> :debug
+        \\    }
+        \\  }
+        \\
+        \\  pub fn in_a_head(first :: i64, [^first | _] :: [i64]) -> Bool {
+        \\    true
+        \\  }
+        \\
+        \\  pub fn in_a_head(_ :: i64, _ :: [i64]) -> Bool {
+        \\    false
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one repeated in a function head is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn same({value, value} :: {i64, i64}) -> Bool {
+        \\    true
+        \\  }
+        \\
+        \\  pub fn same(_ :: {i64, i64}) -> Bool {
+        \\    false
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one that only sizes a binary segment in a function head is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn payload(<<length::u8, body::String-size(length), _rest::String>> :: String) -> String {
+        \\    body
+        \\  }
+        \\
+        \\  pub fn payload(_ :: String) -> String {
+        \\    ""
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one read only in a catch basin's handler is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  fn parse("one" :: String) -> i64 {
+        \\    1
+        \\  }
+        \\
+        \\  fn fallback(_ :: String, value :: i64) -> i64 {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn in_a_block(input :: String, default :: i64) -> i64 {
+        \\    input
+        \\    |> parse()
+        \\    ~> {
+        \\      _ -> default
+        \\    }
+        \\  }
+        \\
+        \\  pub fn in_a_call(input :: String, default :: i64) -> i64 {
+        \\    input
+        \\    |> parse()
+        \\    ~> fallback(default)
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one read only in a later parameter's default is used" {
+    try expectUnusedVariables(
+        \\pub struct Probe {
+        \\  pub fn pad(width :: i64, fill :: i64 = width) -> i64 {
+        \\    fill
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: the base of a struct update is used, even if the update sets every field" {
+    try expectUnusedVariables(
+        \\pub struct Point {
+        \\  x :: i64
+        \\  y :: i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn some(point :: Point) -> Point {
+        \\    %Point{point | x: 1}
+        \\  }
+        \\
+        \\  pub fn all(point :: Point) -> Point {
+        \\    %Point{point | x: 1, y: 2}
+        \\  }
+        \\
+        \\  pub fn annotated(point :: Point) -> Point {
+        \\    %{point | x: 1, y: 2} :: Point
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: those the compiler adds to a closure are not reported" {
+    try expectUnusedVariables(
+        \\pub protocol Callable(args, result) {
+        \\  fn call(self, args) -> result
+        \\}
+        \\
+        \\pub struct Handler {
+        \\  run :: fn(i64) -> i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn listed() -> [fn(i64) -> i64] {
+        \\    [fn(value :: i64) -> i64 { value }]
+        \\  }
+        \\
+        \\  pub fn without_parameters() -> [fn() -> i64] {
+        \\    [fn() -> i64 { 5 }]
+        \\  }
+        \\
+        \\  pub fn stored() -> Handler {
+        \\    %Handler{run: fn(value :: i64) -> i64 { value }}
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: the parameters of two impls of one protocol for one struct are used" {
+    try expectUnusedVariables(
+        \\pub protocol Convert(result) {
+        \\  fn convert(source) -> result
+        \\}
+        \\
+        \\pub struct Celsius {
+        \\  degrees :: i64
+        \\  label :: String
+        \\}
+        \\
+        \\pub struct Probe {
+        \\}
+        \\
+        \\pub impl Convert(i64) for Celsius {
+        \\  pub fn convert(number_source :: Celsius) -> i64 {
+        \\    case number_source.degrees {
+        \\      0 -> 1
+        \\      degrees -> degrees
+        \\    }
+        \\  }
+        \\}
+        \\
+        \\pub impl Convert(String) for Celsius {
+        \\  pub fn convert(text_source :: Celsius) -> String {
+        \\    case text_source.label {
+        \\      "" -> "none"
+        \\      label -> label
+        \\    }
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one read only on another system is used on every system" {
+    const source =
+        \\pub struct Probe {
+        \\  pub fn label(on_macos :: String, on_linux :: String, on_neither :: String) -> String {
+        \\    case @target.os {
+        \\      :macos -> on_macos
+        \\      :linux -> on_linux
+        \\      _ -> "other"
+        \\    }
+        \\  }
+        \\}
+    ;
+    for ([_][]const u8{ "aarch64-macos", "aarch64-linux-gnu" }) |target| {
+        try expectUnusedVariables(source, target, &.{"2: on_neither"});
+    }
+}
+
+const passing_macros_source =
+    \\pub struct ProbeMacros {
+    \\  pub macro timed(body :: Expr) -> Expr {
+    \\    quote {
+    \\      started = 5
+    \\      unquote(body)
+    \\    }
+    \\  }
+    \\
+    \\  pub macro labeled(_label :: Expr, body :: Expr) -> Expr {
+    \\    quote { unquote(body) }
+    \\  }
+    \\
+    \\  pub macro ignore(_expression :: Expr) -> Expr {
+    \\    quote { 0 }
+    \\  }
+    \\
+    \\  pub macro total() -> Expr {
+    \\    quote { sum }
+    \\  }
+    \\
+    \\  pub macro __using__(_options :: Expr) -> Expr {
+    \\    quote {
+    \\      pub fn describe(subject :: i64) -> String {
+    \\        "described"
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\
+;
+
+test "manifest variables: those a macro adds are not reported" {
+    try expectUnusedVariables(passing_macros_source ++
+        \\pub struct Probe {
+        \\  use ProbeMacros
+        \\
+        \\  pub fn run() -> i64 {
+        \\    timed(7)
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: one that only reaches a macro is used" {
+    try expectUnusedVariables(passing_macros_source ++
+        \\pub struct Probe {
+        \\  use ProbeMacros
+        \\
+        \\  pub fn dropped(value :: i64) -> i64 {
+        \\    ignore(value)
+        \\  }
+        \\
+        \\  pub fn read_by_the_macro(sum :: i64) -> i64 {
+        \\    total()
+        \\  }
+        \\
+        \\  pub fn in_a_quoted_guard(value :: i64, wanted :: Bool) -> i64 {
+        \\    labeled("guard", case value {
+        \\      1 if wanted -> 1
+        \\      _ -> 2
+        \\    })
+        \\  }
+        \\}
+    , null, &.{});
+}
+
+test "manifest variables: an unused one is reported wherever it is bound" {
+    try expectUnusedVariables(passing_macros_source ++
+        \\pub struct Point {
+        \\  x :: i64
+        \\  y :: i64
+        \\}
+        \\
+        \\pub protocol Callable(args, result) {
+        \\  fn call(self, args) -> result
+        \\}
+        \\
+        \\pub protocol Measure {
+        \\  fn measure(source) -> i64
+        \\}
+        \\
+        \\pub impl Measure for Point {
+        \\  pub fn measure(in_an_impl :: Point) -> i64 {
+        \\    1
+        \\  }
+        \\}
+        \\
+        \\pub struct HandlerMacros {
+        \\  pub macro __using__(handler :: Expr) -> Expr {
+        \\    quote {
+        \\      pub fn handler() -> fn(i64) -> i64 {
+        \\        unquote(handler)
+        \\      }
+        \\    }
+        \\  }
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  use ProbeMacros
+        \\  use HandlerMacros, fn(in_a_use_option :: i64) -> i64 { 5 }
+        \\
+        \\  pub fn parameter(in_a_head :: i64, with_default :: i64 = 10) -> i64 {
+        \\    helper(1)
+        \\  }
+        \\
+        \\  fn helper(in_a_private_head :: i64) -> i64 {
+        \\    5
+        \\  }
+        \\
+        \\  pub fn clauses(0 :: i64) -> i64 {
+        \\    5
+        \\  }
+        \\
+        \\  pub fn clauses(in_a_second_clause :: i64) -> i64 {
+        \\    6
+        \\  }
+        \\
+        \\  pub fn patterns({_, in_a_tuple} :: {i64, i64}, %{x: x, y: in_a_struct} :: Point) -> i64 {
+        \\    x
+        \\  }
+        \\
+        \\  pub fn tail([first | in_a_list] :: [i64]) -> i64 {
+        \\    first
+        \\  }
+        \\
+        \\  pub fn segments(<<_::u8, in_a_binary::String>> :: String) -> i64 {
+        \\    5
+        \\  }
+        \\
+        \\  pub fn body(pair :: {i64, i64}) -> i64 {
+        \\    assigned = 5
+        \\    {first, destructured} = pair
+        \\    overwritten = first
+        \\    overwritten = 6
+        \\    overwritten
+        \\  }
+        \\
+        \\  pub fn closures() -> [fn(i64) -> i64] {
+        \\    local = fn(in_a_local_closure :: i64) -> i64 { 5 }
+        \\    [fn(in_a_closure :: i64) -> i64 { local(5) }]
+        \\  }
+        \\
+        \\  pub fn in_a_macro_argument() -> i64 {
+        \\    labeled("block") {
+        \\      in_a_block = 5
+        \\      6
+        \\    }
+        \\  }
+        \\
+        \\  pub fn read_elsewhere(in_a_head :: i64, in_a_tuple :: i64, assigned :: i64) -> i64 {
+        \\    in_a_head + in_a_tuple + assigned
+        \\  }
+        \\}
+    , null, &.{
+        "43: in_an_impl",
+        "60: in_a_use_option",
+        "62: in_a_head",
+        "62: with_default",
+        "66: in_a_private_head",
+        "74: in_a_second_clause",
+        "78: in_a_tuple",
+        "78: in_a_struct",
+        "82: in_a_list",
+        "86: in_a_binary",
+        "91: assigned",
+        "92: destructured",
+        "93: overwritten",
+        "99: in_a_local_closure",
+        "100: in_a_closure",
+        "105: in_a_block",
+    });
+}
+
 test "constValueToBuildConfig parses the runtime_tracing gate (P6-J6)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
