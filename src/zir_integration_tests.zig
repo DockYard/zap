@@ -6062,7 +6062,9 @@ test "CLI script cross: a target with the host's arch but another OS builds a fo
         );
     }
     try std.testing.expectEqual(@as(u8, 0), r.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "Cross-compiled for '") != null);
+    const report = try std.fmt.allocPrint(allocator, "Cross-compiled for '{s}'", .{foreign.target});
+    defer allocator.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, report) != null);
     try std.testing.expect(std.mem.indexOf(u8, r.stdout, "script-cross-ok") == null);
     // The arch matches the host but the OS differs, so the binary is not
     // host-runnable, and it is one for the requested target.
