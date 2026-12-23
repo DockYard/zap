@@ -13,6 +13,9 @@
 //!   * Debug: embedded DWARF -> full Zap symbol + file:line.
 //!   * Missing sidecar: mangled linker name + file:line (graceful fallback).
 //!
+//! Also covers that the reports a program prints itself (a crash trace, a leak
+//! report, a receive fault) name its functions and types as its source does.
+//!
 //! `ZAP_BINARY` (set by build.zig) points at the installed `zap`; `ZAP_LIB_DIR`
 //! is forced to the repo `lib/` so the script compiles against the fork stdlib.
 
@@ -71,6 +74,33 @@ fn run(allocator: std.mem.Allocator, argv: []const []const u8, env: ?*const std.
     return .{ .stdout = result.stdout, .stderr = result.stderr, .exit_code = exit_code, .allocator = allocator };
 }
 
+/// The environment to run the script at `script_path` in: this repository's
+/// standard library, and a script cache of the test's own.
+///
+/// Publish into a PER-TEST-ISOLATED script cache, not the shared
+/// `~/.cache/zap/scripts`. Other test steps (the golden corpus, the Zest
+/// corpus, the mod-test harness) `rm -rf ~/.cache/zap/scripts` to defeat a
+/// stale cache; running concurrently with this test, such a wipe could
+/// delete THIS test's just-published crasher between the publish run and the
+/// `nm`/`addr2line` read — turning the second run into a cache MISS (no
+/// `[script-cache hit]` marker) and forcing a spurious skip. Pointing
+/// `ZAP_SCRIPT_CACHE_DIR` at the script's own (unique `tmpDir`) parent
+/// isolates this test's cache so no sibling can wipe it. This is the same
+/// isolation `src/zir_integration_tests.zig` already uses. The script path
+/// is absolute, so its dirname is the test's unique tmp directory.
+fn scriptEnvironment(allocator: std.mem.Allocator, script_path: []const u8, repo_lib: []const u8) !std.process.Environ.Map {
+    var env = try std.testing.environ.createMap(allocator);
+    errdefer env.deinit();
+    _ = env.swapRemove("ZAP_LIB_DIR");
+    try env.put("ZAP_LIB_DIR", repo_lib);
+    if (std.fs.path.dirname(script_path)) |script_dir| {
+        const cache_dir = try std.fs.path.join(allocator, &.{ script_dir, "script-cache" });
+        defer allocator.free(cache_dir);
+        try env.put("ZAP_SCRIPT_CACHE_DIR", cache_dir);
+    }
+    return env;
+}
+
 /// Run the crasher script under `zap run -Doptimize=<mode>` and return the
 /// published artifact path the script-cache prints (`[script-cache hit] <p>`).
 /// The first invocation compiles+publishes; the second is a guaranteed cache
@@ -89,28 +119,8 @@ fn buildCrasherAndGetBinary(
     optimize: []const u8,
     repo_lib: []const u8,
 ) ![]u8 {
-    var env = try std.testing.environ.createMap(allocator);
+    var env = try scriptEnvironment(allocator, script_path, repo_lib);
     defer env.deinit();
-    _ = env.swapRemove("ZAP_LIB_DIR");
-    try env.put("ZAP_LIB_DIR", repo_lib);
-
-    // Publish into a PER-TEST-ISOLATED script cache, not the shared
-    // `~/.cache/zap/scripts`. Other test steps (the golden corpus, the Zest
-    // corpus, the mod-test harness) `rm -rf ~/.cache/zap/scripts` to defeat a
-    // stale cache; running concurrently with this test, such a wipe could
-    // delete THIS test's just-published crasher between the publish run and the
-    // `nm`/`addr2line` read — turning the second run into a cache MISS (no
-    // `[script-cache hit]` marker) and forcing a spurious skip. Pointing
-    // `ZAP_SCRIPT_CACHE_DIR` at the script's own (unique `tmpDir`) parent
-    // isolates this test's cache so no sibling can wipe it. This is the same
-    // isolation `src/zir_integration_tests.zig` already uses. The script path
-    // is absolute, so its dirname is the test's unique tmp directory.
-    const cache_dir = blk: {
-        const dir_end = std.mem.lastIndexOfScalar(u8, script_path, '/') orelse break :blk null;
-        break :blk try std.fmt.allocPrint(allocator, "{s}/script-cache", .{script_path[0..dir_end]});
-    };
-    defer if (cache_dir) |c| allocator.free(c);
-    if (cache_dir) |c| try env.put("ZAP_SCRIPT_CACHE_DIR", c);
 
     const opt_flag = try std.fmt.allocPrint(allocator, "-Doptimize={s}", .{optimize});
     defer allocator.free(opt_flag);
@@ -423,4 +433,91 @@ test "a crash trace and zap addr2line name the struct that declares a generic fu
     var result = try run(allocator, &.{ zap_binary, "addr2line", binary, addr }, null);
     defer result.deinit();
     try expectResolves(result, &.{ "Mapper.refuse_first/2", "specialization.zap:" });
+}
+
+/// Each error leaks: nothing releases what an unused error keeps as its cause
+/// (`script_fixtures/phase_4c_deliberate_leak.zap`).
+const leaked_types_source =
+    \\pub error Net_Inner {}
+    \\
+    \\pub error Net.Inner {}
+    \\
+    \\pub error Net.Error_Case {}
+    \\
+    \\pub error Disk.Error_Case {}
+    \\
+    \\pub error Outer {}
+    \\
+    \\fn main(_args :: [String]) -> u8 {
+    \\  first = %Outer{cause: Option.Some(%Net_Inner{})}
+    \\  second = %Outer{cause: Option.Some(%Net.Inner{})}
+    \\  third = %Outer{cause: Option.Some(%Net.Error_Case{})}
+    \\  fourth = %Outer{cause: Option.Some(%Disk.Error_Case{})}
+    \\  0
+    \\}
+    \\
+;
+
+const mistyped_receive_source =
+    \\pub struct Room.Message_Kind {
+    \\  text :: String
+    \\}
+    \\
+    \\fn main(_args :: [String]) -> u8 {
+    \\  _sent = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 7)
+    \\  text = receive Room.Message_Kind {
+    \\    kind -> kind.text
+    \\  }
+    \\  IO.puts(text)
+    \\  0
+    \\}
+    \\
+;
+
+test "a leak report and a receive fault name a type as the source does" {
+    // A type's native name doubles its underscores (`Net.Error__Case`). The
+    // reports showed that, without the parts before the last `.`, so the two
+    // `Error_Case` types below were counted as one.
+    const allocator = std.testing.allocator;
+
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+    const repo_lib = try resolveRepoStdlibDir(allocator);
+    defer allocator.free(repo_lib);
+
+    const Case = struct {
+        file_name: []const u8,
+        source: []const u8,
+        flags: []const []const u8,
+        report: []const []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .file_name = "leaked_types.zap",
+            .source = leaked_types_source,
+            .flags = &.{ "-Dmemory=Memory.Tracking", "-Druntime-concurrency=off" },
+            .report = &.{ "1 x `%Net_Inner{}`", "1 x `%Net.Inner{}`", "1 x `%Net.Error_Case{}`", "1 x `%Disk.Error_Case{}`" },
+        },
+        .{
+            .file_name = "mistyped_receive.zap",
+            .source = mistyped_receive_source,
+            .flags = &.{},
+            .report = &.{"do not decode as `Room.Message_Kind`"},
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(getTestIo(), .{ .sub_path = case.file_name, .data = case.source });
+        const script_path = try tmp.dir.realPathFileAlloc(getTestIo(), case.file_name, allocator);
+        defer allocator.free(script_path);
+        var env = try scriptEnvironment(allocator, script_path, repo_lib);
+        defer env.deinit();
+
+        const argv = try std.mem.concat(allocator, []const u8, &.{ &.{ zap_binary, "run" }, case.flags, &.{script_path} });
+        defer allocator.free(argv);
+        var result = try run(allocator, argv, &env);
+        defer result.deinit();
+        try expectResolves(result, case.report);
+    }
 }
