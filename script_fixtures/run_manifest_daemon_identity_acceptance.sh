@@ -25,6 +25,16 @@
 #      and removes the directory when it stops. The installed binary's
 #      .zap-symbols sidecar travels with it: publish and install carry it,
 #      so it matches the cache entry rather than the foreground build's.
+#   5) Two builds of one project at once share one daemon (#487, #112). The
+#      second one used to give up on the daemon that was busy with the first
+#      one's build, end it, and fail with a bare DaemonTerminationFailed.
+#   6) A daemon that cannot start is reported with its log, not with the name
+#      of a Zig error (#487).
+#   7) A daemon outlives the zap binary it was started from (#495): it goes on
+#      when the same zap is installed again, and a different zap gets a daemon
+#      of its own. The daemon used to look its binary up again whenever it set
+#      up its session, for example after a source file was added, and on Linux
+#      every such build then failed with CompilerExecutableCanonicalizationFailed.
 #
 # The discriminator is emitted code (CD-21): the runtime's integer-overflow
 # policy switches on Zig's `builtin.mode` of the compiled program, so an
@@ -247,6 +257,16 @@ expect_installed_symbols_match_cache() {
   fi
 }
 
+expect_output() {
+  # expect_output <description> <text> — the command succeeded and printed a
+  # line with exactly this text.
+  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -qxF -- "$2"; then
+    echo "  PASS: $1"
+  else
+    report_failure "$1" "expected exit 0 and a \"$2\" line"
+  fi
+}
+
 echo "== 1) ZAP_NO_MANIFEST_DAEMON opts out of the daemon on every path =="
 opt_out_project=$(new_project opt_out)
 project_dirs+=("$opt_out_project")
@@ -341,6 +361,149 @@ expect_no_watch_link_directory "stopping the watch session removes its link dire
 run_in_project "$watch_project" run "$TARGET" -Doptimize=Debug
 expect_trapped "Debug run after the watch session traps"
 stop_project_daemons "$watch_project"
+
+echo "== 5) two builds at once share one daemon =="
+together_project=$(new_project together)
+project_dirs+=("$together_project")
+build_pids=()
+for build in first second; do
+  (cd "$together_project" && exec "$ZAP" build "$TARGET") >"$scratch_dir/$build.log" 2>&1 &
+  build_pids+=("$!")
+done
+seen_daemons="$scratch_dir/seen_daemons"
+while kill -0 "${build_pids[@]}" 2>/dev/null; do
+  daemon_pids_in "$together_project" >>"$seen_daemons"
+  sleep 0.2
+done
+for build in first second; do
+  wait "${build_pids[0]}"
+  code=$?
+  build_pids=("${build_pids[@]:1}")
+  output=$(cat "$scratch_dir/$build.log")
+  if [ "$code" -eq 0 ]; then
+    echo "  PASS: the $build of two builds at once succeeds"
+  else
+    report_failure "the $build of two builds at once succeeds" "expected exit 0"
+  fi
+done
+daemon_pids_in "$together_project" >>"$seen_daemons"
+output=$(sort -u "$seen_daemons")
+if [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]; then
+  echo "  PASS: one daemon served both"
+else
+  report_failure "one daemon served both" "expected one process number"
+fi
+stop_project_daemons "$together_project"
+
+echo "== 6) a daemon that cannot start is reported with its log =="
+blocked_project=$(new_project blocked)
+project_dirs+=("$blocked_project")
+run_in_project "$blocked_project" build "$TARGET"
+[ "$code" -eq 0 ] || report_failure "build before the daemon directory is blocked" "build failed"
+stop_project_daemons "$blocked_project"
+if [ "$(id -u)" -eq 0 ]; then
+  echo "  SKIP: permissions do not stop root"
+else
+  # The daemon can create no files, so it ends before it is ready.
+  chmod a-w "$blocked_project/.zap-cache/daemon"
+  run_in_project "$blocked_project" build "$TARGET"
+  chmod u+w "$blocked_project/.zap-cache/daemon"
+  if [ "$code" -ne 0 ] && printf '%s\n' "$output" | grep -q 'incremental daemon ended with exit code 2' &&
+    printf '%s\n' "$output" | grep -q '\.zap-cache/daemon/[0-9a-f]*\.log' &&
+    printf '%s\n' "$output" | grep -q 'could not create \.zap-cache/daemon/[0-9a-f]*\.pid'; then
+    echo "  PASS: the error names the daemon, its log and what the log says"
+  else
+    report_failure "the error names the daemon, its log and what the log says" "unexpected message"
+  fi
+  run_in_project "$blocked_project" run "$TARGET"
+  expect_trapped "the project builds again once the daemon can start"
+fi
+stop_project_daemons "$blocked_project"
+
+echo "== 7) a daemon outlives the zap binary it was started from =="
+# An installation of its own, so that this zap finds its standard library
+# beside its binary, as an installed one does.
+installation="$scratch_dir/installation"
+mkdir -p "$installation/bin" "$installation/src/runtime"
+cp "$ZAP" "$installation/bin/zap"
+cp -R lib "$installation/lib"
+cp -R src/memory "$installation/src/memory"
+cp -R src/runtime/concurrency "$installation/src/runtime/concurrency"
+
+install_again() {
+  # install_again <zap binary> — replaces the installed binary in one step.
+  cp "$1" "$installation/bin/zap.new" && mv "$installation/bin/zap.new" "$installation/bin/zap"
+}
+
+run_installed_zap() {
+  # run_installed_zap <zap arguments...> — captures combined output and exit code.
+  output=$(cd "$replaced_project" && env -u ZAP_LIB_DIR "$installation/bin/zap" "$@" 2>&1)
+  code=$?
+}
+
+add_from_other_file() {
+  # add_from_other_file <number> — makes the program add a number that another
+  # source file gives it, so it prints another wrapped value. A file that is
+  # new makes the daemon set up its session again.
+  cat >"$replaced_project/lib/addend.zap" <<ADDEND
+@doc = """
+  The number that the probe adds.
+  """
+
+pub struct Addend {
+  @doc = """
+    Returns the number.
+    """
+
+  pub fn number() -> i64 {
+    $1
+  }
+}
+ADDEND
+  sed "s/value + .*/value + Addend.number()/" "$replaced_project/lib/optimize_probe.zap" >"$scratch_dir/edited.zap"
+  mv "$scratch_dir/edited.zap" "$replaced_project/lib/optimize_probe.zap"
+}
+
+replaced_project=$(new_project replaced)
+project_dirs+=("$replaced_project")
+run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
+expect_output "the program runs before zap is replaced" "$WRAPPED_VALUE"
+first_daemon=$(daemon_pids_in "$replaced_project")
+
+install_again "$ZAP"
+add_from_other_file 2
+run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
+expect_output "a changed program builds after the same zap was installed again" -9223372036854775807
+output=$(daemon_pids_in "$replaced_project")
+if [ -n "$output" ] && [ "$output" = "$first_daemon" ]; then
+  echo "  PASS: the first daemon built it"
+else
+  report_failure "the first daemon built it" "expected process ${first_daemon:-number missing}"
+fi
+
+# The same compiler in a file with other bytes.
+cp "$ZAP" "$scratch_dir/other_zap"
+if command -v codesign >/dev/null; then
+  codesign --force --sign - --identifier other-zap "$scratch_dir/other_zap" 2>/dev/null
+else
+  printf 'other' >>"$scratch_dir/other_zap"
+fi
+if cmp -s "$ZAP" "$scratch_dir/other_zap"; then
+  output=""
+  code=1
+  report_failure "a different zap for the test" "it is identical"
+fi
+install_again "$scratch_dir/other_zap"
+add_from_other_file 3
+run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
+expect_output "a changed program builds after a different zap was installed" -9223372036854775806
+output=$(daemon_pids_in "$replaced_project" | grep -vxF -- "${first_daemon:-none}")
+if [ -n "$output" ]; then
+  echo "  PASS: a daemon of its own built it"
+else
+  report_failure "a daemon of its own built it" "only process ${first_daemon:-number missing} runs"
+fi
+stop_project_daemons "$replaced_project"
 
 if [ "$fail" -ne 0 ]; then
   echo "manifest-daemon identity acceptance: FAIL"
