@@ -11,8 +11,12 @@
 # publishes it since CP3) together with the collector that consumes it,
 # process fibers (concurrency on) have no execution-stack provider, so every
 # TRACED selection with concurrency on is refused: as the manifest manager, at
-# a per-spawn site and through the warm manifest daemon. With concurrency off, Memory.GC stays
-# admitted on darwin and linux.
+# a per-spawn site and through the warm manifest daemon. With concurrency off,
+# Memory.GC stays admitted on darwin and linux.
+#
+# The root provider itself (CP3) works in both execution models, and no
+# collector asks it yet. `Custom.ProviderProbe` does, at every allocation: it
+# checks the roots and reads them, as a collector would.
 #
 # Cells:
 #   S2   manifest Memory.GC refused for freestanding, Windows and wasm32-wasi;
@@ -25,6 +29,14 @@
 #        keeps every live node (125250)
 #   S5   daemon incremental: an edit that makes a spawn site select Memory.GC
 #        is refused through the warm daemon, and reverting it builds again
+#   P    the root provider in a real binary: a process gets the roots of its own
+#        heap on a core and in a blocking operation, and the image thread gets
+#        every class the runtime provides. A refused collection ends only the
+#        process; in the root process, in a blocking operation and on the image
+#        thread it ends the program with status 1
+#   S3   a project's own TRACED manager is refused with concurrency on, as the
+#        manifest manager and at its spawn site: admission goes by the declared
+#        capabilities, not by the name
 #
 # Every cell deletes the script cache first: the script cache is not keyed on
 # the compiler, so a stale binary could otherwise mask a behaviour change.
@@ -141,6 +153,24 @@ expect_output() {
   fi
 }
 
+expect_result() {
+  # expect_result <description> <exit code> <text>... — the exit code and every
+  # text, each within one line.
+  local description=$1 expected_code=$2 text
+  shift 2
+  if [ "$code" -ne "$expected_code" ]; then
+    report_failure "$description" "expected exit $expected_code"
+    return
+  fi
+  for text in "$@"; do
+    if ! plain "$output" | grep -qF -- "$text"; then
+      report_failure "$description" "expected \"$text\""
+      return
+    fi
+  done
+  echo "  PASS: $description"
+}
+
 refusal_text() {
   # refusal_text <manager> <triple> <on|off> <classes>
   printf '%s cannot be selected for %s with concurrency %s: no root provider for %s; select a manager whose reclamation model is not TRACED' "$1" "$2" "$3" "$4"
@@ -228,6 +258,74 @@ sed -i.bak 's/summing_child\/0, Memory.GC)/summing_child\/0, Memory.Arena)/' "$s
 output=$(cd "$project_dir" && "$ZAP" build gc_daemon_proof 2>&1 </dev/null && ./zap-out/bin/gc_daemon_proof 2>&1); code=$?
 expect_output "reverting the edit builds and runs again" "10"
 stop_project_daemons "$project_dir"
+
+# The probe as it is in the repository, and a copy that declares TRACED.
+provider_dir="$scratch_dir/provider_project"
+traced_provider_dir="$scratch_dir/traced_provider_project"
+cp -R "$FIXTURES/provider_project" "$provider_dir"
+cp -R "$FIXTURES/provider_project" "$traced_provider_dir"
+backend="$traced_provider_dir/src/custom/provider_probe/manager.zig"
+sed -i.bak 's/^const DECLARED_CAPS: u64 = 0x0;/const DECLARED_CAPS: u64 = 0x4;/' "$backend" && rm -f "$backend.bak"
+
+build_provider() {
+  # build_provider <project dir> <zap build arguments...>
+  output=$(cd "$1" && shift && ZAP_NO_MANIFEST_DAEMON=1 "$ZAP" build "$@" 2>&1 </dev/null)
+  code=$?
+}
+
+run_provider() {
+  # run_provider <project dir> <binary> [number of the heap that refuses]
+  output=$(PROVIDER_PROBE_REFUSE_HEAP=${3:-} "$1/zap-out/bin/$2" 2>&1 </dev/null)
+  code=$?
+}
+
+REFUSED="** (gc_roots_unavailable) a traced heap's collection could not establish every root class; the heap was not swept"
+
+echo
+echo "== P: the root provider with concurrency on ($HOST) =="
+build_provider "$provider_dir" provider_processes
+expect_result "a program with probe children builds" 0
+run_provider "$provider_dir" provider_processes
+expect_result "a process gets the roots of its own heap on a core" 0 \
+  "provider-probe: heap 1: execution_stack=yes image_globals=no runtime_roots=1" \
+  "allocating child sum=10" "allocating child ended: normal"
+expect_result "a process gets the roots of its own heap in a blocking operation" 0 \
+  "provider-probe: heap 2: execution_stack=yes image_globals=no runtime_roots=1" \
+  "blocking child sum=10" "blocking child ended: normal"
+run_provider "$provider_dir" provider_processes 1
+expect_result "a refused collection ends only its process" 0 \
+  "$REFUSED" "allocating child ended: gc_roots_unavailable" "blocking child ended: normal"
+run_provider "$provider_dir" provider_processes 2
+expect_result "a refused collection in a blocking operation ends the program" 1 \
+  "allocating child ended: normal" "$REFUSED"
+build_provider "$provider_dir" provider_processes -Dmemory=Custom.ProviderProbe
+expect_result "a program with a probe manifest builds" 0
+# Heap 1 is the bootstrap heap of the driver thread, heap 2 the root process's.
+run_provider "$provider_dir" provider_processes
+expect_result "the root process gets the roots of its own heap" 0 \
+  "provider-probe: heap 2: execution_stack=yes image_globals=no runtime_roots=1" "root sum=10" \
+  "blocking child ended: normal"
+run_provider "$provider_dir" provider_processes 2
+expect_result "a refused collection in the root process ends the program" 1 "$REFUSED"
+
+echo
+echo "== P: the root provider with concurrency off, for a TRACED manager ($HOST) =="
+build_provider "$traced_provider_dir" provider_image
+expect_result "a program with a TRACED probe manifest builds" 0
+run_provider "$traced_provider_dir" provider_image
+expect_result "the image thread gets every class the runtime provides" 0 \
+  "provider-probe: heap 1: execution_stack=yes image_globals=yes runtime_roots=1" "image sum=10"
+run_provider "$traced_provider_dir" provider_image 1
+expect_result "a refused collection on the image thread ends the program" 1 "$REFUSED"
+
+echo
+echo "== S3: a project's own TRACED manager with concurrency on ($HOST) =="
+build_provider "$traced_provider_dir" provider_processes
+expect_located_refusal "a project's TRACED manager refused at its spawn site" \
+  "$(refusal_text Custom.ProviderProbe "$HOST" on execution_stack)" "processes.zap:17"
+build_provider "$traced_provider_dir" provider_processes -Dmemory=Custom.ProviderProbe
+expect_refused "a project's TRACED manager refused as the manifest manager" \
+  "$(refusal_text Custom.ProviderProbe "$HOST" on execution_stack)"
 
 echo
 echo "============================================================"

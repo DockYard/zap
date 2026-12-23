@@ -16,7 +16,8 @@
 //! (`src/memory/gc/manager.zig`). Every other first-party manager, and the
 //! host-test stub, keeps the v1.0 options and never reads past `size`. The
 //! `script_fixtures/**` managers lie outside this module; each pins its own
-//! v1.0 copy with comptime layout asserts.
+//! v1.0 copy with comptime layout asserts. `Custom.ProviderProbe` there has a
+//! 1.2 copy, which `run_gc_root_proof.sh` tests by asking the provider.
 
 const std = @import("std");
 const abi = @import("abi.zig");
