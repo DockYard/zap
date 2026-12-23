@@ -31,6 +31,16 @@ pub struct MacroHygieneTest {
     }
   }
 
+  # A closure's parameter has the name of the binding beside it. They are two
+  # variables, as they would be in code that is written out by hand.
+  pub macro shadowing_closure() -> Expr {
+    quote {
+      value = 100
+      step = fn(value :: i64) -> i64 { value + 1 }
+      step(1) + value
+    }
+  }
+
   # Construct syntax through the public macro value representation. The
   # first two authority bindings have incomparable scope sets. A later
   # binding includes both sets, so it resolves the reference unambiguously.
@@ -227,6 +237,10 @@ pub struct MacroHygieneTest {
   describe("closures that pass through a macro") {
     test("a closure in a macro's argument keeps its tuple and list parameters") {
       assert(destructuring_closures() == 10)
+    }
+
+    test("the parameter of a closure in a template is not the binding beside it") {
+      assert(shadowing_closure() == 102)
     }
   }
 
