@@ -8805,6 +8805,11 @@ pub const HirBuilder = struct {
                 });
             },
             .block => |blk| {
+                // The functions and the imports of a block are found from its
+                // own scope, and only from there.
+                const enclosing_scope = self.current_clause_scope;
+                defer self.current_clause_scope = enclosing_scope;
+                if (blk.meta.scope_id != 0) self.current_clause_scope = blk.meta.scope_id;
                 const inner = try self.buildBlock(blk.stmts);
                 return try self.create(Expr, .{
                     .kind = .{ .block = inner.* },
