@@ -119,7 +119,8 @@ cell_8() {
 }
 
 cell_9() {
-  ZAP_REMOTE_LEASE=15 "$remote" run sleep $((marker + 3)) > /dev/null 2>&1 &
+  # Killed outright, it cannot delete its own temporary directory.
+  TMPDIR=$output_dir ZAP_REMOTE_LEASE=15 "$remote" run sleep $((marker + 3)) > /dev/null 2>&1 &
   local client=$!
   check "9a) the remote command was running" 1 "$(wait_until 1 $((marker + 3)))"
   kill -KILL "$client"
