@@ -116,28 +116,41 @@ use_toolchain() {
   export ZAP_ZIG_LIB_DIR=$toolchain/src/lib
 }
 
-# Each core is a slot, shared by every worktree, so parallel commands queue
-# instead of overloading the machine. The lock lives on descriptor 9, which
-# callers close for the process they start.
-take_slot() {
-  local slot
+# Each core is a slot, shared by every worktree, so commands queue instead of
+# overloading the machine, which makes tests with a time limit fail. One
+# process at a time collects slots: two that need several could otherwise wait
+# for each other.
+held_slots=()
+take_slots() { # take_slots <count>
+  local collecting slot descriptor
+  exec {collecting}> "$slot_dir/collecting"
+  flock "$collecting"
   while :; do
     for ((slot = 0; slot < slot_count; slot++)); do
-      exec 9> "$slot_dir/$slot"
-      flock --nonblock 9 && return
+      [ ${#held_slots[@]} -lt "$1" ] || break 2
+      exec {descriptor}> "$slot_dir/$slot"
+      if flock --nonblock "$descriptor"; then held_slots+=("$descriptor"); else exec {descriptor}>&-; fi
     done
     sleep 0.2
   done
+  exec {collecting}>&-
 }
 
-# run_logged <log name> <command...>: one slot, output to a log, status returned
+release_slots() {
+  local descriptor
+  for descriptor in "${held_slots[@]}"; do exec {descriptor}>&-; done
+  held_slots=()
+}
+
+# run_logged <log name> <slots> <command...>: output to a log, status returned.
+# The command does not inherit the slots, since what it starts may outlive it.
 run_logged() {
-  local log=$logs/$1.log status=0
-  shift
+  local log=$logs/$1.log slots=$2 status=0
+  shift 2
   mkdir -p "$(dirname "$log")"
-  take_slot
-  "$@" > "$log" 2>&1 9>&- || status=$?
-  exec 9>&-
+  take_slots "$slots"
+  (release_slots && exec "$@") > "$log" 2>&1 || status=$?
+  release_slots
   return "$status"
 }
 
@@ -162,7 +175,7 @@ report_failure() { # report_failure <what> <log name>
 build_zap() {
   local start=$SECONDS
   cd "$tree"
-  if ! run_logged zap timeout 1800 "$zig" build install -Doptimize=ReleaseSafe "${linux_flags[@]}" --prefix "$lane_dir/install"; then
+  if ! run_logged zap 1 timeout 1800 "$zig" build install -Doptimize=ReleaseSafe "${linux_flags[@]}" --prefix "$lane_dir/install"; then
     report_failure "zap build" zap
     return 1
   fi
@@ -174,7 +187,7 @@ run_suite() { # run_suite <mode> <suite>: appends one line to the summary
   log=suites-$mode/${suite#test/}
   private_home
   cd "$tree"
-  ZAP_LIB_DIR=$tree/lib run_logged "$log" timeout --kill-after=5 600 "$zap" test "-Doptimize=$mode" \
+  ZAP_LIB_DIR=$tree/lib run_logged "$log" 1 timeout --kill-after=5 600 "$zap" test "-Doptimize=$mode" \
     -Druntime-concurrency=on "$tree/$suite" || status=$?
   remove "$HOME"
   counts=$(grep -E '^[0-9]+ tests, [0-9]+ failures' "$logs/$log.log" | tail -1 || true)
@@ -236,14 +249,16 @@ compare_with_reference() {
     }' "$1" "$2"
 }
 
-# run_build_step <name> <zig build step> <time limit> [flags...]
-# The steps install a Debug zap, so not where the other commands have theirs.
+# run_build_step <name> <zig build step> <cores> <time limit> [flags...]
+# The steps install a Debug zap, so not where the other commands have theirs. A
+# test that hangs is ended after 10 minutes and the others go on.
 run_build_step() {
-  local name=$1 step=$2 limit=$3 start=$SECONDS status=0
-  shift 3
+  local name=$1 step=$2 cores=$3 limit=$4 start=$SECONDS status=0
+  shift 4
   private_home
   cd "$tree"
-  run_logged "$name" timeout "$limit" "$zig" build "$step" "${linux_flags[@]}" --prefix "$lane_dir/steps" "$@" --summary all || status=1
+  run_logged "$name" "$cores" timeout "$limit" "$zig" build "$step" "-j$cores" --test-timeout 10m "${linux_flags[@]}" \
+    --prefix "$lane_dir/steps" "$@" --summary all || status=1
   [ "$status" = 0 ] || report_failure "$name" "$name"
   echo "$name: $(grep 'Build Summary' "$logs/$name.log" || echo 'no summary') ($((SECONDS - start)) s)"
   return "$status"
@@ -256,7 +271,7 @@ run_zir_test() {
   local status=0 result
   use_home "$scratch/zir-home-$ZAP_ZIR_RUNNER"
   cd "$tree"
-  ZAP_BINARY=$zap run_logged "zir-test/$1" timeout --kill-after=5 1800 "$lane_dir/install/bin/zir-tests" "$1" || status=$?
+  ZAP_BINARY=$zap run_logged "zir-test/$1" 1 timeout --kill-after=5 1800 "$lane_dir/install/bin/zir-tests" "$1" || status=$?
   case $status in
     0) result=passed ;;
     77) result=skipped ;;
@@ -271,7 +286,7 @@ run_zir_tests() {
   local start=$SECONDS count results=$logs/zir-test/results.log
   rm -rf "$logs/zir-test"
   cd "$tree"
-  if ! run_logged zir-test/build timeout 1800 "$zig" build zir-test-binary -Doptimize=ReleaseSafe "${linux_flags[@]}" \
+  if ! run_logged zir-test/build 1 timeout 1800 "$zig" build zir-test-binary -Doptimize=ReleaseSafe "${linux_flags[@]}" \
     --prefix "$lane_dir/install" ${1:+"-Dzir-test-filter=$1"}; then
     report_failure "zir-test build" zir-test/build
     return 1
@@ -298,7 +313,7 @@ run_acceptance_script() {
   private_home
   rsync --archive --exclude-from="$tree/scripts/remote-excludes.txt" "$tree/" "$HOME/tree/"
   cd "$HOME/tree"
-  ZAP=$zap run_logged "accept-$name" timeout --kill-after=5 1800 bash "script_fixtures/run_$name.sh" || status=$?
+  ZAP=$zap run_logged "accept-$name" 1 timeout --kill-after=5 1800 bash "script_fixtures/run_$name.sh" || status=$?
   if [ "$status" = 0 ]; then
     echo "accept $name: ok ($((SECONDS - start)) s)"
   else
@@ -335,7 +350,7 @@ show_log() {
 build_mac_zap() {
   local start=$SECONDS
   cd "$tree"
-  if ! run_logged mac-zap timeout 1800 "$zig" build install -Doptimize=ReleaseSafe -Dtarget=aarch64-macos -Dcpu=baseline "${fork_flags[@]}" \
+  if ! run_logged mac-zap 1 timeout 1800 "$zig" build install -Doptimize=ReleaseSafe -Dtarget=aarch64-macos -Dcpu=baseline "${fork_flags[@]}" \
     -Dzap-compiler-lib="$toolchain/macos/lib/libzap_compiler.a" -Dllvm-lib-path="$llvm/aarch64-macos-none-baseline/lib" --prefix "$lane_dir/mac/zap"; then
     report_failure "macOS zap build" mac-zap
     return 1
@@ -348,7 +363,7 @@ build_mac_kernel() {
   mkdir -p "$lane_dir/mac/kernel"
   cd "$tree"
   for mode in Debug ReleaseFast; do
-    run_logged "mac-kernel-$mode" timeout 900 "$zig" test -target aarch64-macos -lc -fstack-check "-O$mode" --test-no-exec \
+    run_logged "mac-kernel-$mode" 1 timeout 900 "$zig" test -target aarch64-macos -lc -fstack-check "-O$mode" --test-no-exec \
       "-femit-bin=$lane_dir/mac/kernel/kernel-$mode" --cache-dir "$lane_dir/cache/local" --global-cache-dir "$lane_dir/cache/global" \
       src/runtime/concurrency/concurrency.zig &
     builds+=($!)
@@ -382,11 +397,11 @@ build_toolchain() {
     --cache-dir "$work/cache/local" --global-cache-dir "$work/cache/global")
   local linux=(-Dtarget=aarch64-linux-gnu --search-prefix "$home/llvm-21.1.8/aarch64-linux-gnu-baseline" --prefix "$work/output/linux")
   local macos=(-Dtarget=aarch64-macos-none --search-prefix "$home/llvm-21.1.8/aarch64-macos-none-baseline" --prefix "$work/output/macos")
-  run_logged toolchain-zig "$home/zig-0.16.0/zig" build -Dno-langref "${shared[@]}" "${linux[@]}" ||
+  run_logged toolchain-zig 1 "$home/zig-0.16.0/zig" build -Dno-langref "${shared[@]}" "${linux[@]}" ||
     { report_failure "toolchain ${commit:0:12}: zig" toolchain-zig; return 1; }
-  run_logged toolchain-macos "$work/output/linux/bin/zig" build lib "${shared[@]}" "${macos[@]}" &
+  run_logged toolchain-macos 1 "$work/output/linux/bin/zig" build lib "${shared[@]}" "${macos[@]}" &
   local macos_build=$!
-  run_logged toolchain-linux "$work/output/linux/bin/zig" build lib "${shared[@]}" "${linux[@]}" ||
+  run_logged toolchain-linux 1 "$work/output/linux/bin/zig" build lib "${shared[@]}" "${linux[@]}" ||
     { report_failure "toolchain ${commit:0:12}: Linux archive" toolchain-linux; return 1; }
   wait "$macos_build" || { report_failure "toolchain ${commit:0:12}: macOS archive" toolchain-macos; return 1; }
   cp -r "$work/src" "$work/output/src"
@@ -462,9 +477,9 @@ case $command in
     case $command in
       zap) build_zap ;;
       suites) run_suites "$@" ;;
-      kernel) run_build_step kernel test-kernel 1800 ;;
-      unit) run_build_step unit test-unit 5400 ${1:+"-Dtest-filter=$1"} ;;
-      test) run_build_step test test 7200 ;;
+      kernel) run_build_step kernel test-kernel 4 1800 ;;
+      unit) run_build_step unit test-unit 2 5400 ${1:+"-Dtest-filter=$1"} ;;
+      test) run_build_step test test 8 7200 ;;
       zir-test) run_zir_tests "$@" ;;
       accept) run_acceptance "$@" ;;
       run) run_command "$@" ;;
