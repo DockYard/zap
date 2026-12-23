@@ -13138,54 +13138,83 @@ test "CD-16: a vtable instance builds its box header as the runtime header type"
     try std.testing.expectEqual(@as(usize, 2), zirInstructionTagCountForTest(driver.handle, .struct_init));
 }
 
-test "CD-03: a vtable slot's field body emits every tuple type before the fn-pointer type naming it" {
-    // A slot whose function type names a tuple (`Enumerable(i64)`'s reduce
-    // step, `Callable({i64}, i64)`'s call) emitted the tuple_decl untracked
-    // and appended it to the field's type body only after the fn-pointer
-    // type, so Sema met an operand it had not analyzed yet: "malformed ZIR:
-    // an operand references instruction %N (extended tuple_decl), which is
-    // not in scope". The parameter's tuple is wrapped in an optional, whose
-    // type instruction is tracked while the tuple's is not, so the body
-    // must interleave the two in emission order.
+/// Emits one type into the type body of a struct field and checks that body.
+/// `emitType` emits the type and returns its ref, `tuple_types` is how many
+/// tuple types it names.
+///
+/// Sema analyzes such a body on its own, from the first instruction to the
+/// last. Everything the type names must therefore be in the body, each
+/// instruction once and after the ones it names, which are the ones emitted
+/// before it.
+fn expectSelfContainedTypeBody(
+    context: anytype,
+    comptime emitType: fn (*ZirDriver, @TypeOf(context)) BuildError!u32,
+    tuple_types: usize,
+) !void {
     const allocator = std.testing.allocator;
     var driver = try ZirDriver.init(allocator);
     defer driver.deinit();
 
-    const pair_elements = [_]ir.ZigType{ .atom, .i64 };
-    const pair_type: ir.ZigType = .{ .tuple = &pair_elements };
-    const step_method = ir.ProtocolVTableMethod{
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(driver.handle, "Probe".ptr, "Probe".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(driver.handle, "field".ptr, "field".len));
+    const type_ref = try emitType(&driver, context);
+
+    var body: std.ArrayListUnmanaged(u32) = .empty;
+    defer body.deinit(allocator);
+    try driver.captureBodyInsts(0, &body);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(driver.handle, type_ref));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(driver.handle));
+
+    var tuple_types_in_body: usize = 0;
+    for (body.items, 0..) |instruction_index, position| {
+        if (position > 0 and body.items[position - 1] >= instruction_index) return error.InstructionBeforeTheOnesItNames;
+        if (P007ZirInspection.zir_builder_get_inst_tag(driver.handle, instruction_index) == @intFromEnum(Zir.Inst.Tag.extended)) tuple_types_in_body += 1;
+    }
+    if (tuple_types_in_body != tuple_types) return error.TupleTypeNotInTheBody;
+    try std.testing.expectEqual(zir_builder_ref_to_inst_index(driver.handle, type_ref), body.items[body.items.len - 1]);
+}
+
+test "CD-03: the type body of a vtable slot holds every tuple type before the function type that names it" {
+    const pair_type: ir.ZigType = .{ .tuple = &.{ .atom, .i64 } };
+    try expectSelfContainedTypeBody(ir.ProtocolVTableMethod{
         .name = "step",
         .arity = 2,
         .extra_param_types = &.{.{ .optional = &pair_type }},
         .return_type = pair_type,
+    }, ZirDriver.emitVTableSlotFnPtrType, 2);
+    // The one-element argument tuple of a boxed `fn(i64) -> i64`, whose
+    // result may be raised.
+    try expectSelfContainedTypeBody(ir.ProtocolVTableMethod{
+        .name = "call",
+        .arity = 2,
+        .extra_param_types = &.{.{ .tuple = &.{.i64} }},
+        .return_type = .i64,
+        .raises = true,
+    }, ZirDriver.emitVTableSlotFnPtrType, 1);
+}
+
+test "CD-03: a type body holds the tuple types in the type, wherever they are, each before what names it" {
+    const pair_type: ir.ZigType = .{ .tuple = &.{ .i64, .string } };
+    const nested_type: ir.ZigType = .{ .tuple = &.{ .{ .list = &.i64 }, pair_type } };
+    const cases = [_]struct { name: []const u8, zig_type: ir.ZigType, tuple_types: usize }{
+        .{ .name = "a tuple", .zig_type = pair_type, .tuple_types = 1 },
+        .{ .name = "a tuple with a list and a tuple", .zig_type = nested_type, .tuple_types = 2 },
+        .{ .name = "a tuple or nil", .zig_type = .{ .optional = &pair_type }, .tuple_types = 1 },
+        .{ .name = "a nested tuple or nil", .zig_type = .{ .optional = &nested_type }, .tuple_types = 2 },
+        .{ .name = "a list of tuples", .zig_type = .{ .list = &pair_type }, .tuple_types = 1 },
+        .{ .name = "a map to tuples", .zig_type = .{ .map = .{ .key = &.atom, .value = &nested_type } }, .tuple_types = 2 },
+        .{ .name = "a function over tuples", .zig_type = .{ .function = .{ .params = &.{pair_type}, .return_type = &nested_type } }, .tuple_types = 3 },
+        .{ .name = "the empty tuple", .zig_type = .{ .tuple = &.{} }, .tuple_types = 0 },
+        .{ .name = "a tuple with the empty tuple", .zig_type = .{ .tuple = &.{ .{ .tuple = &.{} }, .i64 } }, .tuple_types = 1 },
     };
-
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(driver.handle, "ProbeVTable".ptr, "ProbeVTable".len));
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(driver.handle, "step".ptr, "step".len));
-    const slot_type = try driver.emitVTableSlotFnPtrType(step_method);
-
-    // Read the field body in order: pop it, then track it back unchanged.
-    var field_body: std.ArrayListUnmanaged(u32) = .empty;
-    defer field_body.deinit(allocator);
-    try driver.captureBodyInsts(0, &field_body);
-    for (field_body.items) |instruction_index| {
-        try std.testing.expectEqual(@as(i32, 0), zir_builder_track_body_inst(driver.handle, instruction_index));
+    var failed = false;
+    for (cases) |case| {
+        expectSelfContainedTypeBody(case.zig_type, ZirDriver.emitImportedTypeRef, case.tuple_types) catch |err| {
+            std.debug.print("{s}: {t}\n", .{ case.name, err });
+            failed = true;
+        };
     }
-
-    // Both tuple types are in the body, every instruction follows the
-    // instructions it can name (each precedes it in emission order, and
-    // none repeats), and the body ends in the slot type.
-    var tuple_count: usize = 0;
-    for (field_body.items, 0..) |instruction_index, position| {
-        if (P007ZirInspection.zir_builder_get_inst_tag(driver.handle, instruction_index) == @intFromEnum(Zir.Inst.Tag.extended))
-            tuple_count += 1;
-        if (position > 0) try std.testing.expect(field_body.items[position - 1] < instruction_index);
-    }
-    try std.testing.expectEqual(@as(usize, 2), tuple_count);
-    try std.testing.expectEqual(zir_builder_ref_to_inst_index(driver.handle, slot_type), field_body.items[field_body.items.len - 1]);
-
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(driver.handle, slot_type));
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(driver.handle));
+    if (failed) return error.TestUnexpectedResult;
 }
 
 /// How many instructions the builder behind `handle` holds.
