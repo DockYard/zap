@@ -326,7 +326,7 @@ run_acceptance_script() {
 
 run_acceptance() {
   [ $# -gt 0 ] || set -- script_mode_acceptance optimize_propagation_acceptance compile_failure_report_acceptance \
-    manifest_daemon_identity_acceptance relocation_domain_proof root_exit_status_proof
+    manifest_daemon_identity_acceptance relocation_domain_proof root_exit_status_proof new_project_acceptance
   build_zap || return 1
   printf '%s\n' "$@" | xargs -P "$slot_count" -n 1 bash "$worker" --acceptance-script
 }
