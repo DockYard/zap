@@ -443,9 +443,10 @@ fn decodeAccess(mnemonic: []const u8, operands: []const []const u8, memory_index
     else
         0;
 
-    // A store reads the registers it names. The exclusive ones also write one.
+    // A store reads the registers it names. The exclusive ones, like `stlxr`, and
+    // `st64bv` also write one.
     const only_reads = std.mem.startsWith(u8, mnemonic, "st") and
-        !std.mem.startsWith(u8, mnemonic, "stx") and !std.mem.startsWith(u8, mnemonic, "stlx");
+        std.mem.findScalar(u8, mnemonic, 'x') == null and !std.mem.startsWith(u8, mnemonic, "st64b");
     var access: Access = .{};
     var is_predicated = false;
     for (operands, 0..) |operand, index| {
@@ -578,20 +579,22 @@ const Function = struct {
     /// Finds out what holds at the start of each block.
     fn solve(function: *Function) !void {
         var has_predecessor: std.DynamicBitSetUnmanaged = try .initEmpty(function.arena, function.starts.len);
+        has_predecessor.set(0); // The function starts there.
         for (function.graph.successors) |successors| has_predecessor.setUnion(successors);
 
         try function.enter(0, .at_function_entry);
         while (function.pending.items.len != 0) {
             while (function.pending.pop()) |block| try function.follow(block, null);
-            // The listing does not show where a jump table leads: perhaps to any
-            // block where the stack pointer is the same, and surely to those
-            // that nothing else leads to.
+            // The listing does not show where a jump table leads. The blocks that
+            // nothing else leads to must be among its targets, and others with
+            // the same stack pointer may be. Those with another one are not: a
+            // block has several stack pointers only in a loop of probes, and in a
+            // function that allocates memory of a length that it computes, which
+            // Zig cannot express.
             for (function.table_jumps.values()) |state| {
                 for (function.starts, 0..) |start, block| {
-                    const leads_there = if (start) |known|
-                        std.meta.eql(known.values[stack_pointer].place, state.values[stack_pointer].place)
-                    else
-                        !has_predecessor.isSet(block);
+                    const leads_there = !has_predecessor.isSet(block) or (start != null and
+                        std.meta.eql(start.?.values[stack_pointer].place, state.values[stack_pointer].place));
                     if (leads_there) try function.enter(block, state);
                 }
             }
@@ -1179,6 +1182,9 @@ test "the frame pointer leads back only while it holds a former stack pointer" {
         "ldp x9, x29, [x0]",
         "ldr x9, [x29], #0x8",
         "ldadd x9, x29, [x0]",
+        "stxr w29, x9, [x0]",
+        "sttxr w29, x9, [x0]",
+        "st64bv x29, x0, [x9]",
         "cpyfp [x0]!, [x29]!, x2!",
     }) |write| {
         const code = try std.mem.concat(std.testing.allocator, u8, &.{
@@ -1257,6 +1263,22 @@ test "a jump table leads to blocks with the stack pointer of its jump" {
         std.fmt.comptimePrint(code, .{ "sub sp, sp, #0xff0", "nop" }),
         std.fmt.comptimePrint(code, .{ "nop", "sub sp, sp, #0xff0" }),
     }) |too_deep| try expectProblems(&.{.{ .beyond_guard = 0x3e0 + 0xff0 }}, too_deep);
+
+    // Which of the two tables leads to 0x24? The second finds more of the stack
+    // untouched.
+    try expectProblems(&.{.{ .beyond_guard = 0x3e0 + 0xff0 }},
+        \\stp x29, x30, [sp, #-0x20]!
+        \\cbz x0, 0x14
+        \\adr x9, 0x24
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\sub sp, sp, #0x3e0
+        \\adr x9, 0x24
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\sub sp, sp, #0xff0
+        \\brk #0x1
+    );
 
     // In the probe loop the stack pointer is another one, so the table does not
     // lead there with the 992 bytes that are untouched at its jump.
