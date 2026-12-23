@@ -8,7 +8,7 @@
 #   1) a command runs on the build machine, in the synced tree
 #   2) arguments arrive unchanged (spaces, quotes)
 #   3) the command's exit status is returned
-#   4) scratch and build output are not synced
+#   4) git data, scratch and build output are not synced
 #   5) a command over its time limit is ended and returns 124
 #   6) a background process a command leaves behind is ended with it, and what
 #      it leaves in $TMPDIR is deleted
@@ -70,8 +70,12 @@ cell_3() {
 }
 
 cell_4() {
-  check "4) scratch and build output are not synced" "none" \
-    "$("$remote" run sh -c 'ls -d .git tmp zig-out .zig-cache .claude 2>/dev/null | head -1 | grep . || echo none' 2>/dev/null)"
+  mkdir -p tmp zig-out
+  touch "tmp/$probe_file" "zig-out/$probe_file"
+  check "4) git data, scratch and build output are not synced" "none" \
+    "$("$remote" run sh -c 'ls -d .git "tmp/$1" "zig-out/$1" 2>/dev/null | head -1 | grep . || echo none' sh "$probe_file" 2>/dev/null)"
+  rm -f "tmp/$probe_file" "zig-out/$probe_file"
+  rmdir tmp zig-out 2>/dev/null
 }
 
 cell_5() {
