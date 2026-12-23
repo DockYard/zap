@@ -32,9 +32,13 @@
 //!
 //!   * a called function keeps the registers that the ABI says it keeps,
 //!   * the index of a jump by a table is within the table,
-//!   * the address of code comes from a label, not from arithmetic on another one,
+//!   * a function has the address of a place inside of a function only from a label
+//!     of its own, not by arithmetic and not from another function,
 //!   * `ret` finds the return address in `x30`, unless the function has just put
-//!     something else there that did not come out of memory.
+//!     something else there that did not come out of memory,
+//!   * the program never gets to the end of a function: LLVM leaves out what comes
+//!     behind `unreachable`,
+//!   * what is written as data is not executed.
 
 const std = @import("std");
 const control_flow = @import("aarch64_cfg");
@@ -148,7 +152,8 @@ pub fn analyze(
 pub const AssemblyError = error{
     CodeOutsideOfFunction,
     /// A line in a function that is neither a label, nor a directive, nor an
-    /// instruction, or an end or a start of a function that does not fit.
+    /// instruction, or an end or a start of a function that does not fit, or a
+    /// function without a name.
     UnexpectedLine,
     NoFunctions,
 };
@@ -162,7 +167,7 @@ pub const Instruction = struct {
 const Line = union(enum) {
     nothing,
     label: []const u8,
-    /// `alias = symbol`
+    /// `alias = symbol` or `alias = symbol+4`
     alias: struct { []const u8, []const u8 },
     directive: Instruction,
     instruction: Instruction,
@@ -174,8 +179,7 @@ const Line = union(enum) {
         if (statement.len == 0) return .nothing;
         if (statement.len == text.len) {
             if (std.mem.cutSuffix(u8, text, ":")) |name| if (isName(name)) return .{ .label = name };
-            const names = std.mem.cut(u8, text, " = ") orelse return .other;
-            return if (isName(names[1])) .{ .alias = names } else .other;
+            return .{ .alias = std.mem.cut(u8, text, " = ") orelse return .other };
         }
         const end = std.mem.findAny(u8, statement, " \t") orelse statement.len;
         const instruction: Instruction = .{
@@ -259,6 +263,8 @@ const Assembly = struct {
     text: []const u8,
     functions: std.ArrayList(Body) = .empty,
     labels: std.StringHashMapUnmanaged(Label) = .empty,
+    /// What stands behind other names: a name, or an expression.
+    aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     const Body = struct {
         name: []const u8,
@@ -274,16 +280,18 @@ const Assembly = struct {
         function: usize,
         /// It names something else, which begins here in the text.
         data: usize,
-        alias: []const u8,
     };
 
-    /// The directives that stand between `.cfi_startproc` and `.cfi_endproc` and
-    /// put nothing in the way of the instructions but perhaps `nop`.
-    fn isHarmless(directive: []const u8) bool {
-        for ([_][]const u8{ ".loc", ".file", ".size", ".p2align", ".tlsdesccall", ".loh" }) |harmless| {
-            if (std.mem.eql(u8, directive, harmless)) return true;
+    /// Whether a directive between `.cfi_startproc` and `.cfi_endproc` puts nothing
+    /// in the way of the instructions but perhaps `nop`.
+    fn isHarmless(directive: Instruction) bool {
+        // With a second operand, it is that which fills the space.
+        if (std.mem.eql(u8, directive.mnemonic, ".p2align")) {
+            const behind_first = std.mem.cutScalar(u8, directive.operands, ',') orelse return true;
+            return std.mem.startsWith(u8, behind_first[1], " ,");
         }
-        return std.mem.startsWith(u8, directive, ".cfi_");
+        return std.mem.startsWith(u8, directive.mnemonic, ".cfi_") or
+            isAny(directive.mnemonic, &.{ ".loc", ".file", ".size", ".tlsdesccall", ".loh" });
     }
 
     fn read(arena: std.mem.Allocator, text: []const u8, last_line: *[]const u8) !Assembly {
@@ -300,23 +308,24 @@ const Assembly = struct {
                     try assembly.labels.put(arena, label, .{ .code = .{ .function = assembly.functions.items.len - 1, .index = index } });
                 } else {
                     try assembly.labels.put(arena, label, .{ .data = lines.index orelse text.len });
-                    if (std.mem.find(u8, label, "func_begin") == null) name = label;
+                    if (!startsWithAny(label, &.{ ".Lfunc_begin", "Lfunc_begin" })) name = label;
                 },
                 .alias => |alias| {
                     if (body != null) return error.UnexpectedLine;
-                    try assembly.labels.put(arena, alias[0], .{ .alias = alias[1] });
+                    try assembly.aliases.put(arena, alias[0], alias[1]);
                 },
                 .directive => |directive| if (std.mem.eql(u8, directive.mnemonic, ".cfi_startproc")) {
-                    if (body != null) return error.UnexpectedLine;
+                    if (body != null or name.len == 0) return error.UnexpectedLine;
                     try assembly.labels.put(arena, name, .{ .function = assembly.functions.items.len });
                     body = try assembly.functions.addOne(arena);
                     body.?.* = .{ .name = name };
+                    name = "";
                 } else if (std.mem.eql(u8, directive.mnemonic, ".cfi_endproc")) {
                     body = null;
                 } else if (body) |current| {
                     // Like `.inst` and `.word`, which no decoder has read.
-                    if (!isHarmless(directive.mnemonic)) try current.instructions.append(arena, directive);
-                },
+                    if (!isHarmless(directive)) try current.instructions.append(arena, directive);
+                } else if (std.mem.eql(u8, directive.mnemonic, ".inst")) return error.CodeOutsideOfFunction,
                 .instruction => |instruction| {
                     const current = body orelse return error.CodeOutsideOfFunction;
                     try current.instructions.append(arena, instruction);
@@ -352,18 +361,23 @@ const Assembly = struct {
             if (!isJump(mnemonic)) continue;
             const target = lastOperand(instruction.operands) orelse return true;
             switch (assembly.find(target) orelse return true) {
-                .code => |code| if (code.function != number) return true,
+                .code => |code| if (code.function != number or code.index == instructions.len) return true,
                 .function => |other| if (assembly.functions.items[other].returns) return true,
-                .data, .alias => return true,
+                .data => return true,
             }
         }
-        return !isAny(instructions[instructions.len - 1].mnemonic, &.{ "b", "bl", "blr", "brk" });
+        const last = instructions[instructions.len - 1];
+        return !isTrap(last) and !isAny(last.mnemonic, &.{ "b", "bl", "blr" });
+    }
+
+    /// What a name is another one for, or the name itself if it is none.
+    fn withoutAlias(assembly: *const Assembly, name: []const u8) []const u8 {
+        return assembly.withoutAlias(assembly.aliases.get(name) orelse return name);
     }
 
     /// What a name stands for, or null if it is not defined here.
     fn find(assembly: *const Assembly, name: []const u8) ?Label {
-        const label = assembly.labels.get(name) orelse return null;
-        return if (label == .alias) assembly.find(label.alias) else label;
+        return assembly.labels.get(assembly.withoutAlias(name));
     }
 };
 
@@ -485,7 +499,7 @@ fn labelOfSwitch(function: *const Function, instructions: []const Instruction) ?
         const label = std.mem.cutPrefix(u8, instruction.operands, expected.operands) orelse return null;
         if (label.len != 0) resumption = switch (function.destination(label)) {
             .here => |index| index,
-            .elsewhere, .unknown => return null,
+            .function, .data, .unknown => return null,
         };
     }
     return resumption;
@@ -616,11 +630,18 @@ fn isAny(text: []const u8, others: []const []const u8) bool {
     return false;
 }
 
+/// Whether execution ends with an instruction. `brk #0xf000` is `@breakpoint()`,
+/// behind which a debugger goes on.
+fn isTrap(instruction: Instruction) bool {
+    return std.mem.eql(u8, instruction.mnemonic, "brk") and !std.mem.eql(u8, instruction.operands, "#0xf000");
+}
+
 fn decode(function: *Function, index: usize) !Effect {
     if (labelOfSwitch(function, function.instructions[index..])) |label| return .{ .switch_stack = label };
     const instruction = function.instructions[index];
     const mnemonic = instruction.mnemonic;
     if (mnemonic[0] == '.') return .unknown_instruction;
+    if (isTrap(instruction)) return .trap;
     var buffer: [16][]const u8 = undefined;
     const operands = splitOperands(instruction.operands, &buffer) orelse return .unknown_instruction;
     for (operands) |operand| if (operand.len == 0) return .unknown_instruction;
@@ -648,7 +669,7 @@ fn decode(function: *Function, index: usize) !Effect {
         if (register == stack_pointer) return .unbounded_move;
         if (std.mem.eql(u8, mnemonic, "adr")) switch (function.destination(operands[operands.len - 1])) {
             .here => |label| return .{ .take_address = .{ .target = register, .label = label } },
-            .elsewhere => {},
+            .function, .data => {},
             .unknown => return .{ .computation = .{ .target = register, .named = .unclear } },
         };
     }
@@ -674,12 +695,11 @@ fn isJump(mnemonic: []const u8) bool {
 /// Null when execution goes on behind the instruction and nowhere else.
 fn decodeControlFlow(function: *const Function, mnemonic: []const u8, operands: []const []const u8) ?Effect {
     if (std.mem.eql(u8, mnemonic, "bl")) {
-        if (operands.len != 1 or function.destination(operands[0]) != .elsewhere) return .unknown_target;
+        if (operands.len != 1 or function.destination(operands[0]) != .function) return .unknown_target;
         const label = function.assembly.find(operands[0]) orelse return .{ .call = .{} };
-        return .{ .call = .{ .returns = label != .function or function.assembly.functions.items[label.function].returns } };
+        return .{ .call = .{ .returns = function.assembly.functions.items[label.function].returns } };
     }
     if (std.mem.eql(u8, mnemonic, "svc")) return .system_call;
-    if (std.mem.eql(u8, mnemonic, "brk")) return .trap;
     if (std.mem.eql(u8, mnemonic, "ret") and operands.len == 0) return .{ .leave = return_address };
     if (isAny(mnemonic, &.{ "blr", "br", "ret" })) {
         if (operands.len != 1) return .unknown_target;
@@ -696,8 +716,8 @@ fn decodeControlFlow(function: *const Function, mnemonic: []const u8, operands: 
     var jump: Jump = .{
         .target = switch (function.destination(operands[operands.len - 1])) {
             .here => |label| label,
-            .elsewhere => null,
-            .unknown => return .unknown_target,
+            .function => null,
+            .data, .unknown => return .unknown_target,
         },
         .is_conditional = !std.mem.eql(u8, mnemonic, "b"),
     };
@@ -941,17 +961,25 @@ const Function = struct {
     };
 
     const Destination = union(enum) {
+        /// This instruction of the function, or its end.
         here: usize,
-        elsewhere,
+        /// The start of a function, or something that is not defined here.
+        function,
+        /// Data, which begins here in the text.
+        data: usize,
+        /// The middle of another function, or what is not just a name.
         unknown,
     };
 
-    /// Where a jump or a call to an operand leads.
+    /// Where an operand leads.
     fn destination(function: *const Function, operand: []const u8) Destination {
         const label = function.assembly.find(operand) orelse
-            return if (isName(operand)) .elsewhere else .unknown;
-        if (label != .code) return .elsewhere;
-        return if (label.code.function == function.number) .{ .here = label.code.index } else .unknown;
+            return if (isName(function.assembly.withoutAlias(operand))) .function else .unknown;
+        return switch (label) {
+            .code => |code| if (code.function == function.number) .{ .here = code.index } else .unknown,
+            .function => .function,
+            .data => |start| .{ .data = start },
+        };
     }
 
     /// Notes that something may lead to a label.
@@ -966,9 +994,9 @@ const Function = struct {
         var source: Value.Source = .other;
         var names: NameIterator = .{ .text = operands };
         while (names.next()) |name| {
-            const start = switch (function.assembly.find(name) orelse continue) {
-                .code => return .unclear,
-                .function, .alias => continue,
+            const start = switch (function.destination(name)) {
+                .here, .unknown => return .unclear,
+                .function => continue,
                 .data => |start| start,
             };
             const number = try function.table(name, start);
@@ -1006,7 +1034,7 @@ const Function = struct {
                         try labels.append(function.arena, label);
                         try function.addTarget(label);
                     },
-                    .elsewhere, .unknown => {},
+                    .function, .data, .unknown => {},
                 };
                 const entry = Entry.parse(directive.operands) orelse {
                     found.is_regular = false;
@@ -1015,7 +1043,7 @@ const Function = struct {
                 var base: @TypeOf(found.base) = null;
                 if (entry.base) |base_name| switch (function.destination(base_name)) {
                     .here => |label| base = .{ .label = label, .shift = entry.shift },
-                    .elsewhere, .unknown => found.is_regular = false,
+                    .function, .data, .unknown => found.is_regular = false,
                 };
                 if (function.destination(entry.label) != .here) found.is_regular = false;
                 if (has_data and !std.meta.eql(base, found.base)) found.is_regular = false;
@@ -2178,7 +2206,20 @@ test "a jump to an address of another origin leads to another function" {
 }
 
 test "a jump of which nothing says where it leads is a finding" {
-    // Not written by LLVM, all of them.
+    // Not written by LLVM, all of them. This one leads to a frame of 64 KiB, or
+    // behind it.
+    try expectProblems(&.{ .unknown_target, .unreachable_code },
+        \\adr x9, second
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\first:
+        \\add sp, sp, #16, lsl #12
+        \\second:
+        \\sub sp, sp, #16, lsl #12
+        \\str xzr, [sp]
+        \\cbnz x0, first
+        \\brk #1
+    );
     try expectJumps(jump_by_addresses, &.{.unknown_target}, &.{.unknown_target}, &.{
         // The table, its page, and what is computed from an entry.
         "mov x9, x8",
@@ -2285,16 +2326,20 @@ test "nothing goes on behind a call to a function that never returns" {
         "cbz x0, there\nbr x3\nthere:\nbl abort",
         "cbz x0, returns\nbl abort",
         "cbz x0, end\nbl abort\nend:\nnop",
+        "cbz x0, end\nbl abort\nend:",
+        "brk #0xf000",
         "b other",
-        "b table",
         "b function",
         "b returns",
         "nop",
     }) |may_return| {
         try expectProblems(&.{.unknown_target}, comptime std.fmt.comptimePrint(code, .{may_return}));
     }
-    // One that jumps into the middle of another function is a finding itself.
-    try expectProblems(&.{ .unknown_target, .unknown_target }, std.fmt.comptimePrint(code, .{"b goes_on"}));
+    // One that jumps into the middle of another function, or to data, is a finding
+    // itself.
+    inline for (.{ "b goes_on", "b table" }) |jump| {
+        try expectProblems(&.{ .unknown_target, .unknown_target }, comptime std.fmt.comptimePrint(code, .{jump}));
+    }
     try expectProblems(&.{ .unknown_target, .unknown_target, .unreachable_code }, std.fmt.comptimePrint(code, .{"b\nbl abort"}));
     // In Debug, code may still stand there, and only it may lead to some label. It
     // is judged like other code, but does not count where something else leads.
@@ -2431,6 +2476,44 @@ test "a jump or a call into the middle of code is a finding" {
     }
 }
 
+test "a jump and a call lead only to the start of a function" {
+    // The names come from module-level assembly.
+    const code = "function:\n\t.cfi_startproc\n\t{s}\n\t.cfi_endproc\ndata:\n\t.word\t0xd14043ff\n" ++
+        "alias = function\nalias_of_alias = alias\nmiddle = function+4\nother_middle = middle\nof_data = data\n";
+    inline for (.{ "b\t", "bl\t" }) |jump| inline for (.{
+        .{ "function", 0 }, .{ "alias", 0 },   .{ "alias_of_alias", 0 }, .{ "unknown", 0 },
+        .{ "data", 1 },     .{ "of_data", 1 }, .{ "middle", 1 },         .{ "other_middle", 1 },
+    }) |case| {
+        const name, const findings = case;
+        var last_line: []const u8 = "";
+        var report = try analyze(std.testing.allocator, comptime std.fmt.comptimePrint(code, .{jump ++ name}), &last_line);
+        defer report.deinit(std.testing.allocator);
+        errdefer std.debug.print("{s}{s}\n", .{ jump, name });
+        try std.testing.expectEqual(findings, report.findings.items.len);
+        for (report.findings.items) |finding| try std.testing.expectEqual(.unknown_target, finding.problem);
+    };
+}
+
+test "execution goes on behind a breakpoint" {
+    // `if (x == 5) @breakpoint(); if (x == 6) @trap(); f();` for macOS.
+    const code =
+        \\stp x29, x30, [sp, #-16]!
+        \\mov x29, sp
+        \\cmp x0, #5
+        \\b.eq breaks
+        \\cmp x0, #6
+        \\b.ne calls
+        \\brk #0x1
+        \\breaks:
+        \\brk #0xf000
+        \\calls:
+        \\ldp x29, x30, [sp], #16
+        \\b f
+    ;
+    try expectProblems(&.{}, code);
+    try expectProblems(&.{.other_stack_pointer_at_return}, comptime changed(code, "brk #0xf000", "sub sp, sp, #16\nbrk #0xf000"));
+}
+
 test "every write to the stack pointer is judged" {
     // Not written by LLVM, all of them.
     try expectProblemsInEach(&.{.unbounded_move}, "stp x29, x30, [sp, #-16]!\nmov x9, sp", &.{
@@ -2499,6 +2582,8 @@ test "an instruction that is not known is a finding" {
     for ([_][]const u8{
         ".inst 0xd10043ff",
         ".word 2432713727",
+        ".p2align 4, 0x91",
+        ".p2align 4, 0x0, 8",
         "retaa",
         "eret",
         "eretaa",
@@ -2607,7 +2692,20 @@ test "assembly for Linux and macOS is read" {
 const function_with_data =
     "function:\n\t.cfi_startproc\n\tadrp\tx8, {s}\n\tadd\tx8, x8, :lo12:{s}\n\tldr\tx9, [x8]\n\tbr\tx9\none:\n\tnop\n" ++
     "two:\n\tsub\tsp, sp, #1, lsl #12\n\tret\n\t.cfi_endproc\n" ++
-    "first:\nsecond:\n\t.xword\tone\n\t.xword\ttwo\n\t.size\tsecond, 16\nbehind:\n\t.xword\t5\nalias = second\nalias_of_alias = alias\n";
+    "first:\nsecond:\n\t.xword\tone\n\t.xword\ttwo\n\t.size\tsecond, 16\nbehind:\n\t.xword\t5\n" ++
+    "alias = second\nalias_of_alias = alias\nof_an_entry = second+8\n";
+
+test "a function has the name in front of it" {
+    // The second function calls the first one, which returns.
+    const code =
+        "my_func_beginning:\n.Lfunc_begin0:\n\t.cfi_startproc\n\tret\n\t.cfi_endproc\n" ++
+        "func_beginner:\nLfunc_begin1:\n\t.cfi_startproc\n\tbl\tmy_func_beginning\n\tsub\tsp, sp, #1, lsl #12\n\tbrk\t#1\n\t.cfi_endproc\n";
+    var last_line: []const u8 = "";
+    var report = try analyze(std.testing.allocator, code, &last_line);
+    defer report.deinit(std.testing.allocator);
+    try std.testing.expectEqual(1, report.findings.items.len);
+    try std.testing.expectEqualStrings("func_beginner", report.findings.items[0].function);
+}
 
 test "a table is found under each of its names" {
     inline for (.{ "first", "second", "alias", "alias_of_alias" }) |name| {
@@ -2618,6 +2716,13 @@ test "a table is found under each of its names" {
         try std.testing.expectEqual(Problem{ .beyond_guard = 1024 + 4096 }, report.findings.items[0].problem);
         try std.testing.expectEqual(.other_stack_pointer_at_return, report.findings.items[1].problem);
     }
+    // Not under a name for something in it.
+    var last_line: []const u8 = "";
+    var report = try analyze(std.testing.allocator, comptime std.fmt.comptimePrint(function_with_data, .{ "of_an_entry", "of_an_entry" }), &last_line);
+    defer report.deinit(std.testing.allocator);
+    try std.testing.expectEqual(2, report.findings.items.len);
+    try std.testing.expectEqual(.unknown_target, report.findings.items[0].problem);
+    try std.testing.expectEqual(.unreachable_code, report.findings.items[1].problem);
 }
 
 test "a table ends where its data ends, and has nothing but entries" {
@@ -2681,6 +2786,9 @@ test "text that is not the assembly of functions is an error" {
         .{ error.UnexpectedLine, start ++ "1 2 3\n" ++ end, "1 2 3" },
         .{ error.UnexpectedLine, start ++ "0:\n" ++ end, "0:" },
         .{ error.UnexpectedLine, start ++ start ++ end, "\t.cfi_startproc" },
+        // A function without a name, which could take that of the one before.
+        .{ error.UnexpectedLine, start ++ end ++ "\t.cfi_startproc\n" ++ end, "\t.cfi_startproc" },
+        .{ error.CodeOutsideOfFunction, start ++ "\tret\n" ++ end ++ "raw:\n\t.inst\t0xd14043ff\n", "\t.inst\t0xd14043ff" },
         // The end is missing.
         .{ error.UnexpectedLine, start ++ "\tret\n", "" },
     }) |case| {
