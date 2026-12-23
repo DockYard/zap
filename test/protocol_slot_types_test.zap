@@ -73,6 +73,63 @@ pub struct ProtocolSlotTypesTest {
     }
   }
 
+  describe("a method over a type that has to be resolved, called on a boxed value") {
+    test("a value or nil") {
+      assert(ProtocolSlotTypesTest.found_number(%SlotClerk{number: 5}, ProtocolSlotTypesTest.key(4)) == 9)
+      assert(ProtocolSlotTypesTest.found_number(%SlotClerk{number: 5}, nil) == -1)
+    }
+
+    test("a list and a tuple with a parametric union in them") {
+      marks = [Result(i64, String).Ok(7), Result(i64, String).Error("late")]
+      assert(ProtocolSlotTypesTest.graded(%SlotClerk{number: 5}, marks) == 207)
+    }
+
+    test("a map to a parametric union") {
+      assert(ProtocolSlotTypesTest.mark(ProtocolSlotTypesTest.filed(%SlotClerk{number: 5}, ProtocolSlotTypesTest.marks(7))) == 7)
+    }
+
+    test("a list by the name of its type") {
+      assert(ProtocolSlotTypesTest.counted(%SlotClerk{number: 5}, [1, 2]) == 3)
+    }
+
+    test("an integer width of its own") {
+      assert(ProtocolSlotTypesTest.masked(%SlotClerk{number: 5}, (7 :: u13)) == (7 :: u13))
+    }
+
+    test("an alias") {
+      {left, right} = ProtocolSlotTypesTest.spanned(%SlotClerk{number: 5}, {3, 4})
+      assert(left == 4)
+      assert(right == 3)
+    }
+
+    test("a function as the result") {
+      scale = ProtocolSlotTypesTest.scaled(%SlotClerk{number: 5})
+      assert(scale(6) == 12)
+    }
+  }
+
+  describe("a type argument that has to be resolved, of a boxed value's protocol") {
+    test("a value or nil") {
+      assert(ProtocolSlotTypesTest.relay_optional(%SlotRadio{channel: 1}, ProtocolSlotTypesTest.key(4)) == 4)
+      assert(ProtocolSlotTypesTest.relay_optional(%SlotRadio{channel: 1}, nil) == -1)
+    }
+
+    test("a list of a parametric union") {
+      marks = [Result(i64, String).Ok(7), Result(i64, String).Error("late")]
+      assert(List.length(ProtocolSlotTypesTest.relay_marks(%SlotPost{stamps: 1}, marks)) == 2)
+    }
+
+    test("an integer width of its own") {
+      assert(ProtocolSlotTypesTest.relay_bits(%SlotCable{pins: 1}, (7 :: u13)) == (7 :: u13))
+    }
+
+    test("an alias") {
+      {left, right} = ProtocolSlotTypesTest.relay_span(%SlotBridge{lanes: 1}, {3, 4})
+      assert(left == 3)
+      assert(right == 4)
+    }
+  }
+
   fn close(closer :: SlotCloser) -> Nil {
     SlotCloser.close(closer)
   }
@@ -111,6 +168,73 @@ pub struct ProtocolSlotTypesTest {
 
   fn relay_empty(channel :: SlotChannel({}), empty :: {}) -> {} {
     SlotChannel.relay(channel, empty)
+  }
+
+  fn key(number :: i64) -> i64 | nil {
+    number
+  }
+
+  fn found_number(desk :: SlotDesk, key :: i64 | nil) -> i64 {
+    case SlotDesk.find(desk, key) {
+      nil -> -1
+      door -> door.number
+    }
+  }
+
+  fn graded(desk :: SlotDesk, marks :: [Result(i64, String)]) -> i64 {
+    {status, kept} = SlotDesk.grade(desk, marks)
+    assert(status == :graded)
+    List.length(kept) * 100 + ProtocolSlotTypesTest.mark(List.head(kept))
+  }
+
+  fn filed(desk :: SlotDesk, marks :: %{Atom -> Result(i64, String)}) -> Result(i64, String) {
+    Map.get(SlotDesk.file(desk, marks), :first, Result(i64, String).Error("missing"))
+  }
+
+  fn marks(points :: i64) -> %{Atom -> Result(i64, String)} {
+    %{first: Result(i64, String).Ok(points)}
+  }
+
+  fn mark(result :: Result(i64, String)) -> i64 {
+    case result {
+      Result.Ok(points) -> points
+      Result.Error(_) -> -1
+    }
+  }
+
+  fn counted(desk :: SlotDesk, numbers :: [i64]) -> i64 {
+    List.length(SlotDesk.count(desk, numbers))
+  }
+
+  fn masked(desk :: SlotDesk, bits :: u13) -> u13 {
+    SlotDesk.mask(desk, bits)
+  }
+
+  fn spanned(desk :: SlotDesk, ends :: {i64, i64}) -> {i64, i64} {
+    SlotDesk.turn(desk, ends)
+  }
+
+  fn scaled(desk :: SlotDesk) -> fn(i64) -> i64 {
+    SlotDesk.scale(desk)
+  }
+
+  fn relay_optional(channel :: SlotChannel(i64 | nil), value :: i64 | nil) -> i64 {
+    case SlotChannel.relay(channel, value) {
+      nil -> -1
+      number -> number
+    }
+  }
+
+  fn relay_marks(channel :: SlotChannel([Result(i64, String)]), marks :: [Result(i64, String)]) -> [Result(i64, String)] {
+    SlotChannel.relay(channel, marks)
+  }
+
+  fn relay_bits(channel :: SlotChannel(u13), bits :: u13) -> u13 {
+    SlotChannel.relay(channel, bits)
+  }
+
+  fn relay_span(channel :: SlotChannel(SlotSpan), ends :: SlotSpan) -> SlotSpan {
+    SlotChannel.relay(channel, ends)
   }
 
   fn reported() -> i64 {
@@ -160,6 +284,18 @@ pub protocol SlotSmith {
 
 pub protocol SlotChannel(member) {
   fn relay(channel, value :: member) -> member
+}
+
+type SlotSpan = {i64, i64}
+
+pub protocol SlotDesk {
+  fn find(desk, key :: i64 | nil) -> SlotDoor | nil
+  fn grade(desk, marks :: [Result(i64, String)]) -> {Atom, [Result(i64, String)]}
+  fn file(desk, marks :: %{Atom -> Result(i64, String)}) -> Map(Atom, Result(i64, String))
+  fn count(desk, numbers :: List(i64)) -> List(i64)
+  fn mask(desk, bits :: u13) -> u13
+  fn turn(desk, ends :: SlotSpan) -> SlotSpan
+  fn scale(desk) -> fn(i64) -> i64
 }
 
 pub union SlotState {
@@ -219,6 +355,26 @@ pub struct SlotWire {
 
 pub struct SlotPulse {
   beats :: i64
+}
+
+pub struct SlotRadio {
+  channel :: i64
+}
+
+pub struct SlotPost {
+  stamps :: i64
+}
+
+pub struct SlotCable {
+  pins :: i64
+}
+
+pub struct SlotBridge {
+  lanes :: i64
+}
+
+pub struct SlotClerk {
+  number :: i64
 }
 
 pub struct SlotDoor {
@@ -305,5 +461,63 @@ pub impl SlotChannel({}) for SlotPulse {
   pub fn relay(pulse :: SlotPulse, value :: {}) -> {} {
     SlotReport.send(pulse.beats)
     value
+  }
+}
+
+pub impl SlotChannel(i64 | nil) for SlotRadio {
+  pub fn relay(_radio :: SlotRadio, value :: i64 | nil) -> i64 | nil {
+    value
+  }
+}
+
+pub impl SlotChannel([Result(i64, String)]) for SlotPost {
+  pub fn relay(_post :: SlotPost, value :: [Result(i64, String)]) -> [Result(i64, String)] {
+    value
+  }
+}
+
+pub impl SlotChannel(u13) for SlotCable {
+  pub fn relay(_cable :: SlotCable, value :: u13) -> u13 {
+    value
+  }
+}
+
+pub impl SlotChannel(SlotSpan) for SlotBridge {
+  pub fn relay(_bridge :: SlotBridge, value :: SlotSpan) -> SlotSpan {
+    value
+  }
+}
+
+pub impl SlotDesk for SlotClerk {
+  pub fn find(clerk :: SlotClerk, key :: i64 | nil) -> SlotDoor | nil {
+    case key {
+      nil -> nil
+      number -> %SlotDoor{number: clerk.number + number}
+    }
+  }
+
+  pub fn grade(_clerk :: SlotClerk, marks :: [Result(i64, String)]) -> {Atom, [Result(i64, String)]} {
+    {:graded, marks}
+  }
+
+  pub fn file(_clerk :: SlotClerk, marks :: %{Atom -> Result(i64, String)}) -> Map(Atom, Result(i64, String)) {
+    marks
+  }
+
+  pub fn count(clerk :: SlotClerk, numbers :: List(i64)) -> List(i64) {
+    [clerk.number | numbers]
+  }
+
+  pub fn mask(_clerk :: SlotClerk, bits :: u13) -> u13 {
+    bits
+  }
+
+  pub fn turn(_clerk :: SlotClerk, ends :: SlotSpan) -> SlotSpan {
+    {left, right} = ends
+    {right, left}
+  }
+
+  pub fn scale(_clerk :: SlotClerk) -> fn(i64) -> i64 {
+    fn(number :: i64) -> i64 { number * 2 }
   }
 }

@@ -27864,6 +27864,148 @@ test "CD-03: a protocol method has one result type: in its impl, in its vtable s
     if (mismatched) return error.TestUnexpectedResult;
 }
 
+test "CD-03: a vtable slot names the types that the impl's function has, whatever they are" {
+    // The slot's types went through a lowering of their own, which knew only
+    // some types and named a union by another kind of type: a list of
+    // `Result` values was a list of atoms in the slot, and an optional, a
+    // function, `List(i64)`, `u13` and an alias had no type or a wrong one.
+    // An instantiation with such a type argument could get no vtable at all.
+    const types = [_][]const u8{
+        "i64",
+        "Color",
+        "Shape",
+        "Point",
+        "Tree",
+        "Label",
+        "Nil",
+        "Result(i64, String)",
+        "[i64]",
+        "[Result(i64, String)]",
+        "%{Atom => Result(i64, String)}",
+        "{Atom, [Result(i64, String)]}",
+        "{}",
+        "List(i64)",
+        "i64 | nil",
+        "Point | nil",
+        "{i64, i64} | nil",
+        "u13",
+        "Pair",
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var source: std.Io.Writer.Allocating = .init(alloc);
+    try source.writer.writeAll(
+        \\@native_type = "list"
+        \\pub struct List {
+        \\}
+        \\pub union Color {
+        \\  Red,
+        \\  Green
+        \\}
+        \\pub union Shape {
+        \\  Dot,
+        \\  Side :: i64
+        \\}
+        \\pub union Result(value, problem) {
+        \\  Ok :: value,
+        \\  Error :: problem
+        \\}
+        \\pub struct Point {
+        \\  x :: i64
+        \\}
+        \\pub struct Tree {
+        \\  value :: i64
+        \\  left :: Tree | nil
+        \\}
+        \\pub protocol Label {
+        \\  fn label(labeled) -> String
+        \\}
+        \\type Pair = {i64, String}
+        \\pub protocol Channel(member) {
+        \\  fn relay(channel, value :: member) -> member
+        \\}
+        \\pub protocol Maker {
+        \\  fn make(maker) -> fn(i64) -> i64
+        \\}
+        \\pub struct Factory {
+        \\  size :: i64
+        \\}
+        \\pub impl Maker for Factory {
+        \\  pub fn make(_factory :: Factory) -> fn(i64) -> i64 { fn(number :: i64) -> i64 { number } }
+        \\}
+        \\
+    );
+    try source.writer.writeAll("pub protocol Holder {\n");
+    for (types, 0..) |type_text, index| try source.writer.print("  fn hold{d}(holder, value :: {s}) -> {s}\n", .{ index, type_text, type_text });
+    try source.writer.writeAll("}\npub struct Case {\n  size :: i64\n}\npub impl Holder for Case {\n");
+    for (types, 0..) |type_text, index| try source.writer.print("  pub fn hold{d}(_case :: Case, value :: {s}) -> {s} {{ value }}\n", .{ index, type_text, type_text });
+    try source.writer.writeAll("}\n");
+    for (types, 0..) |type_text, index| {
+        try source.writer.print(
+            \\pub struct Wire{d} {{
+            \\  size :: i64
+            \\}}
+            \\pub impl Channel({s}) for Wire{d} {{
+            \\  pub fn relay(_wire :: Wire{d}, value :: {s}) -> {s} {{ value }}
+            \\}}
+            \\
+        , .{ index, type_text, index, index, type_text, type_text });
+    }
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source.written(), &interner, &graph);
+
+    var mismatched = false;
+    for (types, 0..) |type_text, index| {
+        const holder = findTypeDefByName(program, "HolderVTable") orelse return error.MissingVTable;
+        const method_name = try std.fmt.allocPrint(alloc, "hold{d}", .{index});
+        if (!try slotHasFunctionTypesForTest(program, holder.kind.protocol_vtable_def.methods[index], "Case", method_name)) {
+            std.debug.print("a slot over {s} has other types than the impl's function\n", .{type_text});
+            mismatched = true;
+        }
+
+        const wire = try std.fmt.allocPrint(alloc, "Wire{d}", .{index});
+        const instance = for (program.type_defs) |type_def| {
+            if (type_def.kind != .protocol_vtable_instance_def) continue;
+            const candidate = type_def.kind.protocol_vtable_instance_def;
+            if (std.mem.eql(u8, candidate.target_type_name, wire)) break candidate;
+        } else {
+            std.debug.print("Channel({s}) has no vtable\n", .{type_text});
+            mismatched = true;
+            continue;
+        };
+        if (findTypeDefByName(program, try protocolVTableTypeName(alloc, instance.protocol_name)) == null) return error.MissingVTable;
+        // The instance's own slot: `Channel([i64])` and
+        // `Channel([Result(i64, String)])` still share a vtable type's name.
+        if (!try slotHasFunctionTypesForTest(program, instance.methods[0].slot, wire, "relay")) {
+            std.debug.print("a slot of Channel({s}) has other types than the impl's function\n", .{type_text});
+            mismatched = true;
+        }
+    }
+    const maker = findTypeDefByName(program, "MakerVTable") orelse return error.MissingVTable;
+    if (!try slotHasFunctionTypesForTest(program, maker.kind.protocol_vtable_def.methods[0], "Factory", "make")) {
+        std.debug.print("a slot that returns a function has other types than the impl's function\n", .{});
+        mismatched = true;
+    }
+    if (mismatched) return error.TestUnexpectedResult;
+}
+
+/// Whether `slot` has the parameter and result types of the function
+/// `struct_name.source_name`, whose first parameter is the receiver.
+fn slotHasFunctionTypesForTest(program: Program, slot: ProtocolVTableMethod, struct_name: []const u8, source_name: []const u8) !bool {
+    const function = for (program.functions) |function| {
+        if (!std.mem.eql(u8, function.struct_name orelse continue, struct_name)) continue;
+        if (std.mem.eql(u8, function.source_name, source_name)) break function;
+    } else return error.MissingImplFunction;
+    for (slot.extra_param_types, function.params[1..]) |slot_param, function_param| {
+        if (!zigTypeEql(slot_param, function_param.type_expr)) return false;
+    }
+    return zigTypeEql(slot.return_type, function.return_type);
+}
+
 test "D2: a concrete impl's vtable instance names the module its target's functions are emitted into" {
     // HIR splices an impl's groups onto its target struct, so the impl's
     // methods are emitted with the struct's packed symbol prefix
