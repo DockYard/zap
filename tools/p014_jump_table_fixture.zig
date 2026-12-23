@@ -52,6 +52,28 @@ pub export fn p014LabeledSwitchBeforeFrame(first: u32, second: u32, value: u32) 
     return buffer[0];
 }
 
+/// A labeled `switch` without a frame, of which one case panics.
+pub export fn p014LabeledSwitchWithPanic(first: u32, input: [*]const u8) u32 {
+    var value: u32 = 1;
+    state: switch (first) {
+        inline 0...12 => |case| {
+            value = distinct(case, value);
+            continue :state input[value & 1023];
+        },
+        13 => p014Fail(),
+        14 => {
+            value += 1;
+            continue :state input[0];
+        },
+        else => return value,
+    }
+}
+
+noinline fn p014Fail() noreturn {
+    p014Consume(undefined, 0);
+    @trap();
+}
+
 /// A labeled `switch` behind the frame. Case 14 calls a function while nothing of
 /// the buffer is touched, unless case 13 has led there.
 pub export fn p014LabeledSwitchInFrame(first: u32, input: [*]const u8) u32 {

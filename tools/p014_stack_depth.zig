@@ -42,10 +42,7 @@ pub const Move = enum {
     down,
     /// It goes up, or back to an address that is not deeper than a page.
     up,
-    /// It goes to the stack of another fiber: its new value and the address at
-    /// which execution goes on come out of memory, the old value was stored, and
-    /// the function is left at once. It is resumed, with the stack pointer that
-    /// it stored, at a label whose address it took.
+    /// It goes to the stack of another fiber, in a `fiber_switch`.
     other_stack,
 };
 
@@ -229,6 +226,27 @@ const NameIterator = struct {
     }
 };
 
+/// An entry of a table: `.Ltmp1`, `.LBB1_2-.Ltmp3` or `(.LBB1_2-.LBB1_1)>>2`.
+const Entry = struct {
+    label: []const u8,
+    /// Where the entry is a distance, from where, and by how much it is shifted.
+    base: ?[]const u8,
+    shift: u6,
+
+    fn parse(text: []const u8) ?Entry {
+        const inner = std.mem.cutPrefix(u8, text, "(");
+        const distance, const shift = if (inner) |shifted|
+            std.mem.cut(u8, shifted, ")>>") orelse return null
+        else
+            .{ text, "0" };
+        const label = distance[0..nameLength(distance)];
+        const base = if (label.len == distance.len) null else std.mem.cutPrefix(u8, distance[label.len..], "-") orelse return null;
+        if (!isName(label) or (base == null and inner != null)) return null;
+        if (base) |name| if (!isName(name)) return null;
+        return .{ .label = label, .base = base, .shift = std.fmt.parseInt(u6, shift, 10) catch return null };
+    }
+};
+
 const Assembly = struct {
     text: []const u8,
     functions: std.ArrayList(Body) = .empty,
@@ -237,12 +255,16 @@ const Assembly = struct {
     const Body = struct {
         name: []const u8,
         instructions: std.ArrayList(Instruction) = .empty,
+        /// Whether it may return to its caller.
+        returns: bool = false,
     };
 
     const Label = union(enum) {
         /// It is in a function, in front of this instruction or at the end.
         code: struct { function: usize, index: usize },
-        /// It is elsewhere, and what it names begins here in the text.
+        /// It names a function.
+        function: usize,
+        /// It names something else, which begins here in the text.
         data: usize,
         alias: []const u8,
     };
@@ -278,6 +300,7 @@ const Assembly = struct {
                 },
                 .directive => |directive| if (std.mem.eql(u8, directive.mnemonic, ".cfi_startproc")) {
                     if (body != null) return error.UnexpectedLine;
+                    try assembly.labels.put(arena, name, .{ .function = assembly.functions.items.len });
                     body = try assembly.functions.addOne(arena);
                     body.?.* = .{ .name = name };
                 } else if (std.mem.eql(u8, directive.mnemonic, ".cfi_endproc")) {
@@ -295,7 +318,40 @@ const Assembly = struct {
         }
         if (body != null) return error.UnexpectedLine;
         if (assembly.functions.items.len == 0) return error.NoFunctions;
+
+        var has_changed = true;
+        while (has_changed) {
+            has_changed = false;
+            for (assembly.functions.items, 0..) |*function, number| {
+                if (function.returns or !assembly.mayReturn(number)) continue;
+                function.returns = true;
+                has_changed = true;
+            }
+        }
         return assembly;
+    }
+
+    /// Whether a function may return, as far as that is known of the others. It
+    /// needs a return, a jump through a register or one to a function that may
+    /// return, or it runs on behind its end. Where that is behind a call, it does
+    /// not come back: the return address is no longer the one of its caller.
+    fn mayReturn(assembly: *const Assembly, number: usize) bool {
+        const instructions = assembly.functions.items[number].instructions.items;
+        if (instructions.len == 0) return true;
+        for (instructions) |instruction| {
+            const mnemonic = instruction.mnemonic;
+            if (startsWithAny(mnemonic, &.{ "ret", "eret", "br" }) and !std.mem.eql(u8, mnemonic, "brk")) return true;
+            if (!isJump(mnemonic)) continue;
+            var buffer: [16][]const u8 = undefined;
+            const operands = splitOperands(instruction.operands, &buffer) orelse return true;
+            if (operands.len == 0) return true;
+            switch (assembly.find(operands[operands.len - 1]) orelse return true) {
+                .code => |code| if (code.function != number) return true,
+                .function => |other| if (assembly.functions.items[other].returns) return true,
+                .data, .alias => return true,
+            }
+        }
+        return !isAny(instructions[instructions.len - 1].mnemonic, &.{ "b", "bl", "blr", "brk" });
     }
 
     /// What a name stands for, or null if it is not defined here.
@@ -312,6 +368,7 @@ const Assembly = struct {
 /// `x0` to `x30` by their numbers, and the stack pointer.
 const Register = u5;
 const frame_pointer: Register = 29;
+const return_address: Register = 30;
 const stack_pointer: Register = 31;
 const register_count = 32;
 const RegisterSet = std.StaticBitSet(register_count);
@@ -320,7 +377,15 @@ const RegisterSet = std.StaticBitSet(register_count);
 const changed_by_call: RegisterSet = registers: {
     var registers: RegisterSet = .initEmpty();
     registers.setRangeValue(.{ .start = 0, .end = 19 }, true);
-    registers.set(30);
+    registers.set(return_address);
+    break :registers registers;
+};
+
+/// The registers in which code can sign an address without naming the register.
+const changed_unnamed: RegisterSet = registers: {
+    var registers: RegisterSet = .initEmpty();
+    registers.setRangeValue(.{ .start = 16, .end = 18 }, true);
+    registers.set(return_address);
     break :registers registers;
 };
 
@@ -379,25 +444,70 @@ fn splitOperands(text: []const u8, buffer: *[16][]const u8) ?[]const []const u8 
 // What an instruction does
 // ---------------------------------------------------------------------------
 
+/// `contextSwitch` in lib/std/Io/fiber.zig of the Zig fork. `x1` points to the
+/// addresses of two contexts. The function stores its stack pointer, its frame
+/// pointer and the address of a label in the first. Then it takes the same out of
+/// the second, where another fiber stored it, and goes on there. The way back is
+/// the same: the function goes on at its label, with the stack pointer and the
+/// frame pointer that it had. The other registers hold anything then.
+const fiber_switch = [_]Instruction{
+    .{ .mnemonic = "ldp", .operands = "x0, x2, [x1]" },
+    .{ .mnemonic = "ldr", .operands = "x3, [x2, #16]" },
+    .{ .mnemonic = "mov", .operands = "x4, sp" },
+    .{ .mnemonic = "stp", .operands = "x4, x29, [x0]" },
+    .{ .mnemonic = "adr", .operands = "x5, " }, // and the label
+    .{ .mnemonic = "ldp", .operands = "x4, x29, [x2]" },
+    .{ .mnemonic = "str", .operands = "x5, [x0, #16]" },
+    .{ .mnemonic = "mov", .operands = "sp, x4" },
+    .{ .mnemonic = "br", .operands = "x3" },
+};
+
+/// The label at which a function goes on whose instructions begin with a fiber
+/// switch, or null if they do not.
+fn labelOfSwitch(function: *const Function, instructions: []const Instruction) ?usize {
+    if (instructions.len < fiber_switch.len) return null;
+    var resumption: ?usize = null;
+    for (fiber_switch, instructions[0..fiber_switch.len]) |expected, instruction| {
+        if (!std.mem.eql(u8, instruction.mnemonic, expected.mnemonic)) return null;
+        const label = std.mem.cutPrefix(u8, instruction.operands, expected.operands) orelse return null;
+        if (label.len != 0) resumption = switch (function.destination(label)) {
+            .here => |index| index,
+            .elsewhere, .unknown => return null,
+        };
+    }
+    return resumption;
+}
+
 /// What an instruction does to that which the analysis follows.
 const Effect = union(enum) {
     sum: Sum,
+    /// `add x9, x9, x10, lsl #2`
+    addition: Addition,
     access: Access,
     computation: Computation,
     /// `cmp sp, x9`
     compare_with: Register,
     /// `adr x5, .Ltmp1`
     take_address: struct { target: Register, label: usize },
-    call,
+    /// A fiber switch begins, after which the function goes on at this label.
+    switch_stack: usize,
+    /// `bl foo` or `blr x3`
+    call: ?Register,
+    /// A call to a function that never returns.
+    last_call,
     system_call,
     jump: Jump,
     /// `br x3`
     jump_to_register: Register,
-    leave,
+    /// `ret`, which jumps to the address in `x30`, or `ret x3`
+    leave: Register,
     /// `brk`: execution ends.
     trap,
     /// It writes the stack pointer, and `sum` and `access` do not describe how.
     unbounded_move,
+    /// `autiasp`, `hint #7` and others change an address in one of three registers
+    /// that they do not name.
+    unnamed_change,
     unknown_target,
     unknown_instruction,
 };
@@ -431,18 +541,30 @@ const Access = struct {
     /// it accesses the stack through the stack pointer.
     touched: ?i64 = null,
     move_after: i64 = 0,
-    /// The registers of which the address is made.
+    /// The base and the index.
     address: RegisterSet = .initEmpty(),
     stored: RegisterSet = .initEmpty(),
     written: RegisterSet = .initEmpty(),
-    /// Whether whole registers out of memory go into `written`.
-    loads: bool = false,
-    /// The base of the address, if it moves and is not the stack pointer.
-    moved: ?Register = null,
+    /// Whether it loads whole addresses.
+    loads_addresses: bool = false,
+    /// The register to which the address may add an index.
+    base: ?Register = null,
+    /// Whether the access moves its base, if that is not the stack pointer.
+    moves_base: bool = false,
 };
 
-/// Something that is made of other registers goes into this register, or into
-/// none that is followed.
+/// `target` becomes the sum of two others, of which the second may be shifted or
+/// extended.
+const Addition = struct {
+    target: Register,
+    left: Register,
+    right: Register,
+    /// Null if it is not just shifted to the left.
+    shift: ?i64,
+};
+
+/// Something else that is made of other registers goes into this register, or
+/// into none that is followed.
 const Computation = struct {
     target: ?Register = null,
     operands: RegisterSet = .initEmpty(),
@@ -477,7 +599,9 @@ fn isAny(text: []const u8, others: []const []const u8) bool {
     return false;
 }
 
-fn decode(function: *Function, instruction: Instruction) !Effect {
+fn decode(function: *Function, index: usize) !Effect {
+    if (labelOfSwitch(function, function.instructions[index..])) |label| return .{ .switch_stack = label };
+    const instruction = function.instructions[index];
     const mnemonic = instruction.mnemonic;
     if (mnemonic[0] == '.') return .unknown_instruction;
     var buffer: [16][]const u8 = undefined;
@@ -485,9 +609,11 @@ fn decode(function: *Function, instruction: Instruction) !Effect {
     for (operands) |operand| if (operand.len == 0) return .unknown_instruction;
 
     if (decodeControlFlow(function, mnemonic, operands)) |effect| return effect;
-    if (operands.len == 0) return .{ .computation = .{} };
-    for (operands, 0..) |operand, index| {
-        if (operand[0] == '[') return decodeAccess(mnemonic, operands, index);
+    if (operands.len == 0 or std.mem.eql(u8, mnemonic, "hint")) {
+        return if (isAny(mnemonic, &.{ "nop", "isb", "yield" })) .{ .computation = .{} } else .unnamed_change;
+    }
+    for (operands, 0..) |operand, number| {
+        if (operand[0] == '[') return decodeAccess(mnemonic, operands, number);
     }
     if (std.mem.eql(u8, mnemonic, "cmp") and operands.len == 2 and std.mem.eql(u8, operands[0], "sp")) {
         if (wholeRegister(operands[1])) |other| return .{ .compare_with = other };
@@ -509,8 +635,18 @@ fn decode(function: *Function, instruction: Instruction) !Effect {
         };
     }
     if (target == stack_pointer) return .unbounded_move;
+    if (std.mem.eql(u8, mnemonic, "add") and operands.len >= 3) added: {
+        const left = wholeRegister(operands[1]) orelse break :added;
+        const right = namedRegister(operands[2]) orelse break :added;
+        const shift: ?i64 = if (operands[2][0] == 'w')
+            null
+        else if (operands.len == 3)
+            0
+        else if (std.mem.cutPrefix(u8, operands[3], "lsl ")) |number| immediate(number) else null;
+        return .{ .addition = .{ .target = target orelse break :added, .left = left, .right = right, .shift = shift } };
+    }
 
-    var computation: Computation = .{ .target = target, .named = try function.sourceNamed(instruction.operands) };
+    var computation: Computation = .{ .target = target, .named = try function.sourceNamed(mnemonic, instruction.operands) };
     for (if (target == null) operands else operands[1..]) |operand| {
         if (namedRegister(operand)) |register| computation.operands.set(register);
     }
@@ -522,20 +658,29 @@ fn decode(function: *Function, instruction: Instruction) !Effect {
     return .{ .computation = computation };
 }
 
+/// Whether it is a jump that names its target.
+fn isJump(mnemonic: []const u8) bool {
+    return std.mem.eql(u8, mnemonic, "b") or control_flow.isConditionalBranch(mnemonic);
+}
+
 /// Null when execution goes on behind the instruction and nowhere else.
 fn decodeControlFlow(function: *const Function, mnemonic: []const u8, operands: []const []const u8) ?Effect {
     if (std.mem.eql(u8, mnemonic, "bl")) {
-        return if (operands.len == 1 and function.destination(operands[0]) == .elsewhere) .call else .unknown_target;
+        if (operands.len != 1 or function.destination(operands[0]) != .elsewhere) return .unknown_target;
+        const label = function.assembly.find(operands[0]) orelse return .{ .call = null };
+        const returns = label != .function or function.assembly.functions.items[label.function].returns;
+        return if (returns) .{ .call = null } else .last_call;
     }
-    if (std.mem.eql(u8, mnemonic, "blr")) return .call;
     if (std.mem.eql(u8, mnemonic, "svc")) return .system_call;
-    if (std.mem.eql(u8, mnemonic, "ret")) return .leave;
     if (std.mem.eql(u8, mnemonic, "brk")) return .trap;
-    if (std.mem.eql(u8, mnemonic, "br")) {
-        return if (operands.len == 1) .{ .jump_to_register = wholeRegister(operands[0]) orelse return .unknown_target } else .unknown_target;
+    if (std.mem.eql(u8, mnemonic, "ret") and operands.len == 0) return .{ .leave = return_address };
+    if (isAny(mnemonic, &.{ "blr", "br", "ret" })) {
+        if (operands.len != 1) return .unknown_target;
+        const register = wholeRegister(operands[0]) orelse return .unknown_target;
+        if (mnemonic[0] == 'r') return .{ .leave = register };
+        return if (std.mem.eql(u8, mnemonic, "br")) .{ .jump_to_register = register } else .{ .call = register };
     }
-    const is_conditional = control_flow.isConditionalBranch(mnemonic);
-    if (!is_conditional and !std.mem.eql(u8, mnemonic, "b")) {
+    if (!isJump(mnemonic)) {
         // Branches with pointer authentication and those of newer processors,
         // which `control_flow` takes for ordinary instructions.
         return if (startsWithAny(mnemonic, &.{ "blra", "bra", "ret", "eret", "bc.", "cb" })) .unknown_instruction else null;
@@ -547,7 +692,7 @@ fn decodeControlFlow(function: *const Function, mnemonic: []const u8, operands: 
             .elsewhere => null,
             .unknown => return .unknown_target,
         },
-        .is_conditional = is_conditional,
+        .is_conditional = !std.mem.eql(u8, mnemonic, "b"),
     };
     if (isAny(mnemonic, &.{ "b.le", "b.ls" })) jump.taken = .not_above;
     if (isAny(mnemonic, &.{ "b.gt", "b.hi" })) jump.not_taken = .not_above;
@@ -600,7 +745,7 @@ fn decodeAccess(mnemonic: []const u8, operands: []const []const u8, memory_index
         else => null,
     };
 
-    var access: Access = .{};
+    var access: Access = .{ .base = base };
     for (address) |part| if (namedRegister(part)) |register| access.address.set(register);
     var is_predicated = false;
     var others: RegisterSet = .initEmpty();
@@ -617,10 +762,10 @@ fn decodeAccess(mnemonic: []const u8, operands: []const []const u8, memory_index
     if (!only_loads) access.stored = others;
     if (!only_stores) access.written = others;
     if (access.written.isSet(stack_pointer)) return .unbounded_move;
-    access.loads = isAny(mnemonic, &.{ "ldr", "ldur", "ldp" }) and operands[0][0] == 'x';
+    access.loads_addresses = isAny(mnemonic, &.{ "ldr", "ldur", "ldp" }) and operands[0][0] == 'x';
 
     if (base != stack_pointer) {
-        if (writes_base_before or writes_base_after) access.moved = base;
+        access.moves_base = writes_base_before or writes_base_after;
         return .{ .access = access };
     }
     if (writes_base_before) access.move_before = offset orelse return .unbounded_move;
@@ -644,29 +789,29 @@ const Value = struct {
 
     const unknown_depth = std.math.maxInt(i64);
 
-    /// Where a value comes from, as far as it tells where a jump to it leads. An
-    /// address in the code of the function can only come from one of its labels.
+    /// What a value is, as far as it tells where a jump to it leads. An address
+    /// in the code of the function can only come from one of its labels.
     const Source = union(enum) {
-        /// Not from a label or a table.
+        /// None of the following.
         other,
-        /// The same, but unchanged out of memory, like a function pointer or a
-        /// saved stack pointer.
-        memory,
-        /// It is the address of this label.
+        /// The address of this label.
         label: usize,
-        /// It is an entry of this table, or an address in it, or computed from
-        /// one of these.
+        /// The page of this table, which is a part of its address.
+        page: usize,
+        /// The address of this table, perhaps with an index. That it is in the
+        /// table is up to the code, like that of every jump by a table.
         table: usize,
-        /// It comes from labels or tables, but the analysis lost from which.
+        /// The distance of one of the labels in this table from its base.
+        distance: usize,
+        /// The address of one of the labels in this table.
+        entry: usize,
+        /// Computed from one of these in a way that no compiler does, or one of
+        /// several, by the path taken.
         unclear,
 
-        /// Where a value comes from that comes from here or from there.
-        fn either(here: Source, there: Source) Source {
-            if (std.meta.eql(here, there)) return here;
-            for ([_]Source{ here, there }) |source| {
-                if (source != .other and source != .memory) return .unclear;
-            }
-            return .other;
+        /// What a value is that is this or that.
+        fn either(this: Source, that: Source) Source {
+            return if (std.meta.eql(this, that)) this else .unclear;
         }
     };
 
@@ -674,11 +819,7 @@ const Value = struct {
         return .{
             .depth = if (value.depth == unknown_depth) unknown_depth else value.depth -| length.least(),
             .place = if (value.place) |place| place.plus(length) else null,
-            .source = if (std.meta.eql(length, .{})) value.source else switch (value.source) {
-                .other, .memory => .other,
-                .table => value.source,
-                .label, .unclear => .unclear,
-            },
+            .source = if (std.meta.eql(length, .{}) or value.source == .table) value.source else value.source.either(.other),
         };
     }
 };
@@ -722,22 +863,18 @@ const State = struct {
         while (iterator.next()) |register| state.values[register] = value;
     }
 
-    /// Where a value comes from that is computed from these registers and from
-    /// what `named` says.
-    fn sourceOf(state: *const State, registers: RegisterSet, named: Value.Source) Value.Source {
-        var source = named;
-        var has_label = false;
-        var iterator = registers.iterator(.{});
+    fn sourceOfComputation(state: *const State, computation: Computation) Value.Source {
+        var iterator = computation.operands.iterator(.{});
         while (iterator.next()) |register| {
             const operand = state.values[register].source;
-            switch (operand) {
-                .other, .memory => {},
-                .label => has_label = true,
-                .table, .unclear => source = if (source == .other) operand else source.either(operand),
-            }
+            const is_known = switch (computation.named) {
+                // `add x9, x9, :lo12:table` behind `adrp x9, table`
+                .table => |number| std.meta.eql(operand, .{ .page = number }),
+                else => operand == .other,
+            };
+            if (!is_known) return .unclear;
         }
-        // The entries of a table can be distances from a label.
-        return if (has_label and source != .table) .unclear else source;
+        return computation.named;
     }
 
     /// Takes in what a comparison of the stack pointer with `register` showed.
@@ -767,10 +904,11 @@ const Function = struct {
     name: []const u8,
     instructions: []const Instruction,
     effects: []Effect,
-    /// The data that its instructions name, and to which of its labels that leads.
-    tables: std.StringArrayHashMapUnmanaged([]const usize) = .empty,
-    /// Whether it may have put an address out of a table into memory.
-    stores_table: bool = false,
+    /// The data that its instructions name.
+    tables: std.StringArrayHashMapUnmanaged(Table) = .empty,
+    /// Whether something that leads into the function may have gone to memory,
+    /// from where it could come back, other than in a fiber switch.
+    stores_target: bool = false,
     /// The instructions, and the end, to which something else than the previous
     /// instruction leads.
     targets: []?*Target,
@@ -785,6 +923,16 @@ const Function = struct {
         changes: usize = 0,
     };
 
+    const Table = struct {
+        /// The labels of the function that it names.
+        labels: []const usize,
+        /// Where its entries are distances, the label and the shift to go back.
+        base: ?struct { label: usize, shift: u6 },
+        /// Whether all its entries are the addresses of such labels, or else all
+        /// their distances from the same base.
+        is_regular: bool,
+    };
+
     const Destination = union(enum) {
         here: usize,
         elsewhere,
@@ -795,7 +943,7 @@ const Function = struct {
     fn destination(function: *const Function, operand: []const u8) Destination {
         const label = function.assembly.find(operand) orelse
             return if (isName(operand)) .elsewhere else .unknown;
-        if (label == .data) return .elsewhere;
+        if (label != .code) return .elsewhere;
         return if (label.code.function == function.number) .{ .here = label.code.index } else .unknown;
     }
 
@@ -807,50 +955,100 @@ const Function = struct {
     }
 
     /// What the names in the operands of an instruction say about its result.
-    fn sourceNamed(function: *Function, operands: []const u8) !Value.Source {
+    fn sourceNamed(function: *Function, mnemonic: []const u8, operands: []const u8) !Value.Source {
         var source: Value.Source = .other;
         var names: NameIterator = .{ .text = operands };
         while (names.next()) |name| {
-            const label = function.assembly.find(name) orelse continue;
-            const named: Value.Source = switch (label) {
-                .code => .unclear,
-                .data => |start| .{ .table = try function.table(name, start) orelse continue },
-                .alias => unreachable,
+            const start = switch (function.assembly.find(name) orelse continue) {
+                .code => return .unclear,
+                .function, .alias => continue,
+                .data => |start| start,
             };
-            source = if (source == .other) named else source.either(named);
+            const number = try function.table(name, start);
+            const table_named = function.tables.values()[number];
+            if (table_named.labels.len == 0) continue;
+            if (!table_named.is_regular or source != .other) return .unclear;
+            source = if (std.mem.eql(u8, mnemonic, "adrp"))
+                .{ .page = number }
+            else if (isAny(mnemonic, &.{ "adr", "add" })) .{ .table = number } else return .unclear;
         }
         return source;
     }
 
-    /// The number of the table that begins there in the assembly, or null if the
-    /// data does not name a label of the function.
-    fn table(function: *Function, name: []const u8, start: usize) !?usize {
-        const entry = try function.tables.getOrPut(function.arena, name);
-        if (!entry.found_existing) {
-            var labels: std.ArrayList(usize) = .empty;
-            var has_data = false;
-            var lines = std.mem.splitScalar(u8, function.assembly.text[start..], '\n');
-            while (lines.next()) |line| switch (Line.parse(line)) {
-                .nothing => {},
-                .label => if (has_data) break,
-                .directive => |directive| {
-                    has_data = true;
-                    var names: NameIterator = .{ .text = directive.operands };
-                    while (names.next()) |named| {
-                        if (isName(named)) switch (function.destination(named)) {
-                            .here => |label| {
-                                try labels.append(function.arena, label);
-                                try function.addTarget(label);
-                            },
-                            .elsewhere, .unknown => {},
-                        };
-                    }
-                },
-                .alias, .instruction, .other => break,
-            };
-            entry.value_ptr.* = labels.items;
+    /// Reads the data that begins there in the assembly, as far as it names labels
+    /// of the function, and returns its number.
+    fn table(function: *Function, name: []const u8, start: usize) !usize {
+        const known = try function.tables.getOrPut(function.arena, name);
+        if (known.found_existing) return known.index;
+        var labels: std.ArrayList(usize) = .empty;
+        var found: Table = .{ .labels = &.{}, .base = null, .is_regular = true };
+        var has_data = false;
+        var lines = std.mem.splitScalar(u8, function.assembly.text[start..], '\n');
+        while (lines.next()) |line| switch (Line.parse(line)) {
+            .nothing => {},
+            .label => if (has_data) break,
+            .directive => |directive| {
+                if (!isAny(directive.mnemonic, &.{
+                    ".byte", ".hword", ".short", ".word",  ".long",  ".xword", ".quad",
+                    ".zero", ".space", ".fill",  ".ascii", ".asciz",
+                })) break;
+                defer has_data = true;
+                var names: NameIterator = .{ .text = directive.operands };
+                while (names.next()) |named| switch (function.destination(named)) {
+                    .here => |label| {
+                        try labels.append(function.arena, label);
+                        try function.addTarget(label);
+                    },
+                    .elsewhere, .unknown => {},
+                };
+                const entry = Entry.parse(directive.operands) orelse {
+                    found.is_regular = false;
+                    continue;
+                };
+                var base: @TypeOf(found.base) = null;
+                if (entry.base) |base_name| switch (function.destination(base_name)) {
+                    .here => |label| base = .{ .label = label, .shift = entry.shift },
+                    .elsewhere, .unknown => found.is_regular = false,
+                };
+                if (function.destination(entry.label) != .here) found.is_regular = false;
+                if (has_data and !std.meta.eql(base, found.base)) found.is_regular = false;
+                found.base = base;
+            },
+            .alias, .instruction, .other => break,
+        };
+        found.labels = labels.items;
+        known.value_ptr.* = found;
+        return known.index;
+    }
+
+    /// What the sum of two registers is. That of the base of a table and one of
+    /// its distances is the address of one of its labels.
+    fn sourceOfSum(function: *const Function, state: *const State, addition: Addition) Value.Source {
+        const left = state.values[addition.left].source;
+        const right = state.values[addition.right].source;
+        if (left == .label and right == .distance) {
+            const base = function.tables.values()[right.distance].base.?;
+            if (base.label == left.label and base.shift == addition.shift) return .{ .entry = right.distance };
         }
-        return if (entry.value_ptr.len == 0) null else entry.index;
+        if (left == .table and right == .other) return left;
+        if (right == .table and left == .other) return right;
+        return left.either(right).either(.other);
+    }
+
+    /// What an access loads.
+    fn sourceLoaded(function: *const Function, state: *const State, access: Access) Value.Source {
+        var table_read: ?usize = null;
+        var iterator = access.address.iterator(.{});
+        while (iterator.next()) |register| switch (state.values[register].source) {
+            .other => {},
+            .table => |number| if (access.base != null and register == access.base.?) {
+                table_read = number;
+            } else return .unclear,
+            else => return .unclear,
+        };
+        const number = table_read orelse return .other;
+        if (function.tables.values()[number].base != null) return .{ .distance = number };
+        return if (access.loads_addresses) .{ .entry = number } else .unclear;
     }
 
     /// Records that `state` can hold at a target.
@@ -917,23 +1115,14 @@ const Function = struct {
     fn jumpTo(function: *Function, index: usize, source: Value.Source, state: *const State, report: ?*Report) !void {
         switch (source) {
             .label => |label| try function.enter(label, state),
-            .table => |number| for (function.tables.values()[number]) |label| try function.enter(label, state),
+            .entry => |number| for (function.tables.values()[number].labels) |label| try function.enter(label, state),
             // Without a frame it goes on in another function, which returns for
             // this one.
-            .other, .memory => if (function.stores_table or !state.hasEntryStackPointer()) {
+            .other => if (function.stores_target or !state.hasEntryStackPointer()) {
                 try function.find(index, .unknown_target, report);
             },
-            .unclear => try function.find(index, .unknown_target, report),
+            .page, .table, .distance, .unclear => try function.find(index, .unknown_target, report),
         }
-    }
-
-    /// Whether the instruction behind `index` jumps to an address out of memory.
-    fn leavesBehind(function: *const Function, index: usize, state: *const State) bool {
-        if (index + 1 == function.effects.len) return false;
-        return switch (function.effects[index + 1]) {
-            .jump_to_register => |register| state.values[register].source == .memory,
-            else => false,
-        };
     }
 
     /// Follows the instructions from a target to where they lead. A `report` gets
@@ -942,10 +1131,6 @@ const Function = struct {
         var state = function.targets[start].?.state.?;
         const values = &state.values;
         var compared: ?Register = null;
-        // For a switch to another stack: which stack pointer the function stored
-        // last, with which frame pointer, and which label it took the address of.
-        var stored: ?struct { stack_pointer: Place, frame_pointer: Value } = null;
-        var resumption: ?usize = null;
 
         for (function.effects[start..], start..) |effect, index| {
             if (index != start and function.targets[index] != null) return function.enter(index, &state);
@@ -959,22 +1144,19 @@ const Function = struct {
             switch (effect) {
                 .sum => |sum| {
                     const value = values[sum.base].plus(sum.length);
-                    if (sum.target != stack_pointer) {
-                        values[sum.target] = value;
-                        continue;
-                    }
-                    const has_stored = stored != null and std.meta.eql(@as(?Place, stored.?.stack_pointer), values[stack_pointer].place);
-                    if (value.source != .memory or !has_stored or !function.leavesBehind(index, &state)) {
+                    if (sum.target == stack_pointer) {
                         try function.moveStackPointer(index, &state, value, report);
-                        continue;
-                    }
+                    } else values[sum.target] = value;
+                },
+                .switch_stack => |label| {
                     if (report) |found| {
                         found.moves.getPtr(.other_stack).* += 1;
-                        function.judged.set(index + 1);
+                        function.judged.setRangeValue(.{ .start = index, .end = index + fiber_switch.len }, true);
                     }
-                    for (values[0..stack_pointer]) |*other| other.* = .{};
-                    values[frame_pointer] = stored.?.frame_pointer;
-                    return function.enter(resumption orelse return, &state);
+                    for (values[0..stack_pointer], 0..) |*value, register| {
+                        if (register != frame_pointer) value.* = .{};
+                    }
+                    return function.enter(label, &state);
                 },
                 .access => |access| {
                     if (access.move_before != 0) {
@@ -985,41 +1167,40 @@ const Function = struct {
                         if (depth > guard_length) try function.find(index, .{ .beyond_guard = depth }, report);
                         values[stack_pointer].depth = @min(values[stack_pointer].depth, touched);
                     }
-                    var iterator = access.stored.iterator(.{});
-                    while (iterator.next()) |register| {
-                        const value = values[register];
-                        if (value.source == .table or value.source == .unclear) function.stores_table = true;
-                        if (value.place != null and std.meta.eql(value.place, values[stack_pointer].place)) stored = .{
-                            .stack_pointer = value.place.?,
-                            .frame_pointer = if (access.stored.isSet(frame_pointer)) values[frame_pointer] else .{},
-                        };
+                    var stored = access.stored.iterator(.{});
+                    while (stored.next()) |register| {
+                        if (values[register].source != .other) function.stores_target = true;
                     }
-                    const source = state.sourceOf(access.address, .other);
-                    if (access.moved) |register| values[register] = .{ .source = source };
-                    const is_from_memory = source == .other and access.loads;
-                    state.overwrite(access.written, .{ .source = if (is_from_memory) .memory else source });
+                    const loaded = function.sourceLoaded(&state, access);
+                    if (access.moves_base) if (access.base) |base| {
+                        const source = values[base].source;
+                        values[base] = .{ .source = if (source == .table) source else source.either(.other) };
+                    };
+                    state.overwrite(access.written, .{ .source = loaded });
                     if (access.move_after != 0) {
                         try function.moveStackPointer(index, &state, values[stack_pointer].plus(.{ .bytes = access.move_after }), report);
                     }
                 },
+                .addition => |addition| values[addition.target] = .{ .source = function.sourceOfSum(&state, addition) },
                 .computation => |computation| {
-                    const source = state.sourceOf(computation.operands, computation.named);
+                    const source = state.sourceOfComputation(computation);
                     if (computation.target) |register| {
                         values[register] = .{ .source = source };
                     } else if (source != .other) {
-                        function.stores_table = true;
+                        function.stores_target = true;
                     }
                 },
                 .compare_with => |register| compared = register,
-                .take_address => |taken| {
-                    values[taken.target] = .{ .source = .{ .label = taken.label } };
-                    resumption = taken.label;
-                },
-                .call => {
+                .take_address => |taken| values[taken.target] = .{ .source = .{ .label = taken.label } },
+                .call => |called| {
+                    if (called) |register| if (values[register].source != .other) {
+                        return function.find(index, .unknown_target, report);
+                    };
                     try function.checkCall(index, &state, report);
                     values[stack_pointer].depth = @min(values[stack_pointer].depth, greatest_depth_at_call);
                     state.overwrite(changed_by_call, .{});
                 },
+                .last_call => return function.checkCall(index, &state, report),
                 .system_call => state.overwrite(changed_by_system_call, .{}),
                 .jump => |jump| {
                     var taken = state;
@@ -1033,9 +1214,13 @@ const Function = struct {
                     if (compared_before) |register| state.learn(jump.not_taken, register);
                 },
                 .jump_to_register => |register| return function.jumpTo(index, values[register].source, &state, report),
-                .leave => return function.checkReturn(index, &state, report),
+                .leave => |register| {
+                    if (values[register].source == .other) return function.checkReturn(index, &state, report);
+                    return function.jumpTo(index, values[register].source, &state, report);
+                },
                 .trap => return,
                 .unbounded_move => try function.moveStackPointer(index, &state, .{}, report),
+                .unnamed_change => state.overwrite(changed_unnamed, .{}),
                 .unknown_target => return function.find(index, .unknown_target, report),
                 .unknown_instruction => try function.find(index, .unknown_instruction, report),
             }
@@ -1070,11 +1255,12 @@ fn analyzeFunction(
     };
     @memset(function.targets, null);
     try function.addTarget(0);
-    for (function.effects, instructions) |*effect, instruction| {
-        effect.* = try decode(&function, instruction);
+    for (function.effects, 0..) |*effect, index| {
+        effect.* = try decode(&function, index);
         switch (effect.*) {
             .jump => |jump| if (jump.target) |target| try function.addTarget(target),
             .take_address => |taken| try function.addTarget(taken.label),
+            .switch_stack => |label| try function.addTarget(label),
             else => {},
         }
     }
@@ -1104,9 +1290,9 @@ fn analyzeFunction(
 // The code is what LLVM 21 emits, unless a comment says otherwise.
 // ---------------------------------------------------------------------------
 
-/// Expects these problems in a function. Each line of `code` is an instruction,
-/// a label or a directive. Tables come behind `.cfi_endproc`.
-fn expectProblems(expected: []const Problem, code: []const u8) !void {
+/// The problems in a function. Each line of `code` is an instruction, a label or a
+/// directive. Tables come behind `.cfi_endproc`.
+fn findProblems(code: []const u8) ![]const Problem {
     const gpa = std.testing.allocator;
     var text: std.Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
@@ -1125,14 +1311,16 @@ fn expectProblems(expected: []const Problem, code: []const u8) !void {
     var last_line: []const u8 = "";
     var report = try analyze(gpa, text.written(), &last_line);
     defer report.deinit(gpa);
-    var problems: std.ArrayList(Problem) = .empty;
-    defer problems.deinit(gpa);
-    for (report.findings.items) |finding| try problems.append(gpa, finding.problem);
-    std.testing.expectEqualDeep(expected, problems.items) catch |mismatch| {
-        std.debug.print("{s}\nfound:\n", .{code});
-        for (report.findings.items) |finding| std.debug.print("  {f}\n", .{finding});
-        return mismatch;
-    };
+    const problems = try gpa.alloc(Problem, report.findings.items.len);
+    for (problems, report.findings.items) |*problem, finding| problem.* = finding.problem;
+    return problems;
+}
+
+fn expectProblems(expected: []const Problem, code: []const u8) !void {
+    const problems = try findProblems(code);
+    defer std.testing.allocator.free(problems);
+    errdefer std.debug.print("in the function\n{s}\n", .{code});
+    try std.testing.expectEqualDeep(expected, problems);
 }
 
 /// Expects these problems in a function that has each of `variants` between the
@@ -1540,13 +1728,13 @@ test "the frame pointer leads back only while it holds a former stack pointer" {
     try expectProblems(&.{}, "stp x29, x30, [sp, #-16]!\nmov x29, sp\nstp x29, x0, [x29, #8]\nmov sp, x29\nbrk #1");
 }
 
-/// `fork_fiber.contextSwitch`, in a function that has a probed frame and goes on
-/// with it.
-const fiber_switch =
+/// A fiber switch in a function that has a probed frame and goes on with it.
+const function_with_switch =
     \\stp x29, x30, [sp, #-32]!
     \\mov x29, sp
     \\sub sp, sp, #1040
     \\str xzr, [sp]
+    \\mov x19, sp
     \\ldp x0, x2, [x1]
     \\ldr x3, [x2, #16]
     \\mov x4, sp
@@ -1563,47 +1751,45 @@ const fiber_switch =
     \\ret
 ;
 
-/// The same with other lines in place of one or more.
-fn changedSwitch(comptime line: []const u8, comptime replacement: []const u8) []const u8 {
-    const before, const behind = comptime std.mem.cut(u8, fiber_switch, line ++ "\n").?;
-    return before ++ replacement ++ (if (replacement.len == 0) "" else "\n") ++ behind;
+/// The code with other lines in place of one.
+fn changed(comptime code: []const u8, comptime line: []const u8, comptime replacement: []const u8) []const u8 {
+    @setEvalBranchQuota(100_000);
+    const before, const behind = std.mem.cut(u8, code, line ++ "\n").?;
+    return before ++ replacement ++ "\n" ++ behind;
 }
 
 test "a fiber switch leaves the stack as it is" {
-    @setEvalBranchQuota(100_000);
-    try expectProblems(&.{}, fiber_switch);
-    // Behind paths with different stack pointers the function goes on with the
-    // one that it stored.
-    try expectProblems(&.{}, changedSwitch("str xzr, [sp]", "cbz x0, join\nsub sp, sp, #16\njoin:\nstr xzr, [sp]"));
+    try expectProblems(&.{}, function_with_switch);
+    // Not written by LLVM: of the other registers nothing is known behind it.
+    try expectProblems(&.{ .unbounded_move, .other_stack_pointer_at_return }, comptime changed(function_with_switch, "mov sp, x29", "mov sp, x19"));
+    // The function goes on where the switch says.
+    try expectProblems(&.{ .other_stack_pointer_at_return, .unreachable_code }, comptime changed(function_with_switch, "adr x5, resumed", "adr x5, end") ++ "\nend:\nret");
+}
 
-    // Not written by LLVM, all that follows.
-    for ([_][]const u8{
-        // The function computed the stack pointer, or changed it after it was
-        // loaded, or loaded only something else through it.
-        changedSwitch("ldp x4, x29, [x2]", "sub x4, x4, x9"),
-        changedSwitch("ldp x4, x29, [x2]", "ldr x4, [x2]\nadd x4, x4, #16"),
-        changedSwitch("ldp x4, x29, [x2]", "ldr x9, [x4], #8"),
-        // It computed where to go on.
-        changedSwitch("ldr x3, [x2, #16]", "add x3, x2, #16"),
-        // It did not store its stack pointer, or moved it since, so nothing says
-        // with which one it goes on.
-        changedSwitch("stp x4, x29, [x0]", "str x29, [x0, #8]"),
-        changedSwitch("stp x4, x29, [x0]", "stp x4, x29, [x0]\nsub sp, sp, #16"),
-        changedSwitch("stp x4, x29, [x0]", "stp x4, x29, [x0]\nstr x9, [sp, #-16]!"),
-        changedSwitch("stp x4, x29, [x0]", "stp x4, x29, [x0]\nldr x9, [sp], #16"),
-        changedSwitch("mov x4, sp", "add x4, sp, #16"),
-    }) |code| try expectProblems(&.{ .unbounded_move, .unknown_target, .unreachable_code }, code);
-    // It goes on with the other stack, and with the frame pointer from there.
-    try expectProblems(&.{ .unbounded_move, .unbounded_move, .other_stack_pointer_at_return }, changedSwitch("br x3", ""));
-    // When it goes on, only the stack pointer and the frame pointer are what they
-    // were, and the frame pointer only if it was stored as well.
-    for ([_][]const u8{
-        changedSwitch("stp x4, x29, [x0]", "str x4, [x0]"),
-        changedSwitch("mov x29, sp", "mov x19, sp"),
-        changedSwitch("mov sp, x29", "mov sp, x19"),
-    }) |code| try expectProblems(&.{ .unbounded_move, .other_stack_pointer_at_return }, code);
-    // Nothing leads to the code behind a switch that takes no address.
-    try expectProblems(&.{.unreachable_code}, changedSwitch("adr x5, resumed", ""));
+test "what is not exactly a fiber switch is judged like other code" {
+    // Not written by LLVM.
+    inline for ([_]struct { []const u8, []const u8 }{
+        .{ "ldp x0, x2, [x1]", "ldp x2, x0, [x1]" },
+        .{ "ldr x3, [x2, #16]", "ldr x3, [x0, #16]" },
+        .{ "mov x4, sp", "mov x4, x19" },
+        .{ "stp x4, x29, [x0]", "stp x4, x29, [x2]" },
+        .{ "adr x5, resumed", "adr x5, resumed+4" },
+        .{ "adr x5, resumed", "adr x5, other" },
+        .{ "adr x5, resumed", "adr x6, resumed" },
+        .{ "ldp x4, x29, [x2]", "ldp x4, x29, [x0]" },
+        .{ "str x5, [x0, #16]", "str x5, [x0, #24]" },
+        .{ "mov sp, x4", "mov sp, x4\nnop" },
+        .{ "br x3", "blr x3" },
+    }) |change| {
+        const problems = try findProblems(comptime changed(function_with_switch, change[0], change[1]));
+        defer std.testing.allocator.free(problems);
+        try std.testing.expect(problems.len != 0);
+        try std.testing.expectEqual(.unbounded_move, problems[0]);
+    }
+    // A jump into the middle.
+    const problems = try findProblems(comptime changed(function_with_switch, "mov x4, sp", "middle:\nmov x4, sp") ++ "\nbehind:\ncbz x0, middle\nret");
+    defer std.testing.allocator.free(problems);
+    try std.testing.expect(problems.len != 0);
 }
 
 test "a jump by a table leads to each label in the table" {
@@ -1738,62 +1924,198 @@ test "a jump by a table leads nowhere else" {
     try expectProblems(&.{}, std.fmt.comptimePrint(calls_function, .{"adrp x3, functions\nldr x3, [x3, :lo12:functions+8]"}));
 }
 
-test "a jump of which nothing says where it leads is a finding" {
-    // Not written by LLVM, all of them but the first.
+/// A function that jumps to `x9`, which the lines in place of `{s}` compute from
+/// the table in `x8`. Its entries are whole addresses.
+const jump_by_addresses =
+    \\stp x29, x30, [sp, #-32]!
+    \\adrp x8, table
+    \\add x8, x8, :lo12:table
+    \\{s}
+    \\br x9
+    \\label:
+    \\ldp x29, x30, [sp], #32
+    \\ret
+    \\another:
+    \\b label
+    \\.cfi_endproc
+    \\table:
+    \\.xword label
+    \\.xword another
+    \\second:
+    \\.xword another
+    \\.xword label
+    \\functions:
+    \\.xword function
+    \\.xword label
+;
+
+/// The same with entries that are distances.
+const jump_by_distances =
+    \\stp x29, x30, [sp, #-32]!
+    \\adrp x8, table
+    \\add x8, x8, :lo12:table
+    \\base:
+    \\{s}
+    \\br x9
+    \\label:
+    \\ldp x29, x30, [sp], #32
+    \\ret
+    \\another:
+    \\b label
+    \\.cfi_endproc
+    \\table:
+    \\.hword (label-label)>>2
+    \\.hword (another-label)>>2
+    \\second:
+    \\.word label-base
+    \\.word another-base
+    \\mixed:
+    \\.word label-base
+    \\.word another-label
+;
+
+fn expectJumps(expected: []const Problem, comptime code: []const u8, comptime variants: []const []const u8) !void {
+    inline for (variants) |lines| try expectProblems(expected, comptime std.fmt.comptimePrint(code, .{lines}));
+}
+
+test "nothing goes on behind a call to a function that never returns" {
+    // A labeled `switch` of which one case panics. The table stays in a register
+    // that a function may change, because the other cases call none.
     const code =
-        \\stp x29, x30, [sp, #-32]!
         \\adrp x8, table
         \\add x8, x8, :lo12:table
-        \\{s}
+        \\ldr x9, [x8, x0, lsl #3]
         \\br x9
-        \\label:
-        \\ldp x29, x30, [sp], #32
+        \\fails:
+        \\bl fail
+        \\goes_on:
+        \\ldr x9, [x8, x1, lsl #3]
+        \\br x9
+        \\ends:
         \\ret
-        \\another:
-        \\b label
         \\.cfi_endproc
         \\table:
-        \\.xword label
-        \\.xword another
-        \\second:
-        \\.xword another
-        \\.xword label
+        \\.xword fails
+        \\.xword goes_on
+        \\.xword ends
+        \\fail:
+        \\.cfi_startproc
+        \\stp x29, x30, [sp, #-16]!
+        \\{s}
+        \\.cfi_endproc
+        \\stop:
+        \\.cfi_startproc
+        \\mov x0, #1
+        \\loop:
+        \\bl exit
+        \\b loop
+        \\.cfi_endproc
     ;
-    // From these it is still known that the address comes out of the table.
     for ([_][]const u8{
-        "ldr x9, [x8, x0, lsl #3]",
-        "add x8, x8, x0, lsl #3\nldr x9, [x8]",
-        "add x8, x8, #8\nldr x9, [x8]",
-        "ldr x7, [x8], #8\nldr x9, [x8]",
-        "ldrh w7, [x8]\nadr x9, label\nadd x9, x9, x7, lsl #2",
-        "ldr x7, [x8]\nmov x9, x7",
-        "ldr x9, [x8]\nmovk x9, #0, lsl #48",
-        "ldr x9, [x8]\nbfi x9, x0, #60, #4",
-        "ldr x9, [x8]\nautia x9, x0",
-    }) |known| {
-        const text = try std.mem.replaceOwned(u8, std.testing.allocator, code, "{s}", known);
-        defer std.testing.allocator.free(text);
-        try expectProblems(&.{}, text);
+        std.fmt.comptimePrint(code, .{"bl abort"}),
+        std.fmt.comptimePrint(code, .{"blr x1"}),
+        std.fmt.comptimePrint(code, .{"brk #1"}),
+        std.fmt.comptimePrint(code, .{"ldp x29, x30, [sp], #16\nb stop"}),
+        std.fmt.comptimePrint(code, .{"cbz x0, there\nbl stop\nthere:\nbl abort"}),
+    }) |never_returns| try expectProblems(&.{}, never_returns);
+    // Of these functions it is not known, or not true.
+    for ([_][]const u8{
+        std.fmt.comptimePrint(code, .{"cbz x0, there\nbl abort\nthere:\nldp x29, x30, [sp], #16\nret"}),
+        std.fmt.comptimePrint(code, .{"ldp x29, x30, [sp], #16\nb other"}),
+        std.fmt.comptimePrint(code, .{"ldp x29, x30, [sp], #16\nb goes_on"}),
+        std.fmt.comptimePrint(code, .{"ldr x3, [x1]\nldp x29, x30, [sp], #16\nbr x3"}),
+        std.fmt.comptimePrint(code, .{"ldp x29, x30, [sp], #16\nb function"}),
+        std.fmt.comptimePrint(code, .{"ldp x29, x30, [sp], #16\nnop"}),
+    }) |may_return| {
+        const problems = try findProblems(may_return);
+        defer std.testing.allocator.free(problems);
+        try std.testing.expect(problems.len != 0);
+        try std.testing.expectEqual(.unknown_target, problems[0]);
     }
-    for ([_][]const u8{
+    // It still needs the stack.
+    try expectProblems(&.{.{ .too_deep_at_call = 1040 }},
+        \\stp x29, x30, [sp, #-16]!
+        \\sub sp, sp, #1040
+        \\bl fail
+        \\.cfi_endproc
+        \\fail:
+        \\.cfi_startproc
+        \\brk #1
+        \\.cfi_endproc
+    );
+}
+
+test "a jump leads to the labels of the table from which its address comes" {
+    try expectJumps(&.{}, jump_by_addresses, &.{
+        "ldr x9, [x8, x0, lsl #3]",
+        "ldr x9, [x8, w0, uxtw #3]",
+        "add x7, x8, x0, lsl #3\nsub x7, x7, #296\nldr x9, [x7]",
+        // Not written by LLVM, all that follow.
+        "add x7, x0, x8\nldr x9, [x7]",
+        "ldr x7, [x8], #8\nldr x9, [x8]",
+        "ldr x9, [x8, #8]",
+        "ldr x9, [x8], #8",
+        "ldp x7, x9, [x8]",
+        "ldr x7, [x8]\nmov x9, x7",
+        "adr x7, second\nldr x9, [x7]",
+        "adr x9, another",
+        "adr x7, another\nmov x9, x7",
+    });
+    try expectJumps(&.{}, jump_by_distances, &.{
+        "adr x9, label\nldrh w10, [x8, x0, lsl #1]\nadd x9, x9, x10, lsl #2",
+        "adr x9, base\nadr x7, second\nldrsw x10, [x7, x0, lsl #2]\nadd x9, x9, x10",
+    });
+}
+
+test "a jump of which nothing says where it leads is a finding" {
+    // Not written by LLVM, all of them.
+    const lost = &.{ .unknown_target, .unreachable_code };
+    try expectJumps(lost, jump_by_addresses, &.{
         "mov x9, x0",
         "ldr x9, [x0]",
         "ldr x9, [sp, #16]",
+        // The table, its page, and what is computed from an entry.
+        "mov x9, x8",
+        "ldr x9, [x0, x8]",
+        "ldr w9, [x8]",
+        "adrp x9, table",
+        "adrp x7, table\nldr x9, [x7]",
+        "add x7, x0, :lo12:table\nldr x9, [x7]",
+        "adrp x7, second\nadd x7, x7, :lo12:table\nldr x9, [x7]",
+        "ldr x7, [x8]\nldr x9, [x7]",
+        "ldr x9, [x8]\nadd x9, x9, #4",
+        "ldr x9, [x8]\nadd x9, x9, x0",
+        "ldr x9, [x8]\nmovk x9, #0, lsl #48",
+        "ldr x9, [x8]\nbfi x9, x0, #60, #4",
+        "ldr x9, [x8]\nautia x9, x0",
+        "ldr x7, [x8]\nldr x9, [x8, #8]\ncsel x9, x9, x7, eq",
+        "lsl x7, x8, #1\nldr x9, [x7]",
+        "adr x7, second\nadd x7, x7, x8\nldr x9, [x7]",
+        // One of two, by the path taken.
+        "adr x9, label\ncbz x0, either\nadr x9, another\neither:\nnop",
+        "cbz x0, either\nadr x8, second\neither:\nldr x9, [x8]",
+        // Behind a label, or at a distance from this instruction.
         "adr x9, label+4",
         "adr x9, #8",
+        "adrp x9, label",
         "adr x9, label\nadd x9, x9, #4",
         "adr x9, label\nadd x9, x9, x0, lsl #2",
         "adr x9, label\nadr x7, another\ncsel x9, x9, x7, eq",
-        "adrp x9, label\nadd x9, x9, :lo12:label",
-        "adrp x7, second\nldr x7, [x7, :lo12:second]\nldr x9, [x8]\ncsel x9, x9, x7, eq",
-    }) |unknown| {
-        const text = try std.mem.replaceOwned(u8, std.testing.allocator, code, "{s}", unknown);
-        defer std.testing.allocator.free(text);
-        try expectProblems(&.{ .unknown_target, .unreachable_code }, text);
-    }
+        // A table that also has something else.
+        "adr x7, functions\nldr x9, [x7]",
+    });
+    try expectJumps(lost, jump_by_distances, &.{
+        "ldrh w9, [x8]",
+        "adr x9, label\nldrh w10, [x8]\nadd x9, x9, x10",
+        "adr x9, another\nldrh w10, [x8]\nadd x9, x9, x10, lsl #2",
+        "adr x9, label\nadr x7, second\nldrsw x10, [x7]\nadd x9, x9, x10",
+        "adr x9, base\nadr x7, second\nldrsw x10, [x7]\nadd x9, x9, x10, sxtw",
+        "adr x9, label\nldrh w10, [x8]\nadd x9, x9, x10, lsl #2\nadd x9, x9, x10, lsl #2",
+        "adr x9, base\nadr x7, mixed\nldrsw x10, [x7]\nadd x9, x9, x10",
+    });
 }
 
-test "an address that a function stored can lead anywhere in it" {
+test "a jump may lead to what the function stored" {
     // Not written by LLVM. The function has no frame, so the first jump could go
     // to another function, if the table was not out of sight.
     const code =
@@ -1819,7 +2141,31 @@ test "an address that a function stored can lead anywhere in it" {
         std.fmt.comptimePrint(code, .{"ldr x9, [x8]\nstp x3, x9, [x1]"}),
         std.fmt.comptimePrint(code, .{"swp x8, x9, [x1]"}),
         std.fmt.comptimePrint(code, .{"fmov d0, x8"}),
+        std.fmt.comptimePrint(code, .{"adr x9, label\nstr x9, [x1]"}),
+        std.fmt.comptimePrint(code, .{"adr x9, label\nstr x9, [x1]\ncbz x0, known"}),
     }) |stores| try expectProblems(&.{.unknown_target}, stores);
+    // `scheduler.ProcessContext.blocking` in the kernel, cut short. The label that
+    // a fiber switch stores leads only to where the function goes on.
+    try expectProblems(&.{}, comptime changed(function_with_switch, "ldp x29, x30, [sp], #32",
+        \\cbz x0, end
+        \\ldp x29, x30, [sp], #32
+        \\br x1
+        \\end:
+        \\ldp x29, x30, [sp], #32
+    ));
+}
+
+test "a return and a call through a register lead where it says" {
+    // Not written by LLVM.
+    for ([_][]const u8{ "adr x9, label\nret x9", "adr x30, label\nret", "adr x9, label\nbr x9" }) |jump| {
+        const code = try std.mem.concat(std.testing.allocator, u8, &.{ jump, "\nlabel:\nsub sp, sp, #1, lsl #12\nbrk #1" });
+        defer std.testing.allocator.free(code);
+        try expectProblems(&.{.{ .beyond_guard = 1024 + 4096 }}, code);
+    }
+    try expectProblems(&.{}, "ldr x9, [x1]\nret x9");
+    try expectProblems(&.{.other_stack_pointer_at_return}, "stp x29, x30, [sp, #-16]!\nldr x9, [x1]\nret x9");
+    try expectProblems(&.{ .unknown_target, .unreachable_code }, "adr x9, label\nblr x9\nret\nlabel:\nret");
+    try expectProblems(&.{}, "stp x29, x30, [sp, #-16]!\nldr x9, [x1]\nblr x9\nldp x29, x30, [sp], #16\nret");
 }
 
 test "a jump or a call into the middle of code is a finding" {
@@ -1861,7 +2207,13 @@ test "every write to the stack pointer is judged" {
         "add w9, w9, #16\nmov sp, x9",
         "mov x9, #16\nmov sp, x9",
         "adr x9, other\nmov sp, x9",
+        // These change a register that they do not name.
+        "mov x30, sp\nautiasp\nmov sp, x30",
+        "mov x17, sp\npacia1716\nmov sp, x17",
+        "mov x16, sp\nhint #40\nmov sp, x16",
     }, "brk #1");
+    // These change none.
+    try expectProblemsInEach(&.{}, "stp x29, x30, [sp, #-16]!\nmov x16, sp", &.{ "nop", "isb", "yield", "dmb ish" }, "mov sp, x16\nbrk #1");
 }
 
 test "code to which nothing leads is a finding, unless it is padding" {
@@ -1993,7 +2345,7 @@ test "assembly for Linux and macOS is read" {
 
 test "a table is found under each of its names" {
     const code =
-        "function:\n\t.cfi_startproc\n\tadrp\tx8, {s}\n\tldr\tx9, [x8, :lo12:{s}]\n\tbr\tx9\none:\n\tnop\n" ++
+        "function:\n\t.cfi_startproc\n\tadrp\tx8, {s}\n\tadd\tx8, x8, :lo12:{s}\n\tldr\tx9, [x8]\n\tbr\tx9\none:\n\tnop\n" ++
         "two:\n\tsub\tsp, sp, #1, lsl #12\n\tret\n\t.cfi_endproc\n" ++
         "first:\nsecond:\n\t.xword\tone\n\t.xword\ttwo\nbehind:\n\t.xword\t5\nalias = second\nalias_of_alias = alias\n";
     inline for (.{ "first", "second", "alias", "alias_of_alias" }) |name| {
