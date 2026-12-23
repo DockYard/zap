@@ -377,8 +377,10 @@ build_mac_kernel() {
   return "$status"
 }
 
-# Builds in one fixed directory with one cache, so a commit that changes a few
-# files reuses the rest, and appears under its commit only once it is complete.
+# Builds in one fixed directory, and the new compiler with one cache, so a commit
+# that changes a few files reuses the rest. The archives are built by that new
+# compiler, which must not reuse what another one compiled. A toolchain appears
+# under its commit only once it is complete.
 build_toolchain() {
   local commit home work output start=$SECONDS
   commit=$(fork_commit "$copy")
@@ -391,19 +393,20 @@ build_toolchain() {
   exec 7> "$home/fork.lock"
   flock 7
   work=$home/fork-work
-  rm -rf "$work/src" "$work/output"
+  rm -rf "$work/src" "$work/output" "$work/archive-cache"
   mkdir -p "$work/src" "$work/output"
   git -C "$build_root/git/zig.git" archive "$commit" | tar -x -C "$work/src"
   cd "$work/src"
-  local shared=(--zig-lib-dir "$work/src/lib" -Dstatic-llvm -Doptimize=ReleaseSafe -Dcpu=baseline -Dversion-string=0.16.0
-    --cache-dir "$work/cache/local" --global-cache-dir "$work/cache/global")
+  local shared=(--zig-lib-dir "$work/src/lib" -Dstatic-llvm -Doptimize=ReleaseSafe -Dcpu=baseline -Dversion-string=0.16.0)
+  local compiler_cache=(--cache-dir "$work/cache/local" --global-cache-dir "$work/cache/global")
+  local archive_cache=(--cache-dir "$work/archive-cache/local" --global-cache-dir "$work/archive-cache/global")
   local linux=(-Dtarget=aarch64-linux-gnu --search-prefix "$home/llvm-21.1.8/aarch64-linux-gnu-baseline" --prefix "$work/output/linux")
   local macos=(-Dtarget=aarch64-macos-none --search-prefix "$home/llvm-21.1.8/aarch64-macos-none-baseline" --prefix "$work/output/macos")
-  run_logged toolchain-zig 1 "$home/zig-0.16.0/zig" build -Dno-langref "${shared[@]}" "${linux[@]}" ||
+  run_logged toolchain-zig 1 "$home/zig-0.16.0/zig" build -Dno-langref "${shared[@]}" "${compiler_cache[@]}" "${linux[@]}" ||
     { report_failure "toolchain ${commit:0:12}: zig" toolchain-zig; return 1; }
-  run_logged toolchain-macos 1 "$work/output/linux/bin/zig" build lib "${shared[@]}" "${macos[@]}" &
+  run_logged toolchain-macos 1 "$work/output/linux/bin/zig" build lib "${shared[@]}" "${archive_cache[@]}" "${macos[@]}" &
   local macos_build=$!
-  run_logged toolchain-linux 1 "$work/output/linux/bin/zig" build lib "${shared[@]}" "${linux[@]}" ||
+  run_logged toolchain-linux 1 "$work/output/linux/bin/zig" build lib "${shared[@]}" "${archive_cache[@]}" "${linux[@]}" ||
     { report_failure "toolchain ${commit:0:12}: Linux archive" toolchain-linux; return 1; }
   wait "$macos_build" || { report_failure "toolchain ${commit:0:12}: macOS archive" toolchain-macos; return 1; }
   cp -r "$work/src" "$work/output/src"
@@ -468,6 +471,11 @@ case $command in
     announced=""
     while [ -n "$("${update[@]}" --dry-run --itemize-changes)" ]; do
       if flock --nonblock 8; then
+        # Every build of the fork calls itself 0.16.0, so zig takes what another
+        # one compiled for its own.
+        if [ "$(fork_commit "$copy")" != "$(fork_commit "$tree" 2> /dev/null)" ]; then
+          for cache in "$lane_dir/cache" "$lane_dir/home/.cache" "$tree/.zig-cache"; do remove "$cache"; done
+        fi
         "${update[@]}"
       else
         [ -n "$announced" ] || echo "waiting for this worktree's running commands before updating its tree" >&2
