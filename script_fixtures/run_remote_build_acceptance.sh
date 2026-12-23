@@ -14,6 +14,9 @@
 #   7) a background process a command leaves behind is ended with it
 #   8) ending the local script ends the remote command
 #   9) two commands started together after an edit run at the same time
+#  10) a command survives its connection: the script connects again and the
+#      output and the exit status are complete
+#  11) a command whose script was killed outright ends when its lease does
 #
 # Usage: script_fixtures/run_remote_build_acceptance.sh
 # Needs `git config zap.buildHost <ssh-host>`; without it the run fails.
@@ -24,7 +27,8 @@ remote=scripts/remote.sh
 probe_file="remote-acceptance-probe-$$.txt"
 marker=$((700000 + $$ % 100000))
 fail=0
-trap 'rm -f "$probe_file"' EXIT
+output_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-remote-acceptance.XXXXXX")
+trap 'rm -rf "$probe_file" "$output_dir"' EXIT
 
 check() { # check <description> <expected> <actual>
   if [ "$2" = "$3" ]; then
@@ -94,6 +98,31 @@ start=$SECONDS
 wait
 elapsed=$((SECONDS - start))
 check "9) two commands started together run together" yes "$([ "$elapsed" -lt 15 ] && echo yes || echo "no, $elapsed s")"
+
+"$remote" run sh -c 'echo before; echo first >&2; sleep 15; echo after; echo last >&2; exit 9' \
+  > "$output_dir/out" 2> "$output_dir/err" &
+client=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  grep -q before "$output_dir/out" && break
+  sleep 1
+done
+"$remote" disconnect > /dev/null 2>&1
+check "10a) the connection drops" 0 $?
+wait "$client"
+check "10b) the exit status arrives over the next one" 9 $?
+check "10c) so does the output, all of it, once" "before after " "$(tr '\n' ' ' < "$output_dir/out")"
+check "10d) and the errors" "first last " "$(grep -E '^(first|last)$' "$output_dir/err" | tr '\n' ' ')"
+
+ZAP_REMOTE_LEASE=15 "$remote" run sleep $((marker + 3)) > /dev/null 2>&1 &
+client=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$(still_running $((marker + 3)))" = 1 ] && break
+  sleep 1
+done
+kill -KILL "$client"
+wait "$client" 2>/dev/null
+sleep 30
+check "11) a command whose script was killed ends with its lease" 0 "$(wait_until_gone $((marker + 3)))"
 
 if [ "$fail" -eq 0 ]; then
   echo "remote build acceptance: PASS"
