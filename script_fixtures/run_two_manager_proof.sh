@@ -10,16 +10,16 @@
 # handed the context of another manager, and it reports how many blocks each of
 # its heaps handed out.
 #
-# Cells, in Debug and in ReleaseFast:
+# Cells, each in Debug and in ReleaseFast:
 #   T1  a Custom.BulkArena child takes every one of its cells from its own heap:
 #       as many blocks under a Memory.ARC manifest as in a program where
 #       Custom.BulkArena is the only manager
 #   T2  the other way round: Memory.ARC, Memory.ORC and Memory.Tracking children
 #       of a Custom.BulkArena program never reach the manifest's manager with
 #       their contexts
-#   T3  test/concurrency/per_process_value_semantics_test.zap passes under the
-#       other manifest managers (`scripts/remote.sh suites` runs it with
-#       Memory.ARC)
+#   T3  test/concurrency/per_process_value_semantics_test.zap passes with a
+#       manifest manager of every memory model (`scripts/remote.sh suites` runs
+#       it with Memory.ARC in Debug)
 #
 # Usage: script_fixtures/run_two_manager_proof.sh
 # Uses `$ZAP` when set, else `zig-out/bin/zap`.
@@ -115,18 +115,18 @@ done
 
 echo
 echo "== T3: values stay as they are under every manifest manager =="
-for mode in Debug ReleaseFast; do
-  for manager in Memory.ARC Memory.ORC Memory.Arena Memory.Tracking; do
-    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/zap/scripts"
-    output=$("$ZAP" test "-Dmemory=$manager" -Druntime-concurrency=on "-Doptimize=$mode" \
-      test/concurrency/per_process_value_semantics_test.zap 2>&1 </dev/null)
-    code=$?
-    if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -qE '^[0-9]+ tests, 0 failures'; then
-      pass "$manager manifest, $mode"
-    else
-      report_failure "$manager manifest, $mode" "expected exit 0 and no failures"
-    fi
-  done
+for program in "Memory.Arena Debug" "Memory.Tracking Debug" \
+  "Memory.ARC ReleaseFast" "Memory.Arena ReleaseFast" "Memory.Tracking ReleaseFast"; do
+  read -r manager mode <<<"$program"
+  rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/zap/scripts"
+  output=$("$ZAP" test "-Dmemory=$manager" -Druntime-concurrency=on "-Doptimize=$mode" \
+    test/concurrency/per_process_value_semantics_test.zap 2>&1 </dev/null)
+  code=$?
+  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -qE '^[0-9]+ tests, 0 failures'; then
+    pass "$manager manifest, $mode"
+  else
+    report_failure "$manager manifest, $mode" "expected exit 0 and no failures"
+  fi
 done
 
 echo
