@@ -301,8 +301,8 @@ const RuntimeOs = struct {
     pub fn imageSlide() usize {
         switch (comptime builtin.os.tag) {
             .macos, .ios, .tvos, .watchos, .visionos => {
-                if (std.c._dyld_image_count() == 0) return 0;
-                return std.c._dyld_get_image_vmaddr_slide(0);
+                const program = DarwinProgram.find() orelse return 0;
+                return program.slide;
             },
             .linux => {
                 if (comptime builtin.object_format != .elf) return 0;
@@ -401,6 +401,58 @@ const RuntimeOs = struct {
         _ = std.c.alarm(@intCast(seconds));
     }
 
+    /// The program's own Mach-O header, and how far the system moved the
+    /// program from the addresses in its file. dyld's first image need not be
+    /// the program: a library that `DYLD_INSERT_LIBRARIES` names comes before
+    /// it. The C library knows the program's header. The symbol
+    /// `_mh_execute_header` is no help, because std defines a dummy of that name
+    /// and the program's own references find the dummy.
+    const DarwinProgram = struct {
+        header: *const std.macho.mach_header_64,
+        slide: usize,
+
+        fn find() ?DarwinProgram {
+            const c = struct {
+                extern "c" fn _NSGetMachExecuteHeader() *const std.macho.mach_header_64;
+            };
+            const header = c._NSGetMachExecuteHeader();
+            if (header.magic != std.macho.MH_MAGIC_64) return null;
+            var program: DarwinProgram = .{ .header = header, .slide = 0 };
+            var segments = program.segmentIterator();
+            while (segments.next()) |segment| {
+                // The segment that begins with the header.
+                if (!std.mem.eql(u8, segment.segName(), "__TEXT")) continue;
+                program.slide = @intFromPtr(header) -% @as(usize, @intCast(segment.vmaddr));
+                return program;
+            }
+            return null;
+        }
+
+        fn segmentIterator(program: DarwinProgram) SegmentIterator {
+            return .{
+                .command_address = @intFromPtr(program.header) + @sizeOf(std.macho.mach_header_64),
+                .commands_left = program.header.ncmds,
+            };
+        }
+
+        const SegmentIterator = struct {
+            command_address: usize,
+            commands_left: u32,
+
+            fn next(iterator: *SegmentIterator) ?std.macho.segment_command_64 {
+                while (iterator.commands_left != 0) {
+                    const address = iterator.command_address;
+                    const command = @as(*align(1) const std.macho.load_command, @ptrFromInt(address)).*;
+                    iterator.command_address += command.cmdsize;
+                    iterator.commands_left -= 1;
+                    if (command.cmd != .SEGMENT_64) continue;
+                    return @as(*align(1) const std.macho.segment_command_64, @ptrFromInt(address)).*;
+                }
+                return null;
+            }
+        };
+    };
+
     // ---- Traced-heap root queries (P0-09 root provider) -------------------
     //
     // A tracing collector bounds its stack scan by the exact segment of the
@@ -417,7 +469,8 @@ const RuntimeOs = struct {
     /// the query fails. Darwin: `pthread_get_stackaddr_np` (the high end) and
     /// `pthread_get_stacksize_np`. Linux with glibc or musl:
     /// `pthread_getattr_np` and `pthread_attr_getstack` (the low end and the
-    /// size).
+    /// size). The main thread's stack grows, and the segment holds all that it
+    /// may become.
     pub fn threadStackSegment() ?AbiV1.ZapRootRangeV1 {
         if (comptime !caps.supports_thread_stack_bounds) return null;
         var stack_marker: u8 = 0;
@@ -444,7 +497,22 @@ const RuntimeOs = struct {
         var stack_size: usize = 0;
         const stack_status = c.pthread_attr_getstack(&attributes, &stack_low, &stack_size);
         const low_address: usize = if (stack_low) |low| @intFromPtr(low) else 0;
-        return segmentFromPthreadAttributes(stack_status, low_address, stack_size, stack_pointer);
+        const segment = segmentFromPthreadAttributes(stack_status, low_address, stack_size, stack_pointer) orelse return null;
+        if (comptime !builtin.target.abi.isMusl()) return segment;
+        // Every other thread has all of its stack from the start.
+        if (std.os.linux.gettid() != std.os.linux.getpid()) return segment;
+        const limit = std.posix.getrlimit(.STACK) catch return null;
+        return fullyGrownStack(segment, limit.cur);
+    }
+
+    /// The segment of a main thread's stack that may grow to `limit` bytes.
+    /// musl reports `mapped`, the part that is mapped now; glibc looks at the
+    /// limit itself. Without a limit the stack may grow until it meets another
+    /// mapping, wherever that will be.
+    pub fn fullyGrownStack(mapped: AbiV1.ZapRootRangeV1, limit: u64) AbiV1.ZapRootRangeV1 {
+        const lowest = std.heap.page_size_min;
+        const grown_low = if (limit < mapped.high - lowest) mapped.high - @as(usize, @intCast(limit)) else lowest;
+        return .{ .low = @min(mapped.low, grown_low), .high = mapped.high };
     }
 
     /// Parse the linux thread-stack query: `query_status` is the
@@ -477,35 +545,26 @@ const RuntimeOs = struct {
 
     /// Every writable segment of the main image, written into `buffer`, or
     /// null when this target has no walk (`caps.supports_image_global_ranges`),
-    /// the walk fails, or `buffer` is too small. Darwin: the main image's
-    /// Mach-O `LC_SEGMENT_64` commands whose initial protection grants write,
-    /// slid by the image's ASLR slide. Linux with glibc or musl: the main
-    /// object's `PT_LOAD` program headers with `PF_W`, from the first object
-    /// `dl_iterate_phdr` visits (the main program), at its load bias.
+    /// the walk fails or misses the runtime's own globals, or `buffer` is too
+    /// small. Darwin: the program's Mach-O `LC_SEGMENT_64` commands whose
+    /// initial protection grants write (`DarwinProgram`). Linux with glibc or
+    /// musl: the main object's `PT_LOAD` program headers with `PF_W`, from the
+    /// first object `dl_iterate_phdr` visits (the main program), at its load
+    /// bias.
     pub fn imageWritableRanges(buffer: []AbiV1.ZapRootRangeV1) ?[]AbiV1.ZapRootRangeV1 {
         if (comptime !caps.supports_image_global_ranges) return null;
         if (comptime builtin.target.os.tag.isDarwin()) {
-            const header_pointer = std.c._dyld_get_image_header(0) orelse return null;
-            const header: *const std.macho.mach_header_64 = @ptrCast(@alignCast(header_pointer));
-            if (header.magic != std.macho.MH_MAGIC_64) return null;
-            const slide = std.c._dyld_get_image_vmaddr_slide(0);
+            const program = DarwinProgram.find() orelse return null;
             var count: usize = 0;
-            var command_address = @intFromPtr(header) + @sizeOf(std.macho.mach_header_64);
-            var command_index: u32 = 0;
-            while (command_index < header.ncmds) : (command_index += 1) {
-                const command = (@as(*align(1) const std.macho.load_command, @ptrFromInt(command_address))).*;
-                if (command.cmd == .SEGMENT_64) {
-                    const segment = (@as(*align(1) const std.macho.segment_command_64, @ptrFromInt(command_address))).*;
-                    if (segment.initprot.WRITE and segment.vmsize > 0) {
-                        if (count == buffer.len) return null;
-                        const segment_low = @as(usize, @intCast(segment.vmaddr)) +% slide;
-                        buffer[count] = .{ .low = segment_low, .high = segment_low +% @as(usize, @intCast(segment.vmsize)) };
-                        count += 1;
-                    }
-                }
-                command_address += command.cmdsize;
+            var segments = program.segmentIterator();
+            while (segments.next()) |segment| {
+                if (!segment.initprot.WRITE or segment.vmsize == 0) continue;
+                if (count == buffer.len) return null;
+                const segment_low = @as(usize, @intCast(segment.vmaddr)) +% program.slide;
+                buffer[count] = .{ .low = segment_low, .high = segment_low +% @as(usize, @intCast(segment.vmsize)) };
+                count += 1;
             }
-            return buffer[0..count];
+            return rangesHolding(buffer[0..count], @intFromPtr(&image_walk_witness));
         }
         const MainObjectWalk = struct {
             ranges: []AbiV1.ZapRootRangeV1,
@@ -535,7 +594,21 @@ const RuntimeOs = struct {
         var walk: MainObjectWalk = .{ .ranges = buffer };
         _ = std.c.dl_iterate_phdr(MainObjectWalk.visit, &walk);
         if (!walk.visited or walk.overflowed) return null;
-        return buffer[0..walk.count];
+        return rangesHolding(buffer[0..walk.count], @intFromPtr(&image_walk_witness));
+    }
+
+    /// A writable global of the runtime, which a walk over the program's
+    /// writable segments must come across.
+    var image_walk_witness: u8 = 0;
+
+    /// The result of a walk, or null when it does not hold the program's global
+    /// at `witness_address`: the walk then saw another image or none at all, and
+    /// a collector would free what only the program's globals refer to.
+    pub fn rangesHolding(ranges: []AbiV1.ZapRootRangeV1, witness_address: usize) ?[]AbiV1.ZapRootRangeV1 {
+        for (ranges) |range| {
+            if (range.low <= witness_address and witness_address < range.high) return ranges;
+        }
+        return null;
     }
 };
 // ZAP_RUNTIME_OS_SEAM_END
@@ -18372,7 +18445,7 @@ fn loadZapSymbols() ?ZapSymbolReader {
     return ZapSymbolReader.init(bytes);
 }
 
-// The main-executable ASLR-slide query (`_dyld_get_image_vmaddr_slide` on
+// The main-executable ASLR-slide query (the program's Mach-O header on
 // Darwin, `dl_iterate_phdr` on Linux/ELF, 0 elsewhere) is OS-divergent and
 // lives in the `runtime_os` seam as `RuntimeOs.imageSlide()`. It is called
 // ONCE at startup (NOT from a signal context — the loader queries take loader
