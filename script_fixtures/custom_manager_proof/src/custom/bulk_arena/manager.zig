@@ -30,14 +30,23 @@
 //! (`core.deallocate` is a no-op; storage is reclaimed wholesale at
 //! `core.deinit`).
 //!
+//! ## A witness for programs with several managers
+//!
+//! Every entry checks that the context it gets is one of its own and panics
+//! otherwise, so a runtime that hands it another manager's context is caught at
+//! the call. With `BULK_ARENA_REPORT` set in the environment, each heap prints
+//! at its end how many blocks it handed out. `run_two_manager_proof.sh` uses
+//! both.
+//!
 //! ## Self-contained convention (spec section 11.1.1)
 //!
-//! Compiled by the Zig-fork primitive `zap_fork_compile_zig_to_object` with
-//! `link_libc = false`, so it imports only `std` and `builtin` and redeclares
-//! the ABI v1.0 extern struct shapes locally. The `comptime` size/offset
-//! asserts catch drift from the canonical definitions in `src/memory/abi.zig`.
-//! `page_allocator` (direct `mmap`/`NtAllocateVirtualMemory`) is used rather
-//! than `c_allocator` because libc is not linked.
+//! Compiled by the Zig-fork primitive `zap_fork_compile_zig_to_object`, so it
+//! imports only `std` and `builtin` and redeclares the ABI v1.0 extern struct
+//! shapes locally. The `comptime` size/offset asserts catch drift from the
+//! canonical definitions in `src/memory/abi.zig`. All its storage comes from
+//! `page_allocator`. The driver validates a manager as an object that is
+//! compiled without libc, so the one libc function it uses is declared without
+//! a library name; every Zap binary links libc.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -162,10 +171,32 @@ const Chunk = struct {
 
 const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Marks a context this manager created ("BULKAREN").
+const CONTEXT_MAGIC: u64 = 0x42554C4B4152454E;
+
 const BulkArenaContext = struct {
+    /// `CONTEXT_MAGIC`, checked by `ownContext`.
+    magic: u64,
+    /// The heap's number in the order of creation, from 1.
+    heap_number: usize,
+    /// Blocks handed out so far.
+    allocation_count: usize,
     /// Head of the chunk list (most-recently-allocated chunk).
     head: ?*Chunk,
 };
+
+var heap_count = std.atomic.Value(usize).init(0);
+
+extern fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
+
+/// `ctx` as one of this manager's contexts. Another manager's context is a
+/// defect of the caller: this manager would use the other one's state as its
+/// own.
+fn ownContext(ctx: *anyopaque) *BulkArenaContext {
+    const arena_ctx: *BulkArenaContext = @ptrCast(@alignCast(ctx));
+    if (arena_ctx.magic != CONTEXT_MAGIC) @panic("Custom.BulkArena was handed the context of another manager");
+    return arena_ctx;
+}
 
 fn allocChunk(min_size: usize, prev: ?*Chunk) ?*Chunk {
     const chunk_size = @max(min_size, DEFAULT_CHUNK_SIZE);
@@ -187,14 +218,22 @@ fn allocChunk(min_size: usize, prev: ?*Chunk) ?*Chunk {
 fn bulkArenaInit(options: ?*const ZapInitOptions) callconv(.c) ?*anyopaque {
     _ = options;
     const ctx = std.heap.page_allocator.create(BulkArenaContext) catch return null;
-    ctx.* = .{ .head = null };
+    ctx.* = .{
+        .magic = CONTEXT_MAGIC,
+        .heap_number = heap_count.fetchAdd(1, .monotonic) + 1,
+        .allocation_count = 0,
+        .head = null,
+    };
     return @ptrCast(ctx);
 }
 
 /// `core.deinit` (spec §4.4). Bulk-frees every chunk, then the context — the
 /// whole-program-lifetime reclamation that defines BULK_OR_NEVER.
 fn bulkArenaDeinit(ctx: *anyopaque) callconv(.c) void {
-    const arena_ctx: *BulkArenaContext = @ptrCast(@alignCast(ctx));
+    const arena_ctx = ownContext(ctx);
+    if (getenv("BULK_ARENA_REPORT") != null) {
+        std.debug.print("bulk-arena: heap {d}: {d} blocks\n", .{ arena_ctx.heap_number, arena_ctx.allocation_count });
+    }
     var maybe_chunk = arena_ctx.head;
     while (maybe_chunk) |chunk| {
         const prev = chunk.prev;
@@ -209,8 +248,9 @@ fn bulkArenaDeinit(ctx: *anyopaque) callconv(.c) void {
 /// new chunk when the request does not fit. `alignment` is a power-of-two byte
 /// count ≥ `@alignOf(usize)` per the spec contract.
 fn bulkArenaAllocate(ctx: *anyopaque, size: usize, alignment: u32) callconv(.c) ?[*]u8 {
-    const arena_ctx: *BulkArenaContext = @ptrCast(@alignCast(ctx));
+    const arena_ctx = ownContext(ctx);
     std.debug.assert(alignment > 0 and std.math.isPowerOfTwo(alignment));
+    arena_ctx.allocation_count += 1;
 
     // Try the head chunk; if the aligned request does not fit, grow.
     if (arena_ctx.head) |chunk| {
@@ -238,7 +278,7 @@ fn bumpFrom(chunk: *Chunk, size: usize, alignment: u32) ?[*]u8 {
 /// `core.deallocate` (spec §4.2). No-op — BULK_OR_NEVER never frees
 /// individually; storage is reclaimed wholesale at `core.deinit`.
 fn bulkArenaDeallocate(ctx: *anyopaque, ptr: [*]u8, size: usize, alignment: u32) callconv(.c) void {
-    _ = ctx;
+    _ = ownContext(ctx);
     _ = ptr;
     _ = size;
     _ = alignment;
@@ -246,7 +286,7 @@ fn bulkArenaDeallocate(ctx: *anyopaque, ptr: [*]u8, size: usize, alignment: u32)
 
 /// Capability descriptor lookup. Declares zero capabilities ⇒ always null.
 fn bulkArenaGetCapabilityDesc(ctx: *anyopaque, id: u32) callconv(.c) ?*const ZapCapabilityDescV1 {
-    _ = ctx;
+    _ = ownContext(ctx);
     _ = id;
     return null;
 }
