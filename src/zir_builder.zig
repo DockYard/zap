@@ -4460,19 +4460,11 @@ pub const ZirDriver = struct {
         return self.selected_structs != null;
     }
 
+    /// Whether this build emits the module `struct_name`: every module, or, in
+    /// a selective update, those it selected. It selects a closure's module
+    /// (`____closure__N`) like any other, when what it emits changed.
     fn shouldEmitStruct(self: *const ZirDriver, struct_name: []const u8) bool {
         const selected = self.selected_structs orelse return true;
-        // A synthesized closure struct (`__closure_N`) is freshly produced
-        // by the desugar on EVERY compile (program-wide unique counter) and
-        // is never adopted from a prior sidecar — so it can never be an
-        // "unchanged" struct the selective filter may skip. It must always
-        // be emitted alongside the selection, or its `impl Callable.call`
-        // body + per-instantiation vtable would reference an un-emitted
-        // symbol (EmitFailed). This is the seam that made a boxed closure
-        // constructed INLINE in a selected struct (e.g. the script `main`
-        // body) emit an empty `comptime {}` module while the SAME closure
-        // built inside a separately-selected method emitted correctly.
-        if (std.mem.startsWith(u8, struct_name, "__closure_")) return true;
         for (selected) |selected_name| {
             if (std.mem.eql(u8, selected_name, struct_name)) return true;
         }
@@ -12845,6 +12837,20 @@ test "module-naming: a dotted and an underscored struct own distinct type module
     const underscored_vtable_module = try protocolVTableModuleName(std.testing.allocator, "Socket_Stream");
     defer std.testing.allocator.free(underscored_vtable_module);
     try std.testing.expectEqualStrings("Socket__StreamVTable", underscored_vtable_module);
+}
+
+test "a selective update emits the modules it selected and no closure besides them" {
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    try std.testing.expect(driver.shouldEmitStruct("____closure__0"));
+
+    driver.selected_structs = &.{ "App", "____closure__1" };
+    try std.testing.expect(driver.shouldEmitStruct("App"));
+    try std.testing.expect(!driver.shouldEmitStruct("Other"));
+    try std.testing.expect(driver.shouldEmitStruct("____closure__1"));
+    try std.testing.expect(try driver.shouldEmitTypeModule("__closure_1"));
+    try std.testing.expect(!driver.shouldEmitStruct("____closure__0"));
+    try std.testing.expect(!try driver.shouldEmitTypeModule("__closure_0"));
 }
 
 test "stale-symbols: a bare call name finds an imported function by its packed local symbol" {
