@@ -55,7 +55,10 @@ while IFS= read -r command; do
   output=$("$ZAP" $command 2>&1 < /dev/null)
   status=$?
   case "$command" in
-    build) expected="zap-out/bin/my_first_app" ;;
+    build)
+      output+=$'\n'$(ls zap-out/bin/my_first_app 2>&1)
+      expected="zap-out/bin/my_first_app"
+      ;;
     run) expected="Howdy!" ;;
     *) expected="Test Suite TBD" ;;
   esac
