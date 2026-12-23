@@ -74,6 +74,7 @@ fn readSpWriteCorpus(allocator: std.mem.Allocator) !SpWriteCorpus {
         .saw_install_into_stack_pointer = saw_install,
     };
 }
+
 /// Append only the CORPUS FUNCTIONS' listing lines — those under a
 /// label whose symbol starts with `p014Corpus` — to `text`.
 ///
