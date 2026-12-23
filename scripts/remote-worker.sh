@@ -20,7 +20,7 @@ case $copy in
     lane_dir=$(dirname "$(dirname "$job_dir")")
     export ZAP_JOB=$(basename "$job_dir")
     ;;
-  *) lane_dir=$(dirname "$copy") ;; # one of our own --suite, --acceptance-script or --zir-shard processes
+  *) lane_dir=$(dirname "$copy") ;; # one of our own --suite, --acceptance-script or --zir-test processes
 esac
 build_root=$(dirname "$(dirname "$lane_dir")")
 tree=$lane_dir/tree
@@ -141,12 +141,14 @@ run_logged() {
   return "$status"
 }
 
-# A private home in memory, so runs share no cache and leave nothing on disk.
-private_home() {
-  local home
-  home=$(mktemp -d "$scratch/home.XXXXXX")
-  export HOME=$home XDG_CACHE_HOME=$home/cache TMPDIR=$home
+# Homes are in memory, so what a run leaves behind is gone with the job.
+use_home() {
+  mkdir -p "$1"
+  export HOME=$1 XDG_CACHE_HOME=$1/cache TMPDIR=$1
 }
+
+# A home that shares no cache with any other run.
+private_home() { use_home "$(mktemp -d "$scratch/home.XXXXXX")"; }
 
 report_failure() { # report_failure <what> <log name>
   echo "$1: FAILED (scripts/remote.sh log $2)"
@@ -247,14 +249,26 @@ run_build_step() {
   return "$status"
 }
 
-run_zir_shard() { # run_zir_shard <index> <count>
-  private_home
+# run_zir_test <number>: appends one line to the results. The tests that follow
+# each other on one core share a home, because a cold cache costs each of them
+# the extraction of the Zig library and a build of the runtime.
+run_zir_test() {
+  local status=0 result
+  use_home "$scratch/zir-home-$ZAP_ZIR_RUNNER"
   cd "$tree"
-  ZAP_BINARY=$zap ZAP_TEST_SHARD=$1/$2 run_logged "zir-test/shard-$1" timeout --kill-after=5 7200 "$lane_dir/install/bin/zir-tests"
+  ZAP_BINARY=$zap run_logged "zir-test/$1" timeout --kill-after=5 1800 "$lane_dir/install/bin/zir-tests" "$1" || status=$?
+  case $status in
+    0) result=passed ;;
+    77) result=skipped ;;
+    1) result="failed: $(sed -n 's/^failed: //p' "$logs/zir-test/$1.log" | tail -1)" ;;
+    124 | 137) result="did not finish: $(sed -n "$1p" "$logs/zir-test/list.log")" ;;
+    *) result="crashed: $(sed -n "$1p" "$logs/zir-test/list.log")" ;;
+  esac
+  echo "$1 $result" >> "$logs/zir-test/results.txt"
 }
 
 run_zir_tests() {
-  local start=$SECONDS status=0
+  local start=$SECONDS count results=$logs/zir-test/results.txt
   rm -rf "$logs/zir-test"
   cd "$tree"
   if ! run_logged zir-test/build timeout 1800 "$zig" build zir-test-binary -Doptimize=ReleaseSafe "${linux_flags[@]}" \
@@ -262,12 +276,20 @@ run_zir_tests() {
     report_failure "zir-test build" zir-test/build
     return 1
   fi
-  seq 0 $((slot_count - 1)) | xargs -P "$slot_count" -I '{}' bash "$worker" --zir-shard '{}' "$slot_count" || status=1
-  grep -HE '^failed: |^thread .* panic' "$logs"/zir-test/shard-*.log | sed "s#^$logs/zir-test/\(.*\)\.log:#  \1 #" | cut -c1-240 || true
-  echo "zir-test: $(awk '/^[0-9]+ passed; / { finished++; passed += $1; skipped += $3; failed += $5 }
-    END { printf "%d passed, %d skipped, %d failed", passed, skipped, failed
-          if (finished < shards) printf ", %d of %d shards did not finish", shards - finished, shards }' shards="$slot_count" "$logs"/zir-test/shard-*.log) ($((SECONDS - start)) s)"
-  return "$status"
+  "$lane_dir/install/bin/zir-tests" --list > "$logs/zir-test/list.log"
+  count=$(wc -l < "$logs/zir-test/list.log")
+  seq "$count" | xargs -P "$slot_count" --process-slot-var=ZAP_ZIR_RUNNER -n 1 bash "$worker" --zir-test
+  sort -n -o "$results" "$results"
+  grep -vE '^[0-9]+ (passed|skipped)$' "$results" | cut -c1-240 | sed 's/^/  /' || true
+  awk -v count="$count" -v seconds="$((SECONDS - start))" '
+    { seen[$2]++ }
+    END {
+      printf "zir-test: %d passed, %d skipped, %d failed", seen["passed"], seen["skipped"], seen["failed:"]
+      other = count - seen["passed"] - seen["skipped"] - seen["failed:"]
+      if (other) printf ", %d crashed or did not finish", other
+      printf " (%d s)\n", seconds
+      exit seen["passed"] + seen["skipped"] != count
+    }' "$results"
 }
 
 # The scripts build projects inside the tree, so each gets its own copy.
@@ -282,6 +304,8 @@ run_acceptance_script() {
   else
     report_failure "accept $name" "accept-$name"
   fi
+  cd "$tree"
+  remove "$HOME"
   return "$status"
 }
 
@@ -383,13 +407,12 @@ case $1 in
   --start) start_job "${@:2}" && exit ;;
   --finish) finish_job && exit ;;
   --follow) follow_job "$2" "$3" ;;
-  --suite | --acceptance-script | --zir-shard)
+  --suite | --acceptance-script | --zir-test)
     use_toolchain
-    trap 'remove "$HOME"' EXIT
     case $1 in
       --suite) run_suite "$2" "$3" ;;
       --acceptance-script) run_acceptance_script "$2" ;;
-      --zir-shard) run_zir_shard "$2" "$3" ;;
+      --zir-test) run_zir_test "$2" ;;
     esac
     exit
     ;;

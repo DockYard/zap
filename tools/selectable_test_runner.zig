@@ -1,8 +1,12 @@
 //! Test runner for suites whose tests mostly wait for processes they start.
 //!
-//! `ZAP_TEST_SHARD=<index>/<count>` runs every `count`th test, beginning with
-//! test `index`, so one process per shard covers the suite in parallel. Every
-//! test belongs to exactly one shard. Without the variable, every test runs.
+//! Zig's own runner runs a suite one test after another. With this one a caller
+//! can also give every test a process of its own and run several at once:
+//!
+//!   (no argument)  runs every test; exits with 1 if one failed
+//!   --list         prints the names of the tests, one per line
+//!   <number>       runs the test on that line of the list; exits with 0 if it
+//!                  passed, 77 if it was skipped and 1 if it failed
 //!
 //! It keeps the rules of Zig's own runner: each test gets a fresh testing
 //! allocator and Io, and a failure, a leak or a logged error fails the run.
@@ -17,77 +21,80 @@ pub const std_options: std.Options = .{ .logFn = log };
 
 var logged_errors: usize = 0;
 
-const Shard = struct {
-    index: usize,
-    count: usize,
+const Outcome = enum { passed, skipped, failed };
 
-    const whole: Shard = .{ .index = 0, .count = 1 };
-
-    fn parse(text: []const u8) error{InvalidShard}!Shard {
-        const separator = std.mem.indexOfScalar(u8, text, '/') orelse return error.InvalidShard;
-        const shard: Shard = .{
-            .index = std.fmt.parseUnsigned(usize, text[0..separator], 10) catch return error.InvalidShard,
-            .count = std.fmt.parseUnsigned(usize, text[separator + 1 ..], 10) catch return error.InvalidShard,
-        };
-        if (shard.index >= shard.count) return error.InvalidShard;
-        return shard;
-    }
-
-    fn contains(shard: Shard, test_index: usize) bool {
-        return test_index % shard.count == shard.index;
-    }
-};
+const skipped_exit_status = 77;
+const usage_exit_status = 2;
 
 pub fn main(init: std.process.Init.Minimal) void {
-    const shard: Shard = if (std.c.getenv("ZAP_TEST_SHARD")) |text|
-        Shard.parse(std.mem.span(text)) catch std.process.fatal("ZAP_TEST_SHARD must be <index>/<count> with index < count", .{})
-    else
-        .whole;
-
-    var passed: usize = 0;
-    var skipped: usize = 0;
-    var failed: usize = 0;
-    for (builtin.test_functions, 0..) |test_function, test_index| {
-        if (!shard.contains(test_index)) continue;
-
-        testing.allocator_instance = .{};
-        testing.io_instance = .init(testing.allocator, .{
-            .argv0 = .init(init.args),
-            .environ = init.environ,
-        });
-        testing.log_level = .warn;
-        testing.environ = init.environ;
-        const errors_before = logged_errors;
-
-        // Named before it runs, so a crash still says which test it was in.
-        std.debug.print("{s}...", .{test_function.name});
-        const outcome = test_function.func();
-        testing.io_instance.deinit();
-        const leaked = testing.allocator_instance.deinit() == .leak;
-
-        if (outcome) |_| {
-            if (leaked or logged_errors != errors_before) {
-                failed += 1;
-                std.debug.print("FAIL\nfailed: {s} ({s})\n", .{ test_function.name, if (leaked) "leaked memory" else "logged an error" });
-            } else {
-                passed += 1;
-                std.debug.print("OK\n", .{});
-            }
-        } else |test_error| switch (test_error) {
-            error.SkipZigTest => {
-                skipped += 1;
-                std.debug.print("SKIP\n", .{});
-            },
-            else => {
-                failed += 1;
-                std.debug.print("FAIL\nfailed: {s} ({t})\n", .{ test_function.name, test_error });
-                if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
-            },
-        }
+    var arguments = init.args.iterate();
+    _ = arguments.skip();
+    const selection = arguments.next() orelse return runEveryTest(init);
+    if (std.mem.eql(u8, selection, "--list")) {
+        listTests() catch |list_error| std.process.fatal("cannot print the list: {t}", .{list_error});
+        return;
     }
 
-    std.debug.print("{d} passed; {d} skipped; {d} failed.\n", .{ passed, skipped, failed });
+    const test_number = std.fmt.parseUnsigned(usize, selection, 10) catch 0;
+    if (test_number == 0 or test_number > builtin.test_functions.len) {
+        std.debug.print("'{s}' is neither --list nor a number from 1 to {d}\n", .{ selection, builtin.test_functions.len });
+        std.process.exit(usage_exit_status);
+    }
+    std.process.exit(switch (runTest(init, builtin.test_functions[test_number - 1])) {
+        .passed => 0,
+        .skipped => skipped_exit_status,
+        .failed => 1,
+    });
+}
+
+fn listTests() !void {
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buffer);
+    for (builtin.test_functions) |test_function| try stdout.interface.print("{s}\n", .{test_function.name});
+    try stdout.interface.flush();
+}
+
+fn runEveryTest(init: std.process.Init.Minimal) void {
+    var counts: std.EnumArray(Outcome, usize) = .initFill(0);
+    for (builtin.test_functions) |test_function| counts.getPtr(runTest(init, test_function)).* += 1;
+
+    const failed = counts.get(.failed);
+    std.debug.print("{d} passed; {d} skipped; {d} failed.\n", .{ counts.get(.passed), counts.get(.skipped), failed });
     if (failed != 0) std.process.exit(1);
+}
+
+fn runTest(init: std.process.Init.Minimal, test_function: std.builtin.TestFn) Outcome {
+    testing.allocator_instance = .{};
+    testing.io_instance = .init(testing.allocator, .{
+        .argv0 = .init(init.args),
+        .environ = init.environ,
+    });
+    testing.log_level = .warn;
+    testing.environ = init.environ;
+    const errors_before = logged_errors;
+
+    // Named before it runs, so a crash still says which test it was in.
+    std.debug.print("{s}...", .{test_function.name});
+    const result = test_function.func();
+    testing.io_instance.deinit();
+    const leaked = testing.allocator_instance.deinit() == .leak;
+
+    if (result) |_| {
+        if (leaked or logged_errors != errors_before) {
+            std.debug.print("FAIL\nfailed: {s} ({s})\n", .{ test_function.name, if (leaked) "leaked memory" else "logged an error" });
+            return .failed;
+        }
+        std.debug.print("OK\n", .{});
+        return .passed;
+    } else |test_error| {
+        if (test_error == error.SkipZigTest) {
+            std.debug.print("SKIP\n", .{});
+            return .skipped;
+        }
+        std.debug.print("FAIL\nfailed: {s} ({t})\n", .{ test_function.name, test_error });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+        return .failed;
+    }
 }
 
 fn log(

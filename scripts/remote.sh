@@ -17,8 +17,8 @@
 #   kernel                  concurrency kernel tests, Debug and ReleaseFast
 #   unit [FILTER]           unit tests of the compiler and the CLI
 #   test                    the whole of `zig build test`
-#   zir-test [FILTER]       the ZIR integration tests, one shard per core;
-#                           `log zir-test/shard-N` shows one
+#   zir-test [FILTER]       the ZIR integration tests, one per core at a time;
+#                           `log zir-test/N` shows test N
 #   accept [NAME...]        acceptance scripts, script_fixtures/run_NAME.sh
 #   run CMD...              any command, in the copied tree; what it leaves in
 #                           $TMPDIR is deleted when it ends
