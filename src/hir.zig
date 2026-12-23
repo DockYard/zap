@@ -689,10 +689,10 @@ pub const CallArg = struct {
 };
 
 pub const NamedCall = struct {
-    /// The full name of the struct or protocol the call's qualifier means
-    /// (`HirBuilder.resolveCallQualifier`), as its packed symbol prefix
-    /// (`ast.StructName.symbolPrefix`); null for a call written without a
-    /// qualifier. Whatever comes after the HIR builder compares full names.
+    /// The full name of the struct or protocol that qualifies the call, as its
+    /// packed symbol prefix (`ast.StructName.symbolPrefix`); null for a call
+    /// written without a qualifier. Only the declaration of that name answers
+    /// to it, whatever longer names end in it.
     struct_name: ?[]const u8,
     name: []const u8,
     clause_index: ?u32 = null,
@@ -4014,35 +4014,6 @@ pub const HirBuilder = struct {
             .span = span,
             .label = "tuple index out of bounds",
         });
-    }
-
-    /// The full name of the struct or protocol that `written`, the qualifier
-    /// of the call at `span`, means (`ScopeGraph.resolveStructName`). Reports a
-    /// qualifier that several full names end in; that one, and one that means
-    /// no declaration, stay as written and call nothing. The type checker
-    /// accepts full names only; a manifest is where it lets another qualifier
-    /// pass, because it does not see every struct a manifest names.
-    fn resolveCallQualifier(self: *HirBuilder, written: ast.StructName, span: ast.SourceSpan) !ast.StructName {
-        switch (self.graph.resolveStructName(written)) {
-            .declaration => |full_name| return full_name,
-            .unknown => return written,
-            .ambiguous => |candidates| {
-                const written_text = try written.toDottedString(self.allocator, self.interner);
-                const first_name = try candidates[0].toDottedString(self.allocator, self.interner);
-                const second_name = try candidates[1].toDottedString(self.allocator, self.interner);
-                try self.errors.append(self.allocator, .{
-                    .message = try std.fmt.allocPrint(
-                        self.allocator,
-                        "`{s}` is ambiguous: it can mean `{s}` or `{s}`",
-                        .{ written_text, first_name, second_name },
-                    ),
-                    .span = span,
-                    .label = "several names end in this one",
-                    .help = try std.fmt.allocPrint(self.allocator, "write the full name, for example `{s}`", .{first_name}),
-                });
-                return written;
-            },
-        }
     }
 
     fn enterPatternLoweringBudget(
@@ -7810,8 +7781,7 @@ pub const HirBuilder = struct {
                 const target: CallTarget = if (call.callee.* == .function_ref) blk: {
                     const fr = call.callee.function_ref;
                     const lookup_arity = fr.arity;
-                    if (fr.struct_name) |written_struct_name| {
-                        const struct_name = try self.resolveCallQualifier(written_struct_name, fr.meta.span);
+                    if (fr.struct_name) |struct_name| {
                         selected_call_info = if (self.graph.findStructScope(struct_name)) |struct_scope|
                             try self.selectedCallInScope(struct_scope, fr.function, @intCast(call.args.len), expr, args.items)
                         else
@@ -7863,7 +7833,7 @@ pub const HirBuilder = struct {
                     const fa = call.callee.field_access;
                     if (fa.object.* == .struct_ref) {
                         const func_name = self.interner.get(fa.field);
-                        const qualifier = try self.resolveCallQualifier(fa.object.struct_ref.name, fa.object.struct_ref.meta.span);
+                        const written_struct_name = fa.object.struct_ref.name;
                         // Protocol-call dispatch: rewrite `Protocol.method(arg, ...)`
                         // to `Impl.method(arg, ...)` when the first arg's type has
                         // a matching impl. Mirrors the binary_op dispatch path so
@@ -7872,9 +7842,9 @@ pub const HirBuilder = struct {
                         // name when the call isn't protocol-qualified or the type
                         // is UNKNOWN.
                         const dispatched_struct = if (args.items.len > 0)
-                            (try self.protocolDispatchStruct(qualifier, args.items[0].expr.type_id)) orelse qualifier
+                            (try self.protocolDispatchStruct(written_struct_name, args.items[0].expr.type_id)) orelse written_struct_name
                         else
-                            qualifier;
+                            written_struct_name;
                         selected_call_info = if (self.graph.findStructScope(dispatched_struct)) |struct_scope|
                             try self.selectedCallInScope(struct_scope, fa.field, @intCast(call.args.len), expr, args.items)
                         else
@@ -8683,6 +8653,7 @@ pub const HirBuilder = struct {
                 // Struct-qualified reference (e.g. Math.square without call parens)
                 if (fa.object.* == .struct_ref) {
                     const func_name = self.interner.get(fa.field);
+                    const mod_name = try self.structNameToString(fa.object.struct_ref.name);
 
                     // Check if this is an enum variant access (e.g. Color.Red
                     // or IO.Mode.Raw for a dotted-name union)
@@ -8712,10 +8683,9 @@ pub const HirBuilder = struct {
                         }
                     }
 
-                    const qualifier = try self.resolveCallQualifier(fa.object.struct_ref.name, fa.object.struct_ref.meta.span);
                     return try self.create(Expr, .{
                         .kind = .{ .call = .{
-                            .target = .{ .named = .{ .struct_name = try self.structNameToString(qualifier), .name = func_name } },
+                            .target = .{ .named = .{ .struct_name = mod_name, .name = func_name } },
                             .args = &.{},
                         } },
                         .type_id = types_mod.TypeStore.UNKNOWN,
@@ -16947,28 +16917,6 @@ test "a call has the result type of the struct its qualifier names in full" {
     }
 }
 
-test "a manifest's call carries the full name its qualifier ends, and an ambiguous qualifier is reported where it is written" {
-    const depot = "pub struct Depot.Old_Shop {\n  pub fn show(_value :: i64) -> String { \"depot\" }\n}\n\n";
-    const harbor = "pub struct Harbor.Old_Shop {\n  pub fn show(_value :: i64) -> String { \"harbor\" }\n}\n\n";
-    const demo = "pub struct Demo {\n  pub fn demo() -> String { Old_Shop.show(1) }\n}\n";
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const unique = try hirBuildWithReferencesForTest(arena.allocator(), depot ++ demo, true);
-    try std.testing.expectEqual(@as(usize, 0), unique.builder.errors.items.len);
-    const body = unique.program.structs[1].functions[0].clauses[0].body;
-    const call = body.stmts[body.stmts.len - 1].expr;
-    try std.testing.expectEqualStrings("Depot.Old__Shop", call.kind.call.target.named.struct_name.?);
-    try std.testing.expectEqual(types_mod.TypeStore.STRING, call.type_id);
-
-    const source = depot ++ harbor ++ demo;
-    const ambiguous = try hirBuildWithReferencesForTest(arena.allocator(), source, true);
-    try std.testing.expectEqual(@as(usize, 1), ambiguous.builder.errors.items.len);
-    const report = ambiguous.builder.errors.items[0];
-    try std.testing.expectEqualStrings("`Old_Shop` is ambiguous: it can mean `Depot.Old_Shop` or `Harbor.Old_Shop`", report.message);
-    try std.testing.expectEqualStrings("Old_Shop", source[report.span.start..report.span.end]);
-}
-
 test "HIR substitutes field-access type for applied parametric struct receiver" {
     // For `obj :: Box(i64)` followed by `obj.value`, the field-access
     // result type must be `i64` (the substituted form of `T`) — not
@@ -17983,12 +17931,6 @@ fn hirBuildErrorsForTest(alloc: std.mem.Allocator, source: []const u8) ![]const 
 }
 
 fn hirBuildForTest(alloc: std.mem.Allocator, source: []const u8) !HirBuildForTest {
-    return hirBuildWithReferencesForTest(alloc, source, false);
-}
-
-/// `hirBuildForTest` as a manifest is built, when `allow_external` is set: a
-/// name the program does not declare is no error.
-fn hirBuildWithReferencesForTest(alloc: std.mem.Allocator, source: []const u8, allow_external: bool) !HirBuildForTest {
     const parser = try alloc.create(Parser);
     parser.* = try Parser.init(alloc, source);
     const program = try alloc.create(ast.Program);
@@ -17998,12 +17940,10 @@ fn hirBuildWithReferencesForTest(alloc: std.mem.Allocator, source: []const u8, a
     try collector.collectProgram(program);
     const checker = try alloc.create(types_mod.TypeChecker);
     checker.* = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
-    checker.allow_external_static_references = allow_external;
     try checker.checkProgram(program);
     try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
     const builder = try alloc.create(HirBuilder);
     builder.* = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
-    builder.allow_external_static_references = allow_external;
     const hir_program = try builder.buildProgram(program);
     return .{ .program = hir_program, .builder = builder };
 }
