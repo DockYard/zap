@@ -148,15 +148,11 @@
 //!
 //! ## Toolchain requirement
 //!
-//! Optimized builds of this kernel REQUIRE the Zap Zig fork at or after
-//! commit `6a425dbaeb` (subsuming `74c0b87fe5`). Stock Zig 0.16.0 silently
-//! drops the aarch64 `.x30` clobber of `std.Io.fiber.contextSwitch`
-//! (translating Zig register names to LLVM constraint names is a fork
-//! fix), so LLVM keeps live values in x30 across the switch and every
-//! ReleaseFast/ReleaseSafe fiber build miscompiles — see the E9 "FORK BUG"
-//! section of `docs/concurrency-bench-results.md`. The miscompilation
-//! canary test in `fiber_context.zig` fails loudly under such a compiler;
-//! `zig build test-kernel` runs it at ReleaseFast on purpose.
+//! This kernel REQUIRES the Zap Zig fork, at the commit which
+//! `.zig-fork-commit` names: stock Zig 0.16.0 miscompiles fibers.
+//! `fiber_context.zig` ("Toolchain requirement") says how, and its canary
+//! tests fail under such a compiler; `zig build test-kernel` runs them at
+//! ReleaseFast on purpose.
 //!
 //! Portability tracking (Phase 4 Linux CI leg): the kernel test/stress env
 //! knobs (`adversarial_stress.zig`, `teardown_stress.zig`, `panic_guards.zig`)
