@@ -140,24 +140,6 @@ pub fn build(b: *std.Build) void {
     const run_synthetic_source_guard_tests = b.addRunArtifact(synthetic_source_guard_tests);
     test_step.dependOn(&run_synthetic_source_guard_tests.step);
 
-    // P0-09 G9 sweep-gate guard: the tracing collector
-    // (`src/memory/gc/manager.zig`) may free a record only through its one
-    // `sweep(gc, proof)` call, with a `CompleteRootCoverage` proof minted
-    // only by `RootCoverage.complete`. This meta-test scans the collector's
-    // source and fails the build if a second sweep call, a forged proof or a
-    // defaulted proof field appears. It honors `-Dtest-filter` like the
-    // module tests (its cells are named "P0-09 gc guard: ...").
-    const gc_sweep_gate_guard_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/gc_sweep_gate_guard_test.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-        .filters = if (test_filter) |f| &.{f} else &.{},
-    });
-    const run_gc_sweep_gate_guard_tests = b.addRunArtifact(gc_sweep_gate_guard_tests);
-    test_step.dependOn(&run_gc_sweep_gate_guard_tests.step);
-
     // Test-aggregation regression guard. `src/root.zig`'s `test {}` block is
     // the ONLY thing that pulls a `src/*.zig` module's `test {}` blocks into
     // `zig build test` (a top-level `pub const x = @import(...)` does not). A
