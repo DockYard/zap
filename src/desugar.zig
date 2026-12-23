@@ -5358,6 +5358,19 @@ test "a struct update or literal that names no struct is refused where the name 
     }
 }
 
+test "a rescue arm that names no error is refused where the name is written" {
+    const names = [_][]const u8{ "Nope", "Nope.Box", "Outer.Box", "Shapes.Inner", "Only", "String" };
+    for (names) |name| {
+        errdefer std.debug.print("in {s}\n", .{name});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const attempt = try std.fmt.allocPrint(alloc, "try {{ base.size }} rescue {{ %{s}{{size: size}} -> size }}", .{name});
+        const checked = try desugarAndCheckForTest(alloc, try structUpdateSourceForTest(alloc, "Shapes.Only", attempt));
+        try checked.expectOnlyError(try std.fmt.allocPrint(alloc, "I cannot find a type named `{s}`", .{name}), name);
+    }
+}
+
 test "a struct update is held to the struct's fields and type parameters like a literal" {
     const cases = [_]struct { base_type: []const u8, expression: []const u8, message: []const u8, location: []const u8 }{
         .{ .base_type = "Box", .expression = "%Box{base | depth: 3}", .message = "unknown field `depth` in struct `Box`", .location = "3" },

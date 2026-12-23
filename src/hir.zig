@@ -18004,6 +18004,31 @@ test "an error-pipe step calling a closure-valued parameter keeps calling the pa
     try std.testing.expect(step.kind.call.target == .closure);
 }
 
+test "a rescue arm catches a nested struct by its own and by its qualified name" {
+    const source =
+        \\pub struct Shelf {
+        \\  struct Fault {
+        \\    number :: i64 = 1
+        \\  }
+        \\
+        \\  pub fn read(number :: i64) -> i64 {
+        \\    try {
+        \\      number
+        \\    } rescue {
+        \\      %Shelf.Fault{number: found} -> found
+        \\      %Fault{number: found} -> found
+        \\    }
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const built = try hirBuildForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), built.builder.errors.items.len);
+    const arms = built.program.structs[0].functions[0].clauses[0].body.stmts[0].expr.kind.try_rescue.arm_discriminators;
+    for (arms[0..2]) |arm| try std.testing.expectEqualStrings("Fault", arm.concrete.target_type_name);
+}
+
 test "a local function's later clause calls a sibling declared between its clauses by group" {
     const source =
         \\pub struct Demo {
