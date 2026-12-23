@@ -224,6 +224,20 @@ pub struct MacroHygieneTest {
     }
   }
 
+  describe("closures that pass through a macro") {
+    test("a closure in a macro's argument keeps its tuple and list parameters") {
+      assert(destructuring_closures() == 10)
+    }
+  }
+
+  fn destructuring_closures() -> i64 {
+    sibling_binder("closures") {
+      add = fn({left, right} :: {i64, i64}) -> i64 { left + right }
+      head = fn([first | _] :: [i64]) -> i64 { first }
+      add({1, 2}) + head([7, 8])
+    }
+  }
+
   fn gate_without_caller_collision(supplied :: i64) -> Atom {
     shadowing_gate(supplied)
   }

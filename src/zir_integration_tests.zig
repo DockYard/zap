@@ -125,6 +125,35 @@ fn expectTimingOrderDiffers(first_stdout: []const u8, second_stdout: []const u8,
     try std.testing.expect(differs);
 }
 
+/// Ends the daemons that building the manifest project at `project_path`
+/// started. Each keeps the project compiled in memory, over 1 GB, until it has
+/// been idle for five minutes, so a run of these tests would pile them up.
+fn endManifestDaemons(project_path: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+    const shutdown = try std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ zap_binary, "__manifest-incremental-daemon-shutdown-all" },
+        .cwd = .{ .path = project_path },
+    });
+    defer allocator.free(shutdown.stdout);
+    defer allocator.free(shutdown.stderr);
+    if (shutdown.term != .exited or shutdown.term.exited != 0) return error.DaemonShutdownFailed;
+}
+
+/// Deletes the manifest project a test built in `tmp_dir`, daemons first.
+fn cleanupManifestProject(tmp_dir: *std.testing.TmpDir) void {
+    defer tmp_dir.cleanup();
+    const project_path = tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", std.testing.allocator) catch |err|
+        return reportDaemonsLeftRunning(err);
+    defer std.testing.allocator.free(project_path);
+    endManifestDaemons(project_path) catch |err| reportDaemonsLeftRunning(err);
+}
+
+fn reportDaemonsLeftRunning(err: anyerror) void {
+    std.debug.print("the manifest daemons of a test project were left running: {t}\n", .{err});
+}
+
 fn runZapBuild(
     allocator: std.mem.Allocator,
     zap_binary: []const u8,
@@ -172,7 +201,7 @@ fn compileOnlyWithDiagnostics(source: []const u8, diagnostics: CompileFailureDia
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -247,7 +276,7 @@ fn expectCompileFailsWithDiagnosticGated(
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -385,7 +414,7 @@ fn compileWithBuildFlagsInspectingBinary(
 
     // Create a temp project directory.
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -494,7 +523,7 @@ fn compileAndRunWithEnvOptions(
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -658,7 +687,7 @@ fn compileAndRunCustomProject(
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -726,7 +755,7 @@ fn compileAndRunGatedConcurrency(source: []const u8) TestError!TestResult {
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -1155,7 +1184,7 @@ test "CLI: zap test runs Zest cases discovered by project-root relative pattern"
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "test") catch return error.Unexpected;
 
@@ -1272,7 +1301,7 @@ test "CLI: zap run doc-runner target generates documentation via Zap-side pipeli
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib/doc") catch return error.Unexpected;
 
@@ -2009,7 +2038,7 @@ test "CLI: ZAP_LIB_DIR env resolves stdlib" {
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
 
@@ -2033,7 +2062,7 @@ test "CLI: --zap-lib-dir flag resolves stdlib" {
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
 
@@ -2203,7 +2232,7 @@ test "CLI: invalid --zap-lib-dir hard-errors instead of falling through" {
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
 
@@ -2231,7 +2260,7 @@ test "CLI: invalid ZAP_LIB_DIR hard-errors even though exe-relative would succee
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
 
@@ -2263,7 +2292,7 @@ test "CLI: invalid --zap-lib-dir wins over valid ZAP_LIB_DIR (flag precedence, n
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
 
@@ -2297,7 +2326,7 @@ test "CLI: valid --zap-lib-dir wins over invalid ZAP_LIB_DIR (flag precedence, b
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
 
@@ -3637,7 +3666,7 @@ test "CLI script Phase 0 Gap C: -Dframe-pointers=off omits the aarch64 FP prolog
 test "CLI dispatch regression: dir-with-build.zap still uses the manifest path" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
     const tmp_dir_path = tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator) catch
@@ -3659,7 +3688,7 @@ test "CLI dispatch regression: dir-with-build.zap still uses the manifest path" 
 test "CLI dispatch regression: explicit build.zap file positional uses the manifest path" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
     const tmp_dir_path = tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator) catch
@@ -3704,7 +3733,7 @@ test "CLI dispatch regression: explicit build.zap file positional uses the manif
 test "CLI dispatch regression: <target> -- args still uses the manifest path" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     try writeStdlibResolverProject(tmp_dir.dir);
     const tmp_dir_path = tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator) catch
@@ -3922,7 +3951,7 @@ fn runManifestProjectWithProgram(
     program_source: []const u8,
 ) TestError!ManifestRunResult {
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -4988,7 +5017,7 @@ fn runManifestMemoryProject(
     manifest_memory: ?[]const u8,
 ) TestError!ManifestRunResult {
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -5537,7 +5566,7 @@ fn runCrossBuild(
     target_triple: ?[]const u8,
 ) TestError!CrossBuildResult {
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -5688,10 +5717,10 @@ test "CLI cross: native build is unchanged (no -Dtarget regression)" {
     defer r.deinit();
 
     try std.testing.expectEqual(@as(u8, 0), r.build_exit);
-    // The native macOS host build must still produce a host Mach-O
-    // executable — the cross machinery must not perturb the native
-    // path.
-    try std.testing.expect(std.mem.indexOf(u8, r.file_desc, "Mach-O") != null);
+    // The native build must still produce an executable in this host's
+    // format — the cross machinery must not perturb the native path.
+    const host_format = if (@import("builtin").os.tag == .macos) "Mach-O" else "ELF";
+    try std.testing.expect(std.mem.indexOf(u8, r.file_desc, host_format) != null);
     try std.testing.expect(std.mem.indexOf(u8, r.file_desc, "executable") != null);
 }
 
@@ -5743,7 +5772,7 @@ test "CLI Defect-2 regression: -Doptimize AFTER the target is honored" {
     // `runManifestProject` places `flags` BEFORE the target; here we
     // need the flag AFTER the target, so drive the build directly.
     var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    defer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
@@ -5895,13 +5924,14 @@ fn extractWrittenBinaryPath(stdout: []const u8) ?[]const u8 {
 }
 
 /// Build (do NOT execute — it is foreign) a single-file script
-/// for `target_triple` via `zap run -Dtarget=<t> <script>` (flag
-/// BEFORE the path so it is consumed, not forwarded to `main/1`).
+/// for `target_triple` via `zap run -Dtarget=<t> <flags> <script>` (flags
+/// BEFORE the path so they are consumed, not forwarded to `main/1`).
 /// Returns the process result plus the `file` description of the
 /// reported artifact.
 fn runScriptCrossBuild(
     allocator: std.mem.Allocator,
     target_triple: []const u8,
+    extra_flags: []const []const u8,
 ) TestError!ScriptCrossResult {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -5944,10 +5974,12 @@ fn runScriptCrossBuild(
     env_map.put("ZAP_LIB_DIR", repo_lib) catch return error.OutOfMemory;
     env_map.put("ZAP_SCRIPT_CACHE_DIR", script_cache) catch return error.OutOfMemory;
 
-    // Flag BEFORE the script path ⇒ consumed as a build flag.
-    const argv = [_][]const u8{ zap_binary, "run", flag, script_path };
+    // Flags BEFORE the script path ⇒ consumed as build flags.
+    const argv = std.mem.concat(allocator, []const u8, &.{ &.{ zap_binary, "run", flag }, extra_flags, &.{script_path} }) catch
+        return error.OutOfMemory;
+    defer allocator.free(argv);
     const result = std.process.run(allocator, getTestIo(), .{
-        .argv = &argv,
+        .argv = argv,
         .cwd = .{ .path = tmp_dir_path },
         .environ_map = &env_map,
         .stdout_limit = .limited(COMPILE_OUTPUT_LIMIT),
@@ -5985,7 +6017,7 @@ fn runScriptCrossBuild(
 
 test "CLI script cross: -Dtarget=x86_64-linux-musl builds a foreign x86-64 ELF, reports it, exits 0 (no InvalidExe)" {
     const allocator = std.testing.allocator;
-    var r = try runScriptCrossBuild(allocator, "x86_64-linux-musl");
+    var r = try runScriptCrossBuild(allocator, "x86_64-linux-musl", &.{});
     defer r.deinit();
 
     if (r.exit_code != 0) {
@@ -6012,9 +6044,18 @@ test "CLI script cross: -Dtarget=x86_64-linux-musl builds a foreign x86-64 ELF, 
     try std.testing.expect(std.mem.indexOf(u8, r.file_desc, "Mach-O") == null);
 }
 
-test "CLI script cross: -Dtarget=aarch64-linux-musl builds a foreign ARM aarch64 ELF (host arch, foreign OS)" {
+/// A target with the architecture of an arm64 host but another OS, and the
+/// flags that a build for it needs.
+const foreign: struct { target: []const u8, format: []const u8, arch: []const u8, flags: []const []const u8 } =
+    if (@import("builtin").os.tag == .macos)
+        .{ .target = "aarch64-linux-musl", .format = "ELF", .arch = "aarch64", .flags = &.{} }
+    else
+        // Debug symbols for macOS need a tool that only macOS has (#444).
+        .{ .target = "aarch64-macos", .format = "Mach-O", .arch = "arm64", .flags = &.{"-Ddebug-info=none"} };
+
+test "CLI script cross: a target with the host's arch but another OS builds a foreign binary and does not run it" {
     const allocator = std.testing.allocator;
-    var r = try runScriptCrossBuild(allocator, "aarch64-linux-musl");
+    var r = try runScriptCrossBuild(allocator, foreign.target, foreign.flags);
     defer r.deinit();
 
     if (r.exit_code != 0) {
@@ -6024,18 +6065,19 @@ test "CLI script cross: -Dtarget=aarch64-linux-musl builds a foreign ARM aarch64
         );
     }
     try std.testing.expectEqual(@as(u8, 0), r.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "Cross-compiled for 'aarch64-linux-musl'") != null);
+    const report = try std.fmt.allocPrint(allocator, "Cross-compiled for '{s}'", .{foreign.target});
+    defer allocator.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, report) != null);
     try std.testing.expect(std.mem.indexOf(u8, r.stdout, "script-cross-ok") == null);
-    // Foreign-OS ELF even though the arch matches the macOS host —
-    // the OS differs, so it is still not host-runnable.
-    try std.testing.expect(std.mem.indexOf(u8, r.file_desc, "ELF") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.file_desc, "aarch64") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.file_desc, "Mach-O") == null);
+    // The arch matches the host but the OS differs, so the binary is not
+    // host-runnable, and it is one for the requested target.
+    try std.testing.expect(std.mem.indexOf(u8, r.file_desc, foreign.format) != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.file_desc, foreign.arch) != null);
 }
 
 test "CLI script cross error: invalid -Dtarget fails loudly with a naming diagnostic and no run" {
     const allocator = std.testing.allocator;
-    var r = try runScriptCrossBuild(allocator, "bogus-not-a-target");
+    var r = try runScriptCrossBuild(allocator, "bogus-not-a-target", &.{});
     defer r.deinit();
 
     // Hard failure: non-zero exit, the script body never ran, and
@@ -6478,14 +6520,18 @@ test "Phase5 script cache: -Dtarget change yields a distinct key (foreign target
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) != null);
         try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
     }
-    // Different target ⇒ distinct key, fresh cross build.
+    // Different target ⇒ distinct key, fresh cross build. Neither target
+    // runs on an arm64 macOS or Linux host, and nothing but the target
+    // differs between the two builds.
     {
         var tmp_dir = std.testing.tmpDir(.{});
         defer tmp_dir.cleanup();
-        var r = try runScriptTwiceSharedCache(allocator, &tmp_dir, "t.zap", script, null, &.{"-Dtarget=x86_64-linux-musl"}, &.{"-Dtarget=aarch64-linux-musl"}, &.{});
+        const first_flags = foreign.flags ++ .{"-Dtarget=x86_64-linux-musl"};
+        const second_flags = foreign.flags ++ .{"-Dtarget=" ++ foreign.target};
+        var r = try runScriptTwiceSharedCache(allocator, &tmp_dir, "t.zap", script, null, first_flags, second_flags, &.{});
         defer r.deinit();
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
-        try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, "Cross-compiled for 'aarch64-linux-musl'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, "Cross-compiled for '" ++ foreign.target ++ "'") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) == null);
         try std.testing.expectEqual(@as(usize, 2), try countScriptKeyDirs(allocator, &tmp_dir));
     }
@@ -7532,7 +7578,8 @@ const P008Build = struct {
         self.allocator.free(self.compile_stderr);
         // The tmp project tree (build.zap, lib/, .zap-cache, zap-out)
         // stays on disk for the test's inspection window and is removed
-        // here, in place of std.testing.tmpDir's scoped cleanup.
+        // here, in place of `cleanupManifestProject`.
+        endManifestDaemons(self.project_path) catch |err| reportDaemonsLeftRunning(err);
         std.Io.Dir.cwd().deleteTree(getTestIo(), self.project_path) catch {};
         self.allocator.free(self.project_path);
         if (self.binary_path) |path| self.allocator.free(path);
@@ -7549,7 +7596,7 @@ fn p008BuildProject(allocator: std.mem.Allocator, files: []const P008ProjectFile
     // NOT defer-cleaned: the build's binary and cache tree must outlive
     // this function for the test's inspection window. P008Build.deinit
     // removes the tree; errdefer covers the failure paths.
-    errdefer tmp_dir.cleanup();
+    errdefer cleanupManifestProject(&tmp_dir);
 
     tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
 
