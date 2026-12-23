@@ -40,6 +40,7 @@ export ZAP_NO_MANIFEST_DAEMON=1
 
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-two-manager-proof.XXXXXX")
 trap 'rm -rf "$scratch_dir"' EXIT
+export ZAP_SCRIPT_CACHE_DIR=$scratch_dir/script-cache
 project_dir=$scratch_dir/project
 cp -R script_fixtures/two_manager_proof "$project_dir"
 mkdir -p "$project_dir/lib/custom" "$project_dir/src/custom"
@@ -120,7 +121,6 @@ echo
 echo "== T3: values stay as they are under every manifest manager =="
 for program in "Memory.Arena Debug" "Memory.Tracking Debug" "Memory.Tracking ReleaseFast"; do
   read -r manager mode <<<"$program"
-  rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/zap/scripts"
   output=$("$ZAP" test "-Dmemory=$manager" -Druntime-concurrency=on "-Doptimize=$mode" \
     test/concurrency/per_process_value_semantics_test.zap 2>&1 </dev/null)
   code=$?
