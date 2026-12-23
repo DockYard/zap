@@ -150,7 +150,8 @@ fetch() { # fetch <path under the worktree's directory there> <local directory>
 size() { wc -c < "$1" | tr -d ' '; }
 
 # Prints what the job wrote since the last call and goes on to its end. The two
-# files hold exactly what arrived, so that the next call asks for the rest.
+# files hold exactly what arrived, so that the next call asks for the rest. A
+# `tee` fails when whoever reads our output is gone; that ends all of this.
 follow() {
   {
     {
@@ -158,8 +159,8 @@ follow() {
       ssh "${ssh_options[@]}" -E "$local_dir/ssh.log" "$host" \
         "bash $job_copy/scripts/remote-worker.sh --follow $(size "$local_dir/out") $(size "$local_dir/err")" <&3 || status=$?
       echo "$status" > "$local_dir/status"
-    } 2>&1 >&4 | tee -a "$local_dir/err" >&2
-  } 4>&1 | tee -a "$local_dir/out"
+    } 2>&1 >&4 | { tee -a "$local_dir/err" >&2 || kill 0; }
+  } 4>&1 | { tee -a "$local_dir/out" || kill 0; }
 }
 
 run_job() { # run_job <worker command> [arguments]
@@ -184,7 +185,7 @@ run_job() { # run_job <worker command> [arguments]
   disown "$heartbeat"
 
   while :; do
-    run follow || [ $? != 141 ] || abandon # 141: whoever read our output is gone
+    run follow || [ $? != 143 ] || abandon # 143: it ended itself, see there
     status=$(cat "$local_dir/status")
     [ "$status" = 255 ] || break
     reach remote true || break
@@ -275,7 +276,7 @@ case $command in
   clean)
     # Extracted Zig libraries are read-only, which stops a plain rm.
     reach remote "[ ! -e $lane_dir ] || {
-      for job in $lane_dir/jobs/*; do systemctl --user stop zapjob-$lane-\${job##*/} 2> /dev/null; done
+      for job in \$(ls $lane_dir/jobs 2> /dev/null); do systemctl --user stop zapjob-$lane-\$job 2> /dev/null; done
       chmod -R u+w $lane_dir && rm -rf $lane_dir; }"
     ;;
   *)
