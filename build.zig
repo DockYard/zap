@@ -284,6 +284,36 @@ pub fn build(b: *std.Build) void {
     run_doc_measurement_drift_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
     test_step.dependOn(&run_doc_measurement_drift_gate_tests.step);
 
+    // The runner behind the ZIR integration tests, whose callers go by its test
+    // list and by the exit status of a single test.
+    const selectable_runner_fixture = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/selectable_test_runner_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .test_runner = .{ .path = b.path("tools/selectable_test_runner.zig"), .mode = .simple },
+    });
+    const run_fixture_list = b.addRunArtifact(selectable_runner_fixture);
+    run_fixture_list.addArg("--list");
+    run_fixture_list.expectStdOutEqual(
+        \\selectable_test_runner_fixture.test.passes
+        \\selectable_test_runner_fixture.test.is skipped
+        \\selectable_test_runner_fixture.test.fails
+        \\
+    );
+    test_step.dependOn(&run_fixture_list.step);
+    const run_whole_fixture = b.addRunArtifact(selectable_runner_fixture);
+    run_whole_fixture.expectStdErrMatch("1 passed; 1 skipped; 1 failed.");
+    run_whole_fixture.expectExitCode(1);
+    test_step.dependOn(&run_whole_fixture.step);
+    for ([_][]const u8{ "1", "2", "3", "4" }, [_]u8{ 0, 77, 1, 2 }) |test_number, exit_status| {
+        const run_fixture_test = b.addRunArtifact(selectable_runner_fixture);
+        run_fixture_test.addArg(test_number);
+        run_fixture_test.expectExitCode(exit_status);
+        test_step.dependOn(&run_fixture_test.step);
+    }
+
     // -----------------------------------------------------------------------
     // runtime_os seam backends. The three `src/runtime_os/*.zig` files are
     // real, separately-compilable Zig — they are `@embedFile`'d into the
@@ -1054,10 +1084,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true, // std.c.getenv; Linux does not link libc on its own
         }),
         .filters = if (zir_test_filter) |f| &.{f} else &.{},
-        .test_runner = .{ .path = b.path("tools/sharded_test_runner.zig"), .mode = .simple },
+        .test_runner = .{ .path = b.path("tools/selectable_test_runner.zig"), .mode = .simple },
     });
     // The tests run zap one after another and mostly wait for it. This step
-    // gives a caller the binary, to run its shards side by side.
+    // gives a caller the binary, to run several of them at once.
     const install_zir_tests = b.addInstallArtifact(zir_tests, .{ .dest_sub_path = "zir-tests" });
     const zir_test_binary_step = b.step("zir-test-binary", "Build the ZIR integration tests and zap without running the tests");
     zir_test_binary_step.dependOn(&install_zir_tests.step);
