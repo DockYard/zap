@@ -43,6 +43,36 @@ pub struct ProtocolSlotTypesTest {
     }
   }
 
+  describe("a value that functions pass in a form of its own, through a boxed value") {
+    test("a union without payloads") {
+      assert(ProtocolSlotTypesTest.flip(%SlotLamp{turns: 1}, SlotState.On) == SlotState.Off)
+      assert(ProtocolSlotTypesTest.flip(%SlotLamp{turns: 2}, SlotState.On) == SlotState.On)
+    }
+
+    test("a union without payloads, for a type parameter") {
+      assert(ProtocolSlotTypesTest.relay_state(%SlotRelay{hops: 1}, SlotState.On) == SlotState.On)
+    }
+
+    test("a recursive struct") {
+      assert_no_leaks {
+        chain = ProtocolSlotTypesTest.extend(%SlotForge{weight: 5}, SlotLink.make(3))
+        assert(SlotLink.weight(chain) == 8)
+        assert(SlotLink.weight(chain) == 8)
+      }
+    }
+
+    test("a recursive struct, for a type parameter") {
+      assert_no_leaks {
+        assert(SlotLink.weight(ProtocolSlotTypesTest.relay_link(%SlotWire{length: 1}, SlotLink.make(4))) == 4)
+      }
+    }
+
+    test("the empty tuple") {
+      ProtocolSlotTypesTest.relay_empty(%SlotPulse{beats: 6}, {})
+      assert(ProtocolSlotTypesTest.reported() == 6)
+    }
+  }
+
   fn close(closer :: SlotCloser) -> Nil {
     SlotCloser.close(closer)
   }
@@ -61,6 +91,26 @@ pub struct ProtocolSlotTypesTest {
 
   fn drawer(size :: i64) -> SlotSink(i64) {
     %SlotDrawer(i64){last: 0, size: size}
+  }
+
+  fn flip(switch :: SlotSwitch, state :: SlotState) -> SlotState {
+    SlotSwitch.flip(switch, state)
+  }
+
+  fn extend(smith :: SlotSmith, link :: SlotLink) -> SlotLink {
+    SlotSmith.extend(smith, link)
+  }
+
+  fn relay_state(channel :: SlotChannel(SlotState), state :: SlotState) -> SlotState {
+    SlotChannel.relay(channel, state)
+  }
+
+  fn relay_link(channel :: SlotChannel(SlotLink), link :: SlotLink) -> SlotLink {
+    SlotChannel.relay(channel, link)
+  }
+
+  fn relay_empty(channel :: SlotChannel({}), empty :: {}) -> {} {
+    SlotChannel.relay(channel, empty)
   }
 
   fn reported() -> i64 {
@@ -98,6 +148,77 @@ pub protocol SlotSink(member) {
 
 pub protocol SlotSource(member) {
   fn read(source) -> member
+}
+
+pub protocol SlotSwitch {
+  fn flip(switch, state :: SlotState) -> SlotState
+}
+
+pub protocol SlotSmith {
+  fn extend(smith, link :: SlotLink) -> SlotLink
+}
+
+pub protocol SlotChannel(member) {
+  fn relay(channel, value :: member) -> member
+}
+
+pub union SlotState {
+  On,
+  Off
+}
+
+@doc = """
+  A link of a chain: a struct that contains another one of itself, which
+  functions pass by pointer.
+  """
+
+pub struct SlotLink {
+  weight :: i64
+  next :: SlotLink | nil
+
+  @doc = """
+    A chain of `count` links that weigh 1 each.
+    """
+
+  pub fn make(1 :: i64) -> SlotLink {
+    %SlotLink{weight: 1, next: nil}
+  }
+
+  pub fn make(count :: i64) -> SlotLink {
+    %SlotLink{weight: 1, next: SlotLink.make(count - 1)}
+  }
+
+  @doc = """
+    What the links of a chain weigh together.
+    """
+
+  pub fn weight(nil) -> i64 {
+    0
+  }
+
+  pub fn weight(link :: SlotLink) -> i64 {
+    link.weight + SlotLink.weight(link.next)
+  }
+}
+
+pub struct SlotLamp {
+  turns :: i64
+}
+
+pub struct SlotForge {
+  weight :: i64
+}
+
+pub struct SlotRelay {
+  hops :: i64
+}
+
+pub struct SlotWire {
+  length :: i64
+}
+
+pub struct SlotPulse {
+  beats :: i64
 }
 
 pub struct SlotDoor {
@@ -150,5 +271,39 @@ pub impl SlotSink(member) for SlotDrawer(member) {
 pub impl SlotSource(Nil) for SlotSilence {
   pub fn read(silence :: SlotSilence) -> Nil {
     SlotReport.send(silence.seconds)
+  }
+}
+
+pub impl SlotSwitch for SlotLamp {
+  pub fn flip(lamp :: SlotLamp, state :: SlotState) -> SlotState {
+    case lamp.turns {
+      1 -> SlotState.Off
+      _ -> state
+    }
+  }
+}
+
+pub impl SlotSmith for SlotForge {
+  pub fn extend(forge :: SlotForge, link :: SlotLink) -> SlotLink {
+    %SlotLink{weight: forge.weight, next: link}
+  }
+}
+
+pub impl SlotChannel(SlotState) for SlotRelay {
+  pub fn relay(_relay :: SlotRelay, value :: SlotState) -> SlotState {
+    value
+  }
+}
+
+pub impl SlotChannel(SlotLink) for SlotWire {
+  pub fn relay(_wire :: SlotWire, value :: SlotLink) -> SlotLink {
+    value
+  }
+}
+
+pub impl SlotChannel({}) for SlotPulse {
+  pub fn relay(pulse :: SlotPulse, value :: {}) -> {} {
+    SlotReport.send(pulse.beats)
+    value
   }
 }
