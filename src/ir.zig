@@ -27967,6 +27967,87 @@ test "IR emits protocol_vtable_instance_def for every reachable pub impl" {
     try std.testing.expectEqual(ZigType.string, slot.return_type);
 }
 
+test "CD-03: a protocol method has one result type: in its impl, in its vtable slot and where it is called on a box" {
+    // Six places lowered the types of a protocol method, and only three of
+    // them took a `Nil` result for no value. A slot said `Nil` where the call
+    // through it said no value, or the slot no value where the impl's
+    // function said `Nil`.
+    const source =
+        \\pub protocol Closer {
+        \\  fn close(closer) -> Nil
+        \\}
+        \\pub protocol Sink(member) {
+        \\  fn push(sink, value :: member) -> Nil
+        \\}
+        \\pub struct Door {
+        \\  number :: i64 = 0
+        \\}
+        \\pub struct Drawer(member) {
+        \\  last :: member
+        \\}
+        \\pub impl Closer for Door {
+        \\  pub fn close(_door :: Door) -> Nil { nil }
+        \\}
+        \\pub impl Sink(String) for Door {
+        \\  pub fn push(_door :: Door, _value :: String) -> Nil { nil }
+        \\}
+        \\pub impl Sink(member) for Drawer(member) {
+        \\  pub fn push(_drawer :: Drawer(member), _value :: member) -> Nil { nil }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn close(closer :: Closer) -> Nil { Closer.close(closer) }
+        \\  pub fn push_text(sink :: Sink(String)) -> Nil { Sink.push(sink, "text") }
+        \\  pub fn push_number(sink :: Sink(i64)) -> Nil { Sink.push(sink, 1) }
+        \\  pub fn drawer() -> Sink(i64) { %Drawer(i64){last: 1} }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var mismatched = false;
+    for ([_][]const u8{ "Closer", "Sink_String", "Sink_i64" }) |family_name| {
+        const vtable = findTypeDefByName(program, try protocolVTableTypeName(alloc, family_name)) orelse return error.MissingVTable;
+        const slot = vtable.kind.protocol_vtable_def.methods[0];
+        if (!zigTypeEql(.nil, slot.return_type)) {
+            std.debug.print("{s}: the impl's method returns nil, its slot {t}\n", .{ family_name, slot.return_type });
+            mismatched = true;
+        }
+        var calls: usize = 0;
+        for (program.functions) |function| {
+            for (function.body) |block| {
+                for (block.instructions) |instruction| {
+                    if (instruction != .protocol_dispatch) continue;
+                    const dispatch = instruction.protocol_dispatch;
+                    if (!std.mem.eql(u8, dispatch.protocol_name, family_name)) continue;
+                    calls += 1;
+                    if (zigTypeEql(slot.return_type, dispatch.return_type)) continue;
+                    std.debug.print("{s}: the slot returns {t}, the call through it {t}\n", .{ family_name, slot.return_type, dispatch.return_type });
+                    mismatched = true;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), calls);
+    }
+    // The impls' own functions, which the slots stand for.
+    for ([_][]const u8{ "Door.close__1", "Door.push__2", "Drawer.Drawer__push____i64__2" }) |symbol| {
+        const function = for (program.functions) |function| {
+            const qualified = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ function.struct_name orelse "", function.local_name });
+            if (std.mem.eql(u8, qualified, symbol)) break function;
+        } else {
+            std.debug.print("no function {s}\n", .{symbol});
+            return error.MissingImplFunction;
+        };
+        try std.testing.expect(zigTypeEql(.nil, function.return_type));
+    }
+    if (mismatched) return error.TestUnexpectedResult;
+}
+
 test "D2: a concrete impl's vtable instance names the module its target's functions are emitted into" {
     // HIR splices an impl's groups onto its target struct, so the impl's
     // methods are emitted with the struct's packed symbol prefix
