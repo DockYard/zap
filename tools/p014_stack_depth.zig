@@ -2230,6 +2230,7 @@ test "a jump of which nothing says where it leads is a finding" {
         "adrp x7, table\nldr x9, [x7]",
         "add x7, x0, :lo12:table\nldr x9, [x7]",
         "adrp x7, second\nadd x7, x7, :lo12:table\nldr x9, [x7]",
+        "adrp x7, table\nsub x7, x7, :lo12:table\nldr x9, [x7]",
         "ldr x7, second\nldr x9, [x7]",
         "ldr x7, [x8]\nldr x9, [x7]",
         "ldr x9, [x8]\nldr x7, [x9], #8",
@@ -2757,8 +2758,8 @@ test "a table ends where its data ends, and has nothing but entries" {
 test "the moves of the stack pointer are counted" {
     var last_line: []const u8 = "";
     var report = try analyze(std.testing.allocator, "function:\n\t.cfi_startproc\n" ++
-        // Down, down, an access that moves nothing, up, to where it is, up.
-        "\tstp\tx29, x30, [sp, #-32]!\n\tsub\tsp, sp, #16\n\tstr\tx0, [sp, #8]\n\tadd\tsp, sp, #16\n" ++
+        // Down three times, an access that moves nothing, up, to where it is, up.
+        "\tstp\tx29, x30, [sp, #-32]!\n\tsub\tsp, sp, #16\n\tsub\tsp, sp, #16\n\tstr\tx0, [sp, #8]\n\tadd\tsp, sp, #32\n" ++
         "\tmov\tx9, sp\n\tmov\tsp, x9\n\tldp\tx29, x30, [sp], #32\n" ++
         // To the other stack, down to a problem, which does not count.
         "\tldp\tx0, x2, [x1]\n\tldr\tx3, [x2, #16]\n\tmov\tx4, sp\n\tstp\tx4, x29, [x0]\n\tadr\tx5, resumed\n" ++
@@ -2767,7 +2768,7 @@ test "the moves of the stack pointer are counted" {
     defer report.deinit(std.testing.allocator);
     try std.testing.expectEqual(1, report.functions);
     try std.testing.expectEqual(1, report.findings.items.len);
-    try std.testing.expectEqual(2, report.moves.get(.down));
+    try std.testing.expectEqual(3, report.moves.get(.down));
     try std.testing.expectEqual(3, report.moves.get(.up));
     try std.testing.expectEqual(1, report.moves.get(.other_stack));
 }
