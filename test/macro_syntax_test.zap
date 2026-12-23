@@ -106,6 +106,26 @@ pub struct MacroSyntaxTest {
     }
   }
 
+  pub macro named_or(name :: Expr, expected :: Expr) -> Expr {
+    quote {
+      unquote(name)
+      |> MacroSyntaxTest.known()
+      ~> {
+        text if text == unquote(expected) -> "guarded"
+        _ -> "fallback"
+      }
+    }
+  }
+
+  pub macro received(expected :: Expr) -> Expr {
+    quote {
+      receive i64 {
+        number if number == unquote(expected) -> "expected"
+        _ -> "another"
+      }
+    }
+  }
+
   pub macro with_entry(map :: Expr, value :: Expr) -> Expr {
     quote {
       entries = unquote(map)
@@ -204,6 +224,12 @@ pub struct MacroSyntaxTest {
       }
       assert(answers == ["step", "guarded", "fallback"])
     }
+
+    test("a guard decides in a template") {
+      assert(named_or("known", "a") == "step")
+      assert(named_or("a", "a") == "guarded")
+      assert(named_or("b", "a") == "fallback")
+    }
   }
 
   pub fn known("known" :: String) -> String { "step" }
@@ -238,6 +264,11 @@ pub struct MacroSyntaxTest {
       assert(sent(2) == "another")
       assert(nothing_sent() == "nothing came")
     }
+
+    test("a guard decides in a template") {
+      assert(sent_to_template(3) == "expected")
+      assert(sent_to_template(4) == "another")
+    }
   }
 
   fn sent(message :: i64) -> String {
@@ -246,6 +277,11 @@ pub struct MacroSyntaxTest {
       number if number == 1 -> "one"
       _ -> "another"
     })
+  }
+
+  fn sent_to_template(message :: i64) -> String {
+    _sent = Process.send(Pid.erase(Process.self()), message)
+    received(3)
   }
 
   fn nothing_sent() -> String {
@@ -288,7 +324,19 @@ pub struct MacroSyntaxTest {
       assert(answer == 12)
     }
 
-    test("the arms of its else have guards") {
+    test("a guard decides in its else") {
+      answers = for code <- [5, 500] {
+        with {:ok, value} <- {:error, code} {
+          value
+        } else {
+          {:error, large} if large > 100 -> large
+          _ -> 0
+        }
+      }
+      assert(answers == [0, 500])
+    }
+
+    test("a guard decides in its else in a template") {
       assert(found_or({:ok, 5}, 100) == 5)
       assert(found_or({:error, 5}, 100) == 0)
       assert(found_or({:error, 500}, 100) == 500)
