@@ -91,8 +91,8 @@ pub const BoxedImplMethodSpec = struct {
     impl_module: []const u8,
     /// The specialized method's published local symbol inside
     /// `impl_module`'s file: the specialization-mangled group name packed
-    /// by `ir.qualifiedFunctionSymbol` (`List_next__i64` at arity 1 is
-    /// `List__next____i64__1`), exactly as the IR names the group.
+    /// by `ir.qualifiedFunctionSymbol` (`List:next__i64` at arity 1 is
+    /// `List_colonnext____i64__1`), exactly as the IR names the group.
     local_symbol: []const u8,
     /// The specialized method's concrete return TypeId — the impl
     /// side of the adapter's return-bridging comparison.

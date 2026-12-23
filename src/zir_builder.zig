@@ -12764,10 +12764,10 @@ test "stale-symbols: a vtable adapter names a concrete impl method by the IR's p
     try std.testing.expectEqualStrings("display__label__1", concrete_symbol);
 
     var parametric = concrete;
-    parametric.impl_local_symbol = "List__next____i64__1";
+    parametric.impl_local_symbol = "List_colonnext____i64__1";
     const parametric_symbol = try ZirDriver.implMethodLocalSymbol(allocator, parametric);
     defer allocator.free(parametric_symbol);
-    try std.testing.expectEqualStrings("List__next____i64__1", parametric_symbol);
+    try std.testing.expectEqualStrings("List_colonnext____i64__1", parametric_symbol);
 }
 
 test "module-naming: a dotted and an underscored struct own distinct type modules, each its functions' module" {

@@ -299,8 +299,8 @@ pub const ProtocolVTableInstanceMethod = struct {
     /// of `method_name` at `arity` (`ir.qualifiedFunctionSymbol`:
     /// `display_label/1` is `display__label__1`) — the monomorphized
     /// parametric-target case, whose specialization-mangled group name is
-    /// packed the same way (`List_next__i64` at arity 1 is
-    /// `List__next____i64__1` inside `List`). Null selects the method's
+    /// packed the same way (`List:next__i64` at arity 1 is
+    /// `List_colonnext____i64__1` inside `List`). Null selects the method's
     /// own packed local symbol.
     impl_local_symbol: ?[]const u8 = null,
     /// Bridge plan from the impl method's concrete return value to the
@@ -1005,7 +1005,7 @@ pub const Function = struct {
     /// too. Anything that shows a function to a person (the `.zap-symbols`
     /// sidecar behind crash traces and `zap addr2line`) reads this, never a
     /// decoding of the packed symbol. A monomorphized specialization's group
-    /// is named for its specialization (`Enum_map__i64`), so that is its name
+    /// is named for its specialization (`Enum:map__i64`), so that is its name
     /// here. Empty only for a function built outside the IR builder, which has
     /// no Zap source identity.
     source_name: []const u8 = "",
@@ -36661,7 +36661,7 @@ test "an overload specialization's only clause keeps its atom literal check" {
     defer arena.deinit();
     var interner: *ast.StringInterner = undefined;
     const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
-    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo__send____clause__0") > 0);
+    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo_colonsend____clause__0") > 0);
 }
 
 test "a function's only clause that matches every argument lowers without a match failure" {

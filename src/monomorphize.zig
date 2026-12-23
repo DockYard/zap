@@ -568,7 +568,7 @@ const MonomorphContext = struct {
     /// the specialization as non-raising, codegen drops its `error{ZapRaise}!T`
     /// return ABI, and a caller that catches the raise fails to compile
     /// (`expected T, found error{ZapRaise}`). Single-arity stdlib generics like
-    /// `List.head!` were the trigger: the same-named instance `List_head!__i64`
+    /// `List.head!` were the trigger: the instance `List:head!__i64`
     /// lost the row.
     ///
     /// The owning struct is needed (not just a precomputed key) because a
@@ -3477,10 +3477,11 @@ const MonomorphContext = struct {
             });
         }
 
-        // Include source struct name in the mangled specialization name to prevent
-        // name collisions. Without this, List.empty?__i64 and Enum.empty?__i64
-        // produce the same local_name in the calling struct, causing the ZIR builder's
-        // deduplication to remove one — the surviving function then calls itself.
+        // A specialization goes to the struct that calls it, beside those of
+        // other structs' functions, and only one function of each name is
+        // emitted there. So its name holds the full name of the struct that
+        // declares the function. `:` is in no name, and `.` stays out:
+        // `TypeStore.raisesRowKeyString` relies on a function name without it.
         const base_name = self.interner.get(group.name);
         const containing_struct_name: ?ast.StructName = blk: {
             for (self.program.structs) |mod| {
@@ -3490,10 +3491,6 @@ const MonomorphContext = struct {
             }
             break :blk null;
         };
-        const source_struct_prefix = if (containing_struct_name) |struct_name|
-            self.interner.get(struct_name.parts[struct_name.parts.len - 1])
-        else
-            "";
         // A one-clause specialization of a multi-clause overload is named for
         // its clause: two clauses may bind the same type arguments.
         const clause_base_name = if (cloned_clauses.len < group.clauses.len)
@@ -3501,11 +3498,12 @@ const MonomorphContext = struct {
         else
             base_name;
         defer if (cloned_clauses.len < group.clauses.len) self.allocator.free(clause_base_name);
-        const qualified_base = if (source_struct_prefix.len > 0)
-            try std.fmt.allocPrint(self.allocator, "{s}_{s}", .{ source_struct_prefix, clause_base_name })
-        else
-            clause_base_name;
-        defer if (source_struct_prefix.len > 0) self.allocator.free(qualified_base);
+        const qualified_base = if (containing_struct_name) |struct_name| qualified: {
+            const struct_path = try struct_name.joinedWith(self.allocator, self.interner, ":");
+            defer self.allocator.free(struct_path);
+            break :qualified try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ struct_path, clause_base_name });
+        } else clause_base_name;
+        defer if (containing_struct_name != null) self.allocator.free(qualified_base);
 
         const mangled_str = try mangleName(self.allocator, qualified_base, self.store, type_args);
         defer self.allocator.free(mangled_str);
@@ -6172,6 +6170,59 @@ test "a call runs the generic function of the struct its qualifier names in full
         } else return error.TestGroupNotFound;
         const declaring_struct = try specialization.source_struct.?.toDottedString(arena.allocator(), built.interner);
         try std.testing.expectEqualStrings(name, declaring_struct);
+    }
+}
+
+test "specializations of two structs' generic functions never share a name" {
+    // One struct calls both functions for the same type, so both
+    // specializations go to that struct. Under one name only one of them is
+    // emitted, and both calls run it.
+    const FunctionOfStruct = struct { struct_name: []const u8, function_name: []const u8 };
+    const pairs = [_][2]FunctionOfStruct{
+        .{ .{ .struct_name = "East.Cache", .function_name = "owner" }, .{ .struct_name = "West.Cache", .function_name = "owner" } },
+        .{ .{ .struct_name = "Zoo.Cache", .function_name = "owner" }, .{ .struct_name = "Cache", .function_name = "owner" } },
+        .{ .{ .struct_name = "Zoo.Pla_in", .function_name = "run" }, .{ .struct_name = "Pla_in", .function_name = "run" } },
+        .{ .{ .struct_name = "Zoo.Pla_in", .function_name = "run" }, .{ .struct_name = "Zoo.Pla", .function_name = "in_run" } },
+        .{ .{ .struct_name = "Zoo_Pla", .function_name = "run" }, .{ .struct_name = "Zoo.Pla", .function_name = "run" } },
+    };
+    for (pairs) |pair| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        for (pair) |declared| {
+            try source.print(allocator,
+                \\pub struct {s} {{
+                \\  pub fn {s}(_value :: item) -> String {{ "text" }}
+                \\}}
+                \\
+                \\
+            , .{ declared.struct_name, declared.function_name });
+        }
+        try source.print(allocator,
+            \\pub struct Demo {{
+            \\  pub fn first() -> String {{ {s}.{s}(1) }}
+            \\  pub fn second() -> String {{ {s}.{s}(1) }}
+            \\}}
+            \\
+        , .{ pair[0].struct_name, pair[0].function_name, pair[1].struct_name, pair[1].function_name });
+
+        var built = try buildHirForTest(allocator, source.items);
+        const result = try monomorphizeForTest(allocator, &built);
+        try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+        var names: [2][]const u8 = undefined;
+        for (&names, [_][]const u8{ "first", "second" }) |*name, caller| {
+            const call = try lastCallOfGroupForTest(built.program, built.interner, caller);
+            name.* = for (result.program.structs[2].functions) |*group| {
+                if (group.id == call.kind.call.target.direct.function_group_id) break built.interner.get(group.name);
+            } else return error.TestGroupNotFound;
+        }
+        if (std.mem.eql(u8, names[0], names[1])) {
+            std.debug.print("{s}.{s} and {s}.{s} are both specialized as {s}\n", .{
+                pair[0].struct_name, pair[0].function_name, pair[1].struct_name, pair[1].function_name, names[0],
+            });
+            return error.TestSharedName;
+        }
     }
 }
 
