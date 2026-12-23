@@ -1252,6 +1252,34 @@ pub const ScopeGraph = struct {
         return self.type_name_to_id.get(name);
     }
 
+    /// The type that source means by `name` where it builds, updates or
+    /// matches a struct: the type of that full name, or, for `Outer.Inner`,
+    /// the type `Inner` declared in the struct `Outer`, which is registered as
+    /// `Inner` alone. The last part of a name never stands for the whole name,
+    /// which it can share with any number of other types.
+    pub fn resolveTypeByStructName(
+        self: *const ScopeGraph,
+        allocator: std.mem.Allocator,
+        interner: *ast.StringInterner,
+        name: ast.StructName,
+    ) std.mem.Allocator.Error!?TypeId {
+        if (name.parts.len == 0) return null;
+        if (self.resolveTypeByName(try name.internDotted(allocator, interner))) |type_id| return type_id;
+        if (name.parts.len == 1) return null;
+
+        const last = name.parts.len - 1;
+        const outer: ast.StructName = .{ .parts = name.parts[0..last], .span = name.span };
+        const nested_type_id = self.resolveTypeByName(name.parts[last]) orelse return null;
+        const nested = &self.types.items[nested_type_id];
+        for (self.structs.items) |*entry| {
+            if (!structNamesMatch(entry.name, outer)) continue;
+            // The type of `Outer` itself is registered in the same scope.
+            const is_outer_itself = nested.kind == .struct_type and nested.kind.struct_type == entry.decl;
+            return if (nested.scope_id == entry.scope_id and !is_outer_itself) nested_type_id else null;
+        }
+        return null;
+    }
+
     pub fn registerStruct(self: *ScopeGraph, name: ast.StructName, scope_id: ScopeId, decl: *const ast.StructDecl) !void {
         try self.structs.append(self.allocator, .{
             .name = name,
@@ -2017,6 +2045,51 @@ test "RESIDUAL-07 N3: registerType is the single type-name claim point: a second
     try std.testing.expectEqual(@as(usize, 1), graph.types.items.len);
     try std.testing.expectEqual(@as(?TypeId, first.registered), graph.resolveTypeByName(name));
     try std.testing.expect(graph.types.items[first.registered].kind == .type_alias);
+}
+
+test "a struct name is a type's full name, or the name of the struct around it and its own" {
+    const allocator = std.testing.allocator;
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
+    const span = ast.SourceSpan{ .start = 0, .end = 0 };
+
+    const box = try interner.intern("Box");
+    const shapes = try interner.intern("Shapes");
+    const outer = try interner.intern("Outer");
+    const inner = try interner.intern("Inner");
+    const names = [_][]const ast.StringId{ &.{ shapes, box }, &.{box}, &.{outer} };
+    var decls: [names.len]ast.StructDecl = undefined;
+    var type_ids: [names.len]TypeId = undefined;
+    var outer_scope: ScopeId = undefined;
+    for (names, &decls, &type_ids) |parts, *decl, *type_id| {
+        decl.* = .{ .meta = .{ .span = span }, .name = .{ .parts = parts, .span = span } };
+        const scope_id = try graph.createScope(graph.prelude_scope, .struct_scope);
+        type_id.* = (try graph.registerType(try decl.name.internDotted(allocator, &interner), scope_id, .{ .struct_type = decl }, &.{}, span)).registered;
+        try graph.registerStruct(decl.name, scope_id, decl);
+        outer_scope = scope_id;
+    }
+    const inner_decl = ast.StructDecl{ .meta = .{ .span = span }, .name = .{ .parts = &.{inner}, .span = span } };
+    const inner_type_id = (try graph.registerType(inner, outer_scope, .{ .struct_type = &inner_decl }, &.{}, span)).registered;
+
+    const cases = [_]struct { parts: []const ast.StringId, expected: ?TypeId }{
+        .{ .parts = &.{ shapes, box }, .expected = type_ids[0] },
+        .{ .parts = &.{box}, .expected = type_ids[1] },
+        .{ .parts = &.{inner}, .expected = inner_type_id },
+        .{ .parts = &.{ outer, inner }, .expected = inner_type_id },
+        // None of these is a type's name: each only ends in one.
+        .{ .parts = &.{ outer, box }, .expected = null },
+        .{ .parts = &.{ box, box }, .expected = null },
+        .{ .parts = &.{ shapes, inner }, .expected = null },
+        .{ .parts = &.{ shapes, outer, inner }, .expected = null },
+        .{ .parts = &.{shapes}, .expected = null },
+        .{ .parts = &.{}, .expected = null },
+    };
+    for (cases) |case| {
+        const name = ast.StructName{ .parts = case.parts, .span = span };
+        try std.testing.expectEqual(case.expected, try graph.resolveTypeByStructName(allocator, &interner, name));
+    }
 }
 
 /// A bare protocol declaration at `span`. `registerProtocol` takes the
