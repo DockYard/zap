@@ -2860,76 +2860,53 @@ pub const Desugarer = struct {
         }
     }
 
+    /// Write an update (`%Name{source | field: value}`) out as a literal that
+    /// sets every field of the struct, the ones the update leaves alone to the
+    /// source's. An update of a struct that is not found stays an update, which
+    /// the type checker refuses.
     fn desugarStructUpdate(
         self: *Desugarer,
         original: ast.StructExpr,
         source: *const ast.Expr,
         override_fields: []const ast.StructField,
     ) anyerror!*const ast.Expr {
-        // Look up the struct definition from the scope graph
-        const struct_decl = self.findStructDecl(original.struct_name) orelse {
-            // Can't find the struct definition — pass through unchanged.
-            // The HIR builder will report the proper error.
-            return try self.create(ast.Expr, .{
-                .struct_expr = .{
-                    .meta = original.meta,
-                    .struct_name = original.struct_name,
-                    .update_source = source,
-                    .fields = override_fields,
-                },
-            });
+        var literal = original;
+        const struct_decl = (try self.findStructDecl(original.struct_name)) orelse {
+            literal.update_source = source;
+            literal.fields = override_fields;
+            return try self.create(ast.Expr, .{ .struct_expr = literal });
         };
 
-        // Build a complete field list including inherited fields.
-        // For each field, either use the override value or generate
-        // a field_access on the source.
+        const declared = try self.collectAllStructFields(struct_decl);
+        defer declared.deinit(self.allocator);
+
         var all_fields: std.ArrayList(ast.StructField) = .empty;
         errdefer all_fields.deinit(self.allocator);
-        const all_def_fields = try self.collectAllStructFields(struct_decl);
-        defer all_def_fields.deinit(self.allocator);
-
-        for (all_def_fields.fields) |def_field| {
-            // Check if this field is overridden
-            var override_value: ?*const ast.Expr = null;
-            for (override_fields) |of| {
-                if (of.name == def_field.name) {
-                    override_value = of.value;
-                    break;
-                }
-            }
-
-            if (override_value) |value| {
-                try all_fields.append(self.allocator, .{
-                    .name = def_field.name,
-                    .value = value,
-                });
-            } else {
-                // Generate source.field_name
-                const field_access = try self.create(ast.Expr, .{
-                    .field_access = .{
-                        .meta = original.meta,
-                        .object = source,
-                        .field = def_field.name,
-                    },
-                });
-                try all_fields.append(self.allocator, .{
-                    .name = def_field.name,
-                    .value = field_access,
-                });
-            }
+        for (declared.fields) |field| {
+            const value = for (override_fields) |override| {
+                if (override.name == field.name) break override.value;
+            } else try self.create(ast.Expr, .{
+                .field_access = .{ .meta = original.meta, .object = source, .field = field.name },
+            });
+            try all_fields.append(self.allocator, .{ .name = field.name, .value = value });
         }
 
-        const fields = try all_fields.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(fields);
+        // An override that the loop did not take names no field of the struct,
+        // or one that is set already: the type checker reports it.
+        for (override_fields, 0..) |override, index| {
+            const is_declared = for (declared.fields) |field| {
+                if (field.name == override.name) break true;
+            } else false;
+            const is_repeated = for (override_fields[0..index]) |earlier| {
+                if (earlier.name == override.name) break true;
+            } else false;
+            if (!is_declared or is_repeated) try all_fields.append(self.allocator, override);
+        }
 
-        return try self.create(ast.Expr, .{
-            .struct_expr = .{
-                .meta = original.meta,
-                .struct_name = original.struct_name,
-                .update_source = null,
-                .fields = fields,
-            },
-        });
+        literal.update_source = null;
+        literal.fields = try all_fields.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(literal.fields);
+        return try self.create(ast.Expr, .{ .struct_expr = literal });
     }
 
     const CollectedStructFields = struct {
@@ -2949,57 +2926,41 @@ pub const Desugarer = struct {
         }
     };
 
-    /// Find a struct declaration by struct name from the scope graph.
-    fn findStructDecl(self: *const Desugarer, struct_name: ast.StructName) ?*const ast.StructDecl {
+    /// The declaration of the struct that source means by `struct_name`.
+    fn findStructDecl(self: *const Desugarer, struct_name: ast.StructName) !?*const ast.StructDecl {
         const graph = self.graph orelse return null;
-        if (struct_name.parts.len == 0) return null;
-        const struct_name_id = struct_name.parts[struct_name.parts.len - 1];
-
-        if (graph.resolveTypeByName(struct_name_id)) |type_id| {
-            if (type_id < graph.types.items.len) {
-                const entry = graph.types.items[type_id];
-                if (entry.kind == .struct_type) return entry.kind.struct_type;
-            }
-        }
-
-        const name_str = self.interner.get(struct_name_id);
-        for (graph.types.items) |entry| {
-            if (entry.kind == .struct_type) {
-                if (std.mem.eql(u8, self.interner.get(entry.name), name_str))
-                    return entry.kind.struct_type;
-            }
-        }
-        return null;
+        const type_id = (try graph.resolveTypeByStructName(self.allocator, self.interner, struct_name)) orelse return null;
+        return switch (graph.types.items[type_id].kind) {
+            .struct_type => |struct_decl| struct_decl,
+            else => null,
+        };
     }
 
     /// Collect ALL fields for a struct, including inherited fields from
     /// the extends chain. Returns fields in order: parent fields first,
-    /// then own fields (matching the TypeStore's field ordering).
+    /// then own fields (matching the TypeStore's field ordering). A field that
+    /// the struct declares again is the parent's.
     fn collectAllStructFields(self: *const Desugarer, decl: *const ast.StructDecl) !CollectedStructFields {
         const graph = self.graph orelse return CollectedStructFields.borrowed(decl.fields);
+        const parent_type_id = graph.resolveTypeByName(decl.parent orelse return CollectedStructFields.borrowed(decl.fields)) orelse
+            return CollectedStructFields.borrowed(decl.fields);
+        const parent_decl = switch (graph.types.items[parent_type_id].kind) {
+            .struct_type => |parent_decl| parent_decl,
+            else => return CollectedStructFields.borrowed(decl.fields),
+        };
 
-        if (decl.parent) |parent_name_id| {
-            // Find parent struct
-            if (graph.resolveTypeByName(parent_name_id)) |parent_type_id| {
-                if (parent_type_id < graph.types.items.len) {
-                    const parent_entry = graph.types.items[parent_type_id];
-                    if (parent_entry.kind == .struct_type) {
-                        const parent_decl = parent_entry.kind.struct_type;
-                        const parent_fields = try self.collectAllStructFields(parent_decl);
-                        defer parent_fields.deinit(self.allocator);
-
-                        // Merge: parent fields + own fields
-                        const total_field_count = parent_fields.fields.len + decl.fields.len;
-                        const all_fields = try self.allocator.alloc(ast.StructFieldDecl, total_field_count);
-                        @memcpy(all_fields[0..parent_fields.fields.len], parent_fields.fields);
-                        @memcpy(all_fields[parent_fields.fields.len..], decl.fields);
-                        return CollectedStructFields.owned(all_fields);
-                    }
-                }
-            }
+        const inherited = try self.collectAllStructFields(parent_decl);
+        defer inherited.deinit(self.allocator);
+        var fields: std.ArrayList(ast.StructFieldDecl) = .empty;
+        errdefer fields.deinit(self.allocator);
+        try fields.appendSlice(self.allocator, inherited.fields);
+        for (decl.fields) |field| {
+            const is_inherited = for (inherited.fields) |inherited_field| {
+                if (inherited_field.name == field.name) break true;
+            } else false;
+            if (!is_inherited) try fields.append(self.allocator, field);
         }
-
-        return CollectedStructFields.borrowed(decl.fields);
+        return CollectedStructFields.owned(try fields.toOwnedSlice(self.allocator));
     }
 
     // ============================================================
@@ -5223,4 +5184,181 @@ test "struct update propagates OOM while collecting inherited fields" {
         desugarer.desugarStructUpdate(original, &source_expr, &.{}),
     );
     try std.testing.expect(failing_allocator.has_induced_failure);
+}
+
+/// Everything a struct update needs, desugared and type-checked. All of it
+/// lives in the allocator of `desugarAndCheckForTest`.
+const CheckedSourceForTest = struct {
+    source: []const u8,
+    interner: *ast.StringInterner,
+    desugared: ast.Program,
+    checker: *@import("types.zig").TypeChecker,
+
+    /// Expects exactly one error, `message`, reported at the text `location`.
+    fn expectOnlyError(self: CheckedSourceForTest, message: []const u8, location: []const u8) !void {
+        const errors = self.checker.errors.items;
+        if (errors.len != 1 or !std.mem.eql(u8, message, errors[0].message)) {
+            std.debug.print("expected the one error \"{s}\", got {d}:\n", .{ message, errors.len });
+            for (errors) |err| std.debug.print("  {s}\n", .{err.message});
+            return error.TestExpectedDiagnostic;
+        }
+        try std.testing.expectEqualStrings(location, self.source[errors[0].span.start..errors[0].span.end]);
+    }
+};
+
+fn desugarAndCheckForTest(arena: std.mem.Allocator, source: []const u8) !CheckedSourceForTest {
+    const Collector = @import("collector.zig").Collector;
+    const TypeChecker = @import("types.zig").TypeChecker;
+
+    const parser = try arena.create(Parser);
+    parser.* = try Parser.init(arena, source);
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var surface = try Collector.init(arena, parser.interner, null);
+    try surface.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), surface.errors.items.len);
+    var desugarer = Desugarer.init(arena, parser.interner, &surface.graph);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    const collector = try arena.create(Collector);
+    collector.* = try Collector.init(arena, parser.interner, null);
+    try collector.collectProgram(&desugared);
+    const checker = try arena.create(TypeChecker);
+    checker.* = try TypeChecker.init(arena, parser.interner, &collector.graph);
+    try checker.checkProgram(&desugared);
+    return .{ .source = source, .interner = parser.interner, .desugared = desugared, .checker = checker };
+}
+
+const struct_update_declarations_for_test =
+    \\pub struct Shapes.Box {
+    \\  width :: i64
+    \\  height :: i64
+    \\}
+    \\
+    \\pub struct Box {
+    \\  height :: i64
+    \\  weight :: i64
+    \\}
+    \\
+    \\pub struct Child extends Box {
+    \\  weight :: i64
+    \\  age :: i64
+    \\}
+    \\
+    \\pub struct Shapes.Slot(content) {
+    \\  value :: content
+    \\  step :: i64
+    \\}
+    \\
+    \\pub struct Shapes.Only {
+    \\  size :: i64
+    \\}
+    \\
+    \\pub struct Outer {
+    \\  struct Inner {
+    \\    left :: i64
+    \\    right :: i64
+    \\  }
+    \\}
+    \\
+    \\pub struct Shape {
+    \\  sides :: i64
+    \\}
+    \\
+    \\pub struct Shape.Square extends Shape {
+    \\  sides :: i64 = 4
+    \\}
+    \\
+    \\pub struct Circle extends Shape {
+    \\  radius :: i64
+    \\}
+    \\
+    \\
+;
+
+/// `struct_update_declarations_for_test` and a function that binds
+/// `expression`, which can use a parameter `base` of the type `base_type`.
+fn structUpdateSourceForTest(arena: std.mem.Allocator, base_type: []const u8, expression: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}pub struct Test {{\n  pub fn run(base :: {s}) -> Nil {{\n    _value = {s}\n    nil\n  }}\n}}\n", .{
+        struct_update_declarations_for_test, base_type, expression,
+    });
+}
+
+test "a struct update sets every field of the struct that its full name names" {
+    const cases = [_]struct { base_type: []const u8, update: []const u8, copied: []const []const u8, set: []const u8 }{
+        .{ .base_type = "Shapes.Box", .update = "%Shapes.Box{base | height: 3}", .copied = &.{"width"}, .set = "height" },
+        .{ .base_type = "Shapes.Box", .update = "(%{base | width: 3} :: Shapes.Box)", .copied = &.{"height"}, .set = "width" },
+        .{ .base_type = "Box", .update = "%Box{base | height: 3}", .copied = &.{"weight"}, .set = "height" },
+        .{ .base_type = "Inner", .update = "%Inner{base | right: 3}", .copied = &.{"left"}, .set = "right" },
+        .{ .base_type = "Inner", .update = "%Outer.Inner{base | right: 3}", .copied = &.{"left"}, .set = "right" },
+        // The child repeats a field of its parent, which is one field.
+        .{ .base_type = "Child", .update = "%Child{base | age: 3}", .copied = &.{ "height", "weight" }, .set = "age" },
+        .{ .base_type = "Shapes.Slot(i64)", .update = "%Shapes.Slot(i64){base | value: 3}", .copied = &.{"step"}, .set = "value" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in {s}\n", .{case.update});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const checked = try desugarAndCheckForTest(arena.allocator(), try structUpdateSourceForTest(arena.allocator(), case.base_type, case.update));
+        try std.testing.expectEqual(@as(usize, 0), checked.checker.errors.items.len);
+
+        const structs = checked.desugared.structs;
+        const update = structs[structs.len - 1].items[0].function.clauses[0].body.?[0].assignment.value.struct_expr;
+        try std.testing.expectEqual(@as(?*const ast.Expr, null), update.update_source);
+        try std.testing.expectEqual(case.copied.len + 1, update.fields.len);
+        for (update.fields) |field| {
+            const name = checked.interner.get(field.name);
+            if (std.mem.eql(u8, name, case.set)) {
+                try std.testing.expectEqual(@as(i64, 3), field.value.int_literal.value);
+                continue;
+            }
+            try std.testing.expectEqualStrings(name, checked.interner.get(field.value.field_access.field));
+            try std.testing.expectEqualStrings("base", checked.interner.get(field.value.field_access.object.var_ref.name));
+            for (case.copied) |copied| {
+                if (std.mem.eql(u8, name, copied)) break;
+            } else return error.TestUnexpectedField;
+        }
+    }
+}
+
+test "a struct update or literal that names no struct is refused where the name is written" {
+    // `Nope.Box`, `Box.Box`, `Outer.Box` and `Shapes.Inner` end in the name of
+    // a struct, and `Only` is how the name of one ends.
+    const names = [_][]const u8{ "Nope", "Nope.Box", "Box.Box", "Outer.Box", "Shapes.Inner", "Only" };
+    for (names) |name| {
+        for ([_]enum { update, annotated_update, literal }{ .update, .annotated_update, .literal }) |form| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const expression = switch (form) {
+                .update => try std.fmt.allocPrint(alloc, "%{s}{{base | size: 3}}", .{name}),
+                .annotated_update => try std.fmt.allocPrint(alloc, "(%{{base | size: 3}} :: {s})", .{name}),
+                .literal => try std.fmt.allocPrint(alloc, "%{s}{{size: 3}}", .{name}),
+            };
+            errdefer std.debug.print("in {s}\n", .{expression});
+            const checked = try desugarAndCheckForTest(alloc, try structUpdateSourceForTest(alloc, "Shapes.Only", expression));
+            try checked.expectOnlyError(try std.fmt.allocPrint(alloc, "I cannot find a type named `{s}`", .{name}), name);
+        }
+    }
+}
+
+test "a struct update is held to the struct's fields and type parameters like a literal" {
+    const cases = [_]struct { base_type: []const u8, expression: []const u8, message: []const u8, location: []const u8 }{
+        .{ .base_type = "Box", .expression = "%Box{base | depth: 3}", .message = "unknown field `depth` in struct `Box`", .location = "3" },
+        .{ .base_type = "Box", .expression = "%Box{base | height: 3, height: 4}", .message = "field `height` of struct `Box` is set twice", .location = "4" },
+        .{ .base_type = "Box", .expression = "%Box{height: 3, weight: 5, height: 4}", .message = "field `height` of struct `Box` is set twice", .location = "4" },
+        // `Shape.Square` has a default for the field, its parent has none.
+        .{ .base_type = "Circle", .expression = "%Circle{radius: 3}", .message = "missing required field `sides` in struct `Circle`", .location = "%Circle{radius: 3}" },
+        .{ .base_type = "Shapes.Slot(i64)", .expression = "%Shapes.Slot(i64){base | value: \"text\"}", .message = "field `value` expects `i64`, got `String`", .location = "\"text\"" },
+        .{ .base_type = "Shapes.Slot(i64)", .expression = "%Shapes.Slot(i64, i64){base | value: 3}", .message = "`Shapes.Slot` expects 1 type parameter, got 2", .location = "%Shapes.Slot(i64, i64){base | value: 3}" },
+        .{ .base_type = "Shapes.Slot(i64)", .expression = "%Shapes.Slot(){base | value: 3}", .message = "`Shapes.Slot` expects 1 type parameter, got 0", .location = "%Shapes.Slot(){base | value: 3}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in {s}\n", .{case.expression});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const checked = try desugarAndCheckForTest(arena.allocator(), try structUpdateSourceForTest(arena.allocator(), case.base_type, case.expression));
+        try checked.expectOnlyError(case.message, case.location);
+    }
 }

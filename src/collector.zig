@@ -1590,8 +1590,7 @@ pub const Collector = struct {
             }
 
             // Detect cycles: walk the parent chain and check for self-reference
-            if (sd.name.parts.len == 0) continue;
-            const child_name = sd.name.parts[0];
+            const child_name = type_entry.name;
             var visited_parents = std.AutoHashMap(ast.StringId, void).init(self.allocator);
             defer visited_parents.deinit();
             var current_parent: ?ast.StringId = parent_name;
