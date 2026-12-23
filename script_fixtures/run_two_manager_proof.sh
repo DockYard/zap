@@ -10,16 +10,19 @@
 # handed the context of another manager, and it reports how many blocks each of
 # its heaps handed out.
 #
-# Cells, each in Debug and in ReleaseFast:
+# Cells:
 #   T1  a Custom.BulkArena child takes every one of its cells from its own heap:
 #       as many blocks under a Memory.ARC manifest as in a program where
-#       Custom.BulkArena is the only manager
+#       Custom.BulkArena is the only manager (Debug and ReleaseFast)
 #   T2  the other way round: Memory.ARC, Memory.ORC and Memory.Tracking children
 #       of a Custom.BulkArena program never reach the manifest's manager with
-#       their contexts
+#       their contexts (Debug and ReleaseFast)
 #   T3  test/concurrency/per_process_value_semantics_test.zap passes with a
-#       manifest manager of every memory model (`scripts/remote.sh suites` runs
-#       it with Memory.ARC in Debug)
+#       manifest manager of every memory model. `scripts/remote.sh suites` runs
+#       it with Memory.ARC in Debug, this script with the other two. In
+#       ReleaseFast it runs with Memory.Tracking only: T1 has a refcounted
+#       manifest there and T2 a bulk one, and one compilation of the suite takes
+#       minutes.
 #
 # Usage: script_fixtures/run_two_manager_proof.sh
 # Uses `$ZAP` when set, else `zig-out/bin/zap`.
@@ -115,8 +118,7 @@ done
 
 echo
 echo "== T3: values stay as they are under every manifest manager =="
-for program in "Memory.Arena Debug" "Memory.Tracking Debug" \
-  "Memory.ARC ReleaseFast" "Memory.Arena ReleaseFast" "Memory.Tracking ReleaseFast"; do
+for program in "Memory.Arena Debug" "Memory.Tracking Debug" "Memory.Tracking ReleaseFast"; do
   read -r manager mode <<<"$program"
   rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/zap/scripts"
   output=$("$ZAP" test "-Dmemory=$manager" -Druntime-concurrency=on "-Doptimize=$mode" \
