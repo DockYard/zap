@@ -89,7 +89,7 @@
 //!   Zig computes the address of a thread-local once per function, so the
 //!   fiber goes on with the variable of the first thread: that thread's
 //!   current scheduler, or the heap of the process it runs now. The fork
-//!   computes the address at each access.
+//!   computes the address again after everything that may suspend a fiber.
 //!
 //! The canary tests at the end of this file fail under a compiler with either
 //! defect. The `test-kernel` build step runs them in ReleaseFast too, for
