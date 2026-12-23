@@ -793,3 +793,32 @@ test "P0-09 runtime_os: the host's thread-stack segment holds the caller and the
     // A buffer too small for every segment is a failure, never a truncation.
     try std.testing.expect(Backend.imageWritableRanges(buffer[0 .. ranges.len - 1]) == null);
 }
+
+/// Uses `remaining` more pages of stack. Returns whether `segment` holds the
+/// deepest one.
+noinline fn segmentHoldsStackBelow(segment: AbiV1.ZapRootRangeV1, remaining: usize) bool {
+    var page: [4096]u8 = undefined;
+    page[0] = 0;
+    std.mem.doNotOptimizeAway(&page);
+    if (remaining != 0) return segmentHoldsStackBelow(segment, remaining - 1);
+    return segment.low <= @intFromPtr(&page) and @intFromPtr(&page) < segment.high;
+}
+
+// The runtime asks for the image thread's segment once, at startup, and the
+// thread's stack grows after that. musl's answer ends where the stack ends at
+// the moment of the question, glibc's where the stack may end.
+test "P0-09 runtime_os: the main thread's segment holds its stack at any later depth" {
+    if (comptime !Backend.caps.supports_thread_stack_bounds) return error.SkipZigTest;
+    const segment = Backend.threadStackSegment() orelse return error.ThreadStackSegmentUnavailable;
+    try std.testing.expect(segmentHoldsStackBelow(segment, 0));
+    try std.testing.expect(segmentHoldsStackBelow(segment, 512));
+}
+
+// `scripts/remote.sh mac kernel` runs this file's tests with an inserted
+// library too, which dyld loads before the program.
+test "P0-09 runtime_os: the image slide is the program's own" {
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+    // In the file, a program begins right after the 4 GiB that it keeps
+    // unmapped.
+    try std.testing.expectEqual(0x1_0000_0000, @intFromPtr(&std.c._mh_execute_header) - Backend.imageSlide());
+}

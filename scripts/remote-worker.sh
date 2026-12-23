@@ -362,6 +362,9 @@ build_mac_kernel() {
   local mode status=0 builds=()
   mkdir -p "$lane_dir/mac/kernel"
   cd "$tree"
+  run_logged mac-runtime-os 1 timeout 900 "$zig" test -target aarch64-macos -lc --test-no-exec \
+    "-femit-bin=$lane_dir/mac/kernel/runtime-os" --cache-dir "$lane_dir/cache/local" --global-cache-dir "$lane_dir/cache/global" \
+    src/runtime_os/posix.zig || { report_failure "macOS runtime_os tests" mac-runtime-os; status=1; }
   for mode in Debug ReleaseFast; do
     run_logged "mac-kernel-$mode" 1 timeout 900 "$zig" test -target aarch64-macos -lc -fstack-check "-O$mode" --test-no-exec \
       "-femit-bin=$lane_dir/mac/kernel/kernel-$mode" --cache-dir "$lane_dir/cache/local" --global-cache-dir "$lane_dir/cache/global" \
