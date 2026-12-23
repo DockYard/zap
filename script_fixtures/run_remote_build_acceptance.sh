@@ -8,7 +8,8 @@
 #   1) a command runs on the build machine, in the synced tree
 #   2) arguments arrive unchanged (spaces, quotes)
 #   3) the command's exit status is returned
-#   4) git data, scratch and build output are not synced
+#   4) git data, scratch and build output are not synced, and a change to them
+#      keeps no command waiting for the running ones
 #   5) a command over its time limit is ended and returns 124
 #   6) a background process a command leaves behind is ended with it, and what
 #      it leaves in $TMPDIR is deleted
@@ -19,7 +20,7 @@
 #  10) an uncommitted file is synced, and disappears there once deleted here
 #  11) two commands started together after an edit run at the same time
 #
-# Cells 1 to 9 use the same tree, so they run side by side.
+# Cell 1 syncs the tree. Cells 2 to 9 use that tree, so they run side by side.
 #
 # Usage: script_fixtures/run_remote_build_acceptance.sh
 # Needs `git config zap.buildHost <ssh-host>`; without it the run fails.
@@ -72,8 +73,9 @@ cell_3() {
 cell_4() {
   mkdir -p tmp zig-out
   touch "tmp/$probe_file" "zig-out/$probe_file"
-  check "4) git data, scratch and build output are not synced" "none" \
-    "$("$remote" run sh -c 'ls -d .git "tmp/$1" "zig-out/$1" 2>/dev/null | head -1 | grep . || echo none' sh "$probe_file" 2>/dev/null)"
+  check "4a) git data, scratch and build output are not synced" "none" \
+    "$("$remote" run sh -c 'ls -d .git "tmp/$1" "zig-out/$1" 2>/dev/null | head -1 | grep . || echo none' sh "$probe_file" 2> "$output_dir/ignored-err")"
+  check "4b) a change to them keeps no command waiting" "" "$(cat "$output_dir/ignored-err")"
   rm -f "tmp/$probe_file" "zig-out/$probe_file"
   rmdir tmp zig-out 2>/dev/null
 }
@@ -147,15 +149,16 @@ cell_11() {
 }
 
 echo "== remote build acceptance =="
-for cell in 1 2 3 4 5 6 7 8 9; do
+cell_1 > "$output_dir/results" 2>&1
+for cell in 2 3 4 5 6 7 8 9; do
   "cell_$cell" > "$output_dir/cell-$cell" 2>&1 &
 done
 wait
-for cell in 1 2 3 4 5 6 7 8 9; do cat "$output_dir/cell-$cell"; done > "$output_dir/results"
+for cell in 2 3 4 5 6 7 8 9; do cat "$output_dir/cell-$cell"; done >> "$output_dir/results"
 { cell_10; cell_11; } >> "$output_dir/results" 2>&1
 cat "$output_dir/results"
 
-if [ "$(grep -c '^  PASS: ' "$output_dir/results")" = 18 ] && [ "$(grep -vc '^  PASS: ' "$output_dir/results")" = 0 ]; then
+if [ "$(grep -c '^  PASS: ' "$output_dir/results")" = 19 ] && [ "$(grep -vc '^  PASS: ' "$output_dir/results")" = 0 ]; then
   echo "remote build acceptance: PASS"
 else
   echo "remote build acceptance: FAIL"

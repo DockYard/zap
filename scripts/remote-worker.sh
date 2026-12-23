@@ -458,10 +458,11 @@ case $command in
     # Commands of one worktree may run together. The tree changes only while
     # none runs, and a command runs only in a tree equal to its client's copy.
     # When another command holds the tree it may be bringing it to that same
-    # state, so look again instead of waiting for that command to end.
+    # state, so look again instead of waiting for that command to end. The time
+    # of a directory changes with files that are not copied, so it is ignored.
     exec 8> "$lane_dir/tree.lock"
     flock --shared 8
-    update=(rsync --archive --delete --exclude-from="$copy/scripts/remote-excludes.txt" "$copy/" "$tree/")
+    update=(rsync --archive --omit-dir-times --delete --exclude-from="$copy/scripts/remote-excludes.txt" "$copy/" "$tree/")
     announced=""
     while [ -n "$("${update[@]}" --dry-run --itemize-changes)" ]; do
       if flock --nonblock 8; then
