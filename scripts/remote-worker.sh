@@ -3,17 +3,24 @@
 # starts it. It starts from the copy its client just made and does everything
 # in the worktree's own directory:
 #
-#   zap-build/lanes/<worktree>/incoming/*  one copy per client, gone once used
+#   zap-build/lanes/<worktree>/jobs/<job>  one command: the client's `copy`, the
+#                                          output (`out`, `err`), how it ended
+#                                          (`status`), and `alive`, which is as
+#                                          old as the client's last sign of life
 #   zap-build/lanes/<worktree>/tree        what commands run in
-#   zap-build/lanes/<worktree>/{cache,install,mac,home,logs}
+#   zap-build/lanes/<worktree>/{cache,install,steps,mac,home,logs}
 #   zap-build/toolchains/llvm-21.1.8/<target>-baseline
 #   zap-build/toolchains/fork/<commit>/{linux,macos,src}
 set -euo pipefail
 
 copy=$(cd "$(dirname "$0")/.." && pwd)
 case $copy in
-  */incoming/*) incoming=$copy lane_dir=$(dirname "$(dirname "$copy")") ;;
-  *) incoming="" lane_dir=$(dirname "$copy") ;; # one of our own --suite, --acceptance-script or --zir-shard processes
+  */jobs/*/copy)
+    job_dir=$(dirname "$copy")
+    lane_dir=$(dirname "$(dirname "$job_dir")")
+    export ZAP_JOB=$(basename "$job_dir")
+    ;;
+  *) lane_dir=$(dirname "$copy") ;; # one of our own --suite, --acceptance-script or --zir-shard processes
 esac
 build_root=$(dirname "$(dirname "$lane_dir")")
 tree=$lane_dir/tree
@@ -22,17 +29,8 @@ logs=$lane_dir/logs
 zap=$lane_dir/install/bin/zap
 slot_dir=$build_root/slots
 slot_count=$(nproc)
-
-# ---------------------------------------------------------------------------
-# One scope per command: a memory limit, and nothing left running afterwards
-# ---------------------------------------------------------------------------
-
-if [ -z "${ZAP_REMOTE_SCOPE:-}" ]; then
-  export ZAP_REMOTE_SCOPE="zap-$(basename "$lane_dir")-$$"
-  exec systemd-run --user --scope --quiet --collect --unit="$ZAP_REMOTE_SCOPE" \
-    -p MemoryMax=64G -p MemorySwapMax=0 -p TimeoutStopSec=5 -- bash "$0" "$@"
-fi
-scratch=/dev/shm/$ZAP_REMOTE_SCOPE
+unit=zapjob-$(basename "$lane_dir")-$ZAP_JOB
+scratch=/dev/shm/zapjob-$ZAP_JOB # short, because socket paths have a limit
 
 # Extracted Zig libraries are read-only, which stops a plain rm.
 remove() {
@@ -42,13 +40,56 @@ remove() {
   fi
 }
 
-end_everything_else() {
-  local status=$? process
-  for process in $(cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cgroup.procs"); do
-    [ "$process" = "$$" ] || kill -KILL "$process" 2> /dev/null || true
-  done
+# ---------------------------------------------------------------------------
+# Jobs: every command is a systemd service, so it has a memory limit, outlives
+# a connection, and leaves nothing running
+# ---------------------------------------------------------------------------
+
+start_job() { # start_job <time limit of `run`> <lease> <command> [arguments]
+  if [ ! -e "/var/lib/systemd/linger/$(id -un)" ]; then
+    echo "error: run this once on the build machine, or no command outlives its connection: loginctl enable-linger" >&2
+    exit 2
+  fi
+  mkdir "$job_dir/started" 2> /dev/null || return 0 # asked again, because our answer got lost
+  touch "$job_dir/out" "$job_dir/err" "$job_dir/alive"
+  # Beyond the memory limit, the settings give a command what a login gives it.
+  systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" \
+    -p MemoryMax=64G -p MemorySwapMax=0 -p OOMPolicy=continue -p KillSignal=SIGKILL \
+    -p IgnoreSIGPIPE=no -p LimitNOFILE=500000 -p LimitMEMLOCK=infinity \
+    -p "StandardOutput=append:$job_dir/out" -p "StandardError=append:$job_dir/err" \
+    -p "ExecStopPost=$BASH $copy/scripts/remote-worker.sh --finish" \
+    --setenv="ZAP_REMOTE_TIMEOUT=$1" --setenv="ZAP_REMOTE_LEASE=$2" -- "$BASH" "$copy/scripts/remote-worker.sh" "${@:3}"
+}
+
+# systemd runs this once every process of the job is gone, however it ended.
+finish_job() {
+  echo "$EXIT_CODE $EXIT_STATUS" > "$job_dir/status"
   remove "$scratch"
-  remove "$incoming"
+}
+
+# Prints a job's output after what its client already has until the job ends,
+# and exits with its status, or with 255 when the client is silent.
+follow_job() { # follow_job <bytes of `out` the client has> <bytes of `err`>
+  local main_process out_process how="" status="" follow=()
+  trap 'exit 255' TERM
+  trap 'kill $(jobs -p) 2> /dev/null' EXIT
+  (
+    while read -r -t 60 _; do touch "$job_dir/alive"; done
+    kill "$$"
+  ) <&0 > /dev/null 2>&1 &
+  main_process=$(systemctl --user show --property=MainPID --value "$unit.service")
+  [ "$main_process" = 0 ] || follow=(--follow --sleep-interval=0.2 "--pid=$main_process")
+  tail "${follow[@]}" --bytes="+$(($1 + 1))" "$job_dir/out" &
+  out_process=$!
+  tail "${follow[@]}" --bytes="+$(($2 + 1))" "$job_dir/err" >&2 &
+  wait "$out_process" "$!"
+  until [ "$(systemctl --user show --property=ActiveState --value "$unit.service")" = inactive ]; do sleep 0.1; done
+  [ ! -e "$job_dir/status" ] || read -r how status < "$job_dir/status"
+  if [ "$how" != exited ]; then
+    echo "error: the command was ended on the build machine before it finished" >&2
+    exit 137
+  fi
+  [ "$status" != 255 ] || status=254 # 255 means a lost connection to the client
   exit "$status"
 }
 
@@ -71,7 +112,7 @@ use_toolchain() {
   fork_flags=(-Dzig-fork-root="$toolchain/src" -Dzig-lib-dir="$toolchain/src/lib"
     --cache-dir "$lane_dir/cache/local" --global-cache-dir "$lane_dir/cache/global")
   linux_flags=("${fork_flags[@]}" -Dzap-compiler-lib="$toolchain/linux/lib/libzap_compiler.a"
-    -Dllvm-lib-path="$llvm/aarch64-linux-gnu-baseline/lib" --prefix "$lane_dir/install")
+    -Dllvm-lib-path="$llvm/aarch64-linux-gnu-baseline/lib")
   export ZAP_ZIG_LIB_DIR=$toolchain/src/lib
 }
 
@@ -119,7 +160,7 @@ report_failure() { # report_failure <what> <log name>
 build_zap() {
   local start=$SECONDS
   cd "$tree"
-  if ! run_logged zap timeout 1800 "$zig" build install -Doptimize=ReleaseSafe "${linux_flags[@]}"; then
+  if ! run_logged zap timeout 1800 "$zig" build install -Doptimize=ReleaseSafe "${linux_flags[@]}" --prefix "$lane_dir/install"; then
     report_failure "zap build" zap
     return 1
   fi
@@ -194,12 +235,13 @@ compare_with_reference() {
 }
 
 # run_build_step <name> <zig build step> <time limit> [flags...]
+# The steps install a Debug zap, so not where the other commands have theirs.
 run_build_step() {
   local name=$1 step=$2 limit=$3 start=$SECONDS status=0
   shift 3
   private_home
   cd "$tree"
-  run_logged "$name" timeout "$limit" "$zig" build "$step" "${linux_flags[@]}" "$@" --summary all || status=1
+  run_logged "$name" timeout "$limit" "$zig" build "$step" "${linux_flags[@]}" --prefix "$lane_dir/steps" "$@" --summary all || status=1
   [ "$status" = 0 ] || report_failure "$name" "$name"
   echo "$name: $(grep 'Build Summary' "$logs/$name.log" || echo 'no summary') ($((SECONDS - start)) s)"
   return "$status"
@@ -215,7 +257,8 @@ run_zir_tests() {
   local start=$SECONDS status=0
   rm -rf "$logs/zir-test"
   cd "$tree"
-  if ! run_logged zir-test/build timeout 1800 "$zig" build zir-test-binary -Doptimize=ReleaseSafe "${linux_flags[@]}" ${1:+"-Dzir-test-filter=$1"}; then
+  if ! run_logged zir-test/build timeout 1800 "$zig" build zir-test-binary -Doptimize=ReleaseSafe "${linux_flags[@]}" \
+    --prefix "$lane_dir/install" ${1:+"-Dzir-test-filter=$1"}; then
     report_failure "zir-test build" zir-test/build
     return 1
   fi
@@ -250,7 +293,7 @@ run_acceptance() {
 }
 
 run_command() {
-  export HOME=$lane_dir/home ZAP=$zap PATH="$(dirname "$zig"):$PATH"
+  export HOME=$lane_dir/home TMPDIR=$scratch ZAP=$zap PATH="$(dirname "$zig"):$PATH"
   export XDG_CACHE_HOME=$HOME/cache
   mkdir -p "$HOME"
   cd "$tree"
@@ -297,7 +340,7 @@ build_mac_kernel() {
 # files reuses the rest, and appears under its commit only once it is complete.
 build_toolchain() {
   local commit home work output start=$SECONDS
-  commit=$(fork_commit "$incoming")
+  commit=$(fork_commit "$copy")
   home=$build_root/toolchains
   output=$home/fork/${commit:0:12}
   if [ -d "$output" ]; then
@@ -330,13 +373,16 @@ build_toolchain() {
 
 show_status() {
   echo "load $(cut -d' ' -f1-3 /proc/loadavg) on $slot_count cores; memory $(free -g | awk 'NR==2 {print $7}') GB free; disk $(df -h --output=avail "$build_root" | tail -1 | tr -d ' ') free"
-  echo "running: $(systemctl --user list-units --type=scope --no-legend --plain 'zap-*' | awk '{print $1}' | grep -v "^$ZAP_REMOTE_SCOPE" | paste -sd' ' || true)"
+  echo "running: $(systemctl --user list-units --type=service --no-legend --plain 'zapjob-*' | awk '{print $1}' | grep -vxF "$unit.service" | paste -sd' ' || true)"
   du -sh "$build_root"/lanes/* "$build_root"/toolchains | sed "s#$build_root/##"
 }
 
 # ---------------------------------------------------------------------------
 
 case $1 in
+  --start) start_job "${@:2}" && exit ;;
+  --finish) finish_job && exit ;;
+  --follow) follow_job "$2" "$3" ;;
   --suite | --acceptance-script | --zir-shard)
     use_toolchain
     trap 'remove "$HOME"' EXIT
@@ -349,18 +395,20 @@ case $1 in
     ;;
 esac
 
-# The client holds our standard input open for as long as it lives.
-(cat > /dev/null && systemctl --user stop "$ZAP_REMOTE_SCOPE.scope") <&0 &
+(
+  while [ $(($(date +%s) - $(stat -c %Y "$job_dir/alive"))) -lt "$ZAP_REMOTE_LEASE" ]; do sleep 10; done
+  echo "error: ending this command, because nothing came from its client for $ZAP_REMOTE_LEASE s" >&2
+  systemctl --user stop "$unit.service"
+) &
 disown
-exec < /dev/null
-trap end_everything_else EXIT
 mkdir -p "$scratch" "$logs" "$slot_dir" "$tree"
 
-# What commands left behind when their connection broke.
-find "$lane_dir/incoming" -mindepth 1 -maxdepth 1 -cmin +120 -exec rm -rf {} +
-for stale in /dev/shm/zap-*; do
-  systemctl --user is-active --quiet "$(basename "$stale").scope" || remove "$stale"
-done
+# Jobs that ended an hour ago, and those that never got to start.
+(
+  flock --nonblock 6 || exit 0
+  find "$lane_dir/jobs" -mindepth 2 -maxdepth 2 -name status -mmin +60 -printf '%h\0' | xargs -0 --no-run-if-empty rm -rf
+  find "$lane_dir/jobs" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +
+) 6> "$lane_dir/jobs.lock"
 
 command=$1
 shift
@@ -375,7 +423,7 @@ case $command in
     # state, so look again instead of waiting for that command to end.
     exec 8> "$lane_dir/tree.lock"
     flock --shared 8
-    update=(rsync --archive --delete --exclude-from="$incoming/scripts/remote-excludes.txt" "$incoming/" "$tree/")
+    update=(rsync --archive --delete --exclude-from="$copy/scripts/remote-excludes.txt" "$copy/" "$tree/")
     announced=""
     while [ -n "$("${update[@]}" --dry-run --itemize-changes)" ]; do
       if flock --nonblock 8; then
