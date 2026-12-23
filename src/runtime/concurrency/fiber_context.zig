@@ -75,15 +75,25 @@
 //!
 //! ## Toolchain requirement
 //!
-//! `std.Io.fiber.contextSwitch` declares an aarch64 `.x30` clobber that
-//! ONLY the Zap Zig fork at or after commit `6a425dbaeb` (which subsumes
-//! `74c0b87fe5`) translates to LLVM's `~{lr}`. Stock Zig 0.16.0 silently
-//! drops the clobber, and LLVM then keeps live values in x30 across the
-//! switch — every OPTIMIZED build of this module miscompiles (E9 "FORK
-//! BUG" section of `docs/concurrency-bench-results.md`). Build the kernel
-//! with the fork compiler. The miscompilation canary test in this file
-//! fails loudly under an unfixed compiler at ReleaseFast; the `test-kernel`
-//! build step runs it in ReleaseFast for exactly that reason.
+//! Build the kernel with the Zap Zig fork, at the commit which
+//! `.zig-fork-commit` names. Stock Zig 0.16.0 miscompiles fibers:
+//!
+//! * **Lost registers.** Other fibers run before
+//!   `std.Io.fiber.contextSwitch` returns, so its clobbers have to name every
+//!   register in which the compiler can keep a value. Stock Zig drops the
+//!   clobber of x30 (E9 "FORK BUG" section of
+//!   `docs/concurrency-bench-results.md`), and its std names neither x18,
+//!   which only some systems reserve, nor the condition flags. Every
+//!   optimized build is affected.
+//! * **Stale thread-locals.** A fiber may be resumed by another thread. Stock
+//!   Zig computes the address of a thread-local once per function, so the
+//!   fiber goes on with the variable of the first thread: that thread's
+//!   current scheduler, or the heap of the process it runs now. The fork
+//!   computes the address at each access.
+//!
+//! The canary tests at the end of this file fail under a compiler with either
+//! defect. The `test-kernel` build step runs them in ReleaseFast too, for
+//! exactly that reason.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1129,4 +1139,130 @@ test "FiberContext: miscompilation canary — live values across many switches (
         expectedCanaryChecksum(second_workload.salt, yield_budget),
         second_workload.final_checksum,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Switch canaries.
+//
+// The canary above finds a register which the switch loses only if the
+// compiler happens to keep something in it. These two provoke it. One holds
+// more live values across a switch than the compiler has registers, and the
+// other side overwrites every register: a register which the compiler
+// allocates but believes to be preserved comes back wrong. The other reads a
+// thread-local on both sides of a switch that moves the fiber to another
+// thread. Neither needs a crash to fail.
+// ---------------------------------------------------------------------------
+
+/// More values than the compiler has general registers, so that it keeps one
+/// in every register which it believes the switch preserves.
+const register_canary_value_count = 40;
+
+const RegisterCanary = struct {
+    before: [register_canary_value_count]u64 = undefined,
+    after: [register_canary_value_count]u64 = @splat(0),
+    countdown: u64 = undefined,
+    countdown_ended: bool = false,
+};
+
+/// The context on the other side of the register canary's switch.
+const RegisterOverwriter = extern struct {
+    context: fork_fiber.Context,
+    /// What it leaves in the registers. The canary may keep a pointer in a lost
+    /// register and must not crash then, so this is the address of a second
+    /// canary, which nobody reads.
+    decoy: *RegisterCanary,
+};
+
+/// Overwrites every register, clears the zero flag, and switches back.
+fn overwriteRegisters() callconv(.naked) noreturn {
+    const overwrite_general_registers = comptime moves: {
+        @setEvalBranchQuota(100_000);
+        var moves: []const u8 = "";
+        for (2..31) |number| {
+            if (number == 18 and builtin.os.tag.isDarwin()) continue; // the system's register
+            if (number == 29) continue; // the frame pointer, which a switch restores
+            moves = moves ++ std.fmt.comptimePrint("mov x{d}, x0\n", .{number});
+        }
+        break :moves moves;
+    };
+    // x1 holds the message of the switch which came here: the contexts of the
+    // canary and of this function. It is also the result of the canary's
+    // switch, which the canary ignores, so it can hold the address to return to.
+    asm volatile (
+        \\ldp x2, x0, [x1]
+        \\ldr x0, [x0, %[decoy_offset]]
+        \\ldp x3, fp, [x2]
+        \\ldr x1, [x2, #16]
+        \\mov sp, x3
+        \\
+    ++ overwrite_general_registers ++
+        \\cmp x0, #0
+        \\br x1
+        :
+        : [decoy_offset] "i" (@offsetOf(RegisterOverwriter, "decoy")),
+    );
+}
+
+noinline fn holdValuesAcrossSwitch(canary: *volatile RegisterCanary, message: *const fork_fiber.Switch) void {
+    var values: [register_canary_value_count]u64 = undefined;
+    inline for (&values, 0..) |*value, index| value.* = canary.before[index];
+    // The countdown is stored before the switch and tested after it, which
+    // lets the compiler use the flags of the subtraction for the test.
+    const countdown = canary.countdown - 1;
+    canary.countdown = countdown;
+    _ = fork_fiber.contextSwitch(message);
+    canary.countdown_ended = countdown == 0;
+    inline for (values, 0..) |value, index| canary.after[index] = value;
+}
+
+test "FiberContext: the switch preserves every register the compiler relies on" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    var canary = RegisterCanary{ .countdown = 1 };
+    for (&canary.before, 1..) |*value, number| value.* = number *% 0x9E3779B97F4A7C15;
+    var decoy = RegisterCanary{};
+    var canary_context: fork_fiber.Context = undefined;
+    var overwriter = RegisterOverwriter{
+        .context = .{ .sp = 0, .fp = 0, .pc = @intFromPtr(&overwriteRegisters) },
+        .decoy = &decoy,
+    };
+
+    holdValuesAcrossSwitch(&canary, &.{ .old = &canary_context, .new = &overwriter.context });
+
+    try testing.expectEqualSlices(u64, &canary.before, &canary.after);
+    try testing.expect(canary.countdown_ended);
+}
+
+threadlocal var canary_thread_number: u32 = 0;
+
+fn threadLocalCanaryEntry(execution: *FiberExecution, argument: ?*anyopaque) void {
+    const seen_thread_numbers: *[2]u32 = @ptrCast(@alignCast(argument.?));
+    seen_thread_numbers[0] = canary_thread_number;
+    execution.yield();
+    seen_thread_numbers[1] = canary_thread_number;
+}
+
+fn resumeOnThread(thread_number: u32, kernel_fiber: *KernelFiber, outcome: *ResumeOutcome) void {
+    canary_thread_number = thread_number;
+    var scheduler = SchedulerContext{};
+    outcome.* = resumeFiber(&scheduler, kernel_fiber);
+}
+
+test "FiberContext: a fiber reads the thread-locals of the thread which resumed it" {
+    var pool = StackPool.init(.{ .usable_size = 64 * 1024 });
+    defer pool.deinit();
+
+    var seen_thread_numbers: [2]u32 = undefined;
+    var kernel_fiber = try init(&pool, threadLocalCanaryEntry, &seen_thread_numbers);
+
+    var first_outcome: ResumeOutcome = undefined;
+    resumeOnThread(1, &kernel_fiber, &first_outcome);
+    try testing.expectEqual(ResumeOutcome.yielded, first_outcome);
+
+    var second_outcome: ResumeOutcome = undefined;
+    const other_thread = try std.Thread.spawn(.{}, resumeOnThread, .{ 2, &kernel_fiber, &second_outcome });
+    other_thread.join();
+    try testing.expectEqual(ResumeOutcome.finished, second_outcome);
+
+    try testing.expectEqual([2]u32{ 1, 2 }, seen_thread_numbers);
 }
