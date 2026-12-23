@@ -365,11 +365,55 @@ pub struct StructTest {
       assert(deeper.depth == 7)
     }
 
+    test("the new values of an update run in the order they are written") {
+      dotted = try { dotted_update_that_raises().label } rescue { error :: Error -> Error.message(error) }
+      assert(dotted == "height")
+      plain = try { Integer.to_string(plain_update_that_raises().height) } rescue { error :: Error -> Error.message(error) }
+      assert(plain == "weight")
+      annotated = try { annotated_update_that_raises().label } rescue { error :: Error -> Error.message(error) }
+      assert(annotated == "height")
+      written = try { literal_that_raises().label } rescue { error :: Error -> Error.message(error) }
+      assert(written == "height")
+    }
+
+    test("the fields that an update copies are read after its new values") {
+      parcel = %StructTest.Parcel{width: 10, height: 20, label: "lamp"}
+      larger = %StructTest.Parcel{parcel | height: parcel.width * 3, width: parcel.height * 2}
+      assert(larger.width == 40)
+      assert(larger.height == 30)
+      assert(larger.label == "lamp")
+    }
+
     test("a nested struct is updated by its own name and by its qualified name") {
       assert(StructTestShelf.update_by_own_name() == 1030)
       assert(StructTestShelf.update_by_qualified_name() == 1131)
     }
   }
+
+  # Every value in these four raises its own name, so the one that is rescued
+  # is the one that ran first. The structs declare their fields the other way
+  # around.
+
+  fn dotted_update_that_raises() -> StructTest.Parcel {
+    parcel = %StructTest.Parcel{}
+    %StructTest.Parcel{parcel | height: stopped("height"), width: stopped("width")}
+  }
+
+  fn plain_update_that_raises() -> Parcel {
+    parcel = %Parcel{}
+    %Parcel{parcel | weight: stopped("weight"), height: stopped("height")}
+  }
+
+  fn annotated_update_that_raises() -> StructTest.Parcel {
+    parcel = %StructTest.Parcel{}
+    (%{parcel | height: stopped("height"), width: stopped("width")} :: StructTest.Parcel)
+  }
+
+  fn literal_that_raises() -> StructTest.Parcel {
+    %StructTest.Parcel{height: stopped("height"), width: stopped("width")}
+  }
+
+  fn stopped(at :: String) -> i64 { raise(at) }
 
   fn update_x(point :: Point, new_x :: i64) -> Point {
     %Point{point | x: new_x}
