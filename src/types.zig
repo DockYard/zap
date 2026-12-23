@@ -10749,14 +10749,8 @@ pub const TypeChecker = struct {
                 return try self.store.addType(.{ .map = .{ .key = key_var, .value = value_var } });
             },
             .struct_expr => |se| {
-                // Resolve struct type from struct name annotation
-                if (se.struct_name.parts.len > 0) {
-                    const full_type_name_id = try self.internDottedStructName(se.struct_name);
-                    const simple_type_name_id = se.struct_name.parts[se.struct_name.parts.len - 1];
-                    const type_name_id = if (self.store.name_to_type.get(full_type_name_id) != null)
-                        full_type_name_id
-                    else
-                        simple_type_name_id;
+                if (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), se.struct_name)) |scope_type_id| {
+                    const type_name_id = self.graph.types.items[scope_type_id].name;
                     if (self.store.name_to_type.get(type_name_id)) |tid| {
                         const typ = self.store.getType(tid);
                         if (typ == .struct_type) {
@@ -10862,17 +10856,11 @@ pub const TypeChecker = struct {
                                                     // so we check the parent's AST
                                                     if (sd.parent) |parent_name| {
                                                         for (self.graph.types.items) |pte| {
-                                                            if (pte.kind == .struct_type) {
-                                                                const psd = pte.kind.struct_type;
-                                                                if (psd.name.parts.len > 0) {
-                                                                    const pn = psd.name.parts[0];
-                                                                    if (pn == parent_name) {
-                                                                        for (psd.fields) |pf| {
-                                                                            if (pf.name == req_field.name and pf.default != null) {
-                                                                                has_default = true;
-                                                                                break;
-                                                                            }
-                                                                        }
+                                                            if (pte.kind == .struct_type and pte.name == parent_name) {
+                                                                for (pte.kind.struct_type.fields) |pf| {
+                                                                    if (pf.name == req_field.name and pf.default != null) {
+                                                                        has_default = true;
+                                                                        break;
                                                                     }
                                                                 }
                                                             }
@@ -10899,7 +10887,20 @@ pub const TypeChecker = struct {
                                 }
                             }
                             // Check for extra fields not in struct
-                            for (se.fields) |provided| {
+                            for (se.fields, 0..) |provided, provided_index| {
+                                for (se.fields[0..provided_index]) |earlier| {
+                                    if (earlier.name != provided.name) continue;
+                                    try self.addRichError(
+                                        try std.fmt.allocPrint(self.allocator, "field `{s}` of struct `{s}` is set twice", .{
+                                            self.interner.get(provided.name),
+                                            self.interner.get(type_name_id),
+                                        }),
+                                        provided.value.getMeta().span,
+                                        "set again here",
+                                        null,
+                                    );
+                                    break;
+                                }
                                 var found = false;
                                 for (st.fields) |req_field| {
                                     if (req_field.name == provided.name) {
@@ -10969,6 +10970,11 @@ pub const TypeChecker = struct {
                             return instantiation.literal_type_id;
                         }
                     }
+                }
+                // An update is still one here only if desugaring found no
+                // struct whose fields it could copy.
+                if (se.update_source != null or (try self.resolveTypeReferenceTarget(se.struct_name)) == null) {
+                    try self.reportUnknownTypeReference(se.struct_name, se.struct_name.span);
                 }
                 // Infer field values even if type unknown
                 for (se.fields) |field| {
@@ -25754,6 +25760,8 @@ test "closure struct literal backfills any capture field type" {
     try store.name_to_type.put(closure_name, closure_type_id);
 
     const name_parts = [_]ast.StringId{closure_name};
+    const closure_decl = ast.StructDecl{ .meta = testNodeMeta(), .name = .{ .parts = &name_parts, .span = testNodeMeta().span } };
+    _ = try graph.registerType(closure_name, graph.prelude_scope, .{ .struct_type = &closure_decl }, &.{}, testNodeMeta().span);
     var value_expr = ast.Expr{ .int_literal = .{
         .meta = testNodeMeta(),
         .value = 42,
@@ -25799,6 +25807,8 @@ test "closure struct literal propagates backfill allocation failure" {
     try store.name_to_type.put(closure_name, closure_type_id);
 
     const name_parts = [_]ast.StringId{closure_name};
+    const closure_decl = ast.StructDecl{ .meta = testNodeMeta(), .name = .{ .parts = &name_parts, .span = testNodeMeta().span } };
+    _ = try graph.registerType(closure_name, graph.prelude_scope, .{ .struct_type = &closure_decl }, &.{}, testNodeMeta().span);
     var value_expr = ast.Expr{ .int_literal = .{
         .meta = testNodeMeta(),
         .value = 42,

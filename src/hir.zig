@@ -8606,6 +8606,9 @@ pub const HirBuilder = struct {
                 unreachable;
             },
             .struct_expr => |se| {
+                // Desugaring writes every update out as a literal, and the type
+                // checker refuses one whose struct it could not find.
+                if (se.update_source != null) return try self.reportUnloweredExpression(expr);
                 // Resolve struct type from struct name (e.g., %Point{x: 1, y: 2}).
                 // `declaration_type_id` is the bare struct/union TypeId
                 // (the type checker registered under `name_to_type`).
@@ -8615,14 +8618,8 @@ pub const HirBuilder = struct {
                 // bare declaration TypeId for concrete struct literals.
                 var declaration_type_id = types_mod.TypeStore.UNKNOWN;
                 var literal_type_id = types_mod.TypeStore.UNKNOWN;
-                if (se.struct_name.parts.len > 0) {
-                    const full_type_name_id = try self.internDottedStructName(se.struct_name);
-                    const simple_type_name_id = se.struct_name.parts[se.struct_name.parts.len - 1];
-                    const type_name_id = if (self.type_store.name_to_type.get(full_type_name_id) != null)
-                        full_type_name_id
-                    else
-                        simple_type_name_id;
-                    if (self.type_store.name_to_type.get(type_name_id)) |tid| {
+                if (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), se.struct_name)) |scope_type_id| {
+                    if (self.type_store.name_to_type.get(self.graph.types.items[scope_type_id].name)) |tid| {
                         declaration_type_id = tid;
                         literal_type_id = tid;
                     }
@@ -8682,9 +8679,7 @@ pub const HirBuilder = struct {
                         .value = value,
                     });
                 }
-                if (se.update_source == null) {
-                    try self.appendStructDefaults(&hir_fields, declaration_type_id);
-                }
+                try self.appendStructDefaults(&hir_fields, declaration_type_id);
                 return try self.create(Expr, .{
                     .kind = .{ .struct_init = .{
                         .type_id = literal_type_id,
