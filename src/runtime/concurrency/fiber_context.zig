@@ -85,6 +85,9 @@
 //!   `docs/concurrency-bench-results.md`), and its std names neither x18,
 //!   which only some systems reserve, nor the condition flags. Every
 //!   optimized build is affected.
+//! * **A lost message.** The switch takes its message in x1, and stock Zig's
+//!   std names x1 as a clobber too. The compiler then leaves out the
+//!   instruction which puts the message there, unless it is there already.
 //! * **Stale thread-locals.** A fiber may be resumed by another thread. Stock
 //!   Zig computes the address of a thread-local once per function, so the
 //!   fiber goes on with the variable of the first thread: that thread's
@@ -1150,18 +1153,28 @@ test "FiberContext: miscompilation canary — live values across many switches (
 // other side overwrites every register: a register which the compiler
 // allocates but believes to be preserved comes back wrong. The other reads a
 // thread-local on both sides of a switch that moves the fiber to another
-// thread. Neither needs a crash to fail.
+// thread. Neither needs a crash to fail, except for a switch that loses its
+// message, which goes to a random address.
 // ---------------------------------------------------------------------------
 
-/// More values than the compiler has general registers, so that it keeps one
-/// in every register which it believes the switch preserves.
+/// More values than the compiler has general registers or vector registers, so
+/// that it keeps one in every register which it believes the switch preserves.
 const register_canary_value_count = 40;
 
 const RegisterCanary = struct {
-    before: [register_canary_value_count]u64 = undefined,
-    after: [register_canary_value_count]u64 = @splat(0),
+    integers_before: [register_canary_value_count]u64 = undefined,
+    integers_after: [register_canary_value_count]u64 = @splat(0),
+    vectors_before: [register_canary_value_count]@Vector(2, u64) = undefined,
+    vectors_after: [register_canary_value_count]@Vector(2, u64) = @splat(@splat(0)),
     countdown: u64 = undefined,
     countdown_ended: bool = false,
+    /// Divided on both sides of the switch. On a CPU with SVE the compiler
+    /// divides vectors under a predicate register, which it sets only once if
+    /// it believes that the switch preserves it. A lane that is not set in the
+    /// predicate register keeps its dividend.
+    dividend: @Vector(4, u32) = .{ 100, 200, 300, 400 },
+    divisor: @Vector(4, u32) = .{ 10, 10, 10, 10 },
+    quotients: [2]@Vector(4, u32) = undefined,
 };
 
 /// The context on the other side of the register canary's switch.
@@ -1175,15 +1188,21 @@ const RegisterOverwriter = extern struct {
 
 /// Overwrites every register, clears the zero flag, and switches back.
 fn overwriteRegisters() callconv(.naked) noreturn {
-    const overwrite_general_registers = comptime moves: {
+    const overwrite_all = comptime instructions: {
         @setEvalBranchQuota(100_000);
-        var moves: []const u8 = "";
+        var instructions: []const u8 = "";
         for (2..31) |number| {
             if (number == 18 and builtin.os.tag.isDarwin()) continue; // the system's register
             if (number == 29) continue; // the frame pointer, which a switch restores
-            moves = moves ++ std.fmt.comptimePrint("mov x{d}, x0\n", .{number});
+            instructions = instructions ++ std.fmt.comptimePrint("mov x{d}, x0\n", .{number});
         }
-        break :moves moves;
+        for (0..32) |number| {
+            instructions = instructions ++ std.fmt.comptimePrint("dup v{d}.2d, x0\n", .{number});
+        }
+        if (builtin.cpu.has(.aarch64, .sve)) for (0..16) |number| {
+            instructions = instructions ++ std.fmt.comptimePrint("pfalse p{d}.b\n", .{number});
+        };
+        break :instructions instructions;
     };
     // x1 holds the message of the switch which came here: the contexts of the
     // canary and of this function. It is also the result of the canary's
@@ -1195,7 +1214,7 @@ fn overwriteRegisters() callconv(.naked) noreturn {
         \\ldr x1, [x2, #16]
         \\mov sp, x3
         \\
-    ++ overwrite_general_registers ++
+    ++ overwrite_all ++
         \\cmp x0, #0
         \\br x1
         :
@@ -1203,23 +1222,33 @@ fn overwriteRegisters() callconv(.naked) noreturn {
     );
 }
 
-noinline fn holdValuesAcrossSwitch(canary: *volatile RegisterCanary, message: *const fork_fiber.Switch) void {
-    var values: [register_canary_value_count]u64 = undefined;
-    inline for (&values, 0..) |*value, index| value.* = canary.before[index];
+/// `message` comes first so that it does not arrive in x1, where the switch
+/// takes it: the compiler has to move it there.
+noinline fn holdValuesAcrossSwitch(message: *const fork_fiber.Switch, canary: *volatile RegisterCanary) void {
+    canary.quotients[0] = canary.dividend / canary.divisor;
+    var integers: [register_canary_value_count]u64 = undefined;
+    inline for (&integers, 0..) |*integer, index| integer.* = canary.integers_before[index];
+    var vectors: [register_canary_value_count]@Vector(2, u64) = undefined;
+    inline for (&vectors, 0..) |*vector, index| vector.* = canary.vectors_before[index];
     // The countdown is stored before the switch and tested after it, which
     // lets the compiler use the flags of the subtraction for the test.
     const countdown = canary.countdown - 1;
     canary.countdown = countdown;
     _ = fork_fiber.contextSwitch(message);
     canary.countdown_ended = countdown == 0;
-    inline for (values, 0..) |value, index| canary.after[index] = value;
+    inline for (integers, 0..) |integer, index| canary.integers_after[index] = integer;
+    inline for (vectors, 0..) |vector, index| canary.vectors_after[index] = vector;
+    canary.quotients[1] = canary.dividend / canary.divisor;
 }
 
 test "FiberContext: the switch preserves every register the compiler relies on" {
     if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
 
     var canary = RegisterCanary{ .countdown = 1 };
-    for (&canary.before, 1..) |*value, number| value.* = number *% 0x9E3779B97F4A7C15;
+    for (&canary.integers_before, &canary.vectors_before, 1..) |*integer, *vector, number| {
+        integer.* = number *% 0x9E3779B97F4A7C15;
+        vector.* = .{ ~integer.*, integer.* +% 1 };
+    }
     var decoy = RegisterCanary{};
     var canary_context: fork_fiber.Context = undefined;
     var overwriter = RegisterOverwriter{
@@ -1227,10 +1256,12 @@ test "FiberContext: the switch preserves every register the compiler relies on" 
         .decoy = &decoy,
     };
 
-    holdValuesAcrossSwitch(&canary, &.{ .old = &canary_context, .new = &overwriter.context });
+    holdValuesAcrossSwitch(&.{ .old = &canary_context, .new = &overwriter.context }, &canary);
 
-    try testing.expectEqualSlices(u64, &canary.before, &canary.after);
+    try testing.expectEqualSlices(u64, &canary.integers_before, &canary.integers_after);
+    try testing.expectEqualSlices(@Vector(2, u64), &canary.vectors_before, &canary.vectors_after);
     try testing.expect(canary.countdown_ended);
+    try testing.expectEqual([2]@Vector(4, u32){ .{ 10, 20, 30, 40 }, .{ 10, 20, 30, 40 } }, canary.quotients);
 }
 
 threadlocal var canary_thread_number: u32 = 0;
