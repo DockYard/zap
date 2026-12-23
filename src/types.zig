@@ -20061,6 +20061,58 @@ test "unknown bare struct reference is a type error" {
     try std.testing.expect(found);
 }
 
+test "a call qualified by the last part of a name is refused where it is written" {
+    // Whether one declaration's name ends in the qualifier or several do.
+    const declarations = [_][]const u8{
+        \\pub struct Depot.Shop {
+        \\  pub fn show(_value :: i64) -> String { "depot" }
+        \\}
+        \\
+        ,
+        \\pub struct Depot.Shop {
+        \\  pub fn show(_value :: i64) -> String { "depot" }
+        \\}
+        \\
+        \\pub struct Harbor.Shop {
+        \\  pub fn show(_value :: i64) -> String { "harbor" }
+        \\}
+        \\
+        ,
+        \\pub protocol Depot.Shop {
+        \\  fn show(shown) -> String
+        \\}
+        \\
+        \\pub protocol Harbor.Shop {
+        \\  fn show(shown) -> String
+        \\}
+        \\
+    };
+    inline for (declarations) |declared| {
+        const source = declared ++
+            \\pub struct Test {
+            \\  pub fn main() -> String {
+            \\    Shop.show(1)
+            \\  }
+            \\}
+        ;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var parser = try Parser.init(alloc, source);
+        const program = try parser.parseProgram();
+        var collector = try Collector.init(alloc, parser.interner, null);
+        try collector.collectProgram(&program);
+        var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
+        try checker.checkProgram(&program);
+
+        const refusal = for (checker.errors.items) |err| {
+            if (std.mem.eql(u8, err.message, "I cannot find a type named `Shop`")) break err;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("Shop", source[refusal.span.start..refusal.span.end]);
+    }
+}
+
 test "cross-struct function references require public target" {
     const source =
         \\pub struct Type {

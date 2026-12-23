@@ -703,6 +703,29 @@ pub const ProtocolEntry = struct {
     }
 };
 
+/// What a struct or protocol name written in a program means
+/// (`ScopeGraph.resolveStructName`).
+pub const ResolvedStructName = union(enum) {
+    /// The full name of the one declaration it means.
+    declaration: ast.StructName,
+    /// It is no declaration's full name, and these two full names end in it.
+    ambiguous: [2]ast.StructName,
+    /// No declaration's name ends in it.
+    unknown,
+
+    /// Take `name` into account: another full name that ends in the written
+    /// one.
+    fn addNameEndingInIt(self: *ResolvedStructName, name: ast.StructName) void {
+        switch (self.*) {
+            .unknown => self.* = .{ .declaration = name },
+            .declaration => |other_name| if (!ScopeGraph.structNamesMatch(other_name, name)) {
+                self.* = .{ .ambiguous = .{ other_name, name } };
+            },
+            .ambiguous => {},
+        }
+    }
+};
+
 pub const ImplEntry = struct {
     protocol_name: ast.StructName,
     target_type: ast.StructName,
@@ -1813,6 +1836,26 @@ pub const ScopeGraph = struct {
         return null;
     }
 
+    /// The struct or protocol that the name `written` means: the one whose full
+    /// name it is, whatever other names end in it, else the only one whose name
+    /// ends in it. This is the one rule for a name that may leave parts out;
+    /// what looks a declaration up by its full name uses `findStructScope` or
+    /// `findProtocol`.
+    pub fn resolveStructName(self: *const ScopeGraph, written: ast.StructName) ResolvedStructName {
+        if (self.findStructScope(written) != null or self.findProtocol(written) != null) {
+            return .{ .declaration = written };
+        }
+        var resolved: ResolvedStructName = .unknown;
+        if (written.parts.len != 1) return resolved;
+        for (self.structs.items) |entry| {
+            if (entry.name.parts[entry.name.parts.len - 1] == written.parts[0]) resolved.addNameEndingInIt(entry.name);
+        }
+        for (self.protocols.items) |entry| {
+            if (entry.name.parts[entry.name.parts.len - 1] == written.parts[0]) resolved.addNameEndingInIt(entry.name);
+        }
+        return resolved;
+    }
+
     /// Find the impl of a given protocol for a given target type.
     pub fn findImpl(self: *const ScopeGraph, protocol_name: ast.StructName, target_type: ast.StructName) ?*const ImplEntry {
         for (self.impls.items) |*entry| {
@@ -2088,6 +2131,74 @@ test "P1-02-A N8: a protocol and a type share one type-level name claim (type fi
     });
     try std.testing.expect(other_claim == .registered);
     try std.testing.expectEqual(@as(usize, 1), graph.protocols.items.len);
+}
+
+test "a written name means the declaration whose full name it is, else the only one whose name ends in it" {
+    const Case = struct {
+        structs: []const []const u8 = &.{},
+        protocols: []const []const u8 = &.{},
+        written: []const u8,
+        /// The full names it can mean: one, the two of an ambiguous one, or
+        /// none.
+        names: []const []const u8 = &.{},
+    };
+    const cases = [_]Case{
+        // A full name counts first, in whatever order the names were declared.
+        .{ .structs = &.{ "Depot.Config", "Config" }, .written = "Config", .names = &.{"Config"} },
+        .{ .structs = &.{ "Config", "Depot.Config" }, .written = "Config", .names = &.{"Config"} },
+        .{ .structs = &.{ "Depot.Entry_Point", "Entry_Point" }, .written = "Entry_Point", .names = &.{"Entry_Point"} },
+        .{ .structs = &.{ "Depot.Config", "Depot_Config" }, .written = "Depot_Config", .names = &.{"Depot_Config"} },
+        .{ .structs = &.{ "Depot_Config", "Depot.Config" }, .written = "Depot.Config", .names = &.{"Depot.Config"} },
+        .{ .structs = &.{ "Framer.Error", "Socket.Error" }, .protocols = &.{"Error"}, .written = "Error", .names = &.{"Error"} },
+        .{ .structs = &.{"Show"}, .protocols = &.{"Depot.Show"}, .written = "Show", .names = &.{"Show"} },
+        // Else the last part of a name, when only one name ends in it.
+        .{ .structs = &.{ "Depot.Shop", "Depot.Store" }, .written = "Shop", .names = &.{"Depot.Shop"} },
+        .{ .structs = &.{"Depot.Shop"}, .protocols = &.{"Depot.Show"}, .written = "Show", .names = &.{"Depot.Show"} },
+        .{ .structs = &.{ "Depot.Shop", "Harbor.Shop", "Station.Shop" }, .written = "Shop", .names = &.{ "Depot.Shop", "Harbor.Shop" } },
+        .{ .protocols = &.{ "Depot.Show", "Harbor.Show" }, .written = "Show", .names = &.{ "Depot.Show", "Harbor.Show" } },
+        .{ .structs = &.{"Depot.Show"}, .protocols = &.{"Harbor.Show"}, .written = "Show", .names = &.{ "Depot.Show", "Harbor.Show" } },
+        // Never the last parts of a longer name.
+        .{ .structs = &.{"Harbor.Depot.Shop"}, .written = "Depot.Shop" },
+        .{ .structs = &.{"Depot.Shop"}, .written = "Harbor.Shop" },
+        .{ .structs = &.{"Depot.Shop"}, .written = "Store" },
+    };
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        var graph = try ScopeGraph.init(allocator);
+        for (case.structs) |name| {
+            const decl = try allocator.create(ast.StructDecl);
+            decl.* = .{ .meta = meta, .name = try structNameForTest(allocator, &interner, name), .items = &.{} };
+            try graph.registerStruct(decl.name, graph.prelude_scope, decl);
+        }
+        for (case.protocols) |name| {
+            const decl = try allocator.create(ast.ProtocolDecl);
+            decl.* = .{ .meta = meta, .name = try structNameForTest(allocator, &interner, name), .functions = &.{} };
+            _ = try graph.registerProtocol(try interner.intern(name), .{ .name = decl.name, .scope_id = graph.prelude_scope, .decl = decl });
+        }
+
+        const resolved = graph.resolveStructName(try structNameForTest(allocator, &interner, case.written));
+        const named: []const ast.StructName = switch (resolved) {
+            .declaration => |*full_name| full_name[0..1],
+            .ambiguous => |*candidates| candidates,
+            .unknown => &.{},
+        };
+        try std.testing.expectEqual(case.names.len, named.len);
+        for (case.names, named) |expected, full_name| {
+            try std.testing.expectEqualStrings(expected, try full_name.toDottedString(allocator, &interner));
+        }
+    }
+}
+
+/// The struct name written `dotted_name` (`Depot.Config`).
+fn structNameForTest(allocator: std.mem.Allocator, interner: *ast.StringInterner, dotted_name: []const u8) !ast.StructName {
+    var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
+    var part_texts = std.mem.splitScalar(u8, dotted_name, '.');
+    while (part_texts.next()) |part_text| try parts.append(allocator, try interner.intern(part_text));
+    return .{ .parts = try parts.toOwnedSlice(allocator), .span = .{ .start = 0, .end = 0 } };
 }
 
 test "scope graph binding resolution" {

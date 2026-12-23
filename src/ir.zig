@@ -6747,21 +6747,11 @@ pub const IrBuilder = struct {
     ) ?*const hir_mod.FunctionGroup {
         const program = maybe_program orelse return null;
         for (program.structs) |*struct_info| {
-            if (struct_info.name.parts.len == 0) continue;
-            const last_part = self.interner.get(struct_info.name.parts[struct_info.name.parts.len - 1]);
-            // The caller-supplied struct token is a packed symbol prefix
-            // (`NamedCall.struct_name`): the struct's whole name
-            // (`Zap.ListTest`, `Foo__Bar`) or its last name part (`ListTest` —
-            // the common single-part call form like `List.head!`). A macro
-            // that splices a whole struct VALUE into a call target — e.g. the
-            // Zest aggregate runner's `unquote(s).zest_run_selected_case(...)`
-            // — yields the whole name; matching only the last part silently
-            // fails to resolve the callee for any nested (dotted) struct,
-            // which (via `calleeRaises`) drops the call-site error-union
-            // unwrap and leaves a raw `error{ZapRaise}!T` where the case/if
-            // peer type expects the unwrapped payload.
-            if (!ast.isNativeModuleNameOf(target_struct, last_part) and
-                !struct_info.name.symbolPrefixEquals(self.interner, target_struct)) continue;
+            // `target_struct` is a full name (`hir.NamedCall.struct_name`). A
+            // call whose callee is not found keeps a raw `error{ZapRaise}!T`
+            // (`calleeRaises`) and passes its arguments neither boxed nor
+            // widened (`callTargetExpectedType`).
+            if (!struct_info.name.symbolPrefixEquals(self.interner, target_struct)) continue;
             for (struct_info.functions) |*function_group| {
                 if (function_group.arity == arity and
                     std.mem.eql(u8, self.interner.get(function_group.name), function_name))

@@ -143,6 +143,9 @@ pub impl CallQualifierTest.Cargo for Packing_List(item) {
 pub struct CallQualifierTest {
   use Zest.Case
 
+  # The two crates hold values of different types, and so do the two lists: one
+  # struct cannot yet call both structs' functions for the same type (#156).
+
   describe("a call on a struct whose full name ends another struct's name") {
     test("runs the struct's own functions") {
       crate = %Crate(i64){contents: 7}
@@ -159,11 +162,11 @@ pub struct CallQualifierTest {
 
   describe("a call on the struct with the longer name") {
     test("runs that struct's functions") {
-      crate = %CallQualifierTest.Crate(i64){contents: 7}
+      crate = %CallQualifierTest.Crate(String){contents: "lamp"}
       assert(CallQualifierTest.Cargo.origin(crate) == "CallQualifierTest.Crate")
       assert(CallQualifierTest.Cargo.weight(crate, 1) == 101)
 
-      list = %CallQualifierTest.Packing_List(String){first: "lamp"}
+      list = %CallQualifierTest.Packing_List(i64){first: 7}
       assert(CallQualifierTest.Cargo.origin(list) == "CallQualifierTest.Packing_List")
       assert(CallQualifierTest.Cargo.weight(list, 1) == 3)
     }

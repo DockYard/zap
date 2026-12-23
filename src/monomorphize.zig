@@ -2465,30 +2465,13 @@ const MonomorphContext = struct {
     }
 
     /// Resolve a named cross-struct call (e.g., List.head) to a function group ID
-    /// by searching all structs in the HIR program.
-    /// True when `mod_name` (a possibly multi-segment struct name such as
-    /// `Zap.CombinatorFactory`) is the struct addressed by `qualifier`, the
-    /// textual `struct_name` carried on a `hir.NamedCall`: a packed symbol
-    /// prefix (the HIR builder's `structNameToString`), of the struct's
-    /// whole name (`Zap.CombinatorFactory`, `Foo__Bar`) or of its bare last
-    /// segment. Mirrors `HirBuilder.structNameMatchesCallQualifier` so the
-    /// monomorphizer resolves cross-struct calls to multi-segment user
-    /// structs identically to the HIR layer — a call never matched is never
-    /// specialized, and the caller emits a reference to a function that is
-    /// never produced.
-    fn structNameMatchesQualifier(self: *const MonomorphContext, mod_name: ast.StructName, qualifier: []const u8) bool {
-        if (mod_name.parts.len == 0) return false;
-        const last_part = self.interner.get(mod_name.parts[mod_name.parts.len - 1]);
-        return ast.isNativeModuleNameOf(qualifier, last_part) or mod_name.symbolPrefixEquals(self.interner, qualifier);
-    }
-
+    /// by searching the HIR program for the struct whose full name the call
+    /// carries (`hir.NamedCall.struct_name`).
     fn resolveNamedCall(self: *const MonomorphContext, nc: hir.NamedCall, arity: u32) Allocator.Error!?u32 {
         const target_struct = nc.struct_name orelse return null;
         var defaults_covered_group_id: ?u32 = null;
         for (self.program.structs) |mod| {
-            // Check if this struct's name matches the target: a packed
-            // symbol prefix of the whole name or of its bare last segment.
-            if (!self.structNameMatchesQualifier(mod.name, target_struct)) continue;
+            if (!mod.name.symbolPrefixEquals(self.interner, target_struct)) continue;
             // Search for the function by name and arity: the family of the
             // call's own arity, else one whose trailing parameters the call
             // leaves to their defaults (the resolution the ZIR backend fills
@@ -6162,48 +6145,6 @@ test "a boxed instantiation no clause admits is skipped, not an error" {
     const result = try monomorphizeForTest(arena.allocator(), &built);
     for (result.errors) |monomorph_error| std.debug.print("unexpected monomorphize error: {s}\n", .{monomorph_error.message});
     try std.testing.expectEqual(@as(usize, 0), result.errors.len);
-}
-
-test "module-naming: structNameMatchesQualifier compares a qualifier as a packed symbol prefix" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    const namespace_name = try interner.intern("Zap");
-    const struct_name = try interner.intern("CombinatorFactory");
-    const underscored_struct_name = try interner.intern("Entry_Point");
-
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-
-    const program = hir.Program{
-        .structs = &.{},
-        .top_functions = &.{},
-        .protocols = &.{},
-        .impls = &.{},
-    };
-    var next_group_id: u32 = 1;
-    var ctx = initTestMonomorphContext(std.testing.allocator, &store, &interner, &program, &next_group_id);
-    defer deinitTestMonomorphContext(&ctx);
-
-    const parts = [_]ast.StringId{ namespace_name, struct_name };
-    const qualified_name = ast.StructName{
-        .parts = &parts,
-        .span = .{ .start = 0, .end = 0 },
-    };
-    try std.testing.expect(ctx.structNameMatchesQualifier(qualified_name, "CombinatorFactory"));
-    try std.testing.expect(ctx.structNameMatchesQualifier(qualified_name, "Zap.CombinatorFactory"));
-    // The dot-flattened spelling names a different struct.
-    try std.testing.expect(!ctx.structNameMatchesQualifier(qualified_name, "Zap_CombinatorFactory"));
-    try std.testing.expect(!ctx.structNameMatchesQualifier(qualified_name, "Zap.Other"));
-
-    const underscored_parts = [_]ast.StringId{ namespace_name, underscored_struct_name };
-    const underscored_name = ast.StructName{
-        .parts = &underscored_parts,
-        .span = .{ .start = 0, .end = 0 },
-    };
-    try std.testing.expect(ctx.structNameMatchesQualifier(underscored_name, "Zap.Entry__Point"));
-    try std.testing.expect(ctx.structNameMatchesQualifier(underscored_name, "Entry__Point"));
-    try std.testing.expect(!ctx.structNameMatchesQualifier(underscored_name, "Zap.Entry_Point"));
-    try std.testing.expect(!ctx.structNameMatchesQualifier(underscored_name, "Zap_Entry_Point"));
 }
 
 test "a call runs the generic function of the struct its qualifier names in full" {
