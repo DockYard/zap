@@ -345,6 +345,25 @@ pub fn build(b: *std.Build) void {
     const run_runtime_os_posix_tests = b.addRunArtifact(runtime_os_posix_tests);
     test_step.dependOn(&run_runtime_os_posix_tests.step);
 
+    // musl answers the thread-stack query differently from glibc, and a Linux
+    // host can run a static musl program.
+    if (target.result.os.tag == .linux and target.result.abi == .gnu) {
+        const runtime_os_musl_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/runtime_os/posix.zig"),
+                .target = b.resolveTargetQuery(.{
+                    .cpu_arch = target.result.cpu.arch,
+                    .os_tag = .linux,
+                    .abi = .musl,
+                }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        const run_runtime_os_musl_tests = b.addRunArtifact(runtime_os_musl_tests);
+        test_step.dependOn(&run_runtime_os_musl_tests.step);
+    }
+
     const runtime_os_wasi_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/runtime_os/wasi.zig"),

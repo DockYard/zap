@@ -62,12 +62,10 @@
 //!
 //! ### Why `page_allocator` (and not `c_allocator`) for slab backing
 //!
-//! The fork primitive `zap_fork_compile_zig_to_object` builds this
-//! file with `link_libc = false` (see the Zig fork's `zir_api.zig`).
-//! `c_allocator` is unavailable in that mode. `page_allocator` makes
-//! a direct `mmap` syscall on POSIX and `NtAllocateVirtualMemory` on
-//! Windows; neither depends on libc startup. The Arena / Leak /
-//! Tracking managers follow the same pattern for the same reason.
+//! `page_allocator` maps whole pages straight from the OS (`mmap` on
+//! POSIX, `NtAllocateVirtualMemory` on Windows), so the manager depends
+//! on neither the C heap nor libc startup. The Arena / Leak / Tracking
+//! managers follow the same pattern for the same reason.
 //!
 //! ### Vtable shape
 //!

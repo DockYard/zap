@@ -377,7 +377,27 @@ pub const Backend = struct {
     pub fn alarmSeconds(seconds: u32) void {
         _ = seconds;
     }
+
+    /// The calling thread's exact stack segment (P0-09 root provider). Always
+    /// null here: wasm has no addressable machine stack (`caps.supports_thread_stack_bounds`).
+    pub fn threadStackSegment() ?AbiV1.ZapRootRangeV1 {
+        return null;
+    }
+
+    /// The main image's writable segments (P0-09 root provider). Always null
+    /// here: no image walk exists for a wasm module's linear-memory data segments (`caps.supports_image_global_ranges`).
+    pub fn imageWritableRanges(buffer: []AbiV1.ZapRootRangeV1) ?[]AbiV1.ZapRootRangeV1 {
+        _ = buffer;
+        return null;
+    }
     // ZAP_RUNTIME_OS_BODY_END wasi
+};
+
+// Standalone stub for the root-provider range type the spliced body names.
+// Inside the embedded runtime the body sees `runtime.zig`'s `AbiV1`; the splice
+// never sees this stub (it lives outside the sentinels).
+const AbiV1 = struct {
+    pub const ZapRootRangeV1 = extern struct { low: usize, high: usize };
 };
 
 test "wasi backend caps degrade signals and termios" {

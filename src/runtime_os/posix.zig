@@ -326,16 +326,14 @@ pub const Backend = struct {
     /// emits STATIC (file-relative) addresses (brief VI.B #9). A
     /// byte-for-byte lift of the runtime's previous `mainImageSlide`.
     ///
-    /// macOS: image index 0 is the main executable;
-    /// `_dyld_get_image_vmaddr_slide(0)` returns its slide. Linux/ELF: the
-    /// first object `dl_iterate_phdr` visits is the main program; its
-    /// `dlpi_addr` is the load bias. Other POSIX targets (or a static
-    /// no-PIE image): slide is 0 (static == runtime).
+    /// macOS: `DarwinProgram`. Linux/ELF: the first object `dl_iterate_phdr`
+    /// visits is the main program; its `dlpi_addr` is the load bias. Other POSIX
+    /// targets (or a static no-PIE image): slide is 0 (static == runtime).
     pub fn imageSlide() usize {
         switch (comptime builtin.os.tag) {
             .macos, .ios, .tvos, .watchos, .visionos => {
-                if (std.c._dyld_image_count() == 0) return 0;
-                return std.c._dyld_get_image_vmaddr_slide(0);
+                const program = DarwinProgram.find() orelse return 0;
+                return program.slide;
             },
             .linux => {
                 if (comptime builtin.object_format != .elf) return 0;
@@ -493,7 +491,224 @@ pub const Backend = struct {
         if (comptime !signal_handlers_supported) return;
         _ = std.c.alarm(@intCast(seconds));
     }
+
+    /// The program's own Mach-O header, and how far the system moved the
+    /// program from the addresses in its file. dyld's first image need not be
+    /// the program: a library that `DYLD_INSERT_LIBRARIES` names comes before
+    /// it. The C library knows the program's header. The symbol
+    /// `_mh_execute_header` is no help, because std defines a dummy of that name
+    /// and the program's own references find the dummy.
+    const DarwinProgram = struct {
+        header: *const std.macho.mach_header_64,
+        slide: usize,
+
+        fn find() ?DarwinProgram {
+            const c = struct {
+                extern "c" fn _NSGetMachExecuteHeader() *const std.macho.mach_header_64;
+            };
+            const header = c._NSGetMachExecuteHeader();
+            if (header.magic != std.macho.MH_MAGIC_64) return null;
+            var program: DarwinProgram = .{ .header = header, .slide = 0 };
+            var segments = program.segmentIterator();
+            while (segments.next()) |segment| {
+                // The segment that begins with the header.
+                if (!std.mem.eql(u8, segment.segName(), "__TEXT")) continue;
+                program.slide = @intFromPtr(header) -% @as(usize, @intCast(segment.vmaddr));
+                return program;
+            }
+            return null;
+        }
+
+        fn segmentIterator(program: DarwinProgram) SegmentIterator {
+            return .{
+                .command_address = @intFromPtr(program.header) + @sizeOf(std.macho.mach_header_64),
+                .commands_left = program.header.ncmds,
+            };
+        }
+
+        const SegmentIterator = struct {
+            command_address: usize,
+            commands_left: u32,
+
+            fn next(iterator: *SegmentIterator) ?std.macho.segment_command_64 {
+                while (iterator.commands_left != 0) {
+                    const address = iterator.command_address;
+                    const command = @as(*align(1) const std.macho.load_command, @ptrFromInt(address)).*;
+                    iterator.command_address += command.cmdsize;
+                    iterator.commands_left -= 1;
+                    if (command.cmd != .SEGMENT_64) continue;
+                    return @as(*align(1) const std.macho.segment_command_64, @ptrFromInt(address)).*;
+                }
+                return null;
+            }
+        };
+    };
+
+    // ---- Traced-heap root queries (P0-09 root provider) -------------------
+    //
+    // A tracing collector bounds its stack scan by the exact segment of the
+    // stack its execution context runs on, and scans every writable segment
+    // of the main image. These two queries answer both for the calling
+    // thread and the main image. A failed query is a typed failure (null),
+    // never a substituted stack pointer: the pre-P0-09 collector fell back to
+    // the current SP, which silently dropped every root above it (T3). The
+    // OS answers are parsed by pure functions so every failure branch is
+    // testable without libc interposition.
+
+    /// The exact segment `[low, high)` of the calling thread's stack, or null
+    /// when this target has no query (`caps.supports_thread_stack_bounds`) or
+    /// the query fails. Darwin: `pthread_get_stackaddr_np` (the high end) and
+    /// `pthread_get_stacksize_np`. Linux with glibc or musl:
+    /// `pthread_getattr_np` and `pthread_attr_getstack` (the low end and the
+    /// size). The main thread's stack grows, and the segment holds all that it
+    /// may become.
+    pub fn threadStackSegment() ?AbiV1.ZapRootRangeV1 {
+        if (comptime !caps.supports_thread_stack_bounds) return null;
+        var stack_marker: u8 = 0;
+        std.mem.doNotOptimizeAway(&stack_marker);
+        const stack_pointer = @intFromPtr(&stack_marker);
+        if (comptime builtin.target.os.tag.isDarwin()) {
+            const c = struct {
+                extern "c" fn pthread_get_stackaddr_np(thread: std.c.pthread_t) ?*anyopaque;
+                extern "c" fn pthread_get_stacksize_np(thread: std.c.pthread_t) usize;
+            };
+            const thread = std.c.pthread_self();
+            const stack_high: usize = if (c.pthread_get_stackaddr_np(thread)) |high| @intFromPtr(high) else 0;
+            return segmentFromDarwinStack(stack_high, c.pthread_get_stacksize_np(thread), stack_pointer);
+        }
+        const c = struct {
+            extern "c" fn pthread_getattr_np(thread: std.c.pthread_t, attributes: *std.c.pthread_attr_t) c_int;
+            extern "c" fn pthread_attr_getstack(attributes: *const std.c.pthread_attr_t, stack_low: *?*anyopaque, stack_size: *usize) c_int;
+        };
+        var attributes: std.c.pthread_attr_t = undefined;
+        const attributes_status = c.pthread_getattr_np(std.c.pthread_self(), &attributes);
+        if (attributes_status != 0) return segmentFromPthreadAttributes(attributes_status, 0, 0, stack_pointer);
+        defer _ = std.c.pthread_attr_destroy(&attributes);
+        var stack_low: ?*anyopaque = null;
+        var stack_size: usize = 0;
+        const stack_status = c.pthread_attr_getstack(&attributes, &stack_low, &stack_size);
+        const low_address: usize = if (stack_low) |low| @intFromPtr(low) else 0;
+        const segment = segmentFromPthreadAttributes(stack_status, low_address, stack_size, stack_pointer) orelse return null;
+        if (comptime !builtin.target.abi.isMusl()) return segment;
+        // Every other thread has all of its stack from the start.
+        if (std.os.linux.gettid() != std.os.linux.getpid()) return segment;
+        const limit = std.posix.getrlimit(.STACK) catch return null;
+        return fullyGrownStack(segment, limit.cur);
+    }
+
+    /// The segment of a main thread's stack that may grow to `limit` bytes.
+    /// musl reports `mapped`, the part that is mapped now; glibc looks at the
+    /// limit itself. Without a limit the stack may grow until it meets another
+    /// mapping, wherever that will be.
+    pub fn fullyGrownStack(mapped: AbiV1.ZapRootRangeV1, limit: u64) AbiV1.ZapRootRangeV1 {
+        const lowest = std.heap.page_size_min;
+        const grown_low = if (limit < mapped.high - lowest) mapped.high - @as(usize, @intCast(limit)) else lowest;
+        return .{ .low = @min(mapped.low, grown_low), .high = mapped.high };
+    }
+
+    /// Parse the linux thread-stack query: `query_status` is the
+    /// `pthread_getattr_np`/`pthread_attr_getstack` result, `stack_low` and
+    /// `stack_size` what `pthread_attr_getstack` reported. Null on a failed
+    /// query, a missing low address, an empty or wrapping segment, or a
+    /// segment that does not hold `stack_pointer`.
+    pub fn segmentFromPthreadAttributes(query_status: c_int, stack_low: usize, stack_size: usize, stack_pointer: usize) ?AbiV1.ZapRootRangeV1 {
+        if (query_status != 0) return null;
+        if (stack_low == 0 or stack_size == 0) return null;
+        const stack_high = std.math.add(usize, stack_low, stack_size) catch return null;
+        return segmentHoldingStackPointer(stack_low, stack_high, stack_pointer);
+    }
+
+    /// Parse the darwin thread-stack query: `stack_high` is what
+    /// `pthread_get_stackaddr_np` reported (the HIGH end of the stack) and
+    /// `stack_size` what `pthread_get_stacksize_np` reported. Null on a
+    /// missing base, an empty segment, a base below the size, or a segment
+    /// that does not hold `stack_pointer`.
+    pub fn segmentFromDarwinStack(stack_high: usize, stack_size: usize, stack_pointer: usize) ?AbiV1.ZapRootRangeV1 {
+        if (stack_high == 0 or stack_size == 0) return null;
+        const stack_low = std.math.sub(usize, stack_high, stack_size) catch return null;
+        return segmentHoldingStackPointer(stack_low, stack_high, stack_pointer);
+    }
+
+    fn segmentHoldingStackPointer(stack_low: usize, stack_high: usize, stack_pointer: usize) ?AbiV1.ZapRootRangeV1 {
+        if (stack_pointer < stack_low or stack_pointer >= stack_high) return null;
+        return .{ .low = stack_low, .high = stack_high };
+    }
+
+    /// Every writable segment of the main image, written into `buffer`, or
+    /// null when this target has no walk (`caps.supports_image_global_ranges`),
+    /// the walk fails or misses the runtime's own globals, or `buffer` is too
+    /// small. Darwin: the program's Mach-O `LC_SEGMENT_64` commands whose
+    /// initial protection grants write (`DarwinProgram`). Linux with glibc or
+    /// musl: the main object's `PT_LOAD` program headers with `PF_W`, from the
+    /// first object `dl_iterate_phdr` visits (the main program), at its load
+    /// bias.
+    pub fn imageWritableRanges(buffer: []AbiV1.ZapRootRangeV1) ?[]AbiV1.ZapRootRangeV1 {
+        if (comptime !caps.supports_image_global_ranges) return null;
+        if (comptime builtin.target.os.tag.isDarwin()) {
+            const program = DarwinProgram.find() orelse return null;
+            var count: usize = 0;
+            var segments = program.segmentIterator();
+            while (segments.next()) |segment| {
+                if (!segment.initprot.WRITE or segment.vmsize == 0) continue;
+                if (count == buffer.len) return null;
+                const segment_low = @as(usize, @intCast(segment.vmaddr)) +% program.slide;
+                buffer[count] = .{ .low = segment_low, .high = segment_low +% @as(usize, @intCast(segment.vmsize)) };
+                count += 1;
+            }
+            return rangesHolding(buffer[0..count], @intFromPtr(&image_walk_witness));
+        }
+        const MainObjectWalk = struct {
+            ranges: []AbiV1.ZapRootRangeV1,
+            count: usize = 0,
+            visited: bool = false,
+            overflowed: bool = false,
+
+            /// `dl_iterate_phdr` visits the main program first: record its
+            /// writable loadable segments and stop (non-zero ends the walk).
+            fn visit(info: *std.c.dl_phdr_info, info_size: usize, data: ?*anyopaque) callconv(.c) c_int {
+                _ = info_size;
+                const walk: *@This() = @ptrCast(@alignCast(data.?));
+                walk.visited = true;
+                for (info.phdr[0..info.phnum]) |program_header| {
+                    if (program_header.type != .LOAD or !program_header.flags.W or program_header.memsz == 0) continue;
+                    if (walk.count == walk.ranges.len) {
+                        walk.overflowed = true;
+                        return 1;
+                    }
+                    const segment_low = @as(usize, @intCast(info.addr)) +% @as(usize, @intCast(program_header.vaddr));
+                    walk.ranges[walk.count] = .{ .low = segment_low, .high = segment_low +% @as(usize, @intCast(program_header.memsz)) };
+                    walk.count += 1;
+                }
+                return 1;
+            }
+        };
+        var walk: MainObjectWalk = .{ .ranges = buffer };
+        _ = std.c.dl_iterate_phdr(MainObjectWalk.visit, &walk);
+        if (!walk.visited or walk.overflowed) return null;
+        return rangesHolding(buffer[0..walk.count], @intFromPtr(&image_walk_witness));
+    }
+
+    /// A writable global of the runtime, which a walk over the program's
+    /// writable segments must come across.
+    var image_walk_witness: u8 = 0;
+
+    /// The result of a walk, or null when it does not hold the program's global
+    /// at `witness_address`: the walk then saw another image or none at all, and
+    /// a collector would free what only the program's globals refer to.
+    pub fn rangesHolding(ranges: []AbiV1.ZapRootRangeV1, witness_address: usize) ?[]AbiV1.ZapRootRangeV1 {
+        for (ranges) |range| {
+            if (range.low <= witness_address and witness_address < range.high) return ranges;
+        }
+        return null;
+    }
     // ZAP_RUNTIME_OS_BODY_END posix
+};
+
+// Standalone stub for the root-provider range type the spliced body names.
+// Inside the embedded runtime the body sees `runtime.zig`'s `AbiV1`; the splice
+// never sees this stub (it lives outside the sentinels).
+const AbiV1 = struct {
+    pub const ZapRootRangeV1 = extern struct { low: usize, high: usize };
 };
 
 // The standalone test build needs the `loadLinuxCmdline` symbol and its
@@ -549,4 +764,153 @@ test "posix backend nowNanos is monotonic-ish and non-zero" {
     // A wall clock read should be far above zero on any real host.
     const t = Backend.nowNanos();
     try std.testing.expect(t > 0);
+}
+
+test "posix backend reports the traced-heap root queries per OS (P0-09)" {
+    try std.testing.expect(Backend.caps.rootQueriesAvailable(.macos, .none));
+    try std.testing.expect(Backend.caps.rootQueriesAvailable(.linux, .gnu));
+    try std.testing.expect(Backend.caps.rootQueriesAvailable(.linux, .musl));
+    try std.testing.expect(!Backend.caps.rootQueriesAvailable(.linux, .none));
+    try std.testing.expect(!Backend.caps.rootQueriesAvailable(.freestanding, .none));
+    try std.testing.expect(!Backend.caps.rootQueriesAvailable(.freebsd, .none));
+    const host = Backend.caps.rootQueriesAvailable(builtin.target.os.tag, builtin.target.abi);
+    try std.testing.expectEqual(host, Backend.caps.supports_thread_stack_bounds);
+    try std.testing.expectEqual(host, Backend.caps.supports_image_global_ranges);
+}
+
+// P0-09 R2 (spec `p0-09-spec.md` §5.2, §7.4): the thread-stack query's results
+// are parsed by pure functions, so every failure branch is a typed failure
+// (null) and never a substituted stack pointer — the silent fallback the
+// pre-P0-09 collector took (T3). Every linux and darwin branch runs on any
+// host, because the parsers take the query's answers as arguments.
+test "P0-09 runtime_os: a thread-stack query failure is a typed failure and never a substituted stack pointer" {
+    const page: usize = 0x4000;
+    const stack_low: usize = 0x7000_0000;
+    const stack_size: usize = 8 * 1024 * 1024;
+    const inside = stack_low + stack_size - page;
+
+    // Linux `pthread_getattr_np` + `pthread_attr_getstack`: the low address
+    // and the size.
+    const linux_segment = Backend.segmentFromPthreadAttributes(0, stack_low, stack_size, inside) orelse
+        return error.ValidLinuxSegmentRejected;
+    try std.testing.expectEqual(stack_low, linux_segment.low);
+    try std.testing.expectEqual(stack_low + stack_size, linux_segment.high);
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(1, stack_low, stack_size, inside) == null); // query failed
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, 0, stack_size, inside) == null); // no low address
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, stack_low, 0, inside) == null); // empty segment
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, std.math.maxInt(usize) - page, stack_size, inside) == null); // wraps
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, stack_low, stack_size, stack_low - page) == null); // SP below
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, stack_low, stack_size, stack_low + stack_size) == null); // SP at the exclusive end
+
+    // Darwin `pthread_get_stackaddr_np` (the HIGH end) +
+    // `pthread_get_stacksize_np`.
+    const stack_high = stack_low + stack_size;
+    const darwin_segment = Backend.segmentFromDarwinStack(stack_high, stack_size, inside) orelse
+        return error.ValidDarwinSegmentRejected;
+    try std.testing.expectEqual(stack_low, darwin_segment.low);
+    try std.testing.expectEqual(stack_high, darwin_segment.high);
+    try std.testing.expect(Backend.segmentFromDarwinStack(0, stack_size, inside) == null); // no base
+    try std.testing.expect(Backend.segmentFromDarwinStack(stack_high, 0, inside) == null); // empty segment
+    try std.testing.expect(Backend.segmentFromDarwinStack(page, stack_size, inside) == null); // base below size
+    try std.testing.expect(Backend.segmentFromDarwinStack(stack_high, stack_size, stack_high) == null); // SP at the exclusive end
+    try std.testing.expect(Backend.segmentFromDarwinStack(stack_high, stack_size, stack_low - page) == null); // SP below
+}
+
+/// A writable global the live root-query cell looks for in the image ranges.
+var p009_writable_global_probe: usize = 0x5a5a_5a5a;
+
+const LiveStackSegmentProbe = struct {
+    segment: ?AbiV1.ZapRootRangeV1 = null,
+    stack_pointer: usize = 0,
+
+    fn run(probe: *LiveStackSegmentProbe) void {
+        var stack_marker: u8 = 0;
+        std.mem.doNotOptimizeAway(&stack_marker);
+        probe.stack_pointer = @intFromPtr(&stack_marker);
+        probe.segment = Backend.threadStackSegment();
+    }
+};
+
+// P0-09 (spec §5.2): the live queries on this host. The calling thread's
+// segment holds its stack pointer, a second thread gets its own segment, and
+// the image ranges hold a writable global but not code.
+test "P0-09 runtime_os: the host's thread-stack segment holds the caller and the image ranges hold its writable globals" {
+    if (comptime !Backend.caps.supports_thread_stack_bounds) return error.SkipZigTest;
+    var main_probe = LiveStackSegmentProbe{};
+    main_probe.run();
+    const main_segment = main_probe.segment orelse return error.ThreadStackSegmentUnavailable;
+    try std.testing.expect(main_segment.low <= main_probe.stack_pointer and main_probe.stack_pointer < main_segment.high);
+
+    var thread_probe = LiveStackSegmentProbe{};
+    const thread = try std.Thread.spawn(.{}, LiveStackSegmentProbe.run, .{&thread_probe});
+    thread.join();
+    const thread_segment = thread_probe.segment orelse return error.ThreadStackSegmentUnavailable;
+    try std.testing.expect(thread_segment.low <= thread_probe.stack_pointer and thread_probe.stack_pointer < thread_segment.high);
+    // Two live threads' stacks never overlap.
+    try std.testing.expect(thread_segment.high <= main_segment.low or main_segment.high <= thread_segment.low);
+
+    var buffer: [16]AbiV1.ZapRootRangeV1 = undefined;
+    const ranges = Backend.imageWritableRanges(&buffer) orelse return error.ImageWritableRangesUnavailable;
+    try std.testing.expect(ranges.len > 0);
+    const global_address = @intFromPtr(&p009_writable_global_probe);
+    const code_address = @intFromPtr(&Backend.nowNanos);
+    var global_covered = false;
+    for (ranges) |range| {
+        try std.testing.expect(range.low < range.high);
+        if (range.low <= global_address and global_address < range.high) global_covered = true;
+        try std.testing.expect(!(range.low <= code_address and code_address < range.high));
+    }
+    try std.testing.expect(global_covered);
+    // A buffer too small for every segment is a failure, never a truncation.
+    try std.testing.expect(Backend.imageWritableRanges(buffer[0 .. ranges.len - 1]) == null);
+}
+
+/// Uses `remaining` more pages of stack. Returns whether `segment` holds the
+/// deepest one.
+noinline fn segmentHoldsStackBelow(segment: AbiV1.ZapRootRangeV1, remaining: usize) bool {
+    var page: [4096]u8 = undefined;
+    page[0] = 0;
+    std.mem.doNotOptimizeAway(&page);
+    if (remaining != 0) return segmentHoldsStackBelow(segment, remaining - 1);
+    return segment.low <= @intFromPtr(&page) and @intFromPtr(&page) < segment.high;
+}
+
+// The runtime asks for the image thread's segment once, at startup, and the
+// thread's stack grows after that. musl's answer ends where the stack ends at
+// the moment of the question, glibc's where the stack may end.
+test "P0-09 runtime_os: the main thread's segment holds its stack at any later depth" {
+    if (comptime !Backend.caps.supports_thread_stack_bounds) return error.SkipZigTest;
+    const segment = Backend.threadStackSegment() orelse return error.ThreadStackSegmentUnavailable;
+    try std.testing.expect(segmentHoldsStackBelow(segment, 0));
+    try std.testing.expect(segmentHoldsStackBelow(segment, 512));
+
+    const mapped: AbiV1.ZapRootRangeV1 = .{ .low = 0x7000_0000, .high = 0x7002_0000 };
+    const limited = Backend.fullyGrownStack(mapped, 8 * 1024 * 1024);
+    try std.testing.expectEqual(mapped.high - 8 * 1024 * 1024, limited.low);
+    try std.testing.expectEqual(mapped.high, limited.high);
+    // The limit was lowered after the stack had grown.
+    try std.testing.expectEqual(mapped.low, Backend.fullyGrownStack(mapped, 4096).low);
+    // No limit (`RLIM_INFINITY`), and one beyond the address space.
+    try std.testing.expectEqual(std.heap.page_size_min, Backend.fullyGrownStack(mapped, std.math.maxInt(u64)).low);
+    try std.testing.expectEqual(std.heap.page_size_min, Backend.fullyGrownStack(mapped, mapped.high).low);
+}
+
+test "P0-09 runtime_os: a walk that misses the runtime's own globals is a failure" {
+    var ranges = [_]AbiV1.ZapRootRangeV1{ .{ .low = 0x1000, .high = 0x2000 }, .{ .low = 0x5000, .high = 0x6000 } };
+    try std.testing.expectEqual(2, (Backend.rangesHolding(&ranges, 0x5000) orelse return error.WalkRejected).len);
+    // Another image's segments.
+    try std.testing.expect(Backend.rangesHolding(&ranges, 0x2000) == null);
+    // A walk that found nothing.
+    try std.testing.expect(Backend.rangesHolding(ranges[0..0], 0x1000) == null);
+}
+
+// `scripts/remote.sh mac kernel` runs this file's tests with an inserted
+// library too, which dyld loads before the program.
+test "P0-09 runtime_os: the image slide is the program's own" {
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+    const program = std.c._dyld_get_image_header_containing_address(@ptrCast(&Backend.nowNanos)) orelse
+        return error.ProgramHeaderUnavailable;
+    // In the file, a program begins right after the 4 GiB that it keeps
+    // unmapped.
+    try std.testing.expectEqual(0x1_0000_0000, @intFromPtr(program) - Backend.imageSlide());
 }

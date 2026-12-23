@@ -32,12 +32,11 @@
 //!
 //! ## Self-contained convention (spec section 11.1.1)
 //!
-//! Compiled by the Zig-fork primitive `zap_fork_compile_zig_to_object` with
-//! `link_libc = false`, so it imports only `std` and `builtin` and redeclares
-//! the ABI v1.0 extern struct shapes locally. The `comptime` size/offset
-//! asserts catch drift from the canonical definitions in `src/memory/abi.zig`.
-//! `page_allocator` (direct `mmap`/`NtAllocateVirtualMemory`) is used rather
-//! than `c_allocator` because libc is not linked.
+//! The Zig-fork primitive `zap_fork_compile_zig_to_object` takes no Zig
+//! packages, so this file imports only `std` and `builtin` and redeclares the
+//! ABI v1.0 extern struct shapes locally. The `comptime` size/offset asserts
+//! catch drift from the canonical definitions in `src/memory/abi.zig`.
+//! `page_allocator` maps pages straight from the OS.
 
 const std = @import("std");
 const builtin = @import("builtin");
