@@ -357,7 +357,9 @@ fn decode(instruction: Instruction) Effect {
         if (std.mem.eql(u8, mnemonic, comparison)) return .{ .overwrite = null };
     }
 
-    // An instruction without a memory operand writes at most its first operand.
+    // An instruction without a memory operand writes at most its first operand,
+    // but for `mrrs`, which reads a system register of 128 bits.
+    if (std.mem.eql(u8, mnemonic, "mrrs")) return .unknown_instruction;
     const target = namedRegister(operands[0]) orelse return .{ .overwrite = null };
     if (wholeRegister(operands[0]) != null) {
         if (decodeSum(mnemonic, operands[1..])) |sum| {
@@ -377,7 +379,7 @@ fn decodeControlFlow(instruction: Instruction, operands: []const []const u8) ?Ef
     const mnemonic = instruction.mnemonic;
     if (std.mem.eql(u8, mnemonic, "bl") or std.mem.eql(u8, mnemonic, "blr")) return .call;
     if (std.mem.eql(u8, mnemonic, "svc")) return .system_call;
-    if (std.mem.eql(u8, mnemonic, "br")) return .{ .jump_to_register = wholeRegister(operands[0]) };
+    if (std.mem.eql(u8, mnemonic, "br") and operands.len == 1) return .{ .jump_to_register = wholeRegister(operands[0]) };
     if (!control_flow.isTerminator(mnemonic)) {
         // Branches with pointer authentication and those of newer processors,
         // which `control_flow` takes for ordinary instructions.
@@ -429,6 +431,8 @@ fn decodeSum(mnemonic: []const u8, operands: []const []const u8) ?struct { base:
 }
 
 fn decodeAccess(mnemonic: []const u8, operands: []const []const u8, memory_index: usize) Effect {
+    // It loads eight registers and names one.
+    if (std.mem.eql(u8, mnemonic, "ld64b")) return .unknown_instruction;
     const memory = operands[memory_index];
     const writes_base_before = std.mem.endsWith(u8, memory, "!");
     const writes_base_after = memory_index + 1 < operands.len;
@@ -447,7 +451,8 @@ fn decodeAccess(mnemonic: []const u8, operands: []const []const u8, memory_index
     for (operands, 0..) |operand, index| {
         if (operand[0] == 'p' and operand.len > 1 and std.ascii.isDigit(operand[1])) is_predicated = true;
         if (only_reads or index == memory_index) continue;
-        if (namedRegister(operand)) |register| access.written.set(register);
+        // `cpyfp [x0]!, [x1]!, x2!` updates all three.
+        if (namedRegister(std.mem.trim(u8, operand, "[]!"))) |register| access.written.set(register);
     }
     if (access.written.isSet(stack_pointer)) return .unbounded_move;
     for ([_][]const u8{ "ldr", "ldur", "ldp" }) |load| {
@@ -914,8 +919,24 @@ test "an access touches the stack only where it is" {
         \\stp x29, x30, [sp, #0x3f0]
         \\bl 0x8
     );
-    // So the next 4000 bytes come on top of the 1008 below it. A zero that is
-    // stored there initializes a variable and is no probe.
+    // Of these probes, one also moves the stack pointer, behind the access.
+    try expectProblems(&.{},
+        \\stp x29, x30, [sp, #-0x20]!
+        \\sub sp, sp, #0x1, lsl #12
+        \\str xzr, [sp], #-0x10
+        \\sub sp, sp, #0xff0
+        \\ldr xzr, [sp]
+        \\sub sp, sp, #0x1, lsl #12
+        \\brk #0x1
+    );
+    try expectProblems(&.{.{ .beyond_guard = 16 + 4096 }},
+        \\stp x29, x30, [sp, #-0x20]!
+        \\str xzr, [sp], #-0x10
+        \\sub sp, sp, #0x1, lsl #12
+        \\brk #0x1
+    );
+    // The next 4000 bytes come on top of the 1008 below the frame pointer. A
+    // zero that is stored there initializes a variable and is no probe.
     try expectProblems(&.{.{ .beyond_guard = 0x3f0 + 4000 }},
         \\sub sp, sp, #0x400
         \\stp x29, x30, [sp, #0x3f0]
@@ -1035,6 +1056,45 @@ test "a probe loop ends at the address that it compares with" {
     try expectProblems(&.{.{ .beyond_guard = 3920 + 256 }}, std.fmt.comptimePrint(prologue, .{ "str xzr, [sp]", "cbnz x0, 0x1c" }));
 }
 
+test "a comparison tells something only where it holds" {
+    // Not written by LLVM. The address in `x9` is 24 pages down.
+    const code =
+        \\stp x29, x30, [sp, #-0x20]!
+        \\sub x9, sp, #0x18, lsl #12
+        \\{s}
+        \\{s}
+        \\{s} 0x18
+        \\brk #0x1
+        \\mov sp, x9
+        \\brk #0x1
+    ;
+    try expectProblems(&.{}, std.fmt.comptimePrint(code, .{ "nop", "cmp sp, x9", "b.le" }));
+    for ([_][]const u8{
+        std.fmt.comptimePrint(code, .{ "nop", "cmp sp, x9", "b.gt" }),
+        std.fmt.comptimePrint(code, .{ "nop", "cmp sp, x9", "b.ne" }),
+        std.fmt.comptimePrint(code, .{ "cmp sp, x9", "cmp x0, x1", "b.le" }),
+    }) |tells_nothing| try expectProblems(&.{.{ .beyond_guard = 24 * 4096 }}, tells_nothing);
+    try expectProblems(&.{.unbounded_move}, std.fmt.comptimePrint(code, .{ "cmp sp, x9", "ldr x9, [x0]", "b.le" }));
+}
+
+test "a call and a system call may change the registers of the caller" {
+    // Not written by LLVM.
+    const code =
+        \\stp x29, x30, [sp, #-0x20]!
+        \\mov {s}, sp
+        \\{s}
+        \\mov sp, {s}
+        \\brk #0x1
+    ;
+    for ([_][]const u8{
+        std.fmt.comptimePrint(code, .{ "x9", "bl 0x8", "x9" }),
+        std.fmt.comptimePrint(code, .{ "x9", "blr x8", "x9" }),
+        std.fmt.comptimePrint(code, .{ "x9", "svc #0x0", "x9" }),
+    }) |changed| try expectProblems(&.{.unbounded_move}, changed);
+    // `x19` they have to keep.
+    try expectProblems(&.{}, std.fmt.comptimePrint(code, .{ "x19", "bl 0x8", "x19" }));
+}
+
 test "a frame of unknown size needs a probe loop" {
     // `void f(unsigned long n) { for (i = 1; i < n; i++) { char b[i * 100]; g(b); } }`
     try expectProblems(&.{},
@@ -1112,7 +1172,15 @@ test "a frame with an alignment is larger by what the alignment may take" {
 
 test "the frame pointer leads back only while it holds a former stack pointer" {
     // Not written by LLVM.
-    for ([_][]const u8{ "sub x29, x29, x9", "ldr x29, [x0]" }) |write| {
+    for ([_][]const u8{
+        "sub x29, x29, x9",
+        "mov w29, w9",
+        "ldr x29, [x0]",
+        "ldp x9, x29, [x0]",
+        "ldr x9, [x29], #0x8",
+        "ldadd x9, x29, [x0]",
+        "cpyfp [x0]!, [x29]!, x2!",
+    }) |write| {
         const code = try std.mem.concat(std.testing.allocator, u8, &.{
             "stp x29, x30, [sp, #-0x10]!\nmov x29, sp\n", write, "\nmov sp, x29\nbrk #0x1",
         });
@@ -1148,6 +1216,23 @@ test "a fiber switch leaves the stack as it is" {
     // function that goes on with the other stack.
     try expectProblems(&.{.unbounded_move}, std.fmt.comptimePrint(switch_and_return, .{ "sub x4, x4, x9", "br x3" }));
     try expectProblems(&.{.unbounded_move}, std.fmt.comptimePrint(switch_and_return, .{ "ldr x4, [x2]", "nop" }));
+    // Not written by LLVM: when the function goes on, only the stack pointer and
+    // the frame pointer are what they were.
+    try expectProblems(&.{.unbounded_move},
+        \\stp x29, x30, [sp, #-0x20]!
+        \\mov x9, sp
+        \\ldp x0, x2, [x1]
+        \\ldr x3, [x2, #0x10]
+        \\mov x4, sp
+        \\stp x4, x29, [x0]
+        \\adr x5, 0x2c
+        \\ldp x4, x29, [x2]
+        \\str x5, [x0, #0x10]
+        \\mov sp, x4
+        \\br x3
+        \\mov sp, x9
+        \\brk #0x1
+    );
 }
 
 test "a jump table leads to blocks with the stack pointer of its jump" {
@@ -1187,6 +1272,25 @@ test "a jump table leads to blocks with the stack pointer of its jump" {
         \\add x9, x9, x10, lsl #2
         \\br x9
         \\brk #0x1
+    );
+    // To 0x10 the function goes without its frame, from a block to which only the
+    // table leads.
+    try expectProblems(&.{},
+        \\stp x29, x30, [sp, #-0x20]!
+        \\adr x9, 0x14
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\ret
+        \\ldp x29, x30, [sp], #0x20
+        \\b 0x10
+    );
+    // A function without a frame.
+    try expectProblems(&.{},
+        \\adr x9, 0x10
+        \\ldrb w10, [x8, x0]
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\ret
     );
     // Only the table leads to the loop at 0x10 and to 0x20. The state machine of
     // a labeled `switch` loads whole addresses.
@@ -1249,7 +1353,7 @@ test "code to which nothing leads is a finding, unless it is padding" {
 }
 
 test "an instruction that is not known is a finding" {
-    for ([_][]const u8{ "<unknown>", ".word 0x0", "retaa", "blraa x8, x9", "cbgt x0, x1, 0x0" }) |unknown| {
+    for ([_][]const u8{ "<unknown>", ".word 0x0", "retaa", "blraa x8, x9", "cbgt x0, x1, 0x0", "mrrs x0, x1, TTBR0_EL1", "ld64b x0, [x8]" }) |unknown| {
         try expectProblems(&.{.unknown_instruction}, unknown);
     }
 }
