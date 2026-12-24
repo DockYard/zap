@@ -1360,10 +1360,9 @@ pub fn insertScopeExitDrops(
 // `protocol_box_retain` borrow which is what the `protocol_dispatch` call
 // actually consumes. `last_use_map[L]` is therefore the `copy_value`, BEFORE
 // the call — freeing there would use-after-free the borrow. So the last use
-// is computed over L's FORWARD ALIAS CLOSURE (every local derived from L via
-// `copy_value`/`borrow_value`/`local_get`/`move_value`/`share_value`,
-// transitively): the drop lands after the last instruction that reads any
-// alias.
+// is computed over L's FORWARD ALIAS CLOSURE (every other name of L's value and
+// every closure that captured it, transitively): the drop lands after the last
+// instruction that reads any alias.
 //
 // Scope: the relocation is applied only within the top-level block stream
 // (where scope-exit drops live and where the failing straight-line
@@ -1580,10 +1579,11 @@ fn localIsEmbeddedOrShared(region: []const ir.Instruction, local: ir.LocalId) bo
 }
 
 /// Grow `closure` by one forward alias pass over `instr` and every NESTED
-/// sub-stream it hosts: any ownership-neutral copy
-/// (`copy_value`/`borrow_value`/`local_get`/`move_value`/`share_value`) whose
-/// SOURCE is already in the closure adds its DEST. Walks all child streams via
-/// the canonical child-stream enumerator so an alias created
+/// sub-stream it hosts: an instruction that gives a value of the closure
+/// another name (`ir.aliasEdge`) adds that name. So does a `make_closure` that
+/// captures such a value: it lends the value to the new closure's environment,
+/// and the body reads it whenever the closure is called. Walks all child
+/// streams via the canonical child-stream enumerator so an alias created
 /// inside a branch/case arm (e.g. a `copy_value` of the box in an `if`
 /// then-arm) is tracked — closing the gap that made `lastUseInPreDropRegion`
 /// top-level-only (audit arc-drop-verify--02). Sets `changed` true when it
@@ -1600,21 +1600,19 @@ fn growAliasClosureThroughInstruction(
         changed: *bool,
 
         fn visit(ctx: *@This(), current: *const ir.Instruction) error{OutOfMemory}!ExplicitWalkControl {
-            const alias: ?struct { src: ir.LocalId, dest: ir.LocalId } = switch (current.*) {
-                .copy_value => |x| .{ .src = x.source, .dest = x.dest },
-                .borrow_value => |x| .{ .src = x.source, .dest = x.dest },
-                .local_get => |x| .{ .src = x.source, .dest = x.dest },
-                .move_value => |x| .{ .src = x.source, .dest = x.dest },
-                .share_value => |x| .{ .src = x.source, .dest = x.dest },
-                else => null,
-            };
-            if (alias) |a| {
-                if (ctx.closure.contains(a.src) and !ctx.closure.contains(a.dest)) {
-                    try ctx.closure.put(ctx.allocator, a.dest, {});
-                    ctx.changed.* = true;
-                }
+            if (current.* == .make_closure) {
+                const make_closure = current.make_closure;
+                for (make_closure.captures) |capture| try ctx.follow(.{ .dest = make_closure.dest, .source = capture });
+            } else if (ir.aliasEdge(current.*)) |alias| {
+                try ctx.follow(alias);
             }
             return .keep_walking;
+        }
+
+        fn follow(ctx: *@This(), alias: ir.AliasEdge) error{OutOfMemory}!void {
+            if (!ctx.closure.contains(alias.source) or ctx.closure.contains(alias.dest)) return;
+            try ctx.closure.put(ctx.allocator, alias.dest, {});
+            ctx.changed.* = true;
         }
     };
 
@@ -1668,8 +1666,8 @@ fn instructionOrChildrenUseClosure(
 /// `null` when no use exists in this region (the local is unused before the
 /// drop run).
 ///
-/// The forward alias closure follows ownership-neutral copies
-/// (`copy_value`/`borrow_value`/`local_get`/`move_value`/`share_value`): a
+/// The forward alias closure follows every new name of the value and the
+/// closures that captured it (`growAliasClosureThroughInstruction`): a
 /// box parked in `add5` is read only by a `copy_value` whose result feeds the
 /// dispatch call, so the box's effective extent is that of the copy.
 ///
@@ -4590,6 +4588,8 @@ test "arc_drop_insertion: a closure's body releases no captured value" {
         try insertScopeExitDrops(suite.irAllocator(), closure, &ownership);
     }
 
+    // The locals that hold the environment's own value: the capture and every
+    // borrow of it.
     const Captures = struct {
         locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
         copies: usize = 0,
@@ -4597,14 +4597,19 @@ test "arc_drop_insertion: a closure's body releases no captured value" {
 
         fn visit(self: *@This(), instr: *const ir.Instruction) void {
             switch (instr.*) {
-                .capture_get => |capture_get| self.locals.put(std.testing.allocator, capture_get.dest, {}) catch {
-                    self.failed = true;
-                },
-                .copy_value => |copy_value| {
-                    if (self.locals.contains(copy_value.source)) self.copies += 1;
+                .capture_get => |capture_get| self.put(capture_get.dest),
+                .borrow_value => |borrow_value| if (self.locals.contains(borrow_value.source)) self.put(borrow_value.dest),
+                .copy_value => |copy_value| if (self.locals.contains(copy_value.source)) {
+                    self.copies += 1;
                 },
                 else => {},
             }
+        }
+
+        fn put(self: *@This(), local: ir.LocalId) void {
+            self.locals.put(std.testing.allocator, local, {}) catch {
+                self.failed = true;
+            };
         }
     };
     var captures = Captures{};
