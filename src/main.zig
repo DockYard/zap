@@ -1646,6 +1646,28 @@ fn cmdRunScript(
         }
     }
 
+    try buildAgainForChangedInputs(runScript, .{
+        allocator,
+        script_path,
+        zap_lib_dir_override,
+        overrides,
+        forwarded.items,
+    });
+}
+
+/// Runs the script with these arguments, and compiles it first unless there is
+/// a kept artifact of it. Ends this process with the script's exit code.
+fn runScript(
+    allocator: std.mem.Allocator,
+    script_path: []const u8,
+    zap_lib_dir_override: ?[]const u8,
+    overrides: BuildOverrides,
+    run_args: []const []const u8,
+) !noreturn {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
     // ----- Read the script ------------------------------------------------
     var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
     defer reader.deinit();
@@ -1819,7 +1841,7 @@ fn cmdRunScript(
             std.debug.print("Error: out of memory resolving script artifact filename\n", .{});
             std.process.exit(1);
         },
-        .run_args = forwarded.items,
+        .run_args = run_args,
     };
     try kept.runIfPresent(allocator, alloc, &reader);
 
@@ -1843,7 +1865,7 @@ fn cmdRunScript(
     // directly. The script's own module is exempt from
     // one-struct-per-file validation by never running that loop here
     // (D1).
-    const artifact = try compileAndLinkOrIce(allocator, alloc, "Z9100", .{
+    const artifact = compileAndLinkOrIce(allocator, alloc, "Z9100", .{
         .reader = &reader,
         .config = config,
         .source_roots = source_roots.items,
@@ -1867,7 +1889,10 @@ fn cmdRunScript(
         // the `-Dtarget=`/`-Dcpu=` overrides applied above);
         // `compileAndLink` reads them off `config` — one channel.
         .layout = .{ .script = .{ .base_dir = staging_dir } },
-    });
+    }) catch |err| {
+        try cleanupRequiredPublishedArtifactStaging("script", staging_dir);
+        return err;
+    };
     defer artifact.deinit(allocator);
 
     if (artifact.kind != .bin) {
@@ -2167,6 +2192,29 @@ fn cmdTestScript(
         parsed.run_args,
     );
 
+    try buildAgainForChangedInputs(runTestFile, .{
+        allocator,
+        test_path,
+        parsed.zap_lib_dir,
+        parsed.build_overrides,
+        parsed.collect_arc_stats,
+        test_run_args.items,
+    });
+}
+
+/// `runScript` for a file with tests.
+fn runTestFile(
+    allocator: std.mem.Allocator,
+    test_path: []const u8,
+    zap_lib_dir_override: ?[]const u8,
+    overrides: BuildOverrides,
+    collect_arc_stats: bool,
+    run_args: []const []const u8,
+) !noreturn {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
     var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
     defer reader.deinit();
     const test_source = reader.readFile(test_path, build_inputs.source_file_limit) catch |err| {
@@ -2178,7 +2226,7 @@ fn cmdTestScript(
         else => return err,
     };
 
-    const zap_lib_dir = resolveZapLibDir(alloc, parsed.zap_lib_dir, null) catch {
+    const zap_lib_dir = resolveZapLibDir(alloc, zap_lib_dir_override, null) catch {
         std.debug.print("Error: could not resolve Zap stdlib directory\n", .{});
         std.process.exit(1);
     };
@@ -2219,7 +2267,7 @@ fn cmdTestScript(
         std.process.exit(1);
     };
     config.name = "zap_test";
-    applyBuildOverrides(&config, parsed.build_overrides);
+    applyBuildOverrides(&config, overrides);
     const test_optimize_policy = optimizePolicyForBuildConfig(config.optimize);
 
     const stdlib_identity_digest = hashStdlibIdentity(alloc, &reader, zap_lib) catch |err| {
@@ -2279,7 +2327,7 @@ fn cmdTestScript(
             std.debug.print("Error: out of memory resolving test artifact filename\n", .{});
             std.process.exit(1);
         },
-        .run_args = test_run_args.items,
+        .run_args = run_args,
     };
     try kept.runIfPresent(allocator, alloc, &reader);
 
@@ -2288,7 +2336,7 @@ fn cmdTestScript(
         std.process.exit(1);
     };
 
-    const artifact = try compileAndLinkOrIce(allocator, alloc, "Z9102", .{
+    const artifact = compileAndLinkOrIce(allocator, alloc, "Z9102", .{
         .reader = &reader,
         .config = config,
         .source_roots = source_roots.items,
@@ -2307,9 +2355,12 @@ fn cmdTestScript(
         .compiler_identity_digest = compiler_identity_digest,
         .zig_lib_identity_digest = zig_lib_identity_digest,
         .project_root = std.fs.path.dirname(zap_lib) orelse zap_lib,
-        .collect_arc_stats = parsed.collect_arc_stats,
+        .collect_arc_stats = collect_arc_stats,
         .layout = .{ .script = .{ .base_dir = staging_dir } },
-    });
+    }) catch |err| {
+        try cleanupRequiredPublishedArtifactStaging("test", staging_dir);
+        return err;
+    };
     defer artifact.deinit(allocator);
 
     if (artifact.kind != .bin) {
@@ -7195,29 +7246,33 @@ fn buildTarget(
     collect_arc_stats: bool,
     zap_lib_dir_override: ?[]const u8,
 ) !BuildArtifact {
-    for (0..max_builds_of_changing_inputs) |_| {
-        return buildTargetOnce(
-            allocator,
-            project_root,
-            target_name,
-            build_opts,
-            build_overrides,
-            collect_arc_stats,
-            zap_lib_dir_override,
-        ) catch |err| switch (err) {
-            // It is on screen which one. The next build reads everything anew.
-            error.InputChangedDuringBuild => continue,
-            else => |build_err| return build_err,
-        };
-    }
-    failForChangingInputs();
+    return buildAgainForChangedInputs(buildTargetOnce, .{
+        allocator,
+        project_root,
+        target_name,
+        build_opts,
+        build_overrides,
+        collect_arc_stats,
+        zap_lib_dir_override,
+    });
 }
 
 /// How often one command builds again because a file that the Zig compiler
 /// reads itself was saved meanwhile.
 const max_builds_of_changing_inputs = 3;
 
-fn failForChangingInputs() noreturn {
+/// Calls `buildOnce`, and calls it again when such a file was saved during the
+/// build. Each build reads everything anew, and has said which file it was.
+fn buildAgainForChangedInputs(
+    comptime buildOnce: anytype,
+    arguments: anytype,
+) @typeInfo(@TypeOf(buildOnce)).@"fn".return_type.? {
+    for (0..max_builds_of_changing_inputs) |_| {
+        return @call(.auto, buildOnce, arguments) catch |err| switch (err) {
+            error.InputChangedDuringBuild => continue,
+            else => |build_err| return build_err,
+        };
+    }
     std.debug.print("Error: it was changed during each of {d} builds\n", .{max_builds_of_changing_inputs});
     std.process.exit(1);
 }

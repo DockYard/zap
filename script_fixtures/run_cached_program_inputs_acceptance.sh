@@ -22,7 +22,10 @@
 #      looks at the inputs when it gets the daemon's program.
 #   4) A watch session compiles what is saved while it is compiling.
 #   5) Scripts and single test files, which have a cache of their own.
-#   6) Two targets whose programs have the same name (#541). Their daemons used
+#   6) A memory manager that is saved while a script or a test file is
+#      compiled with it. The Zig compiler reads it, not zap, so zap compiles
+#      again.
+#   7) Two targets whose programs have the same name (#541). Their daemons used
 #      to link in the same directory, so one could keep what the other had
 #      linked for the program of its own target.
 #
@@ -38,6 +41,7 @@ set -u
 cd "$(dirname "$0")/.."
 repo_root=$(pwd)
 . script_fixtures/manifest_daemons.sh
+. script_fixtures/sections.sh
 
 ZAP=${ZAP:-./zig-out/bin/zap}
 case "$ZAP" in
@@ -50,39 +54,9 @@ unset ZAP_NO_MANIFEST_DAEMON ZAP_PROFILE ZAP_ZEST_NO_ISOLATE ZAP_ERROR_FORMAT ZA
 TARGET=cached_inputs
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-cached-program-inputs.XXXXXX")
 
-# ---------------------------------------------------------------------------
-# Sections
-# ---------------------------------------------------------------------------
-
-section_names=()
-# The numbers of the sections that nobody has waited for yet.
-section_pids=()
-
-start_section() {
-  # start_section <name> — runs the function of this name beside the others.
-  # Its project, log and output are in a directory of the same name.
-  local section_dir="$scratch_dir/$1"
-  mkdir "$section_dir"
-  cp -R script_fixtures/cached_inputs_project "$section_dir/project"
-  (
-    project="$section_dir/project"
-    build_log="$section_dir/build.log"
-    fail=0
-    output=""
-    code=0
-    "$1"
-    exit "$fail"
-  ) >"$section_dir/output" 2>&1 &
-  section_names+=("$1")
-  section_pids+=("$!")
-}
-
 cleanup() {
   local project_dir pid
-  for pid in "${section_pids[@]+"${section_pids[@]}"}"; do
-    kill -TERM "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-  done
+  stop_sections
   for project_dir in "$scratch_dir"/*/project; do
     [ -d "$project_dir/.zap-cache/daemon" ] || continue
     for pid in $(project_daemons "$project_dir"); do
@@ -95,11 +69,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM INT
 
-report_failure() {
-  # report_failure <description> <reason>
-  echo "  FAIL: $1 ($2, exit $code)"
-  printf '%s\n' "$output" | tail -n 25 | sed 's/^/    | /'
-  fail=1
+copy_project() {
+  # copy_project <name> — a fresh copy of the test project for the section.
+  project="$section_dir/project"
+  build_log="$section_dir/build.log"
+  cp -R "$repo_root/script_fixtures/$1" "$project"
 }
 
 expect_line() {
@@ -144,17 +118,17 @@ save_version() {
   # save_version <number> — a source file gets another version. Editors save
   # in two ways, and the first one is in place.
   edit_version "$1"
-  cat "$project/../edited" >"$project/lib/cached_inputs/source.zap"
+  cat "$section_dir/edited" >"$project/lib/cached_inputs/source.zap"
 }
 
 replace_version() {
   # replace_version <number> — save_version with a new file.
   edit_version "$1"
-  mv "$project/../edited" "$project/lib/cached_inputs/source.zap"
+  mv "$section_dir/edited" "$project/lib/cached_inputs/source.zap"
 }
 
 edit_version() {
-  sed "s/\"[0-9][0-9]*\"/\"$1\"/" "$project/lib/cached_inputs/source.zap" >"$project/../edited"
+  sed "s/\"[0-9][0-9]*\"/\"$1\"/" "$project/lib/cached_inputs/source.zap" >"$section_dir/edited"
 }
 
 save_version_2() { save_version 2; }
@@ -184,12 +158,34 @@ change_while_stopped() {
   built=yes
 }
 
+run_with_change_when() {
+  # run_with_change_when <moment> <change> <check> <zap arguments...> — runs
+  # zap and makes the change once the moment has come, unless zap ends before.
+  # `built` says whether the change was made.
+  local moment=$1 change=$2 check=$3 zap_pid
+  shift 3
+  built=no
+  (cd "$project" && exec "$ZAP" "$@") >"$build_log" 2>&1 &
+  zap_pid=$!
+  while [ "$built" = no ] && kill -0 "$zap_pid" 2>/dev/null; do
+    if "$moment"; then
+      change_while_stopped "$zap_pid" "$change" "$check"
+    else
+      sleep 0.05
+    fi
+  done
+  wait "$zap_pid"
+  code=$?
+  output=$(cat "$build_log")
+}
+
 # ---------------------------------------------------------------------------
 # 1) and 2): builds without a daemon
 # ---------------------------------------------------------------------------
 
 changes_between_builds() {
   local line
+  copy_project cached_inputs_project
   export ZAP_NO_MANIFEST_DAEMON=1
   run_project
   for line in "source: 1" "dependency: next door" "file: one" "variable: calm" "sheets: 1"; do
@@ -203,11 +199,11 @@ changes_between_builds() {
   run_project
   expect_line "and so is its old value again" "variable: calm"
 
-  cp "$project/zap.lock" "$project/../zap.lock"
+  cp "$project/zap.lock" "$section_dir/zap.lock"
   echo "broken" >>"$project/zap.lock"
   run_project
   expect_error "a changed lock file is read" "InvalidLockfile"
-  cat "$project/../zap.lock" >"$project/zap.lock"
+  cat "$section_dir/zap.lock" >"$project/zap.lock"
   run_project
   expect_cached "the program is used with the old lock file again"
 
@@ -231,29 +227,18 @@ kept_program() {
   ls -i "$project/.zap-cache/$TARGET.build-plan" 2>/dev/null
 }
 
-still_keeps() { [ "$(kept_program)" = "$1" ]; }
-
 run_with_change() {
   # run_with_change <change> — runs the program, and if zap builds it, makes
   # the change while it does: the frontend has read the inputs then, and the
   # backend has not finished. `built` says whether that has happened.
-  local kept_before frontends_before build_pid
-  built=no
+  local kept_before frontends_before
   kept_before=$(kept_program)
   frontends_before=$(finished_frontends)
-  (cd "$project" && exec "$ZAP" run "$TARGET") >"$build_log" 2>&1 &
-  build_pid=$!
-  while [ "$built" = no ] && kill -0 "$build_pid" 2>/dev/null; do
-    if [ "$(finished_frontends)" -gt "$frontends_before" ]; then
-      change_while_stopped "$build_pid" "$1" still_keeps "$kept_before"
-    else
-      sleep 0.05
-    fi
-  done
-  wait "$build_pid"
-  code=$?
-  output=$(cat "$build_log")
+  run_with_change_when another_frontend_has_finished "$1" keeps_the_program_before run "$TARGET"
 }
+
+another_frontend_has_finished() { [ "$(finished_frontends)" -gt "$frontends_before" ]; }
+keeps_the_program_before() { [ "$(kept_program)" = "$kept_before" ]; }
 
 next_build_notices() {
   # next_build_notices <description> <line> <change> — the next build
@@ -269,6 +254,7 @@ next_build_notices() {
 }
 
 changes_during_a_build() {
+  copy_project cached_inputs_project
   export ZAP_NO_MANIFEST_DAEMON=1
   run_with_change save_version_2
   expect_line "a build compiles the source that it has read" "source: 1"
@@ -331,6 +317,7 @@ run_with_change_under_daemon() {
 }
 
 changes_under_a_daemon() {
+  copy_project cached_inputs_project
   export ZAP_PROFILE=1
   # A new daemon builds twice, and reads the sources again for its second
   # build.
@@ -357,7 +344,8 @@ changes_under_a_daemon() {
 }
 
 changes_under_a_watch_session() {
-  local watch_log="$project/../watch.log" watch_pid="" frontends_seen
+  local watch_log="$section_dir/watch.log" watch_pid="" frontends_seen
+  copy_project cached_inputs_project
   export ZAP_PROFILE=1
   trap '[ -z "$watch_pid" ] || kill -KILL "$watch_pid" 2>/dev/null' EXIT
   : >"$watch_log"
@@ -444,14 +432,70 @@ check_file() {
 }
 
 scripts_and_single_tests() {
-  export ZAP_SCRIPT_CACHE_DIR="$project/../script-cache"
+  copy_project cached_inputs_project
+  export ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
   cp "$repo_root"/script_fixtures/cached_inputs_script.zap "$repo_root"/script_fixtures/cached_inputs_test.zap "$project/"
   check_file script run cached_inputs_script.zap
   check_file "test file" test cached_inputs_test.zap
 }
 
 # ---------------------------------------------------------------------------
-# 6) targets with one program name
+# 6) memory managers
+# ---------------------------------------------------------------------------
+
+copy_library() {
+  # copy_library — gives the section a Zap library of its own, whose memory
+  # managers it may change.
+  library="$section_dir/zap"
+  mkdir -p "$library/src/runtime"
+  cp -R "$repo_root/lib" "$library/lib"
+  cp -R "$repo_root/src/memory" "$library/src/memory"
+  cp -R "$repo_root/src/runtime/concurrency" "$library/src/runtime/concurrency"
+  export ZAP_LIB_DIR="$library/lib"
+}
+
+comment_manager() { printf '// A comment.\n' >>"$library/src/memory/arc/manager.zig"; }
+
+staged() {
+  # staged <pattern> — whether zap has a file at such a path in the directory
+  # where it compiles a script or a test file.
+  find "$ZAP_SCRIPT_CACHE_DIR/zap/.staging" -path "$1" 2>/dev/null | grep -q .
+}
+
+frontend_has_staged_the_runtime() { staged '*/zap_trusted/*/zap_runtime.zig'; }
+has_not_linked() { ! staged '*/zap-out/bin/*'; }
+
+saved_manager() {
+  # saved_manager <kind> <zap arguments...> — the manager is saved while zap
+  # compiles the file.
+  local kind=$1
+  shift
+  export ZAP_SCRIPT_CACHE_DIR="$section_dir/cache of a $kind"
+  run_with_change_when frontend_has_staged_the_runtime comment_manager has_not_linked "$@"
+  expect_line "a $kind runs whose memory manager was saved during its build" "file: one"
+  if printf '%s\n' "$output" | grep -qF "arc/manager.zig was changed during the build, so zap builds again]"; then
+    echo "  PASS: zap has compiled the $kind again with that manager"
+  else
+    report_failure "zap has compiled the $kind again with that manager" "zap does not say so"
+  fi
+  if staged '*/.staging/*'; then
+    output=$(ls "$ZAP_SCRIPT_CACHE_DIR/zap/.staging")
+    report_failure "nothing is left of either build of the $kind" "there is something"
+  else
+    echo "  PASS: nothing is left of either build of the $kind"
+  fi
+}
+
+saved_memory_managers() {
+  copy_project cached_inputs_project
+  copy_library
+  cp "$repo_root"/script_fixtures/cached_inputs_script.zap "$repo_root"/script_fixtures/cached_inputs_test.zap "$project/"
+  saved_manager script run cached_inputs_script.zap
+  saved_manager "test file" test cached_inputs_test.zap
+}
+
+# ---------------------------------------------------------------------------
+# 7) targets with one program name
 # ---------------------------------------------------------------------------
 
 linking_directories() {
@@ -462,8 +506,7 @@ linking_directories() {
 
 two_targets_with_one_program_name() {
   local target
-  rm -rf "$project"
-  cp -R "$repo_root/script_fixtures/twin_targets_project" "$project"
+  copy_project twin_targets_project
   for target in one two; do
     output=$(cd "$project" && "$ZAP" run "$target" 2>&1)
     code=$?
@@ -482,17 +525,10 @@ start_section changes_during_a_build
 start_section changes_under_a_daemon
 start_section changes_under_a_watch_session
 start_section scripts_and_single_tests
+start_section saved_memory_managers
 start_section two_targets_with_one_program_name
 
-failed_sections=0
-for index in "${!section_names[@]}"; do
-  wait "${section_pids[$index]}" || failed_sections=$((failed_sections + 1))
-  unset "section_pids[$index]"
-  echo "== $((index + 1))) ${section_names[$index]//_/ } =="
-  cat "$scratch_dir/${section_names[$index]}/output"
-done
-
-if [ "$failed_sections" -ne 0 ]; then
+if ! finish_sections; then
   echo "cached program inputs acceptance: FAIL"
   exit 1
 fi
