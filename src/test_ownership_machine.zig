@@ -792,6 +792,35 @@ pub const ProgramMaker = struct {
         \\  }
         \\}
         },
+        .{ .name = "S", .source =
+        \\pub struct S {
+        \\  pub fn pair(value :: {[i64], i64}) -> i64 {
+        \\    case value { {items, count} -> L.length(items) + count }
+        \\  }
+        \\
+        \\  pub fn nest(value :: {{[i64], i64}, [[i64]]}) -> i64 {
+        \\    case value { {{items, count}, rows} -> L.length(items) + count + R.length(rows) }
+        \\  }
+        \\
+        \\  pub fn maybe(value :: [i64] | nil) -> i64 {
+        \\    case value {
+        \\      nil -> 0
+        \\      items -> L.length(items)
+        \\    }
+        \\  }
+        \\
+        \\  pub fn cargo(value :: Cargo) -> i64 {
+        \\    case value {
+        \\      Cargo.Load(items) -> L.length(items)
+        \\      Cargo.Nothing -> 0
+        \\    }
+        \\  }
+        \\
+        \\  pub fn holder(value :: Holder) -> i64 {
+        \\    L.length(value.items) + value.count
+        \\  }
+        \\}
+        },
         .{ .name = "G", .source =
         \\pub struct G {
         \\  pub fn same(value :: t) -> t {
@@ -851,7 +880,12 @@ pub const ProgramMaker = struct {
         try self.names.append(self.arena, .{ .text = "seed", .kind = .number });
         try self.write("  pub fn run(seed :: i64) -> i64 {{\n", .{});
         for (0..self.random.intRangeAtMost(usize, 2, 6)) |_| try self.statement(2);
-        // Whatever still has a name must still be what it was.
+        // Whatever still has a name must still be what it was, each time that
+        // something looks at it.
+        for (0..self.names.items.len) |index| {
+            if (self.below(3) == 0) try self.names.append(self.arena, self.names.items[index]);
+        }
+        self.random.shuffle(Name, self.names.items);
         try self.write("    ", .{});
         for (self.names.items, 0..) |name, index| {
             if (index > 0) try self.write(" + ", .{});
@@ -903,8 +937,15 @@ pub const ProgramMaker = struct {
         unreachable;
     }
 
-    /// A number that depends on what the value holds.
+    /// A number that depends on what the value holds. Either a pattern takes
+    /// the value apart, or a function gets it.
     fn look(self: *ProgramMaker, name: []const u8, kind: Kind) OutOfMemory!void {
+        switch (kind) {
+            .pair, .nest, .maybe, .holder, .cargo => if (self.random.boolean()) {
+                return self.write("S.{t}({s})", .{ kind, name });
+            },
+            else => {},
+        }
         switch (kind) {
             .number => try self.write("{s}", .{name}),
             .list => try self.write("L.length({s}) + L.first({s})", .{ name, name }),
@@ -1506,6 +1547,40 @@ const known_programs = [_]ProgramMaker.Unit{
     \\    holder = G.same(%Holder{items: [seed], count: 3})
     \\    _pair = {holder.items, 2}
     \\    L.length(holder.items) + holder.count
+    \\  }
+    \\}
+    },
+    .{ .name = "SharedAfterPattern", .source =
+    \\pub struct SharedAfterPattern {
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    maybe = P.kept([seed, 2])
+    \\    first = case maybe {
+    \\      nil -> 0
+    \\      items -> L.length(items)
+    \\    }
+    \\    first + S.maybe(maybe)
+    \\  }
+    \\}
+    },
+    .{ .name = "BranchAsArgument", .source =
+    \\pub struct BranchAsArgument {
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    M.size(M.put((case {[seed], 2} {
+    \\      {_items, count} -> G.same(M.put(%{1 => 0}, 3, count))
+    \\    }), 1, 5))
+    \\  }
+    \\}
+    },
+    .{ .name = "PayloadBesideGenericResult", .source =
+    \\pub struct PayloadBesideGenericResult {
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    other = G.both([seed], seed)
+    \\    pair = case Cargo.Load([0, 7]) {
+    \\      Cargo.Load(items) -> {items, 5}
+    \\      Cargo.Nothing -> other
+    \\    }
+    \\    {items, count} = pair
+    \\    L.length(items) + count
     \\  }
     \\}
     },

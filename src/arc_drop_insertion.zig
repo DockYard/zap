@@ -2304,7 +2304,9 @@ test "arc_drop_insertion: a tuple that a way out of the function needs hands not
     try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 2 } }, body[8]);
 }
 
-test "arc_drop_insertion: a tuple that is read again keeps its parts" {
+test "arc_drop_insertion: a part that is taken out twice is handed over the second time" {
+    // Until then the tuple holds it, so the first one has a reference of its
+    // own.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const function = try withDrops(
@@ -2319,9 +2321,93 @@ test "arc_drop_insertion: a tuple that is read again keeps its parts" {
     );
 
     const body = function.body[0].instructions;
-    try std.testing.expectEqual(@as(usize, 14), body.len);
-    try std.testing.expect(body[4] == .retain and body[6] == .retain and body[9] == .retain);
-    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 2 } }, body[10]);
+    try std.testing.expectEqual(@as(usize, 11), body.len);
+    try std.testing.expectEqual(@as(ir.LocalId, 3), body[4].retain.value);
+    for (body[5..]) |instruction| {
+        try std.testing.expect(instruction != .retain);
+        if (instruction == .release) try std.testing.expect(instruction.release.value == 4 or instruction.release.value == 5);
+    }
+}
+
+/// A value that may be nil and that a case has looked at.
+const looked_at = [_]ir.Instruction{
+    .{ .const_string = .{ .dest = 0, .value = "list or nil" } },
+    .{ .optional_unwrap = .{ .dest = 1, .source = 0 } },
+    .{ .list_is_not_empty = .{ .dest = 2, .list = 1 } },
+    .{ .borrow_value = .{ .dest = 3, .source = 0 } },
+};
+
+test "arc_drop_insertion: a whole that goes to a call last is released behind the call" {
+    // Where a second owner has a copy, the share is the value itself.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(arena_state.allocator(), &(looked_at ++ .{
+        ir.Instruction{ .share_value = .{ .dest = 4, .source = 3 } },
+        ir.Instruction{ .retain = .{ .value = 4, .kind = .normal } },
+        ir.Instruction{ .call_named = .{ .dest = 5, .name = "size", .args = &.{4}, .arg_modes = &.{.share} } },
+        ir.Instruction{ .release = .{ .value = 4 } },
+        ir.Instruction{ .ret = .{ .value = 5 } },
+    }), &.{ .owned, .borrowed, .trivial, .borrowed, .owned, .trivial });
+
+    const body = function.body[0].instructions;
+    try std.testing.expectEqual(@as(usize, 10), body.len);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 4 } }, body[7]);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 0 } }, body[8]);
+}
+
+test "arc_drop_insertion: a whole that is copied last is released behind the reference for the copy" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(arena_state.allocator(), &(looked_at ++ .{
+        ir.Instruction{ .copy_value = .{ .dest = 4, .source = 3 } },
+        ir.Instruction{ .retain = .{ .value = 4, .kind = .persistent } },
+        ir.Instruction{ .ret = .{ .value = 4 } },
+    }), &.{ .owned, .borrowed, .trivial, .borrowed, .owned });
+
+    const body = function.body[0].instructions;
+    try std.testing.expectEqual(@as(usize, 8), body.len);
+    try std.testing.expect(body[5] == .retain);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 0 } }, body[6]);
+}
+
+test "arc_drop_insertion: a tuple from a call through a box hands over the box in it" {
+    // `next` returns what is left of a collection. One arm goes on with it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(arena_state.allocator(), &.{
+        .{ .const_string = .{ .dest = 0, .value = "collection" } },
+        .{ .protocol_dispatch = .{
+            .dest = 1,
+            .receiver = 0,
+            .protocol_name = "Enumerable",
+            .method_name = "next",
+            .method_index = 0,
+            .arity = 1,
+            .args = &.{},
+            .arg_modes = &.{},
+            .receiver_consuming = true,
+            .return_type = .any,
+        } },
+        .{ .case_block = .{
+            .dest = 5,
+            .pre_instrs = &.{
+                .{ .index_get = .{ .dest = 2, .object = 1, .index = 0, .counted_components = 1 } },
+                .{ .index_get = .{ .dest = 3, .object = 1, .index = 2, .counted_components = 1 } },
+                .{ .retain = .{ .value = 3, .kind = .persistent } },
+                .{ .match_atom = .{ .dest = 4, .scrutinee = 2, .atom_name = "done" } },
+                .{ .guard_block = .{ .condition = 4, .body = &.{.{ .ret = .{ .value = 2 } }} } },
+                .{ .tail_call = .{ .name = "with_drops", .args = &.{3} } },
+            },
+            .arms = &.{},
+            .default_instrs = &.{},
+            .default_result = null,
+        } },
+    }, &.{ .owned, .owned, .trivial, .owned, .trivial, .trivial });
+
+    const arms = function.body[0].instructions[2].case_block.pre_instrs;
+    try std.testing.expectEqual(@as(usize, 5), arms.len);
+    for (arms) |instruction| try std.testing.expect(instruction != .retain and instruction != .release);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 3 } }, arms[3].guard_block.body[0]);
 }
 
 test "arc_drop_insertion: a way that does not take the tuple apart releases it too" {

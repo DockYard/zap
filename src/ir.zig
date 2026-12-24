@@ -29263,10 +29263,10 @@ test "what a call through a box returns in a tuple has an owner" {
     var graph: *const scope_mod.ScopeGraph = undefined;
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
-    const owner = for (program.functions) |func| {
+    const owner = search: for (program.functions) |func| {
         if (!std.mem.eql(u8, func.name, "UseSite__first__1")) continue;
         for (func.body[0].instructions) |instruction| {
-            if (instruction == .protocol_dispatch) break func.local_ownership[instruction.protocol_dispatch.dest];
+            if (instruction == .protocol_dispatch) break :search func.local_ownership[instruction.protocol_dispatch.dest];
         }
     } else return error.MissingDispatch;
     try std.testing.expectEqual(OwnershipClass.owned, owner);
