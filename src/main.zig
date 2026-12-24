@@ -8627,7 +8627,7 @@ fn compileAndLink(
 fn programDependsOnZigReport(
     report: *const build_inputs.ZigReport,
     outcome: build_inputs.ZigReport.Outcome,
-) (build_inputs.Reader.ReadFileError || build_inputs.CheckError)!bool {
+) build_inputs.Reader.ReadFileError!bool {
     switch (try report.findings(outcome)) {
         .certain => |found_files| for (found_files) |found_file| try report.reader.recordAtCompileTime(found_file),
         .uncertain => |path| {

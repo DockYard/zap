@@ -1513,7 +1513,6 @@ pub const CtDependency = build_inputs.Dependency;
 
 /// Errors that mean persistent dependency validation could not complete.
 pub const DependencyValidationError =
-    build_inputs.Reader.TakeOverError ||
     SourcePathCanonicalizationError ||
     ValueTraversalError;
 
@@ -14549,24 +14548,22 @@ test "validateDependencies: glob collection OOM propagates" {
     try testing.expect(failing_allocator.has_induced_failure);
 }
 
-test "P4J2: validateDependencies glob collection propagates filesystem errors" {
+test "validateDependencies: a pattern that nobody can look up any more does not hold" {
     const alloc = testing.allocator;
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.symLink(std.Options.debug_io, "loop.zap", "loop.zap", .{});
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
     defer alloc.free(tmp_path);
-    const dependency_path = try std.fs.path.join(alloc, &.{ tmp_path, "loop.zap" });
-    defer alloc.free(dependency_path);
+    const pattern = try std.fs.path.join(alloc, &.{ tmp_path, "note.txt" });
+    defer alloc.free(pattern);
 
-    const deps = [_]CtDependency{
-        .{ .glob = .{ .pattern = dependency_path, .result_hash = 0 } },
-    };
-    try testing.expectError(
-        error.SymLinkLoop,
-        validateDependenciesForTest(alloc, &deps, null, null),
-    );
+    const deps = [_]CtDependency{.ofMatches(pattern, &.{pattern})};
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "note.txt", .data = "" });
+    try testing.expect(try validateDependenciesForTest(alloc, &deps, null, null));
+
+    try tmp_dir.dir.deleteFile(std.Options.debug_io, "note.txt");
+    try tmp_dir.dir.symLink(std.Options.debug_io, "note.txt", "note.txt", .{});
+    try testing.expect(!try validateDependenciesForTest(alloc, &deps, null, null));
 }
 
 test "validateDependencies: reflected_struct invalidates without graph" {

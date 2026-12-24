@@ -91,6 +91,8 @@ pub const Change = enum {
     env_value_changed,
     glob_result_changed,
     path_leads_elsewhere,
+    /// Something is there, and nobody can look at it.
+    unreadable,
     /// What a program has seen of itself can only be compared while it is
     /// compiled.
     reflection_unavailable,
@@ -101,10 +103,6 @@ pub const CheckStats = struct {
     file_stats_checked: usize = 0,
     files_hashed: usize = 0,
 };
-
-pub const CheckError = std.mem.Allocator.Error || Io.Dir.StatFileError || Io.File.OpenError ||
-    Io.File.ReadPositionalError || Io.Dir.OpenError || Io.Dir.Iterator.Error || Io.Dir.AccessError ||
-    Io.Dir.RealPathFileError || error{StreamTooLong};
 
 /// Something that a build has read, and what it found.
 pub const Dependency = union(enum) {
@@ -177,13 +175,27 @@ pub const Dependency = union(enum) {
     }
 
     /// How the thing differs now from what the build found, or null when it
-    /// does not.
+    /// does not. The build could look at it. So what nobody can look at any
+    /// more has changed as well, and is no reason to fail: another build may do
+    /// without it.
     pub fn change(
         dependency: Dependency,
         allocator: std.mem.Allocator,
         io: Io,
         maybe_stats: ?*CheckStats,
-    ) CheckError!?Change {
+    ) std.mem.Allocator.Error!?Change {
+        return dependency.changeOfReadable(allocator, io, maybe_stats) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => .unreadable,
+        };
+    }
+
+    fn changeOfReadable(
+        dependency: Dependency,
+        allocator: std.mem.Allocator,
+        io: Io,
+        maybe_stats: ?*CheckStats,
+    ) !?Change {
         switch (dependency) {
             .file => |file| {
                 // Not by opening it: that would wait for a writer if it has
@@ -554,6 +566,7 @@ pub const Reader = struct {
     pub const ReadFileError = Io.Dir.ReadFileAllocError || Io.File.StatError;
     pub const ListError = std.mem.Allocator.Error || Io.Dir.OpenError || Io.Dir.Iterator.Error;
     pub const RealPathError = std.mem.Allocator.Error || Io.Dir.RealPathFileError;
+    pub const MatchError = std.mem.Allocator.Error || Io.Dir.OpenError || Io.Dir.Iterator.Error || Io.Dir.AccessError;
 
     /// A reader for a build that keeps its caches in `cache_directory`.
     pub fn init(allocator: std.mem.Allocator, io: Io, cache_directory: []const u8) InitError!Reader {
@@ -647,12 +660,7 @@ pub const Reader = struct {
         var touched: std.ArrayListUnmanaged([]const u8) = .empty;
         errdefer touched.deinit(allocator);
         for (reader.dependencies.items) |dependency| {
-            const untouched = reader.isUntouched(allocator, dependency) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // It could be read before.
-                else => false,
-            };
-            if (!untouched) try touched.append(allocator, dependency.subject());
+            if (!try reader.isUntouched(allocator, dependency)) try touched.append(allocator, dependency.subject());
         }
         return touched.toOwnedSlice(allocator);
     }
@@ -660,12 +668,9 @@ pub const Reader = struct {
     /// Whether the thing is as this build has found it. A file that somebody
     /// has saved since is not, whatever is in it now: it can have had another
     /// content meanwhile.
-    fn isUntouched(reader: *const Reader, allocator: std.mem.Allocator, dependency: Dependency) CheckError!bool {
+    fn isUntouched(reader: *const Reader, allocator: std.mem.Allocator, dependency: Dependency) std.mem.Allocator.Error!bool {
         if (dependency == .file) if (reader.files.get(dependency.file.path).?.state) |state| {
-            const stat = Io.Dir.cwd().statFile(reader.io, dependency.file.path, .{}) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => return false,
-                else => |stat_err| return stat_err,
-            };
+            const stat = Io.Dir.cwd().statFile(reader.io, dependency.file.path, .{}) catch return false;
             if (state.wasSaved(.of(stat))) return false;
         };
         return try dependency.change(allocator, reader.io, null) == null;
@@ -848,7 +853,7 @@ pub const Reader = struct {
     }
 
     /// The paths that match `pattern`.
-    pub fn match(reader: *Reader, pattern: []const u8) CheckError![]const []const u8 {
+    pub fn match(reader: *Reader, pattern: []const u8) MatchError![]const []const u8 {
         const allocator = reader.arena.allocator();
         const matches = try glob.collect(allocator, reader.io, pattern, .{});
         const dependency: Dependency = .ofMatches(try allocator.dupe(u8, pattern), matches);
@@ -858,7 +863,7 @@ pub const Reader = struct {
     }
 
     /// `match` for compile-time code.
-    pub fn matchAtCompileTime(reader: *Reader, pattern: []const u8) CheckError![]const []const u8 {
+    pub fn matchAtCompileTime(reader: *Reader, pattern: []const u8) MatchError![]const []const u8 {
         const matches = try reader.match(pattern);
         try reader.recordAtCompileTime(.ofMatches(try reader.arena.allocator().dupe(u8, pattern), matches));
         return matches;
@@ -887,24 +892,27 @@ pub const Reader = struct {
         try appendDependency(reader.arena.allocator(), &reader.compile_time, dependency);
     }
 
-    pub const TakeOverError = CheckError || ReadFileError || ListError;
-
     /// Whether all of `dependencies`, which an earlier evaluation had, hold for
     /// this build. It has read all of them then, so if they hold, they are now
     /// dependencies of this build as well: it uses the result of that
     /// evaluation. If one of them does not, the build most likely needs the
     /// others for its own evaluation, and `ZigReport.findings` needs to have
-    /// them read before that. Reflected ones are left to the caller.
-    pub fn takeOver(reader: *Reader, dependencies: []const Dependency) TakeOverError!bool {
+    /// them read before that. One at which this build cannot look does not
+    /// hold (`Dependency.change`). Reflected ones are left to the caller.
+    pub fn takeOver(reader: *Reader, dependencies: []const Dependency) std.mem.Allocator.Error!bool {
         var all_hold = true;
         for (dependencies) |dependency| {
-            if (!try reader.finds(dependency)) all_hold = false;
+            const holds = reader.finds(dependency) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            };
+            if (!holds) all_hold = false;
         }
         return all_hold;
     }
 
     /// `takeOver` for the result of compile-time code.
-    pub fn takeOverAtCompileTime(reader: *Reader, dependencies: []const Dependency) TakeOverError!bool {
+    pub fn takeOverAtCompileTime(reader: *Reader, dependencies: []const Dependency) std.mem.Allocator.Error!bool {
         if (!try reader.takeOver(dependencies)) return false;
         for (dependencies) |dependency| switch (dependency) {
             .reflected_struct, .reflected_source => {},
@@ -914,7 +922,7 @@ pub const Reader = struct {
     }
 
     /// Whether this build finds what `dependency` says.
-    fn finds(reader: *Reader, dependency: Dependency) TakeOverError!bool {
+    fn finds(reader: *Reader, dependency: Dependency) !bool {
         switch (dependency) {
             .file => |expected| {
                 _ = reader.readFile(expected.path, .unlimited) catch |err| switch (err) {
@@ -1001,7 +1009,7 @@ pub const ZigReport = struct {
     /// the file has not been touched since this build has read it before, or
     /// else since before the build began. All files are read now, and the build
     /// depends on them, so after another run it can tell.
-    pub fn findings(report: *const ZigReport, outcome: Outcome) (Reader.ReadFileError || CheckError)!Findings {
+    pub fn findings(report: *const ZigReport, outcome: Outcome) Reader.ReadFileError!Findings {
         if (!report.is_complete) return error.OutOfMemory;
         const reader = report.reader;
         const allocator = reader.arena.allocator();
@@ -1031,7 +1039,7 @@ pub const ZigReport = struct {
 
 /// Lets `compiler.run(report)` run the Zig compiler, and once more if it is
 /// uncertain what that has read. It returns whether the compile has succeeded.
-pub fn runZig(reader: *Reader, compiler: anytype) (Reader.ReadFileError || CheckError)!ZigReport.Findings {
+pub fn runZig(reader: *Reader, compiler: anytype) Reader.ReadFileError!ZigReport.Findings {
     var is_second_run = false;
     while (true) : (is_second_run = true) {
         var report: ZigReport = .{ .reader = reader };
