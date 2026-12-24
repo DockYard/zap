@@ -13,6 +13,15 @@ pub struct CachedInputs.Baked {
   }
 
   @doc = """
+    The content of another file.
+    """
+
+  pub macro other_note() -> Expr {
+    text = read_file("assets/other_note.txt")
+    quote { unquote(text) }
+  }
+
+  @doc = """
     The value of an environment variable.
     """
 
