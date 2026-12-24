@@ -36188,6 +36188,49 @@ fn findIrFunctionByNamePrefixForTest(program: Program, prefix: []const u8) ?*con
     return null;
 }
 
+test "a for owns the state that it goes through" {
+    // The collection is still needed after the loop. A state that the helper
+    // only borrowed would be left behind at every step (#111), and `next` could
+    // not move a list's cursor on in its place.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const checked = try @import("desugar.zig").desugarAndCheckForTest(alloc,
+        \\@native_type = "list"
+        \\pub struct List(t) {
+        \\  pub fn push(list :: List(t), value :: t) -> List(t) { :zig.List.push(list, value) }
+        \\  pub fn length(list :: List(t)) -> i64 { :zig.List.length(list) }
+        \\}
+        \\
+        \\pub protocol Enumerable(element) {
+        \\  fn next(state :: unique Enumerable(element)) -> {Atom, element, Enumerable(element)}
+        \\  fn dispose(state :: unique Enumerable(element)) -> Nil
+        \\}
+        \\
+        \\pub impl Enumerable(member) for List(member) {
+        \\  pub fn next(list :: unique List(member)) -> {Atom, member, List(member)} { :zig.List.next(list) }
+        \\  pub fn dispose(_list :: unique List(member)) -> Nil { nil }
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn run(values :: [i64]) -> i64 {
+        \\    copied = for value <- values { value }
+        \\    List.length(copied) + List.length(values)
+        \\  }
+        \\}
+    );
+    try std.testing.expectEqual(@as(usize, 0), checked.checker.errors.items.len);
+
+    var hir_builder = hir_mod.HirBuilder.init(alloc, checked.interner, checked.checker.graph, checked.checker.store);
+    const hir_program = try hir_builder.buildProgram(&checked.desugared);
+    var ir_builder = IrBuilder.init(alloc, checked.interner);
+    ir_builder.type_store = checked.checker.store;
+    const program = try ir_builder.buildProgram(&hir_program);
+
+    const helper = findIrFunctionByNamePrefixForTest(program, "Probe______for__0") orelse return error.TestFunctionNotFound;
+    try std.testing.expectEqual(ParamConvention.owned, helper.param_conventions[0]);
+}
+
 test "bodyContainsTailCall sees tail calls in nested dispatch streams" {
     // The multi-clause dispatch places the `tail_call` inside a
     // `switch_return` case body — a nested stream — so the scan must
