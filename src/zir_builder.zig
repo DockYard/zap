@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ir = @import("ir.zig");
+const ast = @import("ast.zig");
 const diagnostics = @import("diagnostics.zig");
 const elision = @import("memory/elision.zig");
 const progress_mod = @import("progress.zig");
@@ -576,16 +577,14 @@ const StructEmissionScope = struct {
     }
 };
 
-/// In-place dot-sanitize of a freshly-composed synthetic module name.
-/// IR value sites carry ORIGINAL (dotted) protocol/type names
-/// (`Socket.Stream`); synthetic modules are registered under the
-/// dot-sanitized form (`Socket_StreamVTable`, `..._for_Socket`), so
-/// every `@import` composed from an IR-carried name must be sanitized
-/// before emission.
-fn dotSanitizeModuleNameInPlace(name: []u8) void {
-    for (name) |*name_char| {
-        if (name_char.* == '.') name_char.* = '_';
-    }
+/// The native module of the vtable type of the protocol family
+/// `family_name`: `ast.nativeModuleName` of `ir.protocolVTableTypeName`. The
+/// vtable type is declared in that module under the module's own name. The
+/// caller owns the returned slice.
+fn protocolVTableModuleName(allocator: std.mem.Allocator, family_name: []const u8) std.mem.Allocator.Error![]const u8 {
+    const vtable_type_name = try ir.protocolVTableTypeName(allocator, family_name);
+    defer allocator.free(vtable_type_name);
+    return ast.nativeModuleName(allocator, vtable_type_name);
 }
 
 /// Inject an empty-namespace typed module — the P0-08 replacement for
@@ -696,21 +695,6 @@ fn declarationAttribution(func: ir.Function) diagnostics.DeclarationAttribution 
         .line = func.debug_line + 1,
         .column = func.debug_column + 1,
     };
-}
-
-/// Compare two Zap module names treating `.` and `_` as equivalent
-/// separators. `ir.Function.struct_name` carries the underscore-mangled
-/// form (`Zest_Runner`) while protocol-vtable instance defs carry the
-/// source-level dotted form (`Zest.Runner`) for their target/impl module
-/// names; both spell the same module.
-fn moduleNamesMatchIgnoringDots(left: []const u8, right: []const u8) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |left_char, right_char| {
-        const left_normalized: u8 = if (left_char == '.') '_' else left_char;
-        const right_normalized: u8 = if (right_char == '.') '_' else right_char;
-        if (left_normalized != right_normalized) return false;
-    }
-    return true;
 }
 
 /// True when any boxed position in the glue plan reuses the receiver's
@@ -830,18 +814,11 @@ pub const ZirDriver = struct {
     param_refs: std.ArrayListUnmanaged(u32),
     allocator: Allocator,
     program: ?ir.Program,
-    /// Cached per-struct type-decl classification index. `emitStructTypeDecls`
-    /// runs once per emitted struct and used to scan ALL `program.type_defs`
-    /// with a `classifyTypeDef` string transform+compare each — O(structs ×
-    /// type_defs), which blows up on whole-program builds (monomorphization
-    /// multiplies both). This index precomputes, in one O(type_defs) pass
-    /// (`buildTypeDeclIndex`), the `.primary` type_def per struct name, so
-    /// each emission is O(1). The arena owns every key string; the index is
-    /// rebuilt whenever `program` is reassigned (namespace/recursive emission
-    /// swaps it — tracked by `type_decl_index_built_for`).
-    type_decl_index_arena: ?std.heap.ArenaAllocator = null,
-    type_decl_index_built_for: ?[]const ir.TypeDef = null,
-    type_decl_primary: std.StringHashMapUnmanaged(usize) = .empty,
+    /// `program`'s type definitions by name (`setProgram`), the first one of a
+    /// name it carries more than once. Every reference to a declared type looks
+    /// its definition up (`findTypeDef`); a scan there would make the time of a
+    /// build grow with the square of the program.
+    type_defs_by_name: std.StringHashMapUnmanaged(*const ir.TypeDef) = .empty,
     lib_mode: bool = false,
     /// Phase 2.b — set true once a root `main` entry point has been
     /// emitted (executable output). Gates the injection of the root
@@ -1204,9 +1181,7 @@ pub const ZirDriver = struct {
     }
 
     fn deinitOwnedState(self: *ZirDriver) void {
-        // Frees every type-decl-index key string, list, and map bucket at once
-        // (all arena-backed); the maps themselves need no separate deinit.
-        if (self.type_decl_index_arena) |*index_arena| index_arena.deinit();
+        self.type_defs_by_name.deinit(self.allocator);
         self.emitted_function_names.deinit(self.allocator);
         self.local_refs.deinit(self.allocator);
         self.param_refs.deinit(self.allocator);
@@ -1247,13 +1222,21 @@ pub const ZirDriver = struct {
     /// will publish the symbol as `main` — the reverse lookup from
     /// `main` then resolves to the original Zap function.
     ///
-    /// The Zap side is the function's source identity: its struct's
-    /// source name (`Tool.Entry_Point`, `Function.structSourceName`), its
-    /// own source name (`blow_up`, `<>`, `Function.source_name`) and its
-    /// arity — never its packed symbols (`Tool.Entry__Point`,
-    /// `blow__up__0`), which double every underscore and spell operators
-    /// out, so a crash trace and `zap addr2line` print what the source
-    /// says.
+    /// The Zap side is the function's source identity: its declaring
+    /// struct's source name (`Tool.Entry_Point`,
+    /// `Function.declaringStructSourceName`), its own source name
+    /// (`blow_up`, `<>`, `Function.source_name`) and its arity — never its
+    /// packed symbols (`Tool.Entry__Point`, `blow__up__0`), which double
+    /// every underscore and spell operators out, so a crash trace and
+    /// `zap addr2line` print what the source says. A specialization of
+    /// `Mapper.pick_first` emitted in `UseSite` prints as
+    /// `Mapper.pick_first`. The row also keeps the module the function is
+    /// emitted in (`current_emit_struct`, the prefix its mangled name is
+    /// built from), which a selected rebuild's sidecar merge decides by.
+    /// The entry function (`App.main`, `____ZapScriptMain.main`) keeps
+    /// its `struct_name` but is emitted in the root module, so its row
+    /// records no module and belongs to the root, as incremental
+    /// selection treats it.
     fn recordSymbolMapping(
         self: *ZirDriver,
         mangled: []const u8,
@@ -1265,14 +1248,21 @@ pub const ZirDriver = struct {
         // A `struct_name` the decoder rejects was never packed by
         // `ast.structSymbolPrefix`: an IR encoding regression, reported as
         // the emit failure of this function.
-        const struct_source_name = func.structSourceName(self.allocator) catch |err| switch (err) {
+        const declaring_struct_source_name = func.declaringStructSourceName(self.allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidStructSymbolPrefix => return error.EmitFailed,
         };
-        defer if (struct_source_name) |source_name| {
-            if (source_name.ptr != func.struct_name.?.ptr) self.allocator.free(source_name);
+        const declaring_struct_prefix = func.declaring_struct_name orelse func.struct_name;
+        defer if (declaring_struct_source_name) |source_name| {
+            if (source_name.ptr != declaring_struct_prefix.?.ptr) self.allocator.free(source_name);
         };
-        try self.symbol_table_builder.?.record(mangled, struct_source_name, func.source_name, func.arity);
+        try self.symbol_table_builder.?.record(.{
+            .mangled = mangled,
+            .zap_module = self.current_emit_struct,
+            .zap_struct = declaring_struct_source_name,
+            .zap_local = func.source_name,
+            .zap_arity = func.arity,
+        });
     }
 
     /// Encode the accumulated symbol table to its canonical binary
@@ -2178,90 +2168,36 @@ pub const ZirDriver = struct {
         }
     }
 
-    /// Emit struct type declarations for all struct type_defs in the IR program.
-    /// These become named constants in the struct's ZIR (e.g., `const Point = struct { x: i64, y: i64 };`).
-    /// Check if any function in the given struct references a struct type by name.
-    fn structUsesStruct(self: *const ZirDriver, owner_struct: []const u8, struct_name: []const u8) bool {
-        const prog = self.program orelse return false;
-        for (prog.functions) |func| {
-            // Check if the function belongs to this struct
-            const func_struct = if (std.mem.lastIndexOf(u8, func.name, "__")) |sep|
-                func.name[0..sep]
-            else
-                func.name;
-            // Convert dots to underscores for comparison
-            var buf: [256]u8 = undefined;
-            if (func_struct.len > buf.len) continue;
-            @memcpy(buf[0..func_struct.len], func_struct);
-            for (buf[0..func_struct.len]) |*ch| {
-                if (ch.* == '.') ch.* = '_';
-            }
-            if (!std.mem.eql(u8, buf[0..func_struct.len], owner_struct)) continue;
-
-            // Check if return type references this struct
-            if (std.meta.activeTag(func.return_type) == .struct_ref) {
-                if (std.mem.eql(u8, func.return_type.struct_ref, struct_name)) return true;
-            }
-            // Check params
-            for (func.params) |param| {
-                if (std.meta.activeTag(param.type_expr) == .struct_ref) {
-                    if (std.mem.eql(u8, param.type_expr.struct_ref, struct_name)) return true;
-                }
-            }
+    /// Make `program` the program this driver emits, and index its type
+    /// definitions (`type_defs_by_name`).
+    fn setProgram(self: *ZirDriver, program: ir.Program) Allocator.Error!void {
+        self.program = program;
+        self.type_defs_by_name.clearRetainingCapacity();
+        for (program.type_defs) |*type_def| {
+            const entry = try self.type_defs_by_name.getOrPut(self.allocator, type_def.name);
+            if (!entry.found_existing) entry.value_ptr.* = type_def;
         }
-        return false;
     }
 
-    /// Build (or rebuild) the per-struct type-decl classification index for the
-    /// current `program`, in one O(type_defs) pass that replicates
-    /// `classifyTypeDef` EXACTLY. A type_def whose name normalizes
-    /// (`.` → `_`) to `<owner>` is that owner's `.primary` (first occurrence
-    /// wins, mirroring the original `if (primary_def != null) continue`).
-    /// Names longer than classifyTypeDef's 256-byte scratch are skipped
-    /// (they classified `.foreign`, owning nothing). The arena owns every
-    /// key string.
-    fn buildTypeDeclIndex(self: *ZirDriver) !void {
-        const prog = self.program orelse return;
+    /// The program's definition of the type named `type_name`, if any.
+    fn findTypeDef(self: *const ZirDriver, type_name: []const u8) ?*const ir.TypeDef {
+        return self.type_defs_by_name.get(type_name);
+    }
 
-        if (self.type_decl_index_arena) |*existing| {
-            _ = existing.reset(.free_all);
-        } else {
-            self.type_decl_index_arena = std.heap.ArenaAllocator.init(self.allocator);
-        }
-        // Old map storage lived in the arena just freed/reset — start fresh.
-        self.type_decl_primary = .empty;
-        const arena = self.type_decl_index_arena.?.allocator();
-
-        for (prog.type_defs, 0..) |type_def, index| {
-            if (type_def.name.len > 256) continue;
-
-            const underscore = try arena.dupe(u8, type_def.name);
-            for (underscore) |*ch| {
-                if (ch.* == '.') ch.* = '_';
-            }
-
-            const primary_gop = try self.type_decl_primary.getOrPut(arena, underscore);
-            if (!primary_gop.found_existing) primary_gop.value_ptr.* = index;
-        }
-
-        self.type_decl_index_built_for = prog.type_defs;
+    /// The definition of the type that the module named `module_name` holds:
+    /// the one whose name encodes to it (`ast.nativeModuleName`). Null for a
+    /// module that holds only functions.
+    fn typeDefOfModule(self: *const ZirDriver, module_name: []const u8) Allocator.Error!?*const ir.TypeDef {
+        const type_name = ast.structSourceNameFromSymbolPrefix(self.allocator, module_name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidStructSymbolPrefix => return null,
+        };
+        defer if (type_name.ptr != module_name.ptr) self.allocator.free(type_name);
+        return self.findTypeDef(type_name);
     }
 
     fn emitStructTypeDecls(self: *ZirDriver) !void {
-        const prog = self.program orelse return;
         const current_struct = self.current_emit_struct orelse return;
-
-        // Rebuild the classification index when `program` changed — a nested or
-        // recursive emission swaps `self.program`; the `type_defs` slice is its
-        // identity. Built once for a stable program, then reused across every
-        // struct emission (the O(type_defs)-per-struct → O(type_defs)-once win).
-        const cached = self.type_decl_index_built_for;
-        if (cached == null or
-            cached.?.ptr != prog.type_defs.ptr or
-            cached.?.len != prog.type_defs.len)
-        {
-            try self.buildTypeDeclIndex();
-        }
 
         try self.emitClosureEnvTypeDecls();
 
@@ -2271,19 +2207,25 @@ pub const ZirDriver = struct {
         // by consumers via `@import("...")`. When the primary has no
         // `struct_def` entry — e.g. a top-level struct holding only functions —
         // nothing is emitted and the root stays a fields-less struct.
-        if (self.type_decl_primary.get(current_struct)) |index| {
-            switch (prog.type_defs[index].kind) {
-                .struct_def => |def| try self.emitRootFields(def),
-                else => {},
-            }
+        const type_def = (try self.typeDefOfModule(current_struct)) orelse return;
+        switch (type_def.kind) {
+            .struct_def => |def| try self.emitRootFields(def),
+            else => {},
         }
     }
 
-    fn currentStructMatches(self: *const ZirDriver, struct_name: []const u8) bool {
+    /// True when `module_name` (a function's `struct_name`: a module name
+    /// as `ast.nativeModuleName` encodes it) is the module being emitted.
+    fn currentStructMatches(self: *const ZirDriver, module_name: []const u8) bool {
         const current_struct = self.current_emit_struct orelse return false;
-        var buf: [256]u8 = undefined;
-        const normalized = dottedPrefixToImportName(struct_name, &buf) orelse return false;
-        return std.mem.eql(u8, normalized, current_struct);
+        return std.mem.eql(u8, module_name, current_struct);
+    }
+
+    /// True when the module the IR type name `type_name` encodes to
+    /// (`ast.nativeModuleName`) is the module being emitted.
+    fn currentModuleDeclaresType(self: *const ZirDriver, type_name: []const u8) bool {
+        const current_struct = self.current_emit_struct orelse return false;
+        return ast.isNativeModuleNameOf(current_struct, type_name);
     }
 
     fn closureEnvTypeName(self: *const ZirDriver, function_id: ir.FunctionId, buf: []u8) BuildError![]const u8 {
@@ -2499,20 +2441,18 @@ pub const ZirDriver = struct {
     /// - `foreign`  — owned by another emission; reached via `@import`
     const TypeDefClass = enum { primary, foreign };
 
-    /// Convert a type_def name to its emission-namespace form (dots →
-    /// underscores) and classify against the current emission. Writes
-    /// into `scratch` to avoid a heap allocation on the hot path.
+    /// Classify a type_def name against the current emission by the
+    /// module the name encodes to (`ast.nativeModuleName`), compared
+    /// without allocating.
     ///
-    /// EVERY type_def is a top-level module. A dot-free name is a concrete
-    /// struct or a monomorph specialization (`M2_i64_String`, `Option_i64`)
-    /// emitted as its own file by Steps 3 / 3.5 / 3.6; a DOTTED name is a
-    /// namespaced declaration (`Socket.Recv`) living in its own STANDALONE
-    /// dot-sanitized module (`Socket_Recv`) — never a member of the
-    /// namespace prefix's module (the prefix may not even be a struct:
-    /// `Stage` is a protocol). So the only distinction that matters is
-    /// whether the sanitized name IS the current emission (`.primary`,
-    /// reached via `@This()` — self-imports are rejected) or not
-    /// (`.foreign`, reached via `@import`).
+    /// EVERY type_def is a top-level module: a concrete struct, a monomorph
+    /// specialization (`M2_i64_String`, `Option_i64`) or a namespaced
+    /// declaration (`Socket.Recv`) emitted as its own file by Steps 3 / 3.5
+    /// / 3.6 — never a member of a namespace prefix's module (the prefix
+    /// may not even be a struct: `Stage` is a protocol). So the only
+    /// distinction that matters is whether the name's module IS the
+    /// current emission (`.primary`, reached via `@This()` — self-imports
+    /// are rejected) or not (`.foreign`, reached via `@import`).
     ///
     /// A name that merely shares the primary's underscore prefix
     /// (`M2_i64_String` while emitting the parametric head `M2`, or
@@ -2523,14 +2463,8 @@ pub const ZirDriver = struct {
     /// 'M2_i64_String'` mismatch in the synthesized vtable adapter.
     /// `.foreign` routes every seam through the single canonical
     /// `@import("M2_i64_String")` type.
-    fn classifyTypeDef(name: []const u8, current_struct: []const u8, scratch: []u8) TypeDefClass {
-        if (name.len > scratch.len) return .foreign;
-        @memcpy(scratch[0..name.len], name);
-        for (scratch[0..name.len]) |*ch| {
-            if (ch.* == '.') ch.* = '_';
-        }
-        const underscore = scratch[0..name.len];
-        if (std.mem.eql(u8, underscore, current_struct)) return .primary;
+    fn classifyTypeDef(name: []const u8, current_struct: []const u8) TypeDefClass {
+        if (ast.isNativeModuleNameOf(current_struct, name)) return .primary;
         return .foreign;
     }
 
@@ -2556,11 +2490,11 @@ pub const ZirDriver = struct {
             else => return, // type_def kind not handled
         }
 
-        // The declaration name inside the module is the dot-sanitized
-        // form of the type name — the same string the module registers
-        // under (`Socket.Recv` → module + const `Socket_Recv`).
-        var module_name_buf: [256]u8 = undefined;
-        const module_name = structToImportName(type_def.name, &module_name_buf);
+        // The declaration name inside the module is the module's own
+        // name (`ast.nativeModuleName` of the type name: `Socket.Recv` →
+        // module + const `Socket.Recv`).
+        const module_name = try ast.nativeModuleName(self.allocator, type_def.name);
+        defer self.allocator.free(module_name);
 
         const module_handle = zir_builder_create() orelse return error.ZirCreateFailed;
         var struct_scope = StructEmissionScope.enter(self, module_handle, module_name);
@@ -3060,20 +2994,6 @@ pub const ZirDriver = struct {
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
 
-    /// `if (<condition>) { <then_insts> }` where `condition` is a runtime
-    /// value and `then_insts` (captured) end in a `ret`: a runtime block +
-    /// condbr (`emit_if_else_bodies`) whose then body is noreturn and whose
-    /// empty else body falls through. The inline forms
-    /// (`cond_branch_with_bodies`, `cond_return`) emit `condbr_inline`,
-    /// which Sema rejects for a runtime condition ("inline loop condition
-    /// must be comptime-known").
-    fn emitRuntimeReturningIf(self: *ZirDriver, condition: u32, then_insts: []const u32) BuildError!void {
-        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
-        const empty = [_]u32{};
-        if (zir_builder_emit_if_else_bodies(self.handle, condition, then_insts.ptr, @intCast(then_insts.len), void_ref, &empty, 0, void_ref, 1, 0) == error_ref)
-            return error.EmitFailed;
-    }
-
     /// `clone(box)` — deep-clone the box's inner value into a NEW box
     /// that owns the independent inner and reuses the same (static
     /// `.rodata`) vtable pointer. `None` boxes clone to themselves.
@@ -3105,7 +3025,7 @@ pub const ZirDriver = struct {
             defer null_return_insts.deinit(self.allocator);
             try self.endCaptureOwned(&null_return_insts);
             capture_open = false;
-            try self.emitRuntimeReturningIf(data_is_null, null_return_insts.items);
+            try self.emitStatementIf(data_is_null, null_return_insts.items, true);
         }
 
         // if (box.vtable) |vt_erased| { return .{ ... }; }
@@ -3132,7 +3052,7 @@ pub const ZirDriver = struct {
             defer vtable_return_insts.deinit(self.allocator);
             try self.endCaptureOwned(&vtable_return_insts);
             capture_open = false;
-            try self.emitRuntimeReturningIf(vtable_non_null, vtable_return_insts.items);
+            try self.emitStatementIf(vtable_non_null, vtable_return_insts.items, true);
         }
 
         // return box;
@@ -3257,8 +3177,8 @@ pub const ZirDriver = struct {
             else => return, // guarded by caller
         };
 
-        var module_name_buf: [256]u8 = undefined;
-        const module_name = structToImportName(type_def.name, &module_name_buf);
+        const module_name = try ast.nativeModuleName(self.allocator, type_def.name);
+        defer self.allocator.free(module_name);
 
         const module_handle = zir_builder_create() orelse return error.ZirCreateFailed;
         var struct_scope = StructEmissionScope.enter(self, module_handle, module_name);
@@ -3336,8 +3256,7 @@ pub const ZirDriver = struct {
     ///
     /// Resolution mirrors the adapter's own callee reference
     /// (`emitVTableImplModuleRef`): the impl function is published in
-    /// `impl_module`, or for a parametric target's applied specialization
-    /// in its target's module, under `implMethodLocalSymbol`.
+    /// `impl_module` under `implMethodLocalSymbol`.
     /// Conventions are inferred program-wide before ZIR emission
     /// (`arc_param_convention.inferConventions`), so `self.program`'s
     /// function table carries the final answer. An unresolved symbol
@@ -3348,14 +3267,14 @@ pub const ZirDriver = struct {
         method: ir.ProtocolVTableInstanceMethod,
     ) BuildError!bool {
         const program = self.program orelse return false;
-        const module_name: []const u8 = inst_def.impl_module orelse inst_def.target_type_name;
+        const module_name = inst_def.impl_module orelse return false;
 
         const local_symbol = try implMethodLocalSymbol(self.allocator, method);
         defer self.allocator.free(local_symbol);
 
         for (program.functions) |function| {
             const function_struct_name = function.struct_name orelse continue;
-            if (!moduleNamesMatchIgnoringDots(function_struct_name, module_name)) continue;
+            if (!std.mem.eql(u8, function_struct_name, module_name)) continue;
             if (!std.mem.eql(u8, function.local_name, local_symbol)) continue;
             return function.param_conventions.len > 0 and
                 function.param_conventions[0] == .owned;
@@ -3365,13 +3284,10 @@ pub const ZirDriver = struct {
 
     /// Emit a reference to the module that publishes the impl's method
     /// symbols: `impl_module`, imported verbatim because it names the
-    /// module exactly as this backend emitted it (a concrete impl's
-    /// target struct's packed prefix, a parametric-target impl's
-    /// defining module); a parametric target's applied specialization
-    /// (no `impl_module`) through its dot-sanitized target name.
+    /// module exactly as this backend emitted it (the impl target
+    /// struct's packed prefix, where the impl's methods are spliced).
     fn emitVTableImplModuleRef(self: *ZirDriver, inst_def: ir.ProtocolVTableInstanceDef) BuildError!u32 {
-        var module_buf: [256]u8 = undefined;
-        const module_name = inst_def.impl_module orelse structToImportName(inst_def.target_type_name, &module_buf);
+        const module_name = inst_def.impl_module orelse return error.EmitFailed;
         const import_ref = zir_builder_emit_import(self.handle, module_name.ptr, @intCast(module_name.len));
         if (import_ref == error_ref) return error.EmitFailed;
         return import_ref;
@@ -3397,21 +3313,13 @@ pub const ZirDriver = struct {
 
     /// Emit the impl target's CONCRETE TYPE as a type ref. A
     /// runtime-native container target carries its value shape in
-    /// `target_zig_type`; a nominal target resolves through its
-    /// file-IS-the-struct module (a dotted, namespaced target resolves
-    /// one field deeper in its standalone sanitized module).
+    /// `target_zig_type`; a nominal target resolves through its module
+    /// like any other type reference (`emitStructTypeRef`).
     fn emitVTableTargetTypeRef(self: *ZirDriver, inst_def: ir.ProtocolVTableInstanceDef) BuildError!u32 {
         if (inst_def.target_zig_type) |target_zig_type| {
             return self.emitImportedTypeRef(target_zig_type);
         }
-        var module_buf: [256]u8 = undefined;
-        const target_module = structToImportName(inst_def.target_type_name, &module_buf);
-        const import_ref = zir_builder_emit_import(self.handle, target_module.ptr, @intCast(target_module.len));
-        if (import_ref == error_ref) return error.EmitFailed;
-        if (std.mem.lastIndexOfScalar(u8, inst_def.target_type_name, '.')) |dot_idx| {
-            return self.emitFieldValOf(import_ref, inst_def.target_type_name[dot_idx + 1 ..]);
-        }
-        return import_ref;
+        return self.emitStructTypeRef(inst_def.target_type_name);
     }
 
     /// Emit the cell write-back statements for every reuse position in
@@ -3444,10 +3352,7 @@ pub const ZirDriver = struct {
     /// `@import("<InstanceMod>").vtable_addr()` — the address helper of a
     /// DIFFERENT per-impl instance module (cross-impl glue positions).
     fn emitForeignVTableAddrCall(self: *ZirDriver, instance_name: []const u8) BuildError!u32 {
-        var module_buf: [256]u8 = undefined;
-        const module_name = structToImportName(instance_name, &module_buf);
-        const import_ref = zir_builder_emit_import(self.handle, module_name.ptr, @intCast(module_name.len));
-        if (import_ref == error_ref) return error.EmitFailed;
+        const import_ref = try self.emitModuleImportOfTypeName(instance_name);
         const addr_fn = try self.emitFieldValOf(import_ref, "vtable_addr");
         return self.emitCallRefOf(addr_fn, &.{});
     }
@@ -3695,10 +3600,8 @@ pub const ZirDriver = struct {
         // `zir_builder_begin_const_decl_typed` drains the instructions
         // into the declaration's type body (and replays them at the head
         // of the value body so the typed struct-init resolves).
-        const vtable_type_name = try std.fmt.allocPrint(self.allocator, "{s}VTable", .{inst_def.protocol_name});
-        defer self.allocator.free(vtable_type_name);
-        var vtable_module_buf: [256]u8 = undefined;
-        const vtable_module_name = structToImportName(vtable_type_name, &vtable_module_buf);
+        const vtable_module_name = try protocolVTableModuleName(self.allocator, inst_def.protocol_name);
+        defer self.allocator.free(vtable_module_name);
 
         const vtable_import = zir_builder_emit_import(self.handle, vtable_module_name.ptr, @intCast(vtable_module_name.len));
         if (vtable_import == error_ref) return error.EmitFailed;
@@ -3875,8 +3778,8 @@ pub const ZirDriver = struct {
             else => return, // guarded by caller
         };
 
-        var module_name_buf: [256]u8 = undefined;
-        const module_name = structToImportName(type_def.name, &module_name_buf);
+        const module_name = try ast.nativeModuleName(self.allocator, type_def.name);
+        defer self.allocator.free(module_name);
 
         const module_handle = zir_builder_create() orelse return error.ZirCreateFailed;
         var struct_scope = StructEmissionScope.enter(self, module_handle, module_name);
@@ -3887,13 +3790,13 @@ pub const ZirDriver = struct {
         // zap_runtime, std, and ImplMod for parametric-target impls), in
         // its original declaration order.
         {
-            const vtable_type_name = try std.fmt.allocPrint(self.allocator, "{s}VTable", .{inst_def.protocol_name});
-            defer self.allocator.free(vtable_type_name);
-            var vtable_module_buf: [256]u8 = undefined;
-            try self.emitImportAliasDecl("VTableMod", structToImportName(vtable_type_name, &vtable_module_buf));
+            const vtable_module_name = try protocolVTableModuleName(self.allocator, inst_def.protocol_name);
+            defer self.allocator.free(vtable_module_name);
+            try self.emitImportAliasDecl("VTableMod", vtable_module_name);
 
-            var target_module_buf: [256]u8 = undefined;
-            try self.emitImportAliasDecl("TargetMod", structToImportName(inst_def.target_type_name, &target_module_buf));
+            const target_module_name = try ast.nativeModuleName(self.allocator, inst_def.target_type_name);
+            defer self.allocator.free(target_module_name);
+            try self.emitImportAliasDecl("TargetMod", target_module_name);
 
             try self.emitZapRuntimeAliasDecl();
             try self.emitImportAliasDecl("std", "std");
@@ -4057,15 +3960,11 @@ pub const ZirDriver = struct {
     }
 
     fn findStructDef(self: *const ZirDriver, type_name: []const u8) ?ir.StructDef {
-        const prog = self.program orelse return null;
-        for (prog.type_defs) |type_def| {
-            if (!std.mem.eql(u8, type_def.name, type_name)) continue;
-            return switch (type_def.kind) {
-                .struct_def => |def| def,
-                else => null,
-            };
-        }
-        return null;
+        const type_def = self.findTypeDef(type_name) orelse return null;
+        return switch (type_def.kind) {
+            .struct_def => |def| def,
+            else => null,
+        };
     }
 
     /// A struct is "recursive" iff at least one of its fields was assigned
@@ -4137,48 +4036,30 @@ pub const ZirDriver = struct {
     }
 
     fn findEnumDef(self: *const ZirDriver, type_name: []const u8) bool {
-        const prog = self.program orelse return false;
-        for (prog.type_defs) |type_def| {
-            if (!std.mem.eql(u8, type_def.name, type_name)) continue;
-            return type_def.kind == .enum_def;
-        }
-        return false;
+        const type_def = self.findTypeDef(type_name) orelse return false;
+        return type_def.kind == .enum_def;
     }
 
     /// Check if a type name corresponds to any known type definition (struct, enum, or union).
     fn findAnyTypeDef(self: *const ZirDriver, type_name: []const u8) bool {
-        return self.findStructDef(type_name) != null or self.findEnumDef(type_name) or self.findUnionDef(type_name) != null;
+        const type_def = self.findTypeDef(type_name) orelse return false;
+        return switch (type_def.kind) {
+            .struct_def, .enum_def, .union_def => true,
+            .protocol_vtable_def, .protocol_vtable_instance_def => false,
+        };
     }
 
     fn findUnionDef(self: *const ZirDriver, type_name: []const u8) ?ir.UnionDef {
-        const prog = self.program orelse return null;
-        for (prog.type_defs) |type_def| {
-            if (!std.mem.eql(u8, type_def.name, type_name)) continue;
-            return switch (type_def.kind) {
-                .union_def => |def| def,
-                else => null,
-            };
-        }
-        return null;
-    }
-
-    /// Convert a dotted struct prefix (e.g. "Zap.Env" → "Zap_Env",
-    /// "IO.Mode" → "IO") into the underscore-separated ZIR struct name,
-    /// writing the result into the caller-provided buffer. Returns the
-    /// borrowed slice into the buffer, or null when the prefix is too
-    /// long for the buffer.
-    fn dottedPrefixToImportName(prefix: []const u8, buf: []u8) ?[]const u8 {
-        if (prefix.len > buf.len) return null;
-        @memcpy(buf[0..prefix.len], prefix);
-        for (buf[0..prefix.len]) |*ch| {
-            if (ch.* == '.') ch.* = '_';
-        }
-        return buf[0..prefix.len];
+        const type_def = self.findTypeDef(type_name) orelse return null;
+        return switch (type_def.kind) {
+            .union_def => |def| def,
+            else => null,
+        };
     }
 
     /// Emit a ZIR ref to a struct type by name. Every type_def is a
-    /// top-level module (dotted names live standalone under their
-    /// dot-sanitized name), so the dispatch is two-way:
+    /// top-level module named by `ast.nativeModuleName`, so the dispatch
+    /// is two-way:
     ///
     /// - **Primary** (the file IS this struct): `@This()` — self
     ///   imports are rejected by Zig's module system, and `@This()`
@@ -4189,14 +4070,14 @@ pub const ZirDriver = struct {
     ///   `pub const` deeper (`@import(module).module`, Step 3.6 layout).
     fn emitStructTypeRef(self: *const ZirDriver, name: []const u8) BuildError!u32 {
         // A DOTTED (namespaced) declaration follows the SAME layout rules as
-        // a flat one, just under its fully dot-sanitized module name — a
-        // standalone module (never a member of the namespace prefix's
-        // module; the prefix may be a protocol like `Stage` with no module
-        // at all). Sanitize once up front and apply the flat-name logic
-        // uniformly: file-IS-struct for struct emissions, `pub const`
-        // one-deeper for union/enum decls (Step 3.6 layout).
-        var sanitized_buf: [256]u8 = undefined;
-        const module_name = structToImportName(name, &sanitized_buf);
+        // a flat one, under its own module name — a standalone module
+        // (never a member of the namespace prefix's module; the prefix may
+        // be a protocol like `Stage` with no module at all). Encode once up
+        // front and apply the layout logic uniformly: file-IS-struct for
+        // struct emissions, `pub const` one-deeper for union/enum decls
+        // (Step 3.6 layout).
+        const module_name = try ast.nativeModuleName(self.allocator, name);
+        defer self.allocator.free(module_name);
 
         // Union/enum decls (parametric specializations AND namespaced
         // declarations) live as `pub const <SanitizedName> = union(enum)
@@ -4237,20 +4118,6 @@ pub const ZirDriver = struct {
             return ref;
         }
         return import_ref;
-    }
-
-    /// Convert a struct_ref name to the ZIR module name that defines it,
-    /// writing the result into the caller-provided buffer.
-    /// "Range" → "Range", "Zap.Env" → "Zap_Env", "Socket.Recv" → "Socket_Recv".
-    /// A DOTTED (namespaced) declaration lives in its own STANDALONE module
-    /// under the fully dot-sanitized name — the same convention as parametric
-    /// specializations (`Option_i64`) — never as a member of its namespace
-    /// prefix's module (the prefix may not even be a struct: `Stage` is a
-    /// protocol). Returns the borrowed slice into the buffer (or `type_name`
-    /// itself when the name carries no dot).
-    fn structToImportName(type_name: []const u8, buf: []u8) []const u8 {
-        if (std.mem.indexOfScalar(u8, type_name, '.') == null) return type_name;
-        return dottedPrefixToImportName(type_name, buf) orelse type_name;
     }
 
     /// Map a Zig type name string to a ZIR type Ref for union variant types.
@@ -4405,6 +4272,33 @@ pub const ZirDriver = struct {
         return null;
     }
 
+    /// `@import` of the module the IR type name `type_name` encodes to
+    /// (`ast.nativeModuleName`): a declaration's, a specialization's, a
+    /// vtable's or a vtable instance's module.
+    fn emitModuleImportOfTypeName(self: *ZirDriver, type_name: []const u8) BuildError!u32 {
+        const module_name = try ast.nativeModuleName(self.allocator, type_name);
+        defer self.allocator.free(module_name);
+        const import_ref = zir_builder_emit_import(self.handle, module_name.ptr, @intCast(module_name.len));
+        if (import_ref == error_ref) return error.EmitFailed;
+        return import_ref;
+    }
+
+    /// `@import` of the vtable module of the protocol family `family_name`
+    /// (`ir.protocolVTableTypeName`).
+    fn emitProtocolVTableModuleImport(self: *ZirDriver, family_name: []const u8) BuildError!u32 {
+        const vtable_type_name = try ir.protocolVTableTypeName(self.allocator, family_name);
+        defer self.allocator.free(vtable_type_name);
+        return self.emitModuleImportOfTypeName(vtable_type_name);
+    }
+
+    /// `@import` of the vtable instance module of the protocol family
+    /// `family_name` for `target_type_name` (`ir.protocolVTableInstanceName`).
+    fn emitProtocolVTableInstanceModuleImport(self: *ZirDriver, family_name: []const u8, target_type_name: []const u8) BuildError!u32 {
+        const instance_name = try ir.protocolVTableInstanceName(self.allocator, family_name, target_type_name);
+        defer self.allocator.free(instance_name);
+        return self.emitModuleImportOfTypeName(instance_name);
+    }
+
     /// Emit a cross-struct function reference: @import("TargetStruct").local_name
     fn emitCrossStructRef(self: *ZirDriver, target_struct: []const u8, local_name: []const u8) BuildError!u32 {
         const import_ref = zir_builder_emit_import(self.handle, target_struct.ptr, @intCast(target_struct.len));
@@ -4424,11 +4318,6 @@ pub const ZirDriver = struct {
         if (ref == error_ref) return error.EmitFailed;
         return ref;
     }
-
-    const NamespaceChild = struct {
-        name: []const u8, // "Runtime" (short name for re-export)
-        full_struct: []const u8, // "Zest_Runtime" (full struct name for @import)
-    };
 
     /// Deduplicate a function list by local_name, keeping the last occurrence.
     /// Returns a new ArrayListUnmanaged with unique entries.
@@ -4540,23 +4429,23 @@ pub const ZirDriver = struct {
         return self.selected_structs != null;
     }
 
+    /// Whether this build emits the module `struct_name`: every module, or, in
+    /// a selective update, those it selected. It selects a closure's module
+    /// (`____closure__N`) like any other, when what it emits changed.
     fn shouldEmitStruct(self: *const ZirDriver, struct_name: []const u8) bool {
         const selected = self.selected_structs orelse return true;
-        // A synthesized closure struct (`__closure_N`) is freshly produced
-        // by the desugar on EVERY compile (program-wide unique counter) and
-        // is never adopted from a prior sidecar — so it can never be an
-        // "unchanged" struct the selective filter may skip. It must always
-        // be emitted alongside the selection, or its `impl Callable.call`
-        // body + per-instantiation vtable would reference an un-emitted
-        // symbol (EmitFailed). This is the seam that made a boxed closure
-        // constructed INLINE in a selected struct (e.g. the script `main`
-        // body) emit an empty `comptime {}` module while the SAME closure
-        // built inside a separately-selected method emitted correctly.
-        if (std.mem.startsWith(u8, struct_name, "__closure_")) return true;
         for (selected) |selected_name| {
             if (std.mem.eql(u8, selected_name, struct_name)) return true;
         }
         return false;
+    }
+
+    /// `shouldEmitStruct` for the module the IR type name `type_name`
+    /// encodes to (`ast.nativeModuleName`).
+    fn shouldEmitTypeModule(self: *const ZirDriver, type_name: []const u8) BuildError!bool {
+        const module_name = try ast.nativeModuleName(self.allocator, type_name);
+        defer self.allocator.free(module_name);
+        return self.shouldEmitStruct(module_name);
     }
 
     fn shouldEmitRoot(self: *const ZirDriver) bool {
@@ -4570,7 +4459,7 @@ pub const ZirDriver = struct {
     }
 
     pub fn buildProgram(self: *ZirDriver, program: ir.Program) !void {
-        self.program = program;
+        try self.setProgram(program);
         self.capture_closure_function_map.clearRetainingCapacity();
         self.capture_param_derived_closure_map.clearRetainingCapacity();
         try self.collectClosureConstructionCaptureTypes(program);
@@ -4583,76 +4472,32 @@ pub const ZirDriver = struct {
         defer function_groups.deinit(self.allocator);
         const struct_funcs = &function_groups.struct_funcs;
         const root_funcs = &function_groups.root_funcs;
-        // Track every struct name we see (including namespace-only structs
-        // with no functions of their own) so re-export emission below can
-        // generate parent shells for nested namespaces.
+        // Every module a function names, including a struct whose only
+        // function is the entry point (emitted at the root, so absent from
+        // `struct_funcs`).
         const all_struct_names = &function_groups.all_struct_names;
 
-        // ── Step 2: Detect namespace hierarchy for re-export structs ─
-        // Scan every struct name (function-bearing and namespace-only) for
-        // parent_child patterns. A parent re-export is generated when a struct
-        // name contains '_'.
-        var namespace_children = std.StringHashMap(std.ArrayListUnmanaged(NamespaceChild)).init(self.allocator);
-        defer deinitArrayListMap(NamespaceChild, self.allocator, &namespace_children);
-        try namespace_children.ensureTotalCapacity(all_struct_names.count());
-        {
-            var name_iter = all_struct_names.iterator();
-            while (name_iter.next()) |entry| {
-                const mod_name = entry.key_ptr.*;
-                if (std.mem.findScalarLast(u8, mod_name, '_')) |sep| {
-                    const parent = mod_name[0..sep];
-                    const child = mod_name[sep + 1 ..];
-                    const gop = try namespace_children.getOrPut(parent);
-                    if (!gop.found_existing) gop.value_ptr.* = .empty;
-                    // Avoid duplicate children
-                    var already = false;
-                    for (gop.value_ptr.items) |existing| {
-                        if (std.mem.eql(u8, existing.full_struct, mod_name)) {
-                            already = true;
-                            break;
-                        }
-                    }
-                    if (!already) {
-                        try gop.value_ptr.append(self.allocator, .{ .name = child, .full_struct = mod_name });
-                    }
-                }
-            }
-        }
-
-        // Register empty typed modules for any namespace name we've seen
-        // but that has no functions in this program (typically namespace
-        // parents whose only purpose is to host children via re-export).
-        // This lets `@import("...")` resolve them later. Namespaced
-        // (dotted) structs get their module EVEN under selective
-        // emission: a function-less marker struct (`Memory.ARC`) can
-        // still be an impl TARGET whose vtable module imports
-        // `@import("Memory_ARC")` — the standalone module must exist
-        // whenever the reference does. The empty typed injection is the
-        // P0-08 replacement for the deleted `comptime {}` stub sources:
-        // `zir_builder_inject_struct` self-registers the module, so an
-        // empty builder yields exactly the import-resolvable namespace
-        // the stub provided, with no synthetic source and no reparse.
+        // Register an empty typed module for every module a function names
+        // that has no functions of its own in `struct_funcs` (a struct whose
+        // only function is the entry point), so `@import("...")` of it
+        // resolves. Module keys are functions' `struct_name`s, already
+        // module names (`ast.nativeModuleName`). A selective update keeps
+        // the modules the context already holds, so it registers none. The
+        // empty typed injection is the P0-08 replacement for the deleted
+        // `comptime {}` stub sources: `zir_builder_inject_struct`
+        // self-registers the module, so an empty builder yields exactly the
+        // import-resolvable namespace the stub provided, with no synthetic
+        // source and no reparse.
         if (self.progress) |progress| progress.stage("ZIR: registering modules", .{});
-        {
-            const selective = self.selectiveEmissionEnabled();
+        if (!self.selectiveEmissionEnabled()) {
             if (ctx) |c| {
-                var name_iter2 = all_struct_names.iterator();
-                while (name_iter2.next()) |entry| {
+                var name_iter = all_struct_names.iterator();
+                while (name_iter.next()) |entry| {
                     const mod_name = entry.key_ptr.*;
-                    if (selective and std.mem.indexOfScalar(u8, mod_name, '.') == null) continue;
-                    if (!struct_funcs.contains(mod_name)) {
-                        // Module keys are the dot-sanitized form of the struct
-                        // name (a namespaced `Memory.ARC` registers as
-                        // `Memory_ARC`) — matching every reference renderer
-                        // and the function-bearing leaf modules, whose keys
-                        // arrive pre-underscored from the IR naming.
-                        const mod_name_z = try self.allocator.dupeZ(u8, mod_name);
-                        defer self.allocator.free(mod_name_z);
-                        for (mod_name_z) |*name_ch| {
-                            if (name_ch.* == '.') name_ch.* = '_';
-                        }
-                        try injectEmptyTypedModule(c, mod_name_z);
-                    }
+                    if (struct_funcs.contains(mod_name)) continue;
+                    const mod_name_z = try self.allocator.dupeZ(u8, mod_name);
+                    defer self.allocator.free(mod_name_z);
+                    try injectEmptyTypedModule(c, mod_name_z);
                 }
             }
         }
@@ -4726,12 +4571,13 @@ pub const ZirDriver = struct {
             // when it is CONSTRUCTED as a runtime value (`%ConcreteZero{}`)
             // the emission of the constructing struct references it by
             // `@import`, so it needs a real (empty) `struct_decl` file —
-            // exactly like a fields-only struct. The non-selective path's
-            // Step-2.5 stub registration does not run under selective
-            // emission (`zap test`), so this is the only site that gives a
-            // constructed field-less struct its module. A field-less struct
-            // used purely as a NAMESPACE and never constructed simply gets
-            // an (empty, harmless) canonical file; the `shouldEmitStruct`
+            // exactly like a fields-only struct. Module registration ("ZIR:
+            // registering modules") covers only modules a function names,
+            // and a selective update registers none, so this is the only
+            // site that gives a constructed field-less struct its module. A
+            // field-less struct used purely as a NAMESPACE and never
+            // constructed simply gets an (empty, harmless) canonical file;
+            // the `shouldEmitStruct`
             // selection gate below still limits emission to referenced
             // structs under selective compilation.
             if (self.progress) |progress| progress.stage("ZIR: emitting field-only structs", .{});
@@ -4739,22 +4585,14 @@ pub const ZirDriver = struct {
                 if (type_def.kind != .struct_def) continue;
                 // Both fields-only AND field-less structs are emitted here
                 // (see the block comment above): a constructed field-less
-                // struct needs a real empty `struct_decl` module.
-                // A namespaced (dotted) struct is a STANDALONE module under
-                // its dot-sanitized name — the same rule as a flat one, so
-                // sanitize once and run the identical emission.
-                var module_name_buf: [256]u8 = undefined;
-                const module_name = structToImportName(type_def.name, &module_name_buf);
-                // Skip any struct already covered by Step 3 (function-
-                // bearing leaf modules key on the same sanitized form).
+                // struct needs a real empty `struct_decl` module. A struct's
+                // module is named by the one encoder, dotted or not.
+                const module_name = try ast.nativeModuleName(self.allocator, type_def.name);
+                defer self.allocator.free(module_name);
+                // Skip any struct already covered by Step 3: a struct's
+                // functions and its type share its module.
                 if (struct_funcs.contains(module_name)) continue;
-                // Dotted names bypass the selective-emission gate (the
-                // same rule as the Step-2.5 stub registration): reference
-                // tracking for namespaced modules isn't wired into
-                // incremental selection, and the standalone module must
-                // exist whenever a reference does.
-                if (std.mem.indexOfScalar(u8, type_def.name, '.') == null and
-                    !self.shouldEmitStruct(type_def.name)) continue;
+                if (!self.shouldEmitStruct(module_name)) continue;
 
                 const struct_name_z = try self.allocator.dupeZ(u8, module_name);
                 defer self.allocator.free(struct_name_z);
@@ -4799,29 +4637,25 @@ pub const ZirDriver = struct {
             // `cached_union_ret_type_ref` fallback to `struct_init_anon`.
             //
             // Namespaced (dotted) tagged unions/enums (`Socket.Recv`,
-            // `Framer.Error`) are STANDALONE modules under their
-            // dot-sanitized name (`Socket_Recv`) — the same Step 3.6
-            // layout as a flat specialization, consumed as
-            // `@import("Socket_Recv").Socket_Recv`.
+            // `Framer.Error`) are STANDALONE modules under their module
+            // name (`Socket.Recv`) — the same Step 3.6 layout as a flat
+            // specialization, consumed as
+            // `@import("Socket.Recv").Socket.Recv`.
             if (self.progress) |progress| progress.stage("ZIR: emitting parametric union/enum specializations", .{});
             for (self.program.?.type_defs) |type_def| {
                 switch (type_def.kind) {
                     .union_def, .enum_def => {},
                     else => continue,
                 }
-                var module_name_buf: [256]u8 = undefined;
-                const module_name = structToImportName(type_def.name, &module_name_buf);
+                const module_name = try ast.nativeModuleName(self.allocator, type_def.name);
+                defer self.allocator.free(module_name);
                 // A tagged-union doesn't get a synthetic file when it
-                // shares a (sanitized) name with a struct emission that
-                // already exists (e.g. a user `pub union Top {…}`
-                // registered alongside `pub struct Top {…}` — Blocker B's
-                // namespace merge handles this case at the resolution
-                // layer).
+                // shares its module with a struct emission that already
+                // exists (e.g. a user `pub union Top {…}` registered
+                // alongside `pub struct Top {…}` — Blocker B's namespace
+                // merge handles this case at the resolution layer).
                 if (struct_funcs.contains(module_name)) continue;
-                // Dotted names bypass the selective-emission gate — the
-                // same rule (and reason) as Step 3.5 above.
-                if (std.mem.indexOfScalar(u8, type_def.name, '.') == null and
-                    !self.shouldEmitStruct(type_def.name)) continue;
+                if (!self.shouldEmitStruct(module_name)) continue;
                 try self.emitSpecializationDeclarations(c, type_def);
             }
 
@@ -4844,7 +4678,7 @@ pub const ZirDriver = struct {
             if (self.progress) |progress| progress.stage("ZIR: emitting per-protocol vtable types", .{});
             for (self.program.?.type_defs) |type_def| {
                 if (type_def.kind != .protocol_vtable_def) continue;
-                if (!self.shouldEmitStruct(type_def.name)) continue;
+                if (!try self.shouldEmitTypeModule(type_def.name)) continue;
                 try self.emitProtocolVTableDeclaration(c, type_def);
             }
 
@@ -4867,50 +4701,8 @@ pub const ZirDriver = struct {
             if (self.progress) |progress| progress.stage("ZIR: emitting per-impl vtable instance constants", .{});
             for (self.program.?.type_defs) |type_def| {
                 if (type_def.kind != .protocol_vtable_instance_def) continue;
-                if (!self.shouldEmitStruct(type_def.name)) continue;
+                if (!try self.shouldEmitTypeModule(type_def.name)) continue;
                 try self.emitProtocolVTableInstanceDeclaration(c, type_def);
-            }
-
-            // ── Step 4: Generate namespace re-export structs ─────────
-            // Skip parents that are also leaf structs (they already have ZIR injected).
-            if (!self.selectiveEmissionEnabled()) {
-                if (self.progress) |progress| progress.stage("ZIR: emitting namespace re-exports", .{});
-                var ns_iter = namespace_children.iterator();
-                while (ns_iter.next()) |entry| {
-                    const parent_name = entry.key_ptr.*;
-                    // If parent is a leaf struct with ZIR functions, skip re-export
-                    // (can't overwrite its ZIR with source text)
-                    if (struct_funcs.contains(parent_name)) continue;
-
-                    // Typed re-export: `pub const <child> = @import("<child module>");`
-                    // per child, injected into the parent's module. When the
-                    // parent was registered as an empty typed module above,
-                    // this injection REPLACES its ZIR (inject_struct
-                    // re-attaches and overwrites), preserving the
-                    // stub-then-overwrite ordering the source-text flow
-                    // relied on.
-                    const parent_z = try self.allocator.dupeZ(u8, parent_name);
-                    defer self.allocator.free(parent_z);
-
-                    const parent_handle = zir_builder_create() orelse return error.ZirCreateFailed;
-                    {
-                        var struct_scope = StructEmissionScope.enter(self, parent_handle, parent_name);
-                        defer struct_scope.deinit();
-
-                        for (entry.value_ptr.items) |child| {
-                            if (zir_builder_begin_const_decl(parent_handle, child.name.ptr, @intCast(child.name.len)) != 0)
-                                return error.EmitFailed;
-                            const child_import = zir_builder_emit_import(parent_handle, child.full_struct.ptr, @intCast(child.full_struct.len));
-                            if (child_import == error_ref) return error.EmitFailed;
-                            if (zir_builder_end_const_decl(parent_handle, child_import) != 0)
-                                return error.EmitFailed;
-                        }
-
-                        if (zir_builder_inject_struct(parent_handle, c, parent_z) != 0)
-                            return error.ZirInjectionFailed;
-                        struct_scope.markConsumedByInjection();
-                    }
-                }
             }
         }
 
@@ -5461,8 +5253,7 @@ pub const ZirDriver = struct {
             return ref;
         };
 
-        var buf: [256]u8 = undefined;
-        const cls = classifyTypeDef(sname, current_struct, &buf);
+        const cls = classifyTypeDef(sname, current_struct);
 
         switch (cls) {
             .primary => {
@@ -5856,8 +5647,7 @@ pub const ZirDriver = struct {
             const name = param.type_expr.struct_ref;
             if (self.findStructDef(name) != null) {
                 if (self.current_emit_struct) |current| {
-                    var buf: [256]u8 = undefined;
-                    const cls = classifyTypeDef(name, current, &buf);
+                    const cls = classifyTypeDef(name, current);
                     switch (cls) {
                         .primary => {
                             // The file IS this struct — emit
@@ -5879,13 +5669,13 @@ pub const ZirDriver = struct {
                         },
                         .foreign => {
                             // A namespaced (dotted) declaration lives in its
-                            // own STANDALONE dot-sanitized module — the same
-                            // layout rules as a flat name: union/enum decls
-                            // sit one `pub const` deeper (member = the
-                            // sanitized name itself), struct emissions ARE
-                            // their file (root import).
-                            var struct_name_buf: [256]u8 = undefined;
-                            const struct_name = structToImportName(name, &struct_name_buf);
+                            // own STANDALONE module — the same layout rules
+                            // as a flat name: union/enum decls sit one
+                            // `pub const` deeper (member = the module name
+                            // itself), struct emissions ARE their file
+                            // (root import).
+                            const struct_name = try ast.nativeModuleName(self.allocator, name);
+                            defer self.allocator.free(struct_name);
                             const is_union_or_enum_decl =
                                 self.findUnionDef(name) != null or self.findEnumDef(name);
                             if (is_union_or_enum_decl) {
@@ -6264,21 +6054,20 @@ pub const ZirDriver = struct {
                     // primary struct's own body. Generic across
                     // every struct (native or user-defined).
                     if (self.current_emit_struct) |current| {
-                        var buf: [256]u8 = undefined;
-                        const cls = classifyTypeDef(name, current, &buf);
+                        const cls = classifyTypeDef(name, current);
                         switch (cls) {
                             .primary => {
                                 if (zir_builder_set_this_return_type(self.handle) != 0)
                                     return error.EmitFailed;
                             },
                             .foreign => {
-                                // Standalone dot-sanitized module, flat
-                                // layout rules: union/enum decls sit one
-                                // `pub const` deeper (member = the sanitized
-                                // name itself), struct emissions ARE their
-                                // file (root import).
-                                var struct_name_buf: [256]u8 = undefined;
-                                const struct_name = structToImportName(name, &struct_name_buf);
+                                // Standalone module, flat layout rules:
+                                // union/enum decls sit one `pub const`
+                                // deeper (member = the module name itself),
+                                // struct emissions ARE their file (root
+                                // import).
+                                const struct_name = try ast.nativeModuleName(self.allocator, name);
+                                defer self.allocator.free(struct_name);
                                 const is_union_or_enum_decl =
                                     self.findUnionDef(name) != null or self.findEnumDef(name);
                                 if (is_union_or_enum_decl) {
@@ -6295,8 +6084,8 @@ pub const ZirDriver = struct {
                         // No current emission — top-level / root-program
                         // function. Same standalone-module rule, without
                         // a `.primary` case to consider.
-                        var struct_name_buf: [256]u8 = undefined;
-                        const struct_name = structToImportName(name, &struct_name_buf);
+                        const struct_name = try ast.nativeModuleName(self.allocator, name);
+                        defer self.allocator.free(struct_name);
                         const is_union_or_enum_decl =
                             self.findUnionDef(name) != null or self.findEnumDef(name);
                         if (is_union_or_enum_decl) {
@@ -6375,8 +6164,8 @@ pub const ZirDriver = struct {
                 // join (the same Gap-E failure the `.protocol_box` arm
                 // documents). Unions without a def keep generic inference.
                 if (self.findUnionDef(union_name) != null) {
-                    var union_name_buf: [256]u8 = undefined;
-                    const import_name = structToImportName(union_name, &union_name_buf);
+                    const import_name = try ast.nativeModuleName(self.allocator, union_name);
+                    defer self.allocator.free(import_name);
                     if (zir_builder_set_imported_return_type(self.handle, import_name.ptr, @intCast(import_name.len), import_name.ptr, @intCast(import_name.len)) != 0)
                         return error.EmitFailed;
                     self.current_ret_type = 1;
@@ -8867,7 +8656,7 @@ pub const ZirDriver = struct {
                                 if (ref == error_ref) return error.EmitFailed;
                                 try self.setLocal(cb.dest, ref);
                             }
-                        } else if (!cb.runtime_bridge and self.findStructDef(runtime_mod) != null and !self.currentStructMatches(runtime_mod)) {
+                        } else if (!cb.runtime_bridge and self.findStructDef(runtime_mod) != null and !self.currentModuleDeclaresType(runtime_mod)) {
                             // DEVIRTUALIZED protocol dispatch (never a genuine
                             // `:zig.` bridge — that carries `runtime_bridge`).
                             // `runtime_mod` names a user-defined struct (not a
@@ -8903,12 +8692,14 @@ pub const ZirDriver = struct {
                             // so it discriminates by ORIGIN rather than by any
                             // hardcoded struct name.
                             //
-                            // The `!currentStructMatches` guard remains for the
-                            // devirtualized case: emitting `@import("Range")`
+                            // The `!currentModuleDeclaresType` guard remains for
+                            // the devirtualized case: emitting `@import("Range")`
                             // from within `Range`'s own emission would be an
                             // illegal self-import (`no module named 'Range'
                             // within module 'Range'`).
-                            const ref = try self.emitCrossStructCall(runtime_mod, func_name, args.items);
+                            const runtime_module = try ast.nativeModuleName(self.allocator, runtime_mod);
+                            defer self.allocator.free(runtime_module);
+                            const ref = try self.emitCrossStructCall(runtime_module, func_name, args.items);
                             if (ref == error_ref) return error.EmitFailed;
                             try self.setLocal(cb.dest, ref);
                         } else {
@@ -10088,12 +9879,7 @@ pub const ZirDriver = struct {
                     // emitting an `undefined` vtable.
                     return error.EmitFailed;
                 };
-                const vtable_file_import = zir_builder_emit_import(
-                    self.handle,
-                    vtable_instance_name.ptr,
-                    @intCast(vtable_instance_name.len),
-                );
-                if (vtable_file_import == error_ref) return error.EmitFailed;
+                const vtable_file_import = try self.emitModuleImportOfTypeName(vtable_instance_name);
                 // Obtain `&<InstanceConst>` via the synthetic
                 // `vtable_addr()` helper rather than a `field_ptr` ZIR op.
                 // `@import(...)` yields a `type` (the file namespace), and
@@ -10160,23 +9946,7 @@ pub const ZirDriver = struct {
             // every dispatch round-trips through ordinary `call_ref`
             // primitives.
             .protocol_dispatch => |pd| {
-                const vtable_module_name = try std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}VTable",
-                    .{pd.protocol_name},
-                );
-                defer self.allocator.free(vtable_module_name);
-                // IR carries ORIGINAL (dotted) protocol names
-                // (`Socket.Stream`); the vtable module is registered
-                // under the dot-sanitized form (`Socket_StreamVTable`).
-                dotSanitizeModuleNameInPlace(vtable_module_name);
-
-                const vtable_import = zir_builder_emit_import(
-                    self.handle,
-                    vtable_module_name.ptr,
-                    @intCast(vtable_module_name.len),
-                );
-                if (vtable_import == error_ref) return error.EmitFailed;
+                const vtable_import = try self.emitProtocolVTableModuleImport(pd.protocol_name);
 
                 const dispatcher_name = try std.fmt.allocPrint(
                     self.allocator,
@@ -10236,24 +10006,7 @@ pub const ZirDriver = struct {
             // already known to point at this target's instance
             // constant.
             .protocol_box_unbox => |bu| {
-                const instance_name = try std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}VTable_for_{s}",
-                    .{ bu.protocol_name, bu.target_type_name },
-                );
-                defer self.allocator.free(instance_name);
-                // IR carries ORIGINAL (dotted) names; the instance module
-                // is registered under the dot-sanitized form.
-                for (instance_name) |*instance_name_char| {
-                    if (instance_name_char.* == '.') instance_name_char.* = '_';
-                }
-
-                const instance_import = zir_builder_emit_import(
-                    self.handle,
-                    instance_name.ptr,
-                    @intCast(instance_name.len),
-                );
-                if (instance_import == error_ref) return error.EmitFailed;
+                const instance_import = try self.emitProtocolVTableInstanceModuleImport(bu.protocol_name, bu.target_type_name);
 
                 const unbox_fn = zir_builder_emit_field_val(
                     self.handle,
@@ -10289,24 +10042,7 @@ pub const ZirDriver = struct {
             // the condition of the arm's `if`, so a boxed `Error` is matched
             // against a specific concrete error type at runtime.
             .protocol_box_vtable_eq => |ve| {
-                const instance_name = try std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}VTable_for_{s}",
-                    .{ ve.protocol_name, ve.target_type_name },
-                );
-                defer self.allocator.free(instance_name);
-                // IR carries ORIGINAL (dotted) names; the instance module
-                // is registered under the dot-sanitized form.
-                for (instance_name) |*instance_name_char| {
-                    if (instance_name_char.* == '.') instance_name_char.* = '_';
-                }
-
-                const instance_import = zir_builder_emit_import(
-                    self.handle,
-                    instance_name.ptr,
-                    @intCast(instance_name.len),
-                );
-                if (instance_import == error_ref) return error.EmitFailed;
+                const instance_import = try self.emitProtocolVTableInstanceModuleImport(ve.protocol_name, ve.target_type_name);
 
                 const vtable_eq_fn = zir_builder_emit_field_val(
                     self.handle,
@@ -11308,22 +11044,7 @@ pub const ZirDriver = struct {
                 // dispatch site). (G-box, round 2.)
                 if (ret.kind == .protocol_box_retain) {
                     const protocol_name = ret.protocol_name orelse return error.EmitFailed;
-                    const vtable_module_name = try std.fmt.allocPrint(
-                        self.allocator,
-                        "{s}VTable",
-                        .{protocol_name},
-                    );
-                    defer self.allocator.free(vtable_module_name);
-                    // IR carries ORIGINAL (dotted) protocol names; the
-                    // vtable module is registered dot-sanitized.
-                    dotSanitizeModuleNameInPlace(vtable_module_name);
-
-                    const vtable_import = zir_builder_emit_import(
-                        self.handle,
-                        vtable_module_name.ptr,
-                        @intCast(vtable_module_name.len),
-                    );
-                    if (vtable_import == error_ref) return error.EmitFailed;
+                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
 
                     const retain_helper = zir_builder_emit_field_val(
                         self.handle,
@@ -11357,22 +11078,7 @@ pub const ZirDriver = struct {
                 // source's inner — a double-free under `Memory.Tracking`.
                 if (ret.kind == .protocol_box_share) {
                     const protocol_name = ret.protocol_name orelse return error.EmitFailed;
-                    const vtable_module_name = try std.fmt.allocPrint(
-                        self.allocator,
-                        "{s}VTable",
-                        .{protocol_name},
-                    );
-                    defer self.allocator.free(vtable_module_name);
-                    // IR carries ORIGINAL (dotted) protocol names; the
-                    // vtable module is registered dot-sanitized.
-                    dotSanitizeModuleNameInPlace(vtable_module_name);
-
-                    const vtable_import = zir_builder_emit_import(
-                        self.handle,
-                        vtable_module_name.ptr,
-                        @intCast(vtable_module_name.len),
-                    );
-                    if (vtable_import == error_ref) return error.EmitFailed;
+                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
 
                     const share_helper = zir_builder_emit_field_val(
                         self.handle,
@@ -11551,22 +11257,7 @@ pub const ZirDriver = struct {
                 // for every box passed by value. (G-box, round 2.)
                 if (rel.kind == .protocol_box_drop or (rel.kind == .aggregate_component and rel.protocol_name != null)) {
                     const protocol_name = rel.protocol_name orelse return error.EmitFailed;
-                    const vtable_module_name = try std.fmt.allocPrint(
-                        self.allocator,
-                        "{s}VTable",
-                        .{protocol_name},
-                    );
-                    defer self.allocator.free(vtable_module_name);
-                    // IR carries ORIGINAL (dotted) protocol names; the
-                    // vtable module is registered dot-sanitized.
-                    dotSanitizeModuleNameInPlace(vtable_module_name);
-
-                    const vtable_import = zir_builder_emit_import(
-                        self.handle,
-                        vtable_module_name.ptr,
-                        @intCast(vtable_module_name.len),
-                    );
-                    if (vtable_import == error_ref) return error.EmitFailed;
+                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
 
                     const drop_fn = zir_builder_emit_field_val(
                         self.handle,
@@ -13073,10 +12764,70 @@ test "stale-symbols: a vtable adapter names a concrete impl method by the IR's p
     try std.testing.expectEqualStrings("display__label__1", concrete_symbol);
 
     var parametric = concrete;
-    parametric.impl_local_symbol = "List__next____i64__1";
+    parametric.impl_local_symbol = "List_colonnext____i64__1";
     const parametric_symbol = try ZirDriver.implMethodLocalSymbol(allocator, parametric);
     defer allocator.free(parametric_symbol);
-    try std.testing.expectEqualStrings("List__next____i64__1", parametric_symbol);
+    try std.testing.expectEqualStrings("List_colonnext____i64__1", parametric_symbol);
+}
+
+test "module-naming: a dotted and an underscored struct own distinct type modules, each its functions' module" {
+    // A struct's type lives in the module its name encodes to
+    // (`ast.nativeModuleName`), the module its functions are emitted into:
+    // `Probe.Box` and `Probe__Box`. The index keyed both type definitions by
+    // their dot-flattened name `Probe_Box`, so the first one won and the
+    // second struct's module got the first struct's fields.
+    const fields_dotted = [_]ir.StructFieldDef{.{ .name = "label", .type_expr = .string }};
+    const fields_underscored = [_]ir.StructFieldDef{.{ .name = "count", .type_expr = .i64 }};
+    const type_defs = [_]ir.TypeDef{
+        .{ .name = "Probe.Box", .kind = .{ .struct_def = .{ .fields = &fields_dotted } } },
+        .{ .name = "Probe_Box", .kind = .{ .struct_def = .{ .fields = &fields_underscored } } },
+        .{ .name = "Socket.StreamVTable", .kind = .{ .protocol_vtable_def = .{ .protocol_name = "Socket.Stream", .methods = &.{} } } },
+        .{ .name = "Socket_StreamVTable", .kind = .{ .protocol_vtable_def = .{ .protocol_name = "Socket_Stream", .methods = &.{} } } },
+        // A program may carry a definition more than once; the first counts.
+        .{ .name = "Probe.Box", .kind = .{ .struct_def = .{ .fields = &.{} } } },
+    };
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    try driver.setProgram(.{ .functions = &.{}, .type_defs = &type_defs, .entry = null });
+
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[0]), try driver.typeDefOfModule("Probe.Box"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[1]), try driver.typeDefOfModule("Probe__Box"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[2]), try driver.typeDefOfModule("Socket.StreamVTable"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[3]), try driver.typeDefOfModule("Socket__StreamVTable"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, null), try driver.typeDefOfModule("Probe_Box"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, null), try driver.typeDefOfModule("Probe"));
+    try std.testing.expectEqual(@as(?*const ir.TypeDef, &type_defs[1]), driver.findTypeDef("Probe_Box"));
+    try std.testing.expect(driver.findStructDef("Probe_Box") != null);
+    try std.testing.expect(driver.findUnionDef("Probe_Box") == null);
+    try std.testing.expect(!driver.findEnumDef("Probe_Box"));
+    try std.testing.expect(driver.findAnyTypeDef("Probe_Box"));
+    try std.testing.expect(!driver.findAnyTypeDef("Socket_StreamVTable"));
+    try std.testing.expect(ZirDriver.classifyTypeDef("Probe.Box", "Probe.Box") == .primary);
+    try std.testing.expect(ZirDriver.classifyTypeDef("Probe_Box", "Probe__Box") == .primary);
+    try std.testing.expect(ZirDriver.classifyTypeDef("Probe_Box", "Probe.Box") == .foreign);
+    try std.testing.expect(ZirDriver.classifyTypeDef("Probe.Box", "Probe__Box") == .foreign);
+
+    // Vtable modules come from the same encoder over the shared composers.
+    const dotted_vtable_module = try protocolVTableModuleName(std.testing.allocator, "Socket.Stream");
+    defer std.testing.allocator.free(dotted_vtable_module);
+    try std.testing.expectEqualStrings("Socket.StreamVTable", dotted_vtable_module);
+    const underscored_vtable_module = try protocolVTableModuleName(std.testing.allocator, "Socket_Stream");
+    defer std.testing.allocator.free(underscored_vtable_module);
+    try std.testing.expectEqualStrings("Socket__StreamVTable", underscored_vtable_module);
+}
+
+test "a selective update emits the modules it selected and no closure besides them" {
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    try std.testing.expect(driver.shouldEmitStruct("____closure__0"));
+
+    driver.selected_structs = &.{ "App", "____closure__1" };
+    try std.testing.expect(driver.shouldEmitStruct("App"));
+    try std.testing.expect(!driver.shouldEmitStruct("Other"));
+    try std.testing.expect(driver.shouldEmitStruct("____closure__1"));
+    try std.testing.expect(try driver.shouldEmitTypeModule("__closure_1"));
+    try std.testing.expect(!driver.shouldEmitStruct("____closure__0"));
+    try std.testing.expect(!try driver.shouldEmitTypeModule("__closure_0"));
 }
 
 test "stale-symbols: a bare call name finds an imported function by its packed local symbol" {
@@ -13100,7 +12851,7 @@ test "stale-symbols: a bare call name finds an imported function by its packed l
     const functions = [_]ir.Function{imported};
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
-    driver.program = .{ .functions = &functions, .type_defs = &.{}, .entry = null };
+    try driver.setProgram(.{ .functions = &functions, .type_defs = &.{}, .entry = null });
     driver.current_emit_struct = "Caller";
 
     const found = (try driver.findFunctionByLocalName("begin_test")) orelse return error.TestUnexpectedResult;
@@ -13118,6 +12869,9 @@ test "D1: the symbol table records a function's source struct, source name and a
     const Case = struct {
         mangled: []const u8,
         function: ir.Function,
+        /// The module the function is emitted in (`current_emit_struct`):
+        /// its struct's, or null for the root module.
+        emit_module: ?[]const u8,
         zap_struct: ?[]const u8,
         zap_local: []const u8,
         zap_arity: u32,
@@ -13126,6 +12880,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "Crasher.blow__up__0",
             .function = .{ .id = 1, .name = "Crasher__blow__up__0", .struct_name = "Crasher", .local_name = "blow__up__0", .source_name = "blow_up", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = "Crasher",
             .zap_struct = "Crasher",
             .zap_local = "blow_up",
             .zap_arity = 0,
@@ -13133,6 +12888,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "Tool.Entry__Point.run__all__2",
             .function = .{ .id = 2, .name = "Tool.Entry__Point__run__all__2", .struct_name = "Tool.Entry__Point", .local_name = "run__all__2", .source_name = "run_all", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = "Tool.Entry__Point",
             .zap_struct = "Tool.Entry_Point",
             .zap_local = "run_all",
             .zap_arity = 2,
@@ -13140,6 +12896,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "Math.Ops._lt_gt__2",
             .function = .{ .id = 3, .name = "Math.Ops___lt_gt__2", .struct_name = "Math.Ops", .local_name = "_lt_gt__2", .source_name = "<>", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = "Math.Ops",
             .zap_struct = "Math.Ops",
             .zap_local = "<>",
             .zap_arity = 2,
@@ -13147,6 +12904,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "Crasher.pick__one__1__try",
             .function = .{ .id = 4, .name = "Crasher__pick__one__1__try", .struct_name = "Crasher", .local_name = "pick__one__1__try", .source_name = "pick_one", .scope_id = 0, .arity = 1, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = "Crasher",
             .zap_struct = "Crasher",
             .zap_local = "pick_one",
             .zap_arity = 1,
@@ -13154,6 +12912,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "main",
             .function = .{ .id = 5, .name = "____ZapScriptMain__main__1", .struct_name = "____ZapScriptMain", .local_name = "main__1", .source_name = "main", .scope_id = 0, .arity = 1, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = null,
             .zap_struct = "__ZapScriptMain",
             .zap_local = "main",
             .zap_arity = 1,
@@ -13161,6 +12920,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "run__script__0",
             .function = .{ .id = 6, .name = "run__script__0", .local_name = "run__script__0", .source_name = "run_script", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = null,
             .zap_struct = null,
             .zap_local = "run_script",
             .zap_arity = 0,
@@ -13169,7 +12929,10 @@ test "D1: the symbol table records a function's source struct, source name and a
 
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
-    for (cases) |case| try driver.recordSymbolMapping(case.mangled, case.function);
+    for (cases) |case| {
+        driver.current_emit_struct = case.emit_module;
+        try driver.recordSymbolMapping(case.mangled, case.function);
+    }
     const encoded = (try driver.encodeSymbolTable()) orelse return error.TestUnexpectedResult;
     defer std.testing.allocator.free(encoded);
     const reader = try zap_symbol_table.Reader.init(encoded);
@@ -13181,9 +12944,153 @@ test "D1: the symbol table records a function's source struct, source name and a
         } else {
             try std.testing.expect(view.zap_struct == null);
         }
+        if (case.emit_module) |emit_module| {
+            try std.testing.expectEqualStrings(emit_module, view.zap_module orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(view.zap_module == null);
+        }
         try std.testing.expectEqualStrings(case.zap_local, view.zap_local);
         try std.testing.expectEqual(case.zap_arity, view.zap_arity);
     }
+}
+
+test "D1: a cross-struct specialization's symbol row names its declaring struct and keeps the module it is emitted in" {
+    // The monomorphizer places a specialization of `Util.Pick_Mapper.pick_first`
+    // in its calling struct, `UseSite`, which does not define `pick_first`.
+    // Its row must print the declaring struct, and the sidecar merge of a
+    // selected rebuild must still see it as part of `UseSite`'s module. An
+    // ordinary function is emitted in the struct that declares it.
+    const Case = struct {
+        mangled: []const u8,
+        function: ir.Function,
+        zap_module: ?[]const u8,
+        zap_struct: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .mangled = "UseSite.Pick__Mapper__pick__first__i64__2",
+            .function = .{ .id = 1, .name = "UseSite__Pick__Mapper__pick__first__i64__2", .struct_name = "UseSite", .declaring_struct_name = "Util.Pick__Mapper", .local_name = "Pick__Mapper__pick__first__i64__2", .source_name = "pick_first", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_module = "UseSite",
+            .zap_struct = "Util.Pick_Mapper",
+        },
+        .{
+            .mangled = "Tool.Entry__Point.run__all__2",
+            .function = .{ .id = 2, .name = "Tool.Entry__Point__run__all__2", .struct_name = "Tool.Entry__Point", .local_name = "run__all__2", .source_name = "run_all", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_module = "Tool.Entry__Point",
+            .zap_struct = "Tool.Entry_Point",
+        },
+        .{
+            .mangled = "run__script__0",
+            .function = .{ .id = 3, .name = "run__script__0", .local_name = "run__script__0", .source_name = "run_script", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_module = null,
+            .zap_struct = null,
+        },
+    };
+
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    for (cases) |case| {
+        driver.current_emit_struct = case.zap_module;
+        try driver.recordSymbolMapping(case.mangled, case.function);
+    }
+    const encoded = (try driver.encodeSymbolTable()) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(encoded);
+    const reader = try zap_symbol_table.Reader.init(encoded);
+    for (cases) |case| {
+        const view = reader.findByMangled(case.mangled) orelse return error.TestUnexpectedResult;
+        if (case.zap_module) |zap_module| {
+            try std.testing.expectEqualStrings(zap_module, view.zap_module orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(view.zap_module == null);
+        }
+        if (case.zap_struct) |zap_struct| {
+            try std.testing.expectEqualStrings(zap_struct, view.zap_struct orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(view.zap_struct == null);
+        }
+    }
+}
+
+/// A program whose entry is `App.main`, beside another function of `App`.
+const entry_beside_helper_program = ir.Program{
+    .functions = &.{
+        .{ .id = 1, .name = "App__main__1", .struct_name = "App", .local_name = "main__1", .source_name = "main", .scope_id = 0, .arity = 1, .params = &.{.{ .name = "_args", .type_expr = .{ .list = &.string } }}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+        .{ .id = 2, .name = "App__helper__0", .struct_name = "App", .local_name = "helper__0", .source_name = "helper", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+    },
+    .type_defs = &.{},
+    .entry = 1,
+};
+
+/// The symbol table of a build that emits these modules of
+/// `entry_beside_helper_program`. The functions go through the driver's own
+/// emission, so the rows are those a build writes.
+fn encodeEmittedSymbolTableForTest(emits: struct { app: bool, root: bool, runtime_concurrency: bool = false }) ![]u8 {
+    const program = entry_beside_helper_program;
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    driver.runtime_concurrency = emits.runtime_concurrency;
+    try driver.setProgram(program);
+    if (emits.app) {
+        const app_handle = zir_builder_create() orelse return error.ZirCreateFailed;
+        var app_scope = StructEmissionScope.enter(&driver, app_handle, "App");
+        defer app_scope.deinit();
+        try driver.emitFunction(program.functions[1]);
+    }
+    // With no compilation context to inject struct modules into, this emits
+    // the root module only.
+    if (emits.root) try driver.buildProgram(program);
+    return (try driver.encodeSymbolTable()) orelse error.TestUnexpectedResult;
+}
+
+/// Rebuilds these modules of `entry_beside_helper_program`, none of whose
+/// functions changed, and merges their rows into a whole build's as
+/// `zir_backend.mergeAndWriteSelectedSidecar` does. That must give the whole
+/// build's table again.
+fn expectSelectedRebuildKeepsSymbolTable(rebuilt_modules: struct { app: bool, root: bool }) !void {
+    const whole = try encodeEmittedSymbolTableForTest(.{ .app = true, .root = true });
+    defer std.testing.allocator.free(whole);
+    const rebuilt = try encodeEmittedSymbolTableForTest(.{ .app = rebuilt_modules.app, .root = rebuilt_modules.root });
+    defer std.testing.allocator.free(rebuilt);
+
+    var builder = zap_symbol_table.Builder.init(std.testing.allocator);
+    defer builder.deinit();
+    try builder.adoptFromSidecar(rebuilt, &.{}, false);
+    try builder.adoptFromSidecar(whole, if (rebuilt_modules.app) &.{"App"} else &.{}, rebuilt_modules.root);
+    const merged = try builder.encode();
+    defer std.testing.allocator.free(merged);
+
+    const reader = try zap_symbol_table.Reader.init(merged);
+    if (reader.findByMangled("main") == null) return error.EntryFunctionRowLost;
+    if (reader.findByMangled("App.helper__0") == null) return error.HelperFunctionRowLost;
+    try std.testing.expectEqualSlices(u8, whole, merged);
+}
+
+test "D1: the entry function's symbol row names the struct that declares it and no module, for the root module emits it" {
+    for ([_]bool{ false, true }) |runtime_concurrency| {
+        const encoded = try encodeEmittedSymbolTableForTest(.{ .app = false, .root = true, .runtime_concurrency = runtime_concurrency });
+        defer std.testing.allocator.free(encoded);
+        const reader = try zap_symbol_table.Reader.init(encoded);
+        try std.testing.expectEqual(@as(u32, 1), reader.entry_count);
+        const row = reader.entry(0);
+        try std.testing.expectEqualStrings(if (runtime_concurrency) root_process_main_decl_name else "main", row.mangled);
+        try std.testing.expectEqual(@as(?[]const u8, null), row.zap_module);
+        try std.testing.expectEqualStrings("App", row.zap_struct orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqualStrings("main", row.zap_local);
+        try std.testing.expectEqual(@as(u32, 1), row.zap_arity);
+    }
+}
+
+test "D1: a rebuild of the root alone, for an edit of the entry function only, replaces the entry function's symbol row" {
+    // The row named `App` as its module, so the merge kept it beside the
+    // rebuilt one: `DuplicateMangledName`, which failed every daemon rebuild
+    // of such an edit.
+    try expectSelectedRebuildKeepsSymbolTable(.{ .app = false, .root = true });
+}
+
+test "D1: a rebuild of the entry function's struct without the root keeps the entry function's symbol row" {
+    // The row named `App` as its module, so the merge dropped it with the
+    // rebuilt module's rows, and no rebuilt row took its place.
+    try expectSelectedRebuildKeepsSymbolTable(.{ .app = true, .root = false });
 }
 
 test "CD-16: a vtable instance builds its box header as the runtime header type" {
@@ -15922,9 +15829,10 @@ test "ZirDriver.boxRecursiveZigType boxes recursive structs and propagates OutOf
         .local_refs = .empty,
         .param_refs = .empty,
         .allocator = std.testing.allocator,
-        .program = recursive_program,
+        .program = null,
     };
     defer normal_driver.deinitOwnedState();
+    try normal_driver.setProgram(recursive_program);
 
     const boxed_struct = try normal_driver.boxRecursiveZigType(.{ .struct_ref = "Tree" });
     try std.testing.expect(boxed_struct == .ptr);
@@ -15940,16 +15848,18 @@ test "ZirDriver.boxRecursiveZigType boxes recursive structs and propagates OutOf
     try std.testing.expect(boxed_optional.optional.ptr.* == .struct_ref);
     try std.testing.expectEqualStrings("Tree", boxed_optional.optional.ptr.struct_ref);
 
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var failing_driver = ZirDriver{
         .handle = undefined,
         .local_refs = .empty,
         .param_refs = .empty,
         .allocator = failing_allocator.allocator(),
-        .program = recursive_program,
+        .program = null,
     };
     defer failing_driver.deinitOwnedState();
+    try failing_driver.setProgram(recursive_program);
 
+    failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(error.OutOfMemory, failing_driver.boxRecursiveZigType(.{ .struct_ref = "Tree" }));
     try std.testing.expect(failing_allocator.has_induced_failure);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const zap_symbol_table = @import("zap_symbol_table");
 
 const OUTPUT_LIMIT = 8 * 1024 * 1024;
 
@@ -132,13 +133,23 @@ fn runZapTest(
     project_root: []const u8,
     repo_lib: []const u8,
 ) !RunResult {
+    return runInProject(allocator, &.{ zap_binary, "test", "--seed", "123" }, project_root, repo_lib);
+}
+
+/// Run `argv` in `project_root` with the repository's stdlib as `ZAP_LIB_DIR`.
+fn runInProject(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    project_root: []const u8,
+    repo_lib: []const u8,
+) !RunResult {
     var env_map = try std.testing.environ.createMap(allocator);
     defer env_map.deinit();
     _ = env_map.swapRemove("ZAP_LIB_DIR");
     try env_map.put("ZAP_LIB_DIR", repo_lib);
 
     const result = try std.process.run(allocator, getTestIo(), .{
-        .argv = &.{ zap_binary, "test", "--seed", "123" },
+        .argv = argv,
         .cwd = .{ .path = project_root },
         .environ_map = &env_map,
         .stdout_limit = .limited(OUTPUT_LIMIT),
@@ -383,7 +394,7 @@ fn writeNote(tmp_dir: *std.testing.TmpDir, comptime revision: []const u8) !void 
     });
 }
 
-const BoxSource = enum { value_only, value_and_bonus };
+const BoxSource = enum { value_only, value_off_by_one, value_and_bonus };
 
 fn writeBox(tmp_dir: *std.testing.TmpDir, comptime source: BoxSource) !void {
     const text = switch (source) {
@@ -397,6 +408,20 @@ fn writeBox(tmp_dir: *std.testing.TmpDir, comptime source: BoxSource) !void {
         \\
         \\  pub fn get(box :: CacheBug.Box) -> i64 {
         \\    box.value
+        \\  }
+        \\}
+        \\
+        ,
+        .value_off_by_one =>
+        \\pub struct CacheBug.Box {
+        \\  value :: i64
+        \\
+        \\  pub fn make(value :: i64) -> CacheBug.Box {
+        \\    %CacheBug.Box{value: value}
+        \\  }
+        \\
+        \\  pub fn get(box :: CacheBug.Box) -> i64 {
+        \\    box.value + 1
         \\  }
         \\}
         \\
@@ -478,6 +503,14 @@ test "manifest daemon rebuilds of dotted structs and structural edits match clea
     defer added_function.deinit();
     try expectPassed(added_function);
 
+    // A body edit in a dotted struct with fields re-emits the one module
+    // holding both its type and its functions (`CacheBug.Box`, the module
+    // name `ast.nativeModuleName` gives every module kind).
+    try writeBox(&tmp_dir, .value_off_by_one);
+    var dotted_typed_body_edit = try runZapTest(allocator, zap_binary, project_root, repo_lib);
+    defer dotted_typed_body_edit.deinit();
+    try expectBoxFailureOnly(dotted_typed_body_edit);
+
     try writeBox(&tmp_dir, .value_and_bonus);
     var changed_fields = try runZapTest(allocator, zap_binary, project_root, repo_lib);
     defer changed_fields.deinit();
@@ -490,4 +523,227 @@ test "manifest daemon rebuilds of dotted structs and structural edits match clea
     var clean_changed_fields = try runZapTest(allocator, zap_binary, project_root, repo_lib);
     defer clean_changed_fields.deinit();
     try expectBoxFailureOnly(clean_changed_fields);
+}
+
+fn writeEntryOnlyProject(tmp_dir: *std.testing.TmpDir) !void {
+    try tmp_dir.dir.createDirPath(getTestIo(), "lib");
+
+    try tmp_dir.dir.writeFile(getTestIo(), .{
+        .sub_path = "build.zap",
+        .data =
+        \\pub struct Probe.Builder {
+        \\  pub fn manifest(env :: Zap.Env) -> Zap.Manifest {
+        \\    case env.target {
+        \\      :probe ->
+        \\        %Zap.Manifest{
+        \\          name: "probe",
+        \\          version: "0.1.0",
+        \\          kind: :bin,
+        \\          root: &Probe.main/1,
+        \\          paths: ["lib/**/*.zap"]
+        \\        }
+        \\      _ ->
+        \\        panic("Unknown target")
+        \\    }
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    // `main` is the only function of its struct.
+    try tmp_dir.dir.writeFile(getTestIo(), .{
+        .sub_path = "lib/probe.zap",
+        .data =
+        \\pub struct Probe {
+        \\  pub fn main(_args :: [String]) -> u8 {
+        \\    IO.puts(Integer.to_string(Crate.get(41)))
+        \\    0
+        \\  }
+        \\}
+        \\
+        ,
+    });
+}
+
+fn writeCrate(tmp_dir: *std.testing.TmpDir, comptime offset: []const u8) !void {
+    try tmp_dir.dir.writeFile(getTestIo(), .{
+        .sub_path = "lib/crate.zap",
+        .data = "pub struct Crate {\n" ++
+            "  pub fn get(value :: i64) -> i64 {\n" ++
+            "    value + " ++ offset ++ "\n" ++
+            "  }\n" ++
+            "}\n",
+    });
+}
+
+/// Build the `probe` target and run the binary it installs.
+fn buildAndRunProbe(
+    allocator: std.mem.Allocator,
+    zap_binary: []const u8,
+    project_root: []const u8,
+    repo_lib: []const u8,
+    expected_output: []const u8,
+) !void {
+    var build = try runInProject(allocator, &.{ zap_binary, "build", "probe" }, project_root, repo_lib);
+    defer build.deinit();
+    try expectExitCode(build, 0);
+
+    const probe_binary = try std.fs.path.join(allocator, &.{ project_root, "zap-out", "bin", "probe" });
+    defer allocator.free(probe_binary);
+    var run = try runInProject(allocator, &.{probe_binary}, project_root, repo_lib);
+    defer run.deinit();
+    try expectExitCode(run, 0);
+    if (std.mem.eql(u8, run.stdout, expected_output)) return;
+    std.debug.print(
+        \\expected the probe binary to print {s}, got:
+        \\{s}
+        \\build stderr:
+        \\{s}
+        \\
+    , .{ expected_output, run.stdout, build.stderr });
+    return error.TestUnexpectedResult;
+}
+
+// The edit reaches `Probe.main` (the program entry, emitted into the root
+// module) and `Crate.get`, but no other function of `Probe`: the daemon's
+// selected update re-emits the root and `Crate`. Reverting the edit must
+// then publish the reverted program, not the binary of the edit.
+test "manifest daemon rebuilds an edit that reaches only the entry function of its struct" {
+    const allocator = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try writeEntryOnlyProject(&tmp_dir);
+    try writeCrate(&tmp_dir, "1");
+
+    const project_root = try tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator);
+    defer allocator.free(project_root);
+    const repo_lib = try resolveRepoStdlibDir(allocator);
+    defer allocator.free(repo_lib);
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+    defer shutdownManifestDaemons(allocator, zap_binary, project_root);
+
+    try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, "42\n");
+
+    try writeCrate(&tmp_dir, "2");
+    try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, "43\n");
+
+    try writeCrate(&tmp_dir, "1");
+    try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, "42\n");
+}
+
+/// `Probe` with a function beside `main` that `main` does not call.
+fn writeProbeWithSpare(tmp_dir: *std.testing.TmpDir, comptime spare_result: []const u8) !void {
+    try tmp_dir.dir.writeFile(getTestIo(), .{
+        .sub_path = "lib/probe.zap",
+        .data =
+        \\pub struct Probe {
+        \\  pub fn main(_args :: [String]) -> u8 {
+        \\    IO.puts(Named.name(%Shelf.Wide_Label{text: "shelf"}))
+        \\    0
+        \\  }
+        \\
+        \\  pub fn spare() -> i64 {
+        \\
+        ++ "    " ++ spare_result ++ "\n" ++
+            \\  }
+            \\}
+            \\
+        ,
+    });
+}
+
+/// Beside `Shelf`, a struct with a function whose own name holds an
+/// underscore, `Shelf.Wide_Label`.
+fn writeShelf(tmp_dir: *std.testing.TmpDir, comptime label_suffix: []const u8) !void {
+    try tmp_dir.dir.writeFile(getTestIo(), .{
+        .sub_path = "lib/named.zap",
+        .data =
+        \\pub protocol Named {
+        \\  fn name(named) -> String
+        \\}
+        \\
+        ,
+    });
+    try tmp_dir.dir.writeFile(getTestIo(), .{
+        .sub_path = "lib/shelf.zap",
+        .data =
+        \\pub struct Shelf {
+        \\  pub fn height() -> i64 {
+        \\    3
+        \\  }
+        \\}
+        \\
+        \\pub struct Shelf.Wide_Label {
+        \\  text :: String
+        \\}
+        \\
+        \\pub impl Named for Shelf.Wide_Label {
+        \\  pub fn name(label :: Shelf.Wide_Label) -> String {
+        \\
+        ++ "    label.text <> \"" ++ label_suffix ++ "\"\n" ++
+            \\  }
+            \\}
+            \\
+        ,
+    });
+}
+
+/// Asserts that the symbol table installed with the `probe` binary names
+/// `mangled` as `zap_struct`.`zap_local`.
+fn expectProbeSymbol(
+    allocator: std.mem.Allocator,
+    tmp_dir: *std.testing.TmpDir,
+    mangled: []const u8,
+    zap_struct: []const u8,
+    zap_local: []const u8,
+) !void {
+    const symbol_table = try tmp_dir.dir.readFileAlloc(getTestIo(), "zap-out/bin/probe.zap-symbols", allocator, .limited(OUTPUT_LIMIT));
+    defer allocator.free(symbol_table);
+    const reader = try zap_symbol_table.Reader.init(symbol_table);
+    const row = reader.findByMangled(mangled) orelse {
+        std.debug.print("the installed symbol table has no entry for {s}\n", .{mangled});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqualStrings(zap_struct, row.zap_struct orelse "");
+    try std.testing.expectEqualStrings(zap_local, row.zap_local);
+}
+
+// A selected update records the symbols of the modules it re-emits and takes
+// the others from the symbol table of the build before it. The first edit
+// re-emits `Probe` without the root module, which emits `Probe.main`; the
+// second re-emits `Shelf.Wide_Label`, whose module is `Shelf.Wide__Label`.
+test "manifest daemon rebuilds keep the symbols of the functions they do not re-emit" {
+    const allocator = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try writeEntryOnlyProject(&tmp_dir);
+    try writeProbeWithSpare(&tmp_dir, "1");
+    try writeShelf(&tmp_dir, "-a");
+
+    const project_root = try tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator);
+    defer allocator.free(project_root);
+    const repo_lib = try resolveRepoStdlibDir(allocator);
+    defer allocator.free(repo_lib);
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+    defer shutdownManifestDaemons(allocator, zap_binary, project_root);
+
+    try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, "shelf-a\n");
+    try expectProbeSymbol(allocator, &tmp_dir, "zap_root_process_main", "Probe", "main");
+
+    try writeProbeWithSpare(&tmp_dir, "2");
+    try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, "shelf-a\n");
+    try expectProbeSymbol(allocator, &tmp_dir, "Probe.spare__0", "Probe", "spare");
+    try expectProbeSymbol(allocator, &tmp_dir, "zap_root_process_main", "Probe", "main");
+
+    try writeShelf(&tmp_dir, "-b");
+    try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, "shelf-b\n");
+    try expectProbeSymbol(allocator, &tmp_dir, "Shelf.Wide__Label.name__1", "Shelf.Wide_Label", "name");
+    try expectProbeSymbol(allocator, &tmp_dir, "zap_root_process_main", "Probe", "main");
 }

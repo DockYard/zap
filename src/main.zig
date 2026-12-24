@@ -3413,7 +3413,7 @@ fn cmdInit(allocator: std.mem.Allocator) !void {
         \\    }}
         \\  }}
         \\
-        \\  fn {s}(env :: Zap.Env) -> Zap.Manifest {{
+        \\  fn {s}(_env :: Zap.Env) -> Zap.Manifest {{
         \\    %Zap.Manifest{{
         \\      name: "{s}",
         \\      version: "0.1.0",
@@ -3425,7 +3425,7 @@ fn cmdInit(allocator: std.mem.Allocator) !void {
         \\    }}
         \\  }}
         \\
-        \\  fn test(env :: Zap.Env) -> Zap.Manifest {{
+        \\  fn test(_env :: Zap.Env) -> Zap.Manifest {{
         \\    %Zap.Manifest{{
         \\      name: "{s}_test",
         \\      version: "0.1.0",
@@ -6473,6 +6473,10 @@ fn hashStableFunction(
     hashStableIrValue(hasher, value.debug_column, ctx);
     hashStableIrValue(hasher, value.struct_name, ctx);
     hashStableIrValue(hasher, value.local_name, ctx);
+    // The symbol sidecar row a module's rebuild records prints these, so a
+    // change to either reselects the module.
+    hashStableIrValue(hasher, value.source_name, ctx);
+    hashStableIrValue(hasher, value.declaring_struct_name, ctx);
     hashStableIrValue(hasher, value.arity, ctx);
     hashStableIrValue(hasher, value.params, ctx);
     hashStableIrValue(hasher, value.return_type, ctx);
@@ -13074,24 +13078,24 @@ test "P4J2: manifest daemon request reports requested progress setup failure" {
     const allocator = std.testing.allocator;
     const invocation_identity = testBuildCacheDigest(0xd5);
 
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
+    // The request, its response and the blocking file live in a private
+    // temporary directory, so no run shares a fixed path with another.
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(tmp_path);
 
-    const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, 0x1237);
+    const request_path = try std.fs.path.join(allocator, &.{ tmp_path, "progress-setup.req" });
     defer allocator.free(request_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
 
-    const response_path = try manifestDaemonResponsePath(allocator, invocation_identity, 0x1237);
+    const response_path = try std.fs.path.join(allocator, &.{ tmp_path, "progress-setup.resp" });
     defer allocator.free(response_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, response_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, response_path) catch {};
 
-    const blocker_path = try std.fmt.allocPrint(allocator, "{s}/p4j2-progress-blocker-d5", .{MANIFEST_DAEMON_DIR});
+    const blocker_path = try std.fs.path.join(allocator, &.{ tmp_path, "progress-blocker" });
     defer allocator.free(blocker_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, blocker_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, blocker_path) catch {};
     try writeFile(blocker_path, "not a directory");
 
-    const progress_path = try std.fmt.allocPrint(allocator, "{s}/stream.progress", .{blocker_path});
+    const progress_path = try std.fs.path.join(allocator, &.{ blocker_path, "stream.progress" });
     defer allocator.free(progress_path);
 
     const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -18253,6 +18257,44 @@ test "incremental module hashes never name a dotted type's namespace prefix as a
 
     try testing.expectEqual(@as(u32, 1), hashes.modules.count());
     try testing.expect(hashes.modules.contains("Probe.Box"));
+}
+
+test "incremental module hashes change with the source identity a module's symbol rows print" {
+    // A selected rebuild rewrites the sidecar rows of the modules it
+    // reselects, and only those. A specialization emitted in `UseSite`
+    // whose declaring struct or source name changed (the generic moved
+    // from `A.Mapper` to `B.Mapper`, same symbol) must reselect `UseSite`,
+    // or its row keeps printing the old declaration.
+    const baseline_function = ir.Function{
+        .id = 1,
+        .name = "UseSite__Mapper__pick__first__i64__2",
+        .struct_name = "UseSite",
+        .local_name = "Mapper__pick__first__i64__2",
+        .source_name = "pick_first",
+        .declaring_struct_name = "A.Mapper",
+        .scope_id = 0,
+        .arity = 2,
+        .params = &.{},
+        .return_type = .void,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+    };
+    var moved_function = baseline_function;
+    moved_function.declaring_struct_name = "B.Mapper";
+    var renamed_function = baseline_function;
+    renamed_function.source_name = "pick_second";
+
+    var baseline_hashes = try computeIncrementalHashes(testing.allocator, .{ .functions = &.{baseline_function}, .type_defs = &.{}, .entry = null });
+    defer baseline_hashes.deinit();
+    var moved_hashes = try computeIncrementalHashes(testing.allocator, .{ .functions = &.{moved_function}, .type_defs = &.{}, .entry = null });
+    defer moved_hashes.deinit();
+    var renamed_hashes = try computeIncrementalHashes(testing.allocator, .{ .functions = &.{renamed_function}, .type_defs = &.{}, .entry = null });
+    defer renamed_hashes.deinit();
+
+    const baseline_hash = baseline_hashes.modules.get("UseSite") orelse return error.TestUnexpectedResult;
+    try testing.expect(baseline_hash != (moved_hashes.modules.get("UseSite") orelse return error.TestUnexpectedResult));
+    try testing.expect(baseline_hash != (renamed_hashes.modules.get("UseSite") orelse return error.TestUnexpectedResult));
 }
 
 test "prepared incremental backend direct root hash changes select the root" {

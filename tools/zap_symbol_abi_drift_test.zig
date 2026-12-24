@@ -59,14 +59,14 @@ test "ZSYM format constants match between canonical table and runtime decoder" {
     try std.testing.expect(std.mem.indexOf(u8, canonical, ".{ 'Z', 'S', 'Y', 'M' }") != null);
     try std.testing.expect(std.mem.indexOf(u8, runtime, ".{ 'Z', 'S', 'Y', 'M' }") != null);
 
-    // Format version 1 on both sides.
-    try std.testing.expect(std.mem.indexOf(u8, canonical, "format_version: u32 = 1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runtime, "ZSYM_FORMAT_VERSION: u32 = 1") != null);
+    // Format version 2 on both sides.
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "format_version: u32 = 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "ZSYM_FORMAT_VERSION: u32 = 2") != null);
 
-    // Packed entry width: seven u32 fields. Canonical computes it as
-    // `@sizeOf(u32) * 7`; runtime mirrors `@sizeOf(u32) * 7`.
-    try std.testing.expect(std.mem.indexOf(u8, canonical, "@sizeOf(u32) * 7") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runtime, "ZSYM_PACKED_ENTRY_SIZE: usize = @sizeOf(u32) * 7") != null);
+    // Packed entry width: nine u32 fields. Canonical computes it as
+    // `@sizeOf(u32) * 9`; runtime mirrors `@sizeOf(u32) * 9`.
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "packed_entry_size: usize = @sizeOf(u32) * 9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "ZSYM_PACKED_ENTRY_SIZE: usize = @sizeOf(u32) * 9") != null);
 
     // Header size: magic + three u32s on both sides.
     try std.testing.expect(std.mem.indexOf(u8, canonical, "magic.len + @sizeOf(u32) * 3") != null);
@@ -111,4 +111,32 @@ test "stringAt bounds-check hardening is present and identical on both readers (
     const unchecked_slice = "self.string_blob[offset .. offset + length]";
     try std.testing.expect(std.mem.indexOf(u8, canonical, unchecked_slice) == null);
     try std.testing.expect(std.mem.indexOf(u8, runtime, unchecked_slice) == null);
+}
+
+test "header arithmetic is checked on both readers so a 32-bit host cannot wrap the bounds check" {
+    // The header's `blob_size` and `entry_count` are untrusted u32s. On a
+    // 32-bit `usize` (`wasm32`), `header + blob_size`, `entry_count * entry
+    // size` and their sum could wrap and pass the truncation check, so both
+    // readers compute them in one function with checked `std.math` arithmetic
+    // (`entriesRange`, whose unit tests run it for a 32-bit size) and reject an
+    // overflowing header as truncated.
+    const allocator = std.testing.allocator;
+
+    const canonical = try readRepoFile(allocator, "src/zap_symbol_table.zig");
+    defer allocator.free(canonical);
+    const runtime = try readRepoFile(allocator, "src/runtime.zig");
+    defer allocator.free(runtime);
+
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "std.math.add(Size, header_size, blob_size) catch return null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "std.math.add(Size, ZSYM_HEADER_SIZE, blob_size) catch return null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "std.math.mul(Size, entry_count, packed_entry_size) catch return null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "std.math.mul(Size, entry_count, ZSYM_PACKED_ENTRY_SIZE) catch return null") != null);
+    const checked_end = "std.math.add(Size, start, entries_bytes) catch return null";
+    try std.testing.expect(std.mem.indexOf(u8, canonical, checked_end) != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, checked_end) != null);
+
+    // Each reader takes the range from that function, in its own `usize`.
+    const checked_range = "const entries = entriesRange(usize, blob_size, entry_count) orelse return";
+    try std.testing.expect(std.mem.indexOf(u8, canonical, checked_range) != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, checked_range) != null);
 }

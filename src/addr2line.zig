@@ -314,8 +314,8 @@ test "mapToZap resolves a mangled name through a hand-built sidecar" {
     // Build a sidecar blob with one struct method and one top-level entry.
     var builder = zap_symbol_table.Builder.init(gpa);
     defer builder.deinit();
-    try builder.record("Demo.deeper__1", "Demo", "deeper", 1);
-    try builder.record("main__1", null, "main", 1);
+    try builder.record(.{ .mangled = "Demo.deeper__1", .zap_module = "Demo", .zap_struct = "Demo", .zap_local = "deeper", .zap_arity = 1 });
+    try builder.record(.{ .mangled = "main__1", .zap_module = null, .zap_struct = null, .zap_local = "main", .zap_arity = 1 });
     const blob = try builder.encode();
     defer gpa.free(blob);
 

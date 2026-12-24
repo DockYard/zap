@@ -40,9 +40,18 @@
 //!   first-party managers that ship it (ARC, ORC) therefore keep
 //!   `abi_minor = 1` while advertising the 72-byte vtable. Bytes 0..48
 //!   are layout-identical to v1.1.
+//! - `abi_major = 1`, `abi_minor = 3` (P0-09): `ZapInitOptions` carries the
+//!   runtime's root provider (spec §4.8). A TRACED manager that declares this
+//!   minor uses it. Minor 2 is the milestone of the REFC tier above; no manager
+//!   declared it.
 
 const std = @import("std");
 const builtin = @import("builtin");
+
+/// The newest core ABI minor that this compiler and its runtime know. They
+/// refuse a manager that declares a newer one, because it may rely on what they
+/// do not have (spec §2.1).
+pub const CORE_ABI_MINOR: u16 = 3;
 
 /// `ZMEM` FourCC magic, read as a little-endian u32. The byte sequence
 /// `5A 4D 45 4D` spells `Z`, `M`, `E`, `M` in either byte order; the
@@ -259,20 +268,166 @@ comptime {
 /// older versions read up to `sizeof(<known options>)` bytes and ignore
 /// the trailing fields the caller doesn't yet know about. The naming
 /// drops the `V1` suffix to make this single-concept evolution explicit.
+///
+/// Core ABI 1.3 (the root-provider contract, P0-09) appends `root_provider`,
+/// `stress_collection_stride` and `_reserved_tail`. The runtime passes the
+/// 1.3 options to every `init` it performs; a manager below 1.3 reads only
+/// the v1.0 prefix (`INIT_OPTIONS_SIZE_V1_0` bytes).
 pub const ZapInitOptions = extern struct {
+    /// `@sizeOf` the options as the caller built them.
     size: u32,
+    /// Reserved; 0.
     reserved: u32,
+    /// Core ABI 1.3: the runtime's root provider, which answers "what are the
+    /// roots of the heap being collected, in the current execution context".
+    /// Non-null for every `init` the runtime performs. A TRACED manager at
+    /// core ABI 1.3 creates no heap without it.
+    root_provider: ?*const ZapRootProviderV1,
+    /// Core ABI 1.3: a test seam for tracing collectors — collect at every
+    /// n-th allocation. 0 keeps the manager's normal policy. It changes when
+    /// collections happen, never what they keep.
+    stress_collection_stride: u32,
+    /// Reserved; 0.
+    _reserved_tail: u32,
 };
 
+/// The byte length of the v1.0 `ZapInitOptions` (`size` and `reserved`).
+pub const INIT_OPTIONS_SIZE_V1_0: u32 = 8;
+
+/// The byte length of the core ABI 1.3 `ZapInitOptions`.
+pub const INIT_OPTIONS_SIZE_V1_3: u32 = @sizeOf(ZapInitOptions);
+
 comptime {
-    if (@sizeOf(ZapInitOptions) != 8) @compileError(
-        "abi: ZapInitOptions v1.0 must be exactly 8 bytes",
-    );
     if (@offsetOf(ZapInitOptions, "size") != 0) @compileError(
         "abi: ZapInitOptions.size must be at offset 0",
     );
     if (@offsetOf(ZapInitOptions, "reserved") != 4) @compileError(
         "abi: ZapInitOptions.reserved must be at offset 4",
+    );
+    if (@offsetOf(ZapInitOptions, "root_provider") != INIT_OPTIONS_SIZE_V1_0) @compileError(
+        "abi: ZapInitOptions.root_provider must follow the v1.0 prefix",
+    );
+    if (@offsetOf(ZapInitOptions, "stress_collection_stride") != INIT_OPTIONS_SIZE_V1_0 + PTR) @compileError(
+        "abi: ZapInitOptions.stress_collection_stride must follow root_provider",
+    );
+    if (@offsetOf(ZapInitOptions, "_reserved_tail") != INIT_OPTIONS_SIZE_V1_0 + PTR + 4) @compileError(
+        "abi: ZapInitOptions._reserved_tail must follow stress_collection_stride",
+    );
+    if (@sizeOf(ZapInitOptions) != std.mem.alignForward(usize, INIT_OPTIONS_SIZE_V1_0 + PTR + 8, PTR)) @compileError(
+        "abi: ZapInitOptions v1.3 must be its v1.0 prefix, one pointer and two u32 (aligned)",
+    );
+}
+
+// ===========================================================================
+// Root-provider ABI (core ABI 1.3; P0-09, `docs/memory-manager-abi.md` §4.8).
+//
+// A tracing collector finds every live reference into its heap by scanning
+// the root classes (`RootClass`). The runtime knows all but the registers and
+// tells the collector through the root provider it passes in `ZapInitOptions`.
+// The provider answers for the CURRENT execution context and refuses when
+// that context does not own the heap being collected.
+// ===========================================================================
+
+/// An exact address range `[low, high)`.
+pub const ZapRootRangeV1 = extern struct {
+    low: usize,
+    high: usize,
+
+    /// The empty range.
+    pub const empty: ZapRootRangeV1 = .{ .low = 0, .high = 0 };
+};
+
+/// The root set a provider resolved for one collection.
+pub const ZapRootSetV1 = extern struct {
+    /// `@sizeOf` the set as the collector built it.
+    size: u32,
+    /// The root classes the provider filled: bit `@intFromEnum(class)` of
+    /// `RootClass` (`rootClassBit`). The provider assigns the field, whatever a
+    /// collector left in it. A class without its bit was not established, and
+    /// the collection must not sweep.
+    provided: u32,
+    /// The exact mapped segment of the stack the current execution context
+    /// runs on: the executing fiber's usable stack, or the image or driver
+    /// thread's OS stack. The collector scans `[stack pointer, high)` and
+    /// requires `low <= stack pointer < high`.
+    execution_stack: ZapRootRangeV1,
+    /// Every writable segment of the main image, discovered once at startup
+    /// and immutable after.
+    image_globals: [*]const ZapRootRangeV1,
+    /// The number of `image_globals` ranges.
+    image_global_count: usize,
+    /// The raise record of the execution context that owns the heap.
+    runtime_roots: [*]const ZapRootRangeV1,
+    /// The number of `runtime_roots` ranges.
+    runtime_root_count: usize,
+};
+
+/// A provider-side refusal of a collection (`ZapRootProviderV1.refuse`).
+pub const ZapRootRefusal = enum(u32) {
+    /// The calling thread's execution context does not own the heap.
+    foreign_execution_context = 1,
+    /// The collecting stack pointer lies outside the published segment.
+    stack_pointer_outside_segment = 2,
+    /// Some root class could not be established for the collection.
+    root_class_unavailable = 3,
+    /// A reason that this ABI version does not know, from a newer manager. The
+    /// provider refuses the collection for any reason.
+    _,
+};
+
+/// The runtime's root provider (core ABI 1.3).
+pub const ZapRootProviderV1 = extern struct {
+    /// `@sizeOf` the provider as the runtime built it.
+    size: u32,
+    /// `ROOT_PROVIDER_V1_VERSION`.
+    version: u16,
+    /// Reserved; 0.
+    _reserved: u16,
+    /// Fill `roots` for a collection of `manager_context` on the calling
+    /// thread. Allocates nothing and never yields. Refuses through `refuse`
+    /// (never returning) when the current execution context does not own
+    /// the heap.
+    resolve_roots: *const fn (manager_context: *anyopaque, roots: *ZapRootSetV1) callconv(.c) void,
+    /// End the offending execution context under the refusal policy: a
+    /// process ends at a classified fault and its heap is reclaimed whole at
+    /// teardown; the image, a root process, a blocking phase and a foreign
+    /// thread end the image with status 1. Never returns, so the heap is
+    /// never swept after a refusal.
+    refuse: *const fn (manager_context: *anyopaque, reason: ZapRootRefusal) callconv(.c) noreturn,
+};
+
+/// The `ZapRootProviderV1.version` this ABI defines.
+pub const ROOT_PROVIDER_V1_VERSION: u16 = 1;
+
+/// The `ZapRootSetV1.provided` bit for `class`.
+pub fn rootClassBit(class: RootClass) u32 {
+    return @as(u32, 1) << @intFromEnum(class);
+}
+
+comptime {
+    if (@offsetOf(ZapRootRangeV1, "low") != 0 or @offsetOf(ZapRootRangeV1, "high") != PTR) @compileError(
+        "abi: ZapRootRangeV1 must be {low, high}",
+    );
+    if (@offsetOf(ZapRootSetV1, "size") != 0 or @offsetOf(ZapRootSetV1, "provided") != 4) @compileError(
+        "abi: ZapRootSetV1 must open with {size, provided}",
+    );
+    const execution_stack_offset = std.mem.alignForward(usize, 8, PTR);
+    if (@offsetOf(ZapRootSetV1, "execution_stack") != execution_stack_offset) @compileError(
+        "abi: ZapRootSetV1.execution_stack must follow the integer prefix",
+    );
+    if (@offsetOf(ZapRootSetV1, "image_globals") != execution_stack_offset + 2 * PTR or
+        @offsetOf(ZapRootSetV1, "image_global_count") != execution_stack_offset + 3 * PTR or
+        @offsetOf(ZapRootSetV1, "runtime_roots") != execution_stack_offset + 4 * PTR or
+        @offsetOf(ZapRootSetV1, "runtime_root_count") != execution_stack_offset + 5 * PTR) @compileError(
+        "abi: ZapRootSetV1 range lists must follow execution_stack, one pointer-width slot each",
+    );
+    if (@offsetOf(ZapRootProviderV1, "size") != 0 or @offsetOf(ZapRootProviderV1, "version") != 4 or
+        @offsetOf(ZapRootProviderV1, "_reserved") != 6) @compileError(
+        "abi: ZapRootProviderV1 must open with {size: u32, version: u16, _reserved: u16}",
+    );
+    if (@offsetOf(ZapRootProviderV1, "resolve_roots") != std.mem.alignForward(usize, 8, PTR) or
+        @offsetOf(ZapRootProviderV1, "refuse") != std.mem.alignForward(usize, 8, PTR) + PTR) @compileError(
+        "abi: ZapRootProviderV1 must carry resolve_roots then refuse after its prefix",
     );
 }
 
@@ -723,7 +878,7 @@ comptime {
 //
 // A tracing collector frees whatever it cannot reach from its roots, so it is
 // sound only when it scans EVERY place a live reference into its heap can be.
-// There are four such places, the root classes below. A TRACED selection
+// The root classes below are all such places. A TRACED selection
 // (`declared_caps` Axis A == `RECLAMATION_TRACED`) is admitted for a target
 // and execution model only when every class has a provider there. This table
 // is the single source of truth: the build driver consults it directly, and
@@ -746,9 +901,14 @@ pub const RootClass = enum(u5) {
     /// Every writable segment of the main image (initialised data and bss).
     /// Provided by the runtime.
     image_globals,
-    /// Enumerated runtime memory that can reference the heap, such as the
-    /// owning context's raise record. Provided by the runtime.
+    /// Enumerated runtime memory that belongs to the owning context and can
+    /// reference the heap: its raise record. Provided by the runtime.
     runtime_roots,
+    /// The buffers of lists and maps, which hold references to the values in
+    /// them. The class is provided where every buffer is an object of the heap,
+    /// so that the collector finds what it holds like the contents of any other
+    /// object.
+    list_and_map_buffers,
 };
 
 /// A set of root classes.
@@ -771,13 +931,13 @@ pub const ExecutionModel = enum {
 };
 
 /// The core ABI minor at which a TRACED manager attests the root-provider
-/// contract (core ABI 1.2): its `init` consumes the runtime's root provider.
+/// contract (core ABI 1.3): its `init` consumes the runtime's root provider.
 /// A TRACED manager below this minor knows no root contract.
-pub const traced_root_contract_abi_minor: u16 = 2;
+pub const traced_root_contract_abi_minor: u16 = 3;
 
 /// Whether a TRACED manager declaring core ABI minor `abi_minor` attests the
 /// root-provider contract. P0-09 CP4 requires it for every TRACED selection,
-/// together with `Memory.GC`'s move to core ABI 1.2; until then a stale
+/// together with `Memory.GC`'s move to core ABI 1.3; until then a stale
 /// TRACED manager is admitted on the image thread as it was before P0-09.
 pub fn tracedRootContractAttested(abi_minor: u16) bool {
     return abi_minor >= traced_root_contract_abi_minor;
@@ -788,10 +948,11 @@ pub fn tracedRootContractAttested(abi_minor: u16) bool {
 ///
 /// | Class           | Provided when |
 /// |-----------------|---------------|
-/// | execution_stack | `image_thread`: darwin, or linux with a gnu or musl libc (the thread-stack query). `process_fibers`: never yet — the fiber-segment publication lands in P0-09 CP3. |
+/// | execution_stack | `image_thread`: darwin, or linux with a gnu or musl libc (the thread-stack query). `process_fibers`: not yet — the kernel publishes every fiber's segment (P0-09 CP3), but the class is admitted only with the collector that consumes it and the core ABI 1.3 requirement (CP4). |
 /// | registers       | aarch64 or x86_64 (the manager's clobber-all spill) |
 /// | image_globals   | darwin, or linux with a gnu or musl libc (the main-image segment walk) |
 /// | runtime_roots   | always |
+/// | list_and_map_buffers | `process_fibers`: always, because a process's buffers come from its heap. `image_thread`: not yet; they come from the C allocator, and nothing finds what they hold (#508). |
 pub fn tracedRootSupport(
     arch: std.Target.Cpu.Arch,
     os: std.Target.Os.Tag,
@@ -802,9 +963,13 @@ pub fn tracedRootSupport(
     const platform_queries = platformRootQueriesAvailable(os, abi);
     switch (execution_model) {
         .image_thread => if (platform_queries) classes.insert(.execution_stack),
-        // No execution context publishes a fiber's stack segment until
-        // P0-09 CP3, so no collector running on a fiber can bound its scan.
-        .process_fibers => {},
+        // The buffers of lists and maps are objects of the process's heap. The
+        // kernel publishes every fiber's stack segment (P0-09 CP3), but
+        // no first-party collector consumes it before Memory.GC attests core
+        // ABI 1.3 (CP4). Admitting the class now would hand fiber heaps to a
+        // collector that still bounds its scan by an OS thread (T1); CP4
+        // flips this entry with the ABI 1.3 requirement.
+        .process_fibers => classes.insert(.list_and_map_buffers),
     }
     if (arch == .aarch64 or arch == .x86_64) classes.insert(.registers);
     if (platform_queries) classes.insert(.image_globals);
@@ -838,8 +1003,22 @@ test "ZapMemoryManagerMetaV1 layout is exactly 32 bytes" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ZapMemoryManagerMetaV1));
 }
 
-test "ZapInitOptions layout is exactly 8 bytes" {
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(ZapInitOptions));
+test "ZapInitOptions keeps its 8-byte v1.0 prefix and is 24 bytes at core ABI 1.3" {
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(ZapInitOptions, "size"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(ZapInitOptions, "reserved"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ZapInitOptions, "root_provider"));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(ZapInitOptions));
+}
+
+test "P0-09 roots: the root-provider ABI locks its 64-bit layouts and class bits" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(ZapRootRangeV1));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(ZapRootSetV1));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(ZapRootProviderV1));
+    try std.testing.expectEqual(@as(u32, 0b0001), rootClassBit(.execution_stack));
+    try std.testing.expectEqual(@as(u32, 0b0010), rootClassBit(.registers));
+    try std.testing.expectEqual(@as(u32, 0b10000), rootClassBit(.list_and_map_buffers));
+    try std.testing.expectEqual(@as(u32, 0b0100), rootClassBit(.image_globals));
+    try std.testing.expectEqual(@as(u32, 0b1000), rootClassBit(.runtime_roots));
 }
 
 // These host tests pin the canonical 64-bit ABI layout (the host is a
@@ -970,11 +1149,11 @@ test "P0-09 admission: the concurrency gate selects the execution model" {
     try std.testing.expectEqual(ExecutionModel.image_thread, ExecutionModel.fromConcurrencyGate(false));
 }
 
-test "P0-09 admission: the root-provider contract is attested from core ABI 1.2" {
-    try std.testing.expect(!tracedRootContractAttested(0));
-    try std.testing.expect(!tracedRootContractAttested(1));
-    try std.testing.expect(tracedRootContractAttested(traced_root_contract_abi_minor));
-    try std.testing.expect(tracedRootContractAttested(traced_root_contract_abi_minor + 1));
+test "P0-09 admission: the root-provider contract is attested from core ABI 1.3" {
+    // Minor 2 has another meaning (spec §2.1).
+    for ([_]u16{ 0, 1, 2 }) |older_minor| try std.testing.expect(!tracedRootContractAttested(older_minor));
+    try std.testing.expect(tracedRootContractAttested(3));
+    try std.testing.expect(CORE_ABI_MINOR >= traced_root_contract_abi_minor);
 }
 
 test "P0-09 admission: the missing root classes are the complement of the supported ones" {

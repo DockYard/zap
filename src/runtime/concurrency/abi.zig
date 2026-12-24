@@ -107,6 +107,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const concurrency = @import("concurrency.zig");
 const traced_root_admission = @import("traced_root_admission.zig");
+const root_provider_abi = @import("root_provider_abi.zig");
 
 const process_module = @import("process.zig");
 const envelope_pool_module = @import("envelope_pool.zig");
@@ -217,8 +218,16 @@ pub const ZapProcStatus = struct {
     /// (`traced_root_admission.processFiberRootSupport`, P0-09). The slot is
     /// left unchanged, so no process can ever get a heap from the core.
     /// Registration runs at startup, before user code, so the runtime stops
-    /// the image there.
-    pub const manager_root_classes_missing: i32 = -8;
+    /// the image there. The value lives in `traced_root_admission.zig`, which
+    /// the runtime-mirror drift test can import.
+    pub const manager_root_classes_missing: i32 = traced_root_admission.manager_root_classes_missing_status;
+    /// `zap_proc_install_root_provider` was handed a provider whose
+    /// `version` the kernel does not know or whose `size` is smaller than the
+    /// v1 provider (P0-09).
+    pub const root_provider_unsupported: i32 = -9;
+    /// `zap_proc_install_root_provider` was called again in the same runtime
+    /// cycle: the runtime installs its provider exactly once (P0-09).
+    pub const root_provider_already_installed: i32 = -10;
 };
 
 /// The C-ABI process entry shape `zap_proc_spawn` accepts. `process` is
@@ -591,6 +600,23 @@ const ProcessManagerBinding = extern struct {
     iteration_watermark_captured: bool,
 };
 
+/// The frozen two-field prefix of every manager binding the kernel publishes
+/// as an execution context's binding: a process's `ProcessManagerBinding`,
+/// and the runtime's bootstrap binding the driver publishes (`runtime.zig`
+/// `ProcessManagerBinding`, which is exactly this prefix). The root
+/// provider's ownership check reads only this prefix.
+const ManagerBindingPrefix = extern struct {
+    core: *const ZapMemoryManagerCoreV1,
+    context: *anyopaque,
+};
+
+comptime {
+    if (@offsetOf(ManagerBindingPrefix, "core") != @offsetOf(ProcessManagerBinding, "core") or
+        @offsetOf(ManagerBindingPrefix, "context") != @offsetOf(ProcessManagerBinding, "context")) @compileError(
+        "abi: ManagerBindingPrefix must be ProcessManagerBinding's {core, context} prefix",
+    );
+}
+
 /// The per-process `ManagerVTable` every production (non-test) process
 /// dispatches its cold-path allocate/deallocate/teardown through. Unlike the
 /// Phase-3 single-model binding it replaces (which read one shared core from
@@ -633,7 +659,11 @@ fn createProcessBinding(core: *const ZapMemoryManagerCoreV1) ?process_module.Man
     // every root class of a process fiber never gets a heap — refused here,
     // before its `init` runs. Registration refuses the same core first.
     if (!processHeapAdmitted(model)) return null;
-    const context = core.init(null) orelse return null;
+    // Core ABI 1.3 options (P0-09): every process heap is created with the
+    // runtime's root provider; a manager below 1.3 reads only the v1.0
+    // prefix. The options live only for the `init` call.
+    const options = root_provider_abi.ZapInitOptions.forProcessHeap(runtime_state.root_provider);
+    const context = core.init(&options) orelse return null;
     const binding = message_and_process_block_allocator.create(ProcessManagerBinding) catch {
         core.deinit(context);
         return null;
@@ -810,17 +840,24 @@ fn reclamationModelForCaps(declared_caps: u64) pid_table.ReclamationModel {
 /// user-binary target. Every non-TRACED model is admitted. A TRACED one is
 /// admitted only when every root class has a provider for a process fiber
 /// (`traced_root_admission.tracedHeapAdmittedForProcessFibers`, the mirror of
-/// the canonical table); until the running fiber's stack segment is
-/// published, none is. The build-time driver refuses the same selections
+/// the canonical table) AND the runtime has installed its root provider,
+/// through which those classes reach the collector. The table admits none
+/// yet: process fibers' execution stack is published (P0-09 CP3), but it is
+/// admitted only with the collector that consumes it and the core ABI 1.3
+/// requirement (CP4). The build-time driver refuses the same selections
 /// before a binary exists, and the runtime's startup refuses a TRACED
 /// manifest; this is the kernel's half.
 fn processHeapAdmitted(model: pid_table.ReclamationModel) bool {
     if (model != .traced) return true;
-    return comptime traced_root_admission.tracedHeapAdmittedForProcessFibers(
+    const classes_provided = comptime traced_root_admission.tracedHeapAdmittedForProcessFibers(
         builtin.target.cpu.arch,
         builtin.target.os.tag,
         builtin.target.abi,
     );
+    if (!classes_provided) return false;
+    // The runtime-provided classes reach a collector only through the
+    // installed root provider, so a traced heap needs it.
+    return runtime_state.root_provider != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +999,12 @@ const RuntimeState = struct {
     /// Phase-3 single `manager_binding` singleton (no-fallbacks: the singleton
     /// is gone, not layered over).
     manager_registry: [MAX_MANAGER_SLOTS]?*const ZapMemoryManagerCoreV1,
+    /// The runtime's root provider (P0-09; `root_provider_abi.zig`),
+    /// installed once per runtime cycle by `zap_proc_install_root_provider`
+    /// before any spawn, or null. Every process heap is created with init
+    /// options carrying it, and a TRACED heap is admitted only once it is
+    /// installed (`processHeapAdmitted`).
+    root_provider: ?*const root_provider_abi.ZapRootProviderV1,
 };
 
 /// The scheduler backend the runtime drives. Selected once at
@@ -1283,6 +1326,7 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
 
     runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
+    runtime_state.root_provider = null;
     // P0-12: the observability store slots are NEVER pre-cleared here —
     // a non-null slot at `createObservabilityStores` means a previous
     // cycle's detached handle leaked, and the assertion there must fire
@@ -1428,6 +1472,7 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
     runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
+    runtime_state.root_provider = null;
     // P0-12: the observability store slots are NEVER pre-cleared (see
     // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
     // cross-cycle leak oracle.
@@ -1501,6 +1546,7 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
     if (runtime_initialized) return ZapProcStatus.already_initialized;
     runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
+    runtime_state.root_provider = null;
     // P0-12: the observability store slots are NEVER pre-cleared (see
     // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
     // cross-cycle leak oracle.
@@ -1576,9 +1622,9 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
 /// thread only.
 ///
 /// Returns `ZapProcStatus.ok`, `not_initialized`, `manager_abi_unsupported`
-/// (the core declares a non-1 ABI major or a sub-v1.0 `size`), or
-/// `manager_root_classes_missing` (the core declares TRACED and process
-/// fibers lack a root provider; P0-09).
+/// (the core declares a non-1 ABI major, a newer minor than the kernel knows or
+/// a sub-v1.0 `size`), or `manager_root_classes_missing` (the core declares
+/// TRACED and process fibers lack a root provider; P0-09).
 export fn zap_proc_bind_manager(core_vtable: *const anyopaque) callconv(.c) i32 {
     return zap_proc_register_manager(0, core_vtable);
 }
@@ -1593,8 +1639,9 @@ export fn zap_proc_bind_manager(core_vtable: *const anyopaque) callconv(.c) i32 
 /// registers each slot exactly once. Driver thread only.
 ///
 /// Returns `ZapProcStatus.ok`, `not_initialized`, `manager_index_out_of_range`
-/// (`manager_index >= MAX_MANAGER_SLOTS`), `manager_abi_unsupported` (the
-/// core declares a non-1 ABI major or a sub-v1.0 `size`), or
+/// (`manager_index >= MAX_MANAGER_SLOTS`), `manager_abi_unsupported` (the core
+/// declares a non-1 ABI major, a newer minor than the kernel knows or a
+/// sub-v1.0 `size`), or
 /// `manager_root_classes_missing` (the core declares TRACED and process
 /// fibers lack a root provider on this target — `processHeapAdmitted`,
 /// P0-09). A refused core leaves the slot unchanged.
@@ -1602,7 +1649,9 @@ export fn zap_proc_register_manager(manager_index: u32, core_vtable: *const anyo
     if (!runtime_initialized) return ZapProcStatus.not_initialized;
     if (manager_index >= MAX_MANAGER_SLOTS) return ZapProcStatus.manager_index_out_of_range;
     const core: *const ZapMemoryManagerCoreV1 = @ptrCast(@alignCast(core_vtable));
-    if (core.abi_major != 1 or core.size < @sizeOf(ZapMemoryManagerCoreV1)) {
+    if (core.abi_major != 1 or core.abi_minor > root_provider_abi.core_abi_minor or
+        core.size < @sizeOf(ZapMemoryManagerCoreV1))
+    {
         return ZapProcStatus.manager_abi_unsupported;
     }
     if (!processHeapAdmitted(reclamationModelForCaps(core.declared_caps))) {
@@ -1610,6 +1659,80 @@ export fn zap_proc_register_manager(manager_index: u32, core_vtable: *const anyo
     }
     runtime_state.manager_registry[manager_index] = core;
     return ZapProcStatus.ok;
+}
+
+// ---------------------------------------------------------------------------
+// The root provider's kernel half (P0-09; `root_provider_abi.zig`,
+// `docs/memory-manager-abi.md` §4.8)
+//
+// A tracing collector asks the runtime's root provider for the roots of the
+// heap it collects. The provider owns the image globals; the execution stack
+// and the runtime roots belong to the CURRENT execution context, which only
+// the kernel knows (`process.zig` `current_execution`), so the provider
+// resolves them here.
+// ---------------------------------------------------------------------------
+
+/// Install the runtime's root provider for this runtime cycle. Called once by
+/// the runtime bootstrap right after `zap_proc_runtime_init`, before any bind,
+/// registration or spawn; every process heap created afterwards gets init
+/// options carrying it. Driver thread only.
+///
+/// Returns `ZapProcStatus.ok`, `not_initialized`, `root_provider_unsupported`
+/// (`size` below the v1 provider, or an unknown `version`), or
+/// `root_provider_already_installed`.
+export fn zap_proc_install_root_provider(provider: *const root_provider_abi.ZapRootProviderV1) callconv(.c) i32 {
+    if (!runtime_initialized) return ZapProcStatus.not_initialized;
+    if (provider.size < @sizeOf(root_provider_abi.ZapRootProviderV1)) return ZapProcStatus.root_provider_unsupported;
+    if (provider.version != root_provider_abi.root_provider_version) return ZapProcStatus.root_provider_unsupported;
+    if (runtime_state.root_provider != null) return ZapProcStatus.root_provider_already_installed;
+    runtime_state.root_provider = provider;
+    return ZapProcStatus.ok;
+}
+
+/// Publish the calling thread as the driver (`process.zig`
+/// `publishDriverExecution`): outside any quantum it runs on its OS stack
+/// `segment` (empty when the runtime discovered none) and owns the bootstrap
+/// heap of `bootstrap_binding` (a `ManagerBindingPrefix`, pinned for the
+/// program's life). Called once by the runtime bootstrap, right after it
+/// creates the bootstrap heap and before any other allocation; needs no live
+/// runtime. Also publishes the binding as `zap_proc_active_arc_context`, the
+/// allocation hot path's out-of-quantum heap.
+export fn zap_proc_publish_driver_execution(segment: root_provider_abi.ZapRootRangeV1, bootstrap_binding: *anyopaque) callconv(.c) void {
+    process_module.publishDriverExecution(segment, bootstrap_binding);
+}
+
+/// Resolve the execution stack and the runtime roots of a collection of
+/// `manager_context` on the calling thread into `roots` (P0-09). The heap
+/// must be the one the thread's execution context owns: a core quantum's or
+/// a blocking phase's process heap, or the driver's bootstrap heap. Assigns
+/// `provided`: the `execution_stack` class with the context's exact segment
+/// (when it has one) and the `runtime_roots` class with the owner-only ranges of
+/// the context (a process's raise record; none on the driver). The runtime adds
+/// its own classes. Allocates nothing, never yields, needs no live runtime.
+///
+/// Returns `root_provider_abi.execution_roots_resolved`, or the
+/// `ZapRootRefusal` value `foreign_execution_context` when the thread
+/// executes no published context or its context does not own the heap. The
+/// runtime's provider then refuses the collection.
+export fn zap_proc_execution_roots(manager_context: *anyopaque, roots: *root_provider_abi.ZapRootSetV1) callconv(.c) u32 {
+    const foreign: u32 = @intFromEnum(root_provider_abi.ZapRootRefusal.foreign_execution_context);
+    const execution = process_module.current_execution;
+    const runtime_root_ranges: []const root_provider_abi.ZapRootRangeV1 = switch (execution.kind) {
+        .none => return foreign,
+        .driver => &.{},
+        .core_quantum, .blocking_phase => execution.process.?.runtimeRootRanges(),
+    };
+    const binding: *const ManagerBindingPrefix = @ptrCast(@alignCast(execution.binding orelse return foreign));
+    if (binding.context != manager_context) return foreign;
+    roots.provided = 0;
+    if (!execution.segment.isEmpty()) {
+        roots.execution_stack = execution.segment;
+        roots.provided |= root_provider_abi.rootClassBit(.execution_stack);
+    }
+    roots.runtime_roots = runtime_root_ranges.ptr;
+    roots.runtime_root_count = runtime_root_ranges.len;
+    roots.provided |= root_provider_abi.rootClassBit(.runtime_roots);
+    return root_provider_abi.execution_roots_resolved;
 }
 
 /// Tear the runtime down: kill and tear down every straggler process
@@ -5628,17 +5751,13 @@ const CurrentRaiseRecord = struct {
     origin: process_module.RaiseOrigin,
 };
 
-/// Resolve the current process's raise record: the process this core is
-/// running a quantum for, else the process whose blocking operation this
-/// pool thread is running (`blocking_phase_process`), else null.
+/// Resolve the current process's raise record through the calling thread's
+/// execution context (P0-09, `process.zig` `current_execution`): the process
+/// a core is running a quantum of, or the process whose blocking operation a
+/// pool thread is running. Null on the driver and on any other thread.
 fn currentRaiseRecord() ?CurrentRaiseRecord {
     if (!runtime_initialized) return null;
-    const pcb: *process_module.ProcessControlBlock = blk: {
-        if (concurrency.Scheduler.currentThreadScheduler()) |core| {
-            if (core.currentProcessContext()) |context| break :blk &context.record.pcb;
-        }
-        break :blk process_module.blocking_phase_process orelse return null;
-    };
+    const pcb = process_module.current_execution.process orelse return null;
     return .{
         .record = &pcb.raise_record,
         .origin = .{ .pid_bits = pcb.pid.toBits(), .manager = pcb.manager.manager_state },
@@ -6331,6 +6450,17 @@ test "abi: zap_proc_register_manager validates index range and core ABI" {
         ZapProcStatus.manager_abi_unsupported,
         zap_proc_register_manager(1, @ptrCast(&bad_core)),
     );
+    // A newer minor than the kernel's own may rely on fields it does not have
+    // (manager ABI §2.1).
+    var newest_core = TestManagerCore.core;
+    newest_core.abi_minor = 3;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&newest_core)));
+    var newer_core = TestManagerCore.core;
+    for ([_]u16{ 4, 99 }) |newer_minor| {
+        newer_core.abi_minor = newer_minor;
+        try testing.expectEqual(ZapProcStatus.manager_abi_unsupported, zap_proc_register_manager(1, @ptrCast(&newer_core)));
+        try testing.expectEqual(ZapProcStatus.manager_abi_unsupported, zap_proc_bind_manager(@ptrCast(&newer_core)));
+    }
     try testing.expectEqual(
         ZapProcStatus.ok,
         zap_proc_register_manager(1, @ptrCast(&TestManagerCore.core)),
@@ -12645,10 +12775,11 @@ test "root: an abnormally ended root yields a non-zero image status" {
 // §7.3 K8/K9; user decision Q1).
 //
 // A traced heap is sound only when every root class has a provider for the
-// process's execution context. Until CP3 publishes the running fiber's
-// segment, process fibers have no execution-stack provider, so the kernel
-// refuses every TRACED core: at registration (which runs at startup, before
-// user code) and when minting a process binding.
+// process's execution context. Process fibers have no execution-stack
+// provider until P0-09 CP4 admits the published fiber segment with the
+// collector that consumes it, so the kernel refuses every TRACED core: at
+// registration (which runs at startup, before user code) and when minting a
+// process binding.
 // ---------------------------------------------------------------------------
 
 /// A TRACED (`declared_caps` Axis A = `0b10`) core at core ABI 1.0, reusing
@@ -12691,11 +12822,839 @@ test "P0-09 admission: the kernel's class set for process_fibers equals the cano
     // The kernel is built only for its supported targets (aarch64/x86_64 on
     // darwin/linux). There the canonical `process_fibers` row provides the
     // registers (the manager's spill), the image globals and the runtime
-    // roots, and no execution stack until CP3 lands the fiber publication.
+    // roots, and no execution stack until CP4 admits the fiber segment.
     const classes = admission.processFiberRootSupport(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi);
     try testing.expect(!classes.contains(.execution_stack));
     try testing.expect(classes.contains(.registers));
     try testing.expect(classes.contains(.image_globals));
     try testing.expect(classes.contains(.runtime_roots));
     try testing.expect(!admission.tracedHeapAdmittedForProcessFibers(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi));
+}
+
+// ---------------------------------------------------------------------------
+// P0-09 — execution-context publication (spec `p0-09-spec.md` §5.3, §7.3
+// K1, K4, K5). A collector bounds its stack scan by the exact segment of the
+// stack its execution context runs on, so every context publishes that
+// segment in `process.zig`'s `current_execution`: a core quantum the running
+// fiber's usable stack, a foreign thread nothing.
+// ---------------------------------------------------------------------------
+
+/// What a probe observed of `current_execution` on some thread.
+const ExecutionObservation = struct {
+    kind_is_core_quantum: bool = false,
+    kind_is_none: bool = false,
+    segment_low: usize = 0,
+    segment_high: usize = 0,
+    stack_pointer: usize = 0,
+    binding: ?*anyopaque = null,
+    kind_is_blocking_phase: bool = false,
+    kind_is_driver: bool = false,
+    process: ?*anyopaque = null,
+    /// The allocation hot path's TLS read, which must equal `binding`.
+    active_arc_context: ?*anyopaque = null,
+    thread_id: std.Thread.Id = 0,
+};
+
+fn observeCurrentExecution(observation: *ExecutionObservation) void {
+    var stack_marker: usize = 0;
+    observation.stack_pointer = @intFromPtr(&stack_marker);
+    std.mem.doNotOptimizeAway(&stack_marker);
+    observation.thread_id = std.Thread.getCurrentId();
+    observation.active_arc_context = process_module.zap_proc_active_arc_context;
+    const execution = process_module.current_execution;
+    observation.kind_is_core_quantum = execution.kind == .core_quantum;
+    observation.kind_is_none = execution.kind == .none;
+    observation.kind_is_blocking_phase = execution.kind == .blocking_phase;
+    observation.kind_is_driver = execution.kind == .driver;
+    observation.segment_low = execution.segment.low;
+    observation.segment_high = execution.segment.high;
+    observation.binding = execution.binding;
+    observation.process = execution.process;
+}
+
+const CoreQuantumExecutionProbe = struct {
+    during_quantum: ExecutionObservation = .{},
+    fiber_low: usize = 0,
+    fiber_high: usize = 0,
+};
+
+fn coreQuantumExecutionProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *CoreQuantumExecutionProbe = @ptrCast(@alignCast(argument.?));
+    const pcb = contextFromHandle(process).record.pcb;
+    probe.fiber_low = @intFromPtr(pcb.fiber.stack.usable().ptr);
+    probe.fiber_high = pcb.fiber.stack.top();
+    observeCurrentExecution(&probe.during_quantum);
+}
+
+test "P0-09 execution: a core quantum publishes the running fiber's exact usable segment" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var probe = CoreQuantumExecutionProbe{};
+    const pid_bits = zap_proc_spawn(coreQuantumExecutionProbeEntry, &probe);
+    try testing.expect(pid_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(pid_bits));
+
+    const observed = probe.during_quantum;
+    try testing.expect(observed.kind_is_core_quantum);
+    // The segment is exactly the fiber's usable stack, and it holds the SP.
+    try testing.expectEqual(probe.fiber_low, observed.segment_low);
+    try testing.expectEqual(probe.fiber_high, observed.segment_high);
+    try testing.expect(observed.segment_low <= observed.stack_pointer and observed.stack_pointer < observed.segment_high);
+    // The binding is the process's own heap, the one the allocation hot path reads.
+    try testing.expect(observed.binding != null);
+}
+
+const ForeignThreadExecutionProbe = struct {
+    observation: ExecutionObservation = .{},
+    /// What `zap_proc_execution_roots` answered on the foreign thread.
+    roots_answer: u32 = root_provider_abi.execution_roots_resolved,
+
+    fn run(probe: *ForeignThreadExecutionProbe) void {
+        observeCurrentExecution(&probe.observation);
+        var heap_marker: u8 = 0;
+        var roots = p009UsedRootSet();
+        probe.roots_answer = zap_proc_execution_roots(&heap_marker, &roots);
+    }
+};
+
+test "P0-09 execution: a foreign thread has no execution context" {
+    var probe = ForeignThreadExecutionProbe{};
+    const thread = try std.Thread.spawn(.{}, ForeignThreadExecutionProbe.run, .{&probe});
+    thread.join();
+    try testing.expect(probe.observation.kind_is_none);
+    try testing.expect(probe.observation.binding == null);
+    // The provider half: a thread that executes no context owns no heap, so
+    // the kernel answers the refusal the provider then raises.
+    try testing.expectEqual(@intFromEnum(root_provider_abi.ZapRootRefusal.foreign_execution_context), probe.roots_answer);
+}
+
+const RestoredExecutionProbe = struct {
+    first_quantum: ExecutionObservation = .{},
+    second_quantum: ExecutionObservation = .{},
+};
+
+/// Sends one message to the parent whose pid bits are its argument.
+fn restoredExecutionWakerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const parent_pid_bits: u64 = @intFromPtr(argument.?);
+    const wake: []const u8 = "wake";
+    std.debug.assert(zap_proc_send(process, parent_pid_bits, wake.ptr, wake.len) == ZapProcStatus.ok);
+}
+
+fn restoredExecutionProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RestoredExecutionProbe = @ptrCast(@alignCast(argument.?));
+    observeCurrentExecution(&probe.first_quantum);
+    // End the quantum: park on an empty mailbox until a child wakes us, so
+    // the core runs the child and resumes this process in a new quantum.
+    const self_pid_bits = zap_proc_self(process);
+    std.debug.assert(zap_proc_spawn(restoredExecutionWakerEntry, @ptrFromInt(self_pid_bits)) != concurrency.Pid.invalid.toBits());
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    zap_proc_envelope_free(process, envelope);
+    observeCurrentExecution(&probe.second_quantum);
+}
+
+test "P0-09 execution: the previous context is restored after a quantum and a park" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var outside_before = ExecutionObservation{};
+    observeCurrentExecution(&outside_before);
+    var probe = RestoredExecutionProbe{};
+    const pid_bits = zap_proc_spawn(restoredExecutionProbeEntry, &probe);
+    try testing.expect(pid_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(pid_bits));
+    var outside_after = ExecutionObservation{};
+    observeCurrentExecution(&outside_after);
+
+    // Each quantum of the process publishes the same fiber segment ...
+    try testing.expect(probe.first_quantum.kind_is_core_quantum and probe.second_quantum.kind_is_core_quantum);
+    try testing.expectEqual(probe.first_quantum.segment_low, probe.second_quantum.segment_low);
+    try testing.expectEqual(probe.first_quantum.segment_high, probe.second_quantum.segment_high);
+    // ... and the thread that ran the quanta has its own context back.
+    try testing.expectEqual(outside_before.kind_is_none, outside_after.kind_is_none);
+    try testing.expectEqual(outside_before.kind_is_core_quantum, outside_after.kind_is_core_quantum);
+    try testing.expectEqual(outside_before.segment_low, outside_after.segment_low);
+    try testing.expectEqual(outside_before.segment_high, outside_after.segment_high);
+    try testing.expectEqual(outside_before.binding, outside_after.binding);
+}
+
+// K5, the migration half: a migration changes the core, never the segment.
+// A process another core steals publishes the same context there, and no
+// quantum on either core sees a context left over from another process. The
+// seeded M:N simulator (`deterministic_mn.zig`) runs its cores on one OS
+// thread, so this cell pins the per-quantum publication across a core
+// change; the next cell moves a process between two threads.
+
+const MigratedExecutionProbe = struct {
+    before_migration: ExecutionObservation = .{},
+    after_migration: ExecutionObservation = .{},
+    pcb: ?*anyopaque = null,
+    migrated: bool = false,
+    finished: bool = false,
+};
+
+/// Set when a busy peer's quantum observes a context that is not its own.
+var migrated_execution_peer_saw_foreign_context = std.atomic.Value(bool).init(false);
+
+/// Whether `observation` is a core quantum of `pcb` owning its own heap, as
+/// the allocation hot path reads it too.
+fn observedOwnCoreQuantum(observation: ExecutionObservation, pcb: *const process_module.ProcessControlBlock) bool {
+    return observation.kind_is_core_quantum and
+        observation.process == @as(?*anyopaque, @constCast(pcb)) and
+        observation.binding == pcb.manager.manager_state and
+        observation.active_arc_context == observation.binding;
+}
+
+fn migratedExecutionProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *MigratedExecutionProbe = @ptrCast(@alignCast(argument.?));
+    const pcb = &contextFromHandle(process).record.pcb;
+    probe.pcb = pcb;
+    observeCurrentExecution(&probe.before_migration);
+    const starting_core = concurrency.Scheduler.currentThreadScheduler();
+    var yields: usize = 0;
+    while (yields < raise_migration_yield_limit) : (yields += 1) {
+        zap_proc_safepoint_slow();
+        if (concurrency.Scheduler.currentThreadScheduler() != starting_core) {
+            probe.migrated = true;
+            break;
+        }
+    }
+    observeCurrentExecution(&probe.after_migration);
+    probe.finished = true;
+}
+
+fn migratedExecutionBusyPeerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = argument;
+    const pcb = &contextFromHandle(process).record.pcb;
+    var yields: usize = 0;
+    while (yields < raise_migration_yield_limit) : (yields += 1) {
+        zap_proc_safepoint_slow();
+        var observation = ExecutionObservation{};
+        observeCurrentExecution(&observation);
+        if (!observedOwnCoreQuantum(observation, pcb)) migrated_execution_peer_saw_foreign_context.store(true, .monotonic);
+    }
+}
+
+test "P0-09 execution: after a migration every core publishes the running process's context, never a stale one" {
+    // A seed sweep on two seeded cores, as the raise-record migration cell
+    // does: at least one run must actually migrate the probe to the other
+    // core, otherwise the cell proves nothing about migration.
+    var migrated_runs: usize = 0;
+    var seed: u64 = 1;
+    while (seed <= 16) : (seed += 1) {
+        try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x0909_0005_0000 + seed, 2));
+        defer zap_proc_runtime_deinit();
+        bindTestManager();
+        migrated_execution_peer_saw_foreign_context.store(false, .monotonic);
+
+        var probe = MigratedExecutionProbe{};
+        try testing.expect(zap_proc_spawn(migratedExecutionProbeEntry, &probe) != concurrency.Pid.invalid.toBits());
+        var peer_index: usize = 0;
+        while (peer_index < raise_migration_busy_peer_count) : (peer_index += 1) {
+            try testing.expect(zap_proc_spawn(migratedExecutionBusyPeerEntry, null) != concurrency.Pid.invalid.toBits());
+        }
+        try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+        try testing.expect(probe.finished);
+        try testing.expect(!migrated_execution_peer_saw_foreign_context.load(.monotonic));
+        const pcb: *const process_module.ProcessControlBlock = @ptrCast(@alignCast(probe.pcb.?));
+        try testing.expect(observedOwnCoreQuantum(probe.before_migration, pcb));
+        try testing.expect(observedOwnCoreQuantum(probe.after_migration, pcb));
+        // The same segment on whichever core runs the process, holding its SP.
+        const after = probe.after_migration;
+        try testing.expectEqual(probe.before_migration.segment_low, after.segment_low);
+        try testing.expectEqual(probe.before_migration.segment_high, after.segment_high);
+        try testing.expect(after.segment_low <= after.stack_pointer and after.stack_pointer < after.segment_high);
+        if (probe.migrated) migrated_runs += 1;
+    }
+    try testing.expect(migrated_runs > 0);
+}
+
+// K5 on the production pool, where each core is an OS thread of its own. The
+// execution context is a thread-local, so after a move only the new thread's
+// instance is right. The mover reads it directly before and after the switch,
+// in one function. A pointer kept across the switch, or a compiler which
+// computes the address of a thread-local only once (#445), leads the second
+// read to the first thread's instance, and that one names the holder by then.
+
+const ThreadMoveProbe = struct {
+    /// When the mover and the holders stop trying (`abiNowMillis`).
+    give_up_at_millis: i64,
+    /// The thread the mover runs on until it moves; 0 until it runs.
+    first_thread: std.atomic.Value(usize) = .init(0),
+    /// Set by the mover after its last read.
+    mover_done: std.atomic.Value(bool) = .init(false),
+    /// Set by a holder that found another process's context published on the
+    /// thread it runs on.
+    holder_saw_foreign_context: std.atomic.Value(bool) = .init(false),
+    second_thread: usize = 0,
+    pcb: ?*process_module.ProcessControlBlock = null,
+    binding: ?*anyopaque = null,
+    fiber: root_provider_abi.ZapRootRangeV1 = .empty,
+    before_move: process_module.ExecutionContext = .none,
+    after_move: process_module.ExecutionContext = .none,
+    active_arc_context_after_move: ?*anyopaque = null,
+    roots_after_move: ExecutionRootsObservation = .{},
+    raise_taken_after_move: ?*anyopaque = null,
+
+    fn expectOwnQuantum(probe: *const ThreadMoveProbe, execution: process_module.ExecutionContext) !void {
+        try testing.expectEqual(process_module.ExecutionKind.core_quantum, execution.kind);
+        try testing.expectEqual(probe.pcb, execution.process);
+        try testing.expectEqual(probe.binding, execution.binding);
+        try testing.expectEqual(probe.fiber, execution.segment);
+    }
+};
+
+/// The calling OS thread, asked of libc each time: the thread id which std
+/// keeps is itself a thread-local.
+fn currentOsThread() usize {
+    return @intFromPtr(std.c.pthread_self());
+}
+
+/// Keeps the mover's first thread busy until the mover has moved, so that only
+/// the other thread can resume the mover. A holder which the other thread took
+/// returns at once and leaves that thread free.
+fn threadHolderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ThreadMoveProbe = @ptrCast(@alignCast(argument.?));
+    if (currentOsThread() != probe.first_thread.load(.acquire)) return;
+    while (!probe.mover_done.load(.acquire) and abiNowMillis() < probe.give_up_at_millis) {
+        abiSleepNanoseconds(50 * std.time.ns_per_us);
+    }
+    if (process_module.current_execution.process != &contextFromHandle(process).record.pcb) {
+        probe.holder_saw_foreign_context.store(true, .release);
+    }
+}
+
+fn threadMoverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ThreadMoveProbe = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    const pcb = &context.record.pcb;
+    probe.pcb = pcb;
+    probe.binding = pcb.manager.manager_state;
+    probe.fiber = .{ .low = @intFromPtr(pcb.fiber.stack.usable().ptr), .high = pcb.fiber.stack.top() };
+    const first_thread = currentOsThread();
+    probe.first_thread.store(first_thread, .release);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+
+    while (currentOsThread() == first_thread and abiNowMillis() < probe.give_up_at_millis) {
+        std.debug.assert(zap_proc_spawn(threadHolderEntry, probe) != concurrency.Pid.invalid.toBits());
+        probe.before_move = process_module.current_execution;
+        context.yieldNow();
+        probe.after_move = process_module.current_execution;
+        probe.active_arc_context_after_move = process_module.zap_proc_active_arc_context;
+    }
+
+    observeExecutionRoots(&probe.roots_after_move, p009OwnHeap(process));
+    probe.raise_taken_after_move = zap_proc_raise_take().data_ptr;
+    probe.second_thread = currentOsThread();
+    probe.mover_done.store(true, .release);
+}
+
+test "P0-09 execution: a process that moved to another thread reads that thread's context" {
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitProductionForTest(.{ .scheduler_count = 2 }));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var probe = ThreadMoveProbe{ .give_up_at_millis = abiNowMillis() + 10_000 };
+    try testing.expect(zap_proc_spawn(threadMoverEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.mover_done.load(.acquire));
+    try testing.expect(probe.second_thread != probe.first_thread.load(.acquire));
+    try probe.expectOwnQuantum(probe.before_move);
+    try probe.expectOwnQuantum(probe.after_move);
+    try testing.expectEqual(probe.binding, probe.active_arc_context_after_move);
+    // The provider and the raise transport resolve the process on the new thread.
+    try expectResolvedOnSegment(probe.roots_after_move, probe.fiber.low, probe.fiber.high);
+    try testing.expectEqual(@as(?*anyopaque, &raise_cell_box_a_data), probe.raise_taken_after_move);
+    // Meanwhile the first thread published the process it ran.
+    try testing.expect(!probe.holder_saw_foreign_context.load(.acquire));
+}
+
+// ---------------------------------------------------------------------------
+// P0-09 CP3 — the root provider's kernel half (spec `p0-09-spec.md` §5.2,
+// §5.3; §7.3 K2, K3, K4's provider half, K6, K7, K10). The runtime installs
+// its root provider once (`zap_proc_install_root_provider`); every process
+// heap is created with init options carrying it; the driver thread publishes
+// its own segment and the bootstrap binding
+// (`zap_proc_publish_driver_execution`); and `zap_proc_execution_roots`
+// answers a collection's execution stack and runtime roots for the current
+// execution context, refusing a context that does not own the heap. K7's
+// forced-collection half needs a collector that consumes the provider
+// (P0-09 CP4).
+// ---------------------------------------------------------------------------
+
+/// A root set that a collector uses again: it still claims every class.
+fn p009UsedRootSet() root_provider_abi.ZapRootSetV1 {
+    const no_ranges = [0]root_provider_abi.ZapRootRangeV1{};
+    return .{
+        .size = @sizeOf(root_provider_abi.ZapRootSetV1),
+        .provided = std.math.maxInt(u32),
+        .execution_stack = .empty,
+        .image_globals = &no_ranges,
+        .image_global_count = 0,
+        .runtime_roots = &no_ranges,
+        .runtime_root_count = 0,
+    };
+}
+
+fn p009TestResolveRoots(manager_context: *anyopaque, roots: *root_provider_abi.ZapRootSetV1) callconv(.c) void {
+    _ = manager_context;
+    _ = roots;
+    @panic("P0-09 test root provider: the kernel never resolves through the provider");
+}
+
+fn p009TestRefuse(manager_context: *anyopaque, reason: root_provider_abi.ZapRootRefusal) callconv(.c) noreturn {
+    _ = manager_context;
+    _ = reason;
+    @panic("P0-09 test root provider: no collection runs in these cells");
+}
+
+/// A root provider the kernel only stores and forwards.
+const p009_test_root_provider = root_provider_abi.ZapRootProviderV1{
+    .size = @sizeOf(root_provider_abi.ZapRootProviderV1),
+    .version = root_provider_abi.root_provider_version,
+    ._reserved = 0,
+    .resolve_roots = p009TestResolveRoots,
+    .refuse = p009TestRefuse,
+};
+
+/// The heap a process's binding owns: the context the collector would ask
+/// about.
+fn p009OwnHeap(process: *anyopaque) *anyopaque {
+    return processBinding(contextFromHandle(process).record.pcb.manager.manager_state).context;
+}
+
+/// What a process observed of `zap_proc_execution_roots` for one heap.
+const ExecutionRootsObservation = struct {
+    answer: u32 = std.math.maxInt(u32),
+    roots: root_provider_abi.ZapRootSetV1 = undefined,
+};
+
+fn observeExecutionRoots(observation: *ExecutionRootsObservation, manager_context: *anyopaque) void {
+    observation.roots = p009UsedRootSet();
+    observation.answer = zap_proc_execution_roots(manager_context, &observation.roots);
+}
+
+fn expectResolvedOnSegment(observation: ExecutionRootsObservation, segment_low: usize, segment_high: usize) !void {
+    try testing.expectEqual(root_provider_abi.execution_roots_resolved, observation.answer);
+    // Exactly the two classes that the kernel provides: none that the runtime
+    // or the manager provides, and none that was in the set before.
+    try testing.expectEqual(
+        root_provider_abi.rootClassBit(.execution_stack) | root_provider_abi.rootClassBit(.runtime_roots),
+        observation.roots.provided,
+    );
+    try testing.expectEqual(segment_low, observation.roots.execution_stack.low);
+    try testing.expectEqual(segment_high, observation.roots.execution_stack.high);
+}
+
+/// A heap no execution context owns.
+var p009_foreign_heap_marker: u8 = 0;
+
+// -- K2: a blocking phase -----------------------------------------------------
+
+const BlockingExecutionProbe = struct {
+    before_blocking: ExecutionObservation = .{},
+    inside_blocking: ExecutionObservation = .{},
+    after_blocking: ExecutionObservation = .{},
+    inside_off_core: bool = false,
+    inside_own_roots: ExecutionRootsObservation = .{},
+    inside_foreign_roots: ExecutionRootsObservation = .{},
+    own_heap: ?*anyopaque = null,
+    pcb: ?*anyopaque = null,
+    binding: ?*anyopaque = null,
+    fiber_low: usize = 0,
+    fiber_high: usize = 0,
+    finished: bool = false,
+};
+
+fn blockingExecutionOperation(argument: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const probe: *BlockingExecutionProbe = @ptrCast(@alignCast(argument.?));
+    probe.inside_off_core = concurrency.Scheduler.currentThreadScheduler() == null;
+    observeCurrentExecution(&probe.inside_blocking);
+    observeExecutionRoots(&probe.inside_own_roots, probe.own_heap.?);
+    observeExecutionRoots(&probe.inside_foreign_roots, &p009_foreign_heap_marker);
+    return null;
+}
+
+fn blockingExecutionProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *BlockingExecutionProbe = @ptrCast(@alignCast(argument.?));
+    const pcb = &contextFromHandle(process).record.pcb;
+    probe.pcb = pcb;
+    probe.binding = pcb.manager.manager_state;
+    probe.own_heap = p009OwnHeap(process);
+    probe.fiber_low = @intFromPtr(pcb.fiber.stack.usable().ptr);
+    probe.fiber_high = pcb.fiber.stack.top();
+    observeCurrentExecution(&probe.before_blocking);
+    _ = zap_proc_blocking(process, blockingExecutionOperation, probe);
+    observeCurrentExecution(&probe.after_blocking);
+    probe.finished = true;
+}
+
+test "P0-09 execution: a blocking phase publishes the offloaded process's fiber segment on the pool thread" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var probe = BlockingExecutionProbe{};
+    try testing.expect(zap_proc_spawn(blockingExecutionProbeEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    try testing.expect(probe.finished);
+
+    const inside = probe.inside_blocking;
+    try testing.expect(probe.inside_off_core);
+    try testing.expect(inside.kind_is_blocking_phase);
+    // The same fiber segment the core quantum ran on, on the pool thread.
+    try testing.expectEqual(probe.fiber_low, inside.segment_low);
+    try testing.expectEqual(probe.fiber_high, inside.segment_high);
+    try testing.expect(inside.segment_low <= inside.stack_pointer and inside.stack_pointer < inside.segment_high);
+    try testing.expectEqual(probe.pcb, inside.process);
+    try testing.expectEqual(probe.binding, inside.binding);
+    try testing.expectEqual(inside.binding, inside.active_arc_context);
+    // The core quanta around the phase run the same process on the same segment.
+    try testing.expect(probe.before_blocking.kind_is_core_quantum and probe.after_blocking.kind_is_core_quantum);
+    try testing.expectEqual(probe.fiber_low, probe.after_blocking.segment_low);
+
+    try expectResolvedOnSegment(probe.inside_own_roots, probe.fiber_low, probe.fiber_high);
+    try testing.expectEqual(@intFromEnum(root_provider_abi.ZapRootRefusal.foreign_execution_context), probe.inside_foreign_roots.answer);
+}
+
+// -- K3: the driver thread ----------------------------------------------------
+
+const DriverExecutionProbe = struct {
+    bootstrap_heap_marker: u8 = 0,
+    bootstrap_binding: ProcessManagerBinding = undefined,
+    driver_thread_id: std.Thread.Id = 0,
+    segment: root_provider_abi.ZapRootRangeV1 = .empty,
+    published: ExecutionObservation = .{},
+    after_quanta: ExecutionObservation = .{},
+    inside_quantum: ExecutionObservation = .{},
+    own_roots: ExecutionRootsObservation = .{},
+    foreign_roots: ExecutionRootsObservation = .{},
+    failure: ?anyerror = null,
+
+    fn quantumEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+        _ = process;
+        const probe: *DriverExecutionProbe = @ptrCast(@alignCast(argument.?));
+        observeCurrentExecution(&probe.inside_quantum);
+    }
+
+    fn run(probe: *DriverExecutionProbe) void {
+        probe.runChecked() catch |err| {
+            probe.failure = err;
+        };
+    }
+
+    fn runChecked(probe: *DriverExecutionProbe) !void {
+        // One seeded core, so every quantum runs on this (the driver) thread.
+        try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x0909_0003, 1));
+        defer zap_proc_runtime_deinit();
+        bindTestManager();
+        probe.driver_thread_id = std.Thread.getCurrentId();
+        var stack_marker: u8 = 0;
+        std.mem.doNotOptimizeAway(&stack_marker);
+        const stack_pointer = @intFromPtr(&stack_marker);
+        probe.segment = .{ .low = stack_pointer - 64 * 1024, .high = stack_pointer + 4096 };
+        probe.bootstrap_binding = .{
+            .core = &TestManagerCore.core,
+            .context = &probe.bootstrap_heap_marker,
+            .arena_reset = null,
+            .stats = null,
+            .iteration_watermark = .{ .chunk = null, .bump_cursor = 0, .chunk_end = 0, .next_chunk_size = 0 },
+            .iteration_watermark_captured = false,
+        };
+        zap_proc_publish_driver_execution(probe.segment, &probe.bootstrap_binding);
+        observeCurrentExecution(&probe.published);
+        observeExecutionRoots(&probe.own_roots, &probe.bootstrap_heap_marker);
+        observeExecutionRoots(&probe.foreign_roots, &p009_foreign_heap_marker);
+        try testing.expect(zap_proc_spawn(quantumEntry, probe) != concurrency.Pid.invalid.toBits());
+        try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+        observeCurrentExecution(&probe.after_quanta);
+    }
+};
+
+test "P0-09 execution: the driver thread outside a quantum publishes its OS thread segment and the bootstrap binding" {
+    var probe = DriverExecutionProbe{};
+    const thread = try std.Thread.spawn(.{}, DriverExecutionProbe.run, .{&probe});
+    thread.join();
+    if (probe.failure) |failure| return failure;
+
+    const published = probe.published;
+    try testing.expect(published.kind_is_driver);
+    try testing.expectEqual(probe.segment.low, published.segment_low);
+    try testing.expectEqual(probe.segment.high, published.segment_high);
+    try testing.expectEqual(@as(?*anyopaque, &probe.bootstrap_binding), published.binding);
+    try testing.expectEqual(published.binding, published.active_arc_context);
+    try testing.expect(published.process == null);
+    // The bootstrap heap's roots on the driver: its segment, and no runtime
+    // root ranges (no raise record lives outside a process).
+    try expectResolvedOnSegment(probe.own_roots, probe.segment.low, probe.segment.high);
+    try testing.expectEqual(@as(usize, 0), probe.own_roots.roots.runtime_root_count);
+    try testing.expectEqual(@intFromEnum(root_provider_abi.ZapRootRefusal.foreign_execution_context), probe.foreign_roots.answer);
+    // A quantum ran on the driver thread, as a core quantum, and the driver's
+    // own context came back after it.
+    try testing.expect(probe.inside_quantum.kind_is_core_quantum);
+    try testing.expectEqual(probe.driver_thread_id, probe.inside_quantum.thread_id);
+    try testing.expect(probe.after_quanta.kind_is_driver);
+    try testing.expectEqual(published.binding, probe.after_quanta.binding);
+    try testing.expectEqual(published.binding, probe.after_quanta.active_arc_context);
+    try testing.expectEqual(probe.segment.low, probe.after_quanta.segment_low);
+}
+
+const UndiscoveredDriverProbe = struct {
+    bootstrap_heap_marker: u8 = 0,
+    bootstrap_binding: ProcessManagerBinding = undefined,
+    own_roots: ExecutionRootsObservation = .{},
+
+    fn run(probe: *UndiscoveredDriverProbe) void {
+        probe.bootstrap_binding = .{
+            .core = &TestManagerCore.core,
+            .context = &probe.bootstrap_heap_marker,
+            .arena_reset = null,
+            .stats = null,
+            .iteration_watermark = .{ .chunk = null, .bump_cursor = 0, .chunk_end = 0, .next_chunk_size = 0 },
+            .iteration_watermark_captured = false,
+        };
+        zap_proc_publish_driver_execution(.empty, &probe.bootstrap_binding);
+        observeExecutionRoots(&probe.own_roots, &probe.bootstrap_heap_marker);
+    }
+};
+
+test "P0-09 execution: a driver whose stack segment was not discovered provides no execution stack" {
+    // The runtime publishes an empty segment when it had no reason to look for
+    // one, or did not find it. A collection must then find the class missing.
+    var probe = UndiscoveredDriverProbe{};
+    const thread = try std.Thread.spawn(.{}, UndiscoveredDriverProbe.run, .{&probe});
+    thread.join();
+    try testing.expectEqual(root_provider_abi.execution_roots_resolved, probe.own_roots.answer);
+    try testing.expectEqual(root_provider_abi.rootClassBit(.runtime_roots), probe.own_roots.roots.provided);
+}
+
+// -- K6: ownership ------------------------------------------------------------
+
+const OwnershipRootsProbe = struct {
+    own: ExecutionRootsObservation = .{},
+    foreign: ExecutionRootsObservation = .{},
+    fiber_low: usize = 0,
+    fiber_high: usize = 0,
+};
+
+fn ownershipRootsProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *OwnershipRootsProbe = @ptrCast(@alignCast(argument.?));
+    const pcb = &contextFromHandle(process).record.pcb;
+    probe.fiber_low = @intFromPtr(pcb.fiber.stack.usable().ptr);
+    probe.fiber_high = pcb.fiber.stack.top();
+    observeExecutionRoots(&probe.own, p009OwnHeap(process));
+    observeExecutionRoots(&probe.foreign, &p009_foreign_heap_marker);
+}
+
+test "P0-09 roots: the provider refuses a manager context the current execution does not own" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    // Two processes: each owns only its own heap.
+    var first = OwnershipRootsProbe{};
+    var second = OwnershipRootsProbe{};
+    try testing.expect(zap_proc_spawn(ownershipRootsProbeEntry, &first) != concurrency.Pid.invalid.toBits());
+    try testing.expect(zap_proc_spawn(ownershipRootsProbeEntry, &second) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    for ([_]*const OwnershipRootsProbe{ &first, &second }) |probe| {
+        try expectResolvedOnSegment(probe.own, probe.fiber_low, probe.fiber_high);
+        try testing.expectEqual(@intFromEnum(root_provider_abi.ZapRootRefusal.foreign_execution_context), probe.foreign.answer);
+    }
+    // Distinct processes, distinct segments.
+    try testing.expect(first.fiber_low != second.fiber_low);
+}
+
+// -- K7: the raise record is a runtime root -----------------------------------
+
+const RaiseRecordRootProbe = struct {
+    roots: ExecutionRootsObservation = .{},
+    record_low: usize = 0,
+    record_high: usize = 0,
+    record_covered: bool = false,
+    box_word_found: bool = false,
+    taken_data: ?*anyopaque = null,
+};
+
+fn raiseRecordRootProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RaiseRecordRootProbe = @ptrCast(@alignCast(argument.?));
+    const pcb = &contextFromHandle(process).record.pcb;
+    probe.record_low = @intFromPtr(&pcb.raise_record);
+    probe.record_high = probe.record_low + @sizeOf(process_module.RaiseRecord);
+    // Between stash and take the box is referenced only from the PCB.
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    observeExecutionRoots(&probe.roots, p009OwnHeap(process));
+    if (probe.roots.answer == root_provider_abi.execution_roots_resolved) {
+        const ranges = probe.roots.roots.runtime_roots[0..probe.roots.roots.runtime_root_count];
+        for (ranges) |range| {
+            if (range.low <= probe.record_low and probe.record_high <= range.high) probe.record_covered = true;
+            // A conservative scan of the range reads the box's data pointer.
+            var word_address = std.mem.alignForward(usize, range.low, @alignOf(usize));
+            while (word_address + @sizeOf(usize) <= range.high) : (word_address += @sizeOf(usize)) {
+                const word = @as(*const usize, @ptrFromInt(word_address)).*;
+                if (word == @intFromPtr(&raise_cell_box_a_data)) probe.box_word_found = true;
+            }
+        }
+    }
+    probe.taken_data = zap_proc_raise_take().data_ptr;
+}
+
+test "P0-09 roots: a process's runtime root ranges cover its raise record" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var probe = RaiseRecordRootProbe{};
+    try testing.expect(zap_proc_spawn(raiseRecordRootProbeEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    try testing.expectEqual(@as(?*anyopaque, &raise_cell_box_a_data), probe.taken_data);
+
+    try testing.expectEqual(root_provider_abi.execution_roots_resolved, probe.roots.answer);
+    try testing.expect(probe.roots.roots.runtime_root_count > 0);
+    try testing.expect(probe.record_covered);
+    try testing.expect(probe.box_word_found);
+}
+
+// -- K10: the raise record resolves through the execution context ------------
+
+const ExecutionRaiseProbe = struct {
+    core_record_matches: bool = false,
+    blocking_record_matches: bool = false,
+    blocking_off_core: bool = false,
+    finished: bool = false,
+};
+
+/// Whether the raise the transport reports pending is the one in the record
+/// of the process `current_execution` names.
+fn raiseResolvesThroughExecution() bool {
+    const process = process_module.current_execution.process orelse return false;
+    if (!zap_proc_raise_pending()) return false;
+    return process.raise_record.pending and process.raise_record.box.data_ptr == zap_proc_raise_peek().data_ptr;
+}
+
+fn executionRaiseOperation(argument: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const probe: *ExecutionRaiseProbe = @ptrCast(@alignCast(argument.?));
+    probe.blocking_off_core = concurrency.Scheduler.currentThreadScheduler() == null;
+    zap_proc_raise_stash(&raise_cell_box_b_data, &raise_cell_box_b_vtable, null, 0);
+    probe.blocking_record_matches = raiseResolvesThroughExecution();
+    _ = zap_proc_raise_take();
+    return null;
+}
+
+fn executionRaiseEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ExecutionRaiseProbe = @ptrCast(@alignCast(argument.?));
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    probe.core_record_matches = raiseResolvesThroughExecution();
+    _ = zap_proc_raise_take();
+    _ = zap_proc_blocking(process, executionRaiseOperation, probe);
+    probe.finished = true;
+}
+
+test "P0-09 raise: currentRaiseRecord resolves through the execution context on a core and on a pool thread" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var probe = ExecutionRaiseProbe{};
+    try testing.expect(zap_proc_spawn(executionRaiseEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    try testing.expect(probe.finished);
+    try testing.expect(probe.blocking_off_core);
+    try testing.expect(probe.core_record_matches);
+    try testing.expect(probe.blocking_record_matches);
+}
+
+// -- the provider's installation and the kernel's init site -------------------
+
+/// A process that returns at once: the normal exit.
+fn p009ReturningEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    _ = argument;
+}
+
+/// A core whose `init` records the options it was handed, then delegates to
+/// `TestManagerCore`.
+const OptionsRecordingCore = struct {
+    var recorded_size: u32 = 0;
+    var recorded_root_provider: ?*const root_provider_abi.ZapRootProviderV1 = null;
+    var recorded_count: usize = 0;
+
+    fn reset() void {
+        recorded_size = 0;
+        recorded_root_provider = null;
+        recorded_count = 0;
+    }
+
+    fn initThunk(options: ?*const anyopaque) callconv(.c) ?*anyopaque {
+        if (options) |options_pointer| {
+            const init_options: *const root_provider_abi.ZapInitOptions = @ptrCast(@alignCast(options_pointer));
+            recorded_size = init_options.size;
+            recorded_root_provider = if (init_options.size >= @sizeOf(root_provider_abi.ZapInitOptions)) init_options.root_provider else null;
+        } else {
+            recorded_size = 0;
+            recorded_root_provider = null;
+        }
+        recorded_count += 1;
+        return TestManagerCore.initThunk(options);
+    }
+
+    const core = ZapMemoryManagerCoreV1{
+        .abi_major = 1,
+        .abi_minor = 0,
+        .size = @sizeOf(ZapMemoryManagerCoreV1),
+        .declared_caps = 0,
+        .init = initThunk,
+        .deinit = TestManagerCore.deinitThunk,
+        .allocate = TestManagerCore.allocateThunk,
+        .deallocate = TestManagerCore.deallocateThunk,
+        .get_capability_desc = TestManagerCore.nullCapabilityLookup,
+    };
+};
+
+test "P0-09 roots: every process heap is created with init options carrying the installed root provider" {
+    // Installation needs a live runtime.
+    try testing.expectEqual(ZapProcStatus.not_initialized, zap_proc_install_root_provider(&p009_test_root_provider));
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    OptionsRecordingCore.reset();
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_bind_manager(@ptrCast(&OptionsRecordingCore.core)));
+
+    // Before installation: the 1.3 options, with no provider.
+    try testing.expect(zap_proc_spawn(p009ReturningEntry, null) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(@as(usize, 1), OptionsRecordingCore.recorded_count);
+    try testing.expectEqual(@as(u32, @sizeOf(root_provider_abi.ZapInitOptions)), OptionsRecordingCore.recorded_size);
+    try testing.expect(OptionsRecordingCore.recorded_root_provider == null);
+
+    // A provider of an unknown version, or one too small, is refused.
+    var future_provider = p009_test_root_provider;
+    future_provider.version = root_provider_abi.root_provider_version + 1;
+    try testing.expectEqual(ZapProcStatus.root_provider_unsupported, zap_proc_install_root_provider(&future_provider));
+    var truncated_provider = p009_test_root_provider;
+    truncated_provider.size = @sizeOf(root_provider_abi.ZapRootProviderV1) - 1;
+    try testing.expectEqual(ZapProcStatus.root_provider_unsupported, zap_proc_install_root_provider(&truncated_provider));
+
+    // Installed once; a second installation is refused.
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_install_root_provider(&p009_test_root_provider));
+    try testing.expectEqual(ZapProcStatus.root_provider_already_installed, zap_proc_install_root_provider(&p009_test_root_provider));
+    try testing.expect(zap_proc_spawn(p009ReturningEntry, null) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(@as(usize, 2), OptionsRecordingCore.recorded_count);
+    try testing.expectEqual(@as(?*const root_provider_abi.ZapRootProviderV1, &p009_test_root_provider), OptionsRecordingCore.recorded_root_provider);
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+}
+
+test "P0-09 roots: a new runtime cycle starts with no root provider installed" {
+    {
+        try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+        defer zap_proc_runtime_deinit();
+        try testing.expectEqual(ZapProcStatus.ok, zap_proc_install_root_provider(&p009_test_root_provider));
+    }
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    OptionsRecordingCore.reset();
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_bind_manager(@ptrCast(&OptionsRecordingCore.core)));
+    try testing.expect(zap_proc_spawn(p009ReturningEntry, null) != concurrency.Pid.invalid.toBits());
+    try testing.expect(OptionsRecordingCore.recorded_root_provider == null);
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_install_root_provider(&p009_test_root_provider));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
 }

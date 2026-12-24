@@ -299,8 +299,8 @@ pub const ProtocolVTableInstanceMethod = struct {
     /// of `method_name` at `arity` (`ir.qualifiedFunctionSymbol`:
     /// `display_label/1` is `display__label__1`) — the monomorphized
     /// parametric-target case, whose specialization-mangled group name is
-    /// packed the same way (`List_next__i64` at arity 1 is
-    /// `List__next____i64__1` inside `List`). Null selects the method's
+    /// packed the same way (`List:next__i64` at arity 1 is
+    /// `List_colonnext____i64__1` inside `List`). Null selects the method's
     /// own packed local symbol.
     impl_local_symbol: ?[]const u8 = null,
     /// Bridge plan from the impl method's concrete return value to the
@@ -343,17 +343,15 @@ pub const ProtocolVTableInstanceDef = struct {
     target_zig_type: ?ZigType = null,
     /// Module whose file publishes the impl's (possibly
     /// monomorphized) method symbols; the ZIR backend imports it
-    /// verbatim. A concrete-target impl's groups are spliced onto its
-    /// target struct, so its methods are emitted under the target's
-    /// packed symbol prefix (`Function.struct_name`: `Tool.Entry__Point`),
-    /// which is not the target's type module (`Tool_Entry_Point`) for a
-    /// dotted or underscored target. A boxed parametric-target impl's
-    /// specialized methods are published in the impl's defining struct
-    /// module, which the monomorphizer names by its underscore-joined
-    /// name (`List`, `Map`, `Stage_Map`), under their
-    /// specialization-mangled local names. Null only for a parametric
-    /// target's applied specialization, whose methods the backend
-    /// reaches through the dot-sanitized `target_type_name`.
+    /// verbatim. An impl's groups are spliced onto its target struct,
+    /// so its methods are emitted under the target struct's packed
+    /// symbol prefix (`Function.struct_name`: `Tool.Entry__Point`,
+    /// `Stage.Map`), its native module (`ast.nativeModuleName`): a
+    /// concrete target's, a parametric target's applied
+    /// specialization's (the defining struct's), and a boxed
+    /// parametric-target impl's specialized methods (the defining
+    /// struct's, under their specialization-mangled local names). Null
+    /// only for a boxed instance whose protocol declares no method.
     impl_module: ?[]const u8 = null,
     /// Method-pointer entries in protocol declaration order.
     methods: []const ProtocolVTableInstanceMethod,
@@ -577,19 +575,6 @@ fn primitiveNameToZigType(name: []const u8) ?ZigType {
 /// `.applied` forms whose mangling needs recursive type-store
 /// inspection). The caller falls back to the bare base name in
 /// that case.
-/// A (possibly dotted) nominal type name with every `.` replaced by `_` —
-/// returns the input slice unchanged when it carries no dot (the common
-/// case allocates nothing). The identifier-safety leaf rule shared with
-/// `types.appendDotSanitized`.
-fn dotSanitizedName(allocator: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, name, '.') == null) return name;
-    const sanitized = try allocator.dupe(u8, name);
-    for (sanitized) |*ch| {
-        if (ch.* == '.') ch.* = '_';
-    }
-    return sanitized;
-}
-
 fn mangledNameForArgZigType(allocator: std.mem.Allocator, zig_type: ZigType) TypeWalkError!?[]const u8 {
     var budget = TypeWalkBudget{};
     return mangledNameForArgZigTypeBudgeted(allocator, zig_type, &budget);
@@ -632,19 +617,22 @@ fn mangledNameForArgZigTypeBudgeted(
             @as(u8, if (int_type.signedness == .signed) 'i' else 'u'),
             int_type.bits,
         }),
-        // Nominal names may be DOTTED (`Socket.Error`, `Stream.Transform` —
-        // the lib namespacing convention); mangled names are Zig-identifier
-        // components, so sanitize dots at the leaf — the same rule as
-        // `types.appendDotSanitized`, keeping the two manglers aligned.
-        .struct_ref => |name| try dotSanitizedName(allocator, name),
-        .tagged_union => |name| try dotSanitizedName(allocator, name),
+        // A nominal leaf is the type's name as written, dots kept
+        // (`Socket.Error`, `Stream.Transform`) — the same leaf rule as
+        // `types.typeIdMangledName`, keeping the two manglers aligned. A
+        // composed name is a module name only through
+        // `ast.nativeModuleName`, so it never needs identifier-safe dots,
+        // and flattening them made `Option(Foo.Bar)` and `Option(Foo_Bar)`
+        // one name.
+        .struct_ref => |name| name,
+        .tagged_union => |name| name,
         // `protocol_constraint(P)` mangles to the bare protocol name
         // — matches `types.typeIdMangledNameBorrowed`'s mangling so
         // `Option(Error)` -> `Option_Error` lines up across the IR
         // pipeline (the per-instantiation `Option_Error` `union_def`
         // is produced by `populateAppliedSpecializations` under that
         // same key).
-        .protocol_box => |name| try dotSanitizedName(allocator, name),
+        .protocol_box => |name| name,
         // Runtime-native containers mangle to their bare base names,
         // mirroring `types.typeIdMangledName`'s `.list`/`.map` arms so
         // vtable-instance names composed here (`<Proto>VTable_for_List`)
@@ -1017,10 +1005,23 @@ pub const Function = struct {
     /// too. Anything that shows a function to a person (the `.zap-symbols`
     /// sidecar behind crash traces and `zap addr2line`) reads this, never a
     /// decoding of the packed symbol. A monomorphized specialization's group
-    /// is named for its specialization (`Enum_map__i64`), so that is its name
+    /// is named for its specialization (`Enum:map__i64`), so that is its name
     /// here. Empty only for a function built outside the IR builder, which has
     /// no Zap source identity.
     source_name: []const u8 = "",
+    /// The packed symbol prefix (the `struct_name` encoding) of the struct
+    /// that declares the function this one was derived from, set for a
+    /// function lowered from a monomorphizer-derived group whose origin a
+    /// struct declares (`hir.FunctionGroup.source_struct`). The
+    /// monomorphizer places a cross-struct specialization in its calling
+    /// struct, so `struct_name` is the module it is emitted in (`UseSite`)
+    /// while this names its declaring struct (`Mapper`). Every derived
+    /// group sets it, so a same-struct specialization or a memory-model
+    /// clone carries its own struct's prefix here too. Null for a function
+    /// lowered from a group named by its source (and for a group derived
+    /// from a top-level function): the struct it is emitted in declares it.
+    /// Owned by the function. Read through `declaringStructSourceName`.
+    declaring_struct_name: ?[]const u8 = null,
     scope_id: scope_mod.ScopeId,
     arity: u32,
     params: []const Param,
@@ -1136,6 +1137,23 @@ pub const Function = struct {
         const struct_prefix = self.struct_name orelse return null;
         return try ast.structSourceNameFromSymbolPrefix(allocator, struct_prefix);
     }
+
+    /// The source name (`Mapper`, `Tool.Entry_Point`) of the struct that
+    /// declares this function, or null for a top-level function: what a
+    /// crash trace and the symbol sidecar print beside `source_name`.
+    /// That is `declaring_struct_name` for a cross-struct specialization,
+    /// which is emitted in its caller, else the struct it is emitted in
+    /// (`structSourceName`). Both hold packed symbol prefixes and decode
+    /// through `ast.structSourceNameFromSymbolPrefix`. Returns the prefix
+    /// itself when it holds no underscore; otherwise the caller owns the
+    /// result.
+    pub fn declaringStructSourceName(
+        self: Function,
+        allocator: std.mem.Allocator,
+    ) (std.mem.Allocator.Error || error{InvalidStructSymbolPrefix})!?[]const u8 {
+        const declaring_prefix = self.declaring_struct_name orelse return self.structSourceName(allocator);
+        return try ast.structSourceNameFromSymbolPrefix(allocator, declaring_prefix);
+    }
 };
 
 fn cloneFunction(allocator: std.mem.Allocator, function: Function) CloneError!Function {
@@ -1150,6 +1168,7 @@ fn cloneFunction(allocator: std.mem.Allocator, function: Function) CloneError!Fu
         .struct_name = try cloneOptionalBytes(allocator, function.struct_name),
         .local_name = try cloneBytes(allocator, function.local_name),
         .source_name = try cloneBytes(allocator, function.source_name),
+        .declaring_struct_name = try cloneOptionalBytes(allocator, function.declaring_struct_name),
         .scope_id = function.scope_id,
         .arity = function.arity,
         .params = try cloneParams(allocator, function.params),
@@ -1967,6 +1986,7 @@ fn deinitConstructedFunction(allocator: std.mem.Allocator, function: *Function) 
     if (!local_name_aliases_name and function.local_name.len > 0) {
         allocator.free(function.local_name);
     }
+    if (function.declaring_struct_name) |declaring_struct_name| allocator.free(declaring_struct_name);
     deinitConstructedParamSlice(allocator, function.params);
     deinitConstructedZigType(allocator, function.return_type);
     deinitConstructedBlocks(allocator, function.body);
@@ -6718,30 +6738,6 @@ pub const IrBuilder = struct {
         return self.findNamedHirGroupIn(self.known_name_program, target_struct, named.name, arity);
     }
 
-    /// True when `name`'s fully-qualified spelling, joined with `separator`,
-    /// equals `target`, compared WITHOUT allocating (this is called from the
-    /// non-fallible `findNamedHirGroupIn`). Checked for BOTH the dotted form
-    /// (`Zap.ListTest`) and the underscore form (`Zap_ListTest`, the codegen
-    /// identity that a macro splicing a struct VALUE into a call target emits),
-    /// so a nested (dotted) callee resolves regardless of which spelling the
-    /// call site carries. A single-part name is handled by the caller's
-    /// last-part check.
-    fn structNameEqualsJoined(self: *const IrBuilder, name: ast.StructName, target: []const u8, separator: u8) bool {
-        if (name.parts.len <= 1) return false;
-        var pos: usize = 0;
-        for (name.parts, 0..) |part_id, index| {
-            if (index > 0) {
-                if (pos >= target.len or target[pos] != separator) return false;
-                pos += 1;
-            }
-            const part = self.interner.get(part_id);
-            if (pos + part.len > target.len) return false;
-            if (!std.mem.eql(u8, target[pos .. pos + part.len], part)) return false;
-            pos += part.len;
-        }
-        return pos == target.len;
-    }
-
     fn findNamedHirGroupIn(
         self: *const IrBuilder,
         maybe_program: ?*const hir_mod.Program,
@@ -6751,22 +6747,11 @@ pub const IrBuilder = struct {
     ) ?*const hir_mod.FunctionGroup {
         const program = maybe_program orelse return null;
         for (program.structs) |*struct_info| {
-            if (struct_info.name.parts.len == 0) continue;
-            const last_part = self.interner.get(struct_info.name.parts[struct_info.name.parts.len - 1]);
-            // Match the caller-supplied struct token against BOTH the struct's
-            // last name part (`ListTest` — the common single-part call form
-            // like `List.head!`) AND its fully-qualified dotted name
-            // (`Zap.ListTest`). A macro that splices a whole struct VALUE into
-            // a call target — e.g. the Zest aggregate runner's
-            // `unquote(s).zest_run_selected_case(...)` — yields the FULL dotted
-            // name; matching only the last part silently fails to resolve the
-            // callee for any nested (dotted) struct, which (via `calleeRaises`)
-            // drops the call-site error-union unwrap and leaves a raw
-            // `error{ZapRaise}!T` where the case/if peer type expects the
-            // unwrapped payload (`anyerror![]const u8` vs `anyerror!?[]const u8`).
-            if (!std.mem.eql(u8, last_part, target_struct) and
-                !self.structNameEqualsJoined(struct_info.name, target_struct, '.') and
-                !self.structNameEqualsJoined(struct_info.name, target_struct, '_')) continue;
+            // `target_struct` is a full name (`hir.NamedCall.struct_name`). A
+            // call whose callee is not found keeps a raw `error{ZapRaise}!T`
+            // (`calleeRaises`) and passes its arguments neither boxed nor
+            // widened (`callTargetExpectedType`).
+            if (!struct_info.name.symbolPrefixEquals(self.interner, target_struct)) continue;
             for (struct_info.functions) |*function_group| {
                 if (function_group.arity == arity and
                     std.mem.eql(u8, self.interner.get(function_group.name), function_name))
@@ -6871,9 +6856,9 @@ pub const IrBuilder = struct {
         outer: while (scope_cursor) |sid| {
             for (graph.structs.items) |entry| {
                 if (entry.scope_id != sid) continue;
-                const joined = try entry.name.joinedWith(self.allocator, self.interner, ".");
-                struct_prefix_buf = joined;
-                struct_prefix = joined;
+                const packed_prefix = try entry.name.symbolPrefix(self.allocator, self.interner);
+                struct_prefix_buf = packed_prefix;
+                struct_prefix = packed_prefix;
                 break :outer;
             }
             scope_cursor = graph.getScope(sid).parent;
@@ -8720,6 +8705,9 @@ pub const IrBuilder = struct {
         var deep_release_owned_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, void) = try self.cloneLocalIdSet(self.deep_release_owned_locals);
         errdefer if (deep_release_owned_locals_owner) |*owned_deep_release_locals| deinitConstructedLocalIdSet(self.allocator, owned_deep_release_locals);
 
+        var declaring_struct_name_owner: ?[]const u8 = try self.groupDeclaringStructPrefix(group);
+        errdefer if (declaring_struct_name_owner) |owned_declaring_struct_name| self.allocator.free(owned_declaring_struct_name);
+
         const function = Function{
             .id = func_id,
             .name = name_str,
@@ -8731,6 +8719,7 @@ pub const IrBuilder = struct {
             .struct_name = self.current_struct_prefix,
             .local_name = local_name,
             .source_name = self.groupSourceName(group),
+            .declaring_struct_name = declaring_struct_name_owner,
             .scope_id = group.scope_id,
             .arity = group.arity,
             .params = final_params_typed,
@@ -8764,6 +8753,7 @@ pub const IrBuilder = struct {
         local_ownership_owner = null;
         protocol_box_locals_owner = null;
         deep_release_owned_locals_owner = null;
+        declaring_struct_name_owner = null;
         try self.appendOwnedFunctionRecord(function, true);
     }
 
@@ -9116,6 +9106,9 @@ pub const IrBuilder = struct {
         var deep_release_owned_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, void) = try self.cloneLocalIdSet(self.deep_release_owned_locals);
         errdefer if (deep_release_owned_locals_owner) |*owned_deep_release_locals| deinitConstructedLocalIdSet(self.allocator, owned_deep_release_locals);
 
+        var declaring_struct_name_owner: ?[]const u8 = try self.groupDeclaringStructPrefix(group);
+        errdefer if (declaring_struct_name_owner) |owned_declaring_struct_name| self.allocator.free(owned_declaring_struct_name);
+
         const function = Function{
             .id = func_id,
             .name = name_str,
@@ -9125,6 +9118,7 @@ pub const IrBuilder = struct {
             .struct_name = self.current_struct_prefix,
             .local_name = local_name,
             .source_name = self.groupSourceName(group),
+            .declaring_struct_name = declaring_struct_name_owner,
             .scope_id = group.scope_id,
             .arity = group.arity,
             .params = final_params,
@@ -9158,6 +9152,7 @@ pub const IrBuilder = struct {
         local_ownership_owner = null;
         protocol_box_locals_owner = null;
         deep_release_owned_locals_owner = null;
+        declaring_struct_name_owner = null;
         try self.appendOwnedFunctionRecord(function, false);
 
         // Generate a `__try` variant whenever a `~>` step calls this group
@@ -9267,6 +9262,9 @@ pub const IrBuilder = struct {
             var try_defaults_owner: ?[]const DefaultValue = try clonePlainSlice(DefaultValue, self.allocator, function.defaults);
             errdefer if (try_defaults_owner) |owned_try_defaults| self.allocator.free(owned_try_defaults);
 
+            var try_declaring_struct_name_owner: ?[]const u8 = try self.groupDeclaringStructPrefix(group);
+            errdefer if (try_declaring_struct_name_owner) |owned_declaring_struct_name| self.allocator.free(owned_declaring_struct_name);
+
             const try_function = Function{
                 .id = try_func_id,
                 .name = try_name,
@@ -9276,6 +9274,7 @@ pub const IrBuilder = struct {
                 .struct_name = self.current_struct_prefix,
                 .local_name = try_local_name,
                 .source_name = self.groupSourceName(group),
+                .declaring_struct_name = try_declaring_struct_name_owner,
                 .scope_id = group.scope_id,
                 .arity = group.arity,
                 // P3-J2: the __try variant of a model specialization must be
@@ -9305,6 +9304,7 @@ pub const IrBuilder = struct {
             try_local_ownership_owner = null;
             try_protocol_box_locals_owner = null;
             try_deep_release_owned_locals_owner = null;
+            try_declaring_struct_name_owner = null;
             try self.appendOwnedFunctionRecord(try_function, false);
         }
     }
@@ -16937,9 +16937,8 @@ pub const IrBuilder = struct {
                 impl_entry.decl.protocol_type_args,
             )) orelse continue;
             defer self.allocator.free(mangled_proto);
-            const target_name_prefix = try self.protocolNamePrefix(impl_entry.target_type);
-            defer target_name_prefix.deinit(self.allocator);
-            const target_name = target_name_prefix.bytes();
+            const target_prefix = try self.structNameToPrefix(impl_entry.target_type);
+            defer self.allocator.free(target_prefix);
 
             const gop = try self.callable_instantiation_raises.getOrPut(mangled_proto);
             if (!gop.found_existing) {
@@ -16952,7 +16951,7 @@ pub const IrBuilder = struct {
             for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
                 const method_name = self.interner.get(fn_sig.name);
                 const arity: u32 = @intCast(fn_sig.params.len);
-                if (try self.implMethodRaises(target_name, method_name, arity)) {
+                if (try self.implMethodRaises(target_prefix, method_name, arity)) {
                     gop.value_ptr.*[method_index] = true;
                 }
             }
@@ -16977,7 +16976,7 @@ pub const IrBuilder = struct {
     ///     `applied_specializations`, using the mangled per-
     ///     instantiation name (`Bar_i64`) as the target suffix; its
     ///     adapters reach each method's packed local symbol through
-    ///     that dot-sanitized target name (no `impl_module`).
+    ///     the defining struct's module (`impl_module`).
     ///
     /// Silently no-ops when `scope_graph` is null — the IR builder is
     /// used by unrelated unit tests that don't construct the full
@@ -17010,14 +17009,10 @@ pub const IrBuilder = struct {
         for (graph.protocols.items) |proto_entry| {
             if (proto_entry.decl.type_params.len != 0) continue;
 
-            const protocol_name_prefix = try self.protocolNamePrefix(proto_entry.name);
-            defer protocol_name_prefix.deinit(self.allocator);
-            const protocol_name = protocol_name_prefix.bytes();
-            const vtable_type_name = try std.fmt.allocPrint(
-                self.allocator,
-                "{s}VTable",
-                .{protocol_name},
-            );
+            const protocol_type_name = try self.declarationTypeName(proto_entry.name);
+            defer protocol_type_name.deinit(self.allocator);
+            const protocol_name = protocol_type_name.bytes();
+            const vtable_type_name = try protocolVTableTypeName(self.allocator, protocol_name);
 
             const methods = try self.allocator.alloc(
                 ProtocolVTableMethod,
@@ -17063,16 +17058,16 @@ pub const IrBuilder = struct {
         //
         //   - Concrete target (`impl Foo for Bar`): one instance per
         //     impl, named `FooVTable_for_Bar` with target_name
-        //     `"Bar"` directly from the impl's `target_type`, and
-        //     `impl_module` the target struct's packed prefix, where
-        //     the impl's spliced methods are emitted.
+        //     `"Bar"`, the target's type name, and `impl_module` the
+        //     target struct's packed prefix, where the impl's spliced
+        //     methods are emitted.
         //   - Parametric target (`impl Foo for Bar(t)`): one instance
         //     per applied specialization `.applied { Bar, [<args>] }`
         //     visible in `applied_specializations`. Each instance is
         //     named `FooVTable_for_<MangledTarget>` (e.g.
-        //     `FooVTable_for_Bar_i64`) and its adapters reach each
-        //     method's packed local symbol through the dot-sanitized
-        //     `<MangledTarget>` (no `impl_module`).
+        //     `FooVTable_for_Bar_i64`); its `impl_module` is the
+        //     defining struct's packed prefix, where the impl's
+        //     methods are emitted.
         for (graph.impls.items) |impl_entry| {
             // Locate the protocol entry to read the method
             // signatures in declaration order. Construction-time
@@ -17086,12 +17081,12 @@ pub const IrBuilder = struct {
             // type arguments). Skip them in this bare-protocol pass.
             if (proto_entry.decl.type_params.len != 0) continue;
 
-            const protocol_name_prefix = try self.protocolNamePrefix(proto_entry.name);
-            defer protocol_name_prefix.deinit(self.allocator);
-            const protocol_name = protocol_name_prefix.bytes();
-            const declared_target_name_prefix = try self.protocolNamePrefix(impl_entry.target_type);
-            defer declared_target_name_prefix.deinit(self.allocator);
-            const declared_target_name = declared_target_name_prefix.bytes();
+            const protocol_type_name = try self.declarationTypeName(proto_entry.name);
+            defer protocol_type_name.deinit(self.allocator);
+            const protocol_name = protocol_type_name.bytes();
+            const declared_target_type_name = try self.declarationTypeName(impl_entry.target_type);
+            defer declared_target_type_name.deinit(self.allocator);
+            const declared_target_name = declared_target_type_name.bytes();
 
             if (impl_entry.decl.type_params.len == 0) {
                 // Concrete-target impl — Phase 1.2.5.a's path. Its methods
@@ -17122,7 +17117,7 @@ pub const IrBuilder = struct {
                     proto_entry,
                     protocol_name,
                     spec.mangled_name,
-                    null,
+                    try self.structNameToPrefix(impl_entry.target_type),
                 );
             }
         }
@@ -17172,7 +17167,7 @@ pub const IrBuilder = struct {
                 impl_entry.decl.protocol_type_args,
             )) orelse continue;
             defer self.allocator.free(mangled_proto);
-            const target_name_prefix = try self.protocolNamePrefix(impl_entry.target_type);
+            const target_name_prefix = try self.declarationTypeName(impl_entry.target_type);
             defer target_name_prefix.deinit(self.allocator);
             const target_name = target_name_prefix.bytes();
 
@@ -17224,11 +17219,11 @@ pub const IrBuilder = struct {
             emitted_boxed_instances.deinit();
         }
         for (self.boxed_impl_specs) |spec| {
-            const proto_struct_name: ast.StructName = .{
-                .parts = &[_]ast.StringId{spec.protocol_name},
-                .span = .{ .start = 0, .end = 0 },
-            };
-            const proto_entry = graph.findProtocol(proto_struct_name) orelse continue;
+            // `spec.protocol_name` is the protocol's interned dotted name
+            // (`Probe.Holder`), the key its declaration claimed: a one-part
+            // `StructName` of it names no multi-part protocol.
+            const protocol_id = graph.protocol_name_to_id.get(spec.protocol_name) orelse continue;
+            const proto_entry = &graph.protocols.items[protocol_id];
             const raises_row: ?[]const bool = self.callable_instantiation_raises.get(spec.protocol_instantiation);
             if (!emitted_parametric_vtables.contains(spec.protocol_instantiation)) {
                 {
@@ -17271,11 +17266,7 @@ pub const IrBuilder = struct {
     ) !void {
         const target_zig_type = try typeIdToZigTypeWithStore(spec.target_type_id, self.type_store);
         const target_name = (try mangledNameForArgZigType(self.allocator, target_zig_type)) orelse return;
-        const instance_type_name = try std.fmt.allocPrint(
-            self.allocator,
-            "{s}VTable_for_{s}",
-            .{ spec.protocol_instantiation, target_name },
-        );
+        const instance_type_name = try protocolVTableInstanceName(self.allocator, spec.protocol_instantiation, target_name);
         if (emitted_instances.contains(instance_type_name)) {
             self.allocator.free(instance_type_name);
             return;
@@ -17364,21 +17355,22 @@ pub const IrBuilder = struct {
         });
     }
 
-    /// Phase 4 — true when the impl method identified by `target_name` /
-    /// `method_name` / `arity` has a non-empty inferred `raises` row (the
-    /// concrete closure body or hand-written impl method can raise). The
-    /// per-instantiation JOIN over this predicate decides whether a boxed
-    /// `Callable` vtable slot surfaces the recoverable-raise error union.
-    /// Returns false when there is no TypeStore (unit tests that build a
-    /// bare `Program`) — those have no `raises` surface.
+    /// Phase 4 — true when the impl method identified by its target
+    /// struct's packed symbol prefix `target_prefix` / `method_name` /
+    /// `arity` has a non-empty inferred `raises` row (the concrete closure
+    /// body or hand-written impl method can raise). The per-instantiation
+    /// JOIN over this predicate decides whether a boxed `Callable` vtable
+    /// slot surfaces the recoverable-raise error union. Returns false when
+    /// there is no TypeStore (unit tests that build a bare `Program`) —
+    /// those have no `raises` surface.
     fn implMethodRaises(
         self: *const IrBuilder,
-        target_name: []const u8,
+        target_prefix: []const u8,
         method_name: []const u8,
         arity: u32,
     ) !bool {
         const store = self.type_store orelse return false;
-        return try store.functionRaises(target_name, method_name, arity);
+        return try store.functionRaises(target_prefix, method_name, arity);
     }
 
     fn mangledNameForProtocolArg(
@@ -17406,7 +17398,7 @@ pub const IrBuilder = struct {
         proto_entry: *const scope_mod.ProtocolEntry,
         protocol_type_args: []const *const ast.TypeExpr,
     ) TypeWalkError!?[]const u8 {
-        const proto_name_prefix = try self.protocolNamePrefix(proto_entry.name);
+        const proto_name_prefix = try self.declarationTypeName(proto_entry.name);
         defer proto_name_prefix.deinit(self.allocator);
         const proto_name = proto_name_prefix.bytes();
         var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -17435,7 +17427,7 @@ pub const IrBuilder = struct {
         protocol_args: ProtocolFormalBindings.Args,
         raises_row: ?[]const bool,
     ) !void {
-        const vtable_type_name = try std.fmt.allocPrint(self.allocator, "{s}VTable", .{mangled_proto});
+        const vtable_type_name = try protocolVTableTypeName(self.allocator, mangled_proto);
         const methods = try self.allocator.alloc(ProtocolVTableMethod, proto_entry.decl.functions.len);
         for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
             const method_name = self.interner.get(fn_sig.name);
@@ -17494,11 +17486,7 @@ pub const IrBuilder = struct {
         protocol_type_args: []const *const ast.TypeExpr,
         raises_row: ?[]const bool,
     ) !void {
-        const instance_type_name = try std.fmt.allocPrint(
-            self.allocator,
-            "{s}VTable_for_{s}",
-            .{ mangled_proto, target_name },
-        );
+        const instance_type_name = try protocolVTableInstanceName(self.allocator, mangled_proto, target_name);
         const methods = try self.allocator.alloc(ProtocolVTableInstanceMethod, proto_entry.decl.functions.len);
         for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
             const method_name = self.interner.get(fn_sig.name);
@@ -17618,11 +17606,7 @@ pub const IrBuilder = struct {
                 // bridge needed.
                 if (impl_zig == .protocol_box) return .direct;
                 const impl_mangled = (try mangledNameForArgZigType(self.allocator, impl_zig)) orelse return .direct;
-                const instance_name = try std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}VTable_for_{s}",
-                    .{ box_protocol_name, impl_mangled },
-                );
+                const instance_name = try protocolVTableInstanceName(self.allocator, box_protocol_name, impl_mangled);
                 const reuse = receiver_consuming and
                     !reuse_claimed.* and
                     std.mem.eql(u8, impl_mangled, target_name);
@@ -17751,11 +17735,7 @@ pub const IrBuilder = struct {
         target_name: []const u8,
         impl_module: ?[]const u8,
     ) !void {
-        const instance_type_name = try std.fmt.allocPrint(
-            self.allocator,
-            "{s}VTable_for_{s}",
-            .{ protocol_name, target_name },
-        );
+        const instance_type_name = try protocolVTableInstanceName(self.allocator, protocol_name, target_name);
 
         const methods = try self.allocator.alloc(
             ProtocolVTableInstanceMethod,
@@ -17791,18 +17771,18 @@ pub const IrBuilder = struct {
         });
     }
 
-    const ProtocolNamePrefix = union(enum) {
+    const DeclarationTypeName = union(enum) {
         borrowed: []const u8,
         owned: []const u8,
 
-        fn bytes(self: ProtocolNamePrefix) []const u8 {
+        fn bytes(self: DeclarationTypeName) []const u8 {
             return switch (self) {
                 .borrowed => |value| value,
                 .owned => |value| value,
             };
         }
 
-        fn deinit(self: ProtocolNamePrefix, allocator: std.mem.Allocator) void {
+        fn deinit(self: DeclarationTypeName, allocator: std.mem.Allocator) void {
             switch (self) {
                 .borrowed => {},
                 .owned => |value| allocator.free(value),
@@ -17810,17 +17790,22 @@ pub const IrBuilder = struct {
         }
     };
 
-    /// Convert a `StructName` from the scope graph into a flat string suitable
-    /// for use as a vtable name prefix or target suffix. Single-segment names
-    /// borrow the interned leaf; multi-segment names allocate an `_`-joined
-    /// prefix owned by the returned wrapper.
-    fn protocolNamePrefix(
+    /// The IR type name of the declaration (protocol, struct) `name` names:
+    /// its dotted name as written (`Socket.Stream`, `Tool.Entry_Point`), the
+    /// name a `.struct_ref` / `.protocol_box` ZigType carries for it. A
+    /// vtable family name, a vtable target name and every name composed
+    /// from them use it, so declarations whose names differ only by `.`
+    /// versus `_` never share one; their modules come from
+    /// `ast.nativeModuleName`. Single-segment names borrow the interned
+    /// leaf; multi-segment names allocate the dotted name, owned by the
+    /// returned wrapper.
+    fn declarationTypeName(
         self: *const IrBuilder,
         name: ast.StructName,
-    ) std.mem.Allocator.Error!ProtocolNamePrefix {
+    ) std.mem.Allocator.Error!DeclarationTypeName {
         if (name.parts.len == 0) return .{ .borrowed = "" };
         if (name.parts.len == 1) return .{ .borrowed = self.interner.get(name.parts[0]) };
-        return .{ .owned = try name.joinedWith(self.allocator, self.interner, "_") };
+        return .{ .owned = try name.joinedWith(self.allocator, self.interner, ".") };
     }
 
     fn protocolNameEqualsText(self: *const IrBuilder, name: ast.StructName, text: []const u8) bool {
@@ -17848,14 +17833,9 @@ pub const IrBuilder = struct {
         if (name.parts.len == 0) return if (text.len == 0) 0 else null;
         for (name.parts, 0..) |part, part_index| {
             if (part_index > 0) {
-                // A multi-part protocol name appears in TEXT either in
-                // its ORIGINAL dotted spelling (`Socket.Stream` — IR
-                // value sites, `.protocol_box` names from the interned
-                // `protocol_constraint`) or in the dot-sanitized
-                // module form (`Socket_Stream` — vtable/def names).
-                // Accept both separators; the two spell the same
-                // nominal identity (`namesEqlDotSanitized`).
-                if (offset >= text.len or (text[offset] != '_' and text[offset] != '.')) return null;
+                // A multi-part protocol name appears in TEXT as its type
+                // name (`declarationTypeName`): its parts joined by `.`.
+                if (offset >= text.len or text[offset] != '.') return null;
                 offset += 1;
             }
             const part_text = self.interner.get(part);
@@ -18093,13 +18073,9 @@ pub const IrBuilder = struct {
     ) TypeWalkError!?ProtocolMethodSlot {
         const graph = self.scope_graph orelse return null;
         for (graph.protocols.items) |proto_entry| {
-            const proto_text_prefix = try self.protocolNamePrefix(proto_entry.name);
-            defer proto_text_prefix.deinit(self.allocator);
-            const proto_text = proto_text_prefix.bytes();
-            // `protocol_name_text` arrives in ORIGINAL (dotted) form from
-            // call-site qualifiers and `.protocol_box` names; the prefix is
-            // the `_`-joined module form. Same nominal identity.
-            if (!namesEqlDotSanitized(proto_text, protocol_name_text)) continue;
+            // `protocol_name_text` is the protocol's type name
+            // (`declarationTypeName`), as `.protocol_box` names carry it.
+            if (!self.protocolNameEqualsText(proto_entry.name, protocol_name_text)) continue;
 
             // Concrete type arguments carried by the receiver existential
             // (`Callable({i64}, i64)` -> `[{i64}, i64]`), used to resolve
@@ -20587,20 +20563,26 @@ pub const IrBuilder = struct {
                             // vtable-module key is the box name (so the right
                             // per-instantiation vtable is imported), while the
                             // method slot is looked up on the bare protocol.
-                            // A namespaced protocol spells the same identity
-                            // two ways here: the box name carries the ORIGINAL
-                            // dotted form (`Socket.Stream`, from the interned
-                            // `protocol_constraint`), while the HIR call
-                            // qualifier arrives dot-sanitized
-                            // (`Socket_Stream`) — compare modulo sanitization.
-                            const exact = namesEqlDotSanitized(box_name, mod);
+                            // The box name carries the protocol's type name
+                            // (`Socket.Stream`, `Socket_Stream`), the HIR call
+                            // qualifier its packed symbol prefix
+                            // (`Socket.Stream`, `Socket__Stream`): decode the
+                            // qualifier through the exact inverse of the one
+                            // encoder and compare type names. A qualifier the
+                            // decoder rejects was never a packed prefix and
+                            // names no protocol.
+                            const protocol_type_name = ast.structSourceNameFromSymbolPrefix(self.allocator, mod) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                error.InvalidStructSymbolPrefix => break :dispatch_blk,
+                            };
+                            const exact = std.mem.eql(u8, box_name, protocol_type_name);
                             const parametric = !exact and
-                                std.mem.startsWith(u8, box_name, mod) and
-                                box_name.len > mod.len and box_name[mod.len] == '_';
+                                std.mem.startsWith(u8, box_name, protocol_type_name) and
+                                box_name.len > protocol_type_name.len and box_name[protocol_type_name.len] == '_';
                             if (!exact and !parametric) break :dispatch_blk;
 
                             const slot = (try self.findProtocolMethodSlotForReceiver(
-                                mod,
+                                protocol_type_name,
                                 nc.name,
                                 call.args[0].expr.type_id,
                             )) orelse break :dispatch_blk;
@@ -21865,14 +21847,32 @@ pub const IrBuilder = struct {
         return self.groupSymbolName(group, clause_index, null);
     }
 
-    /// The name `group` is declared under, unmangled (`blow_up`, `<>`): the
-    /// function name every symbol of the group packs (`groupSymbolName`) and
-    /// the `Function.source_name` of every function the group lowers to.
-    fn groupSourceName(self: *const IrBuilder, group: *const hir_mod.FunctionGroup) []const u8 {
-        return if (group.name < self.interner.strings.items.len)
-            self.interner.get(group.name)
+    /// The text of the interned group name `name`; "anonymous" for an id
+    /// outside the interner. Given a group's `name`, this is the function
+    /// name every symbol of the group packs (`groupSymbolName`); given its
+    /// source name, the `Function.source_name` of every function the group
+    /// lowers to (`groupSourceName`).
+    fn groupNameText(self: *const IrBuilder, name: ast.StringId) []const u8 {
+        return if (name < self.interner.strings.items.len)
+            self.interner.get(name)
         else
             "anonymous";
+    }
+
+    /// The source function name of `group`, the name crash traces and the
+    /// symbol sidecar print: its origin group's for a specialization or a
+    /// memory-model clone (`hir.FunctionGroup.source_name`), else its own.
+    fn groupSourceName(self: *const IrBuilder, group: *const hir_mod.FunctionGroup) []const u8 {
+        return self.groupNameText(group.source_name orelse group.name);
+    }
+
+    /// The packed symbol prefix of the struct that declares `group`'s
+    /// origin (`hir.FunctionGroup.source_struct`), the
+    /// `Function.declaring_struct_name` of every function the group lowers
+    /// to; null for a group the struct holding it declares.
+    fn groupDeclaringStructPrefix(self: *IrBuilder, group: *const hir_mod.FunctionGroup) std.mem.Allocator.Error!?[]const u8 {
+        const source_struct = group.source_struct orelse return null;
+        return try self.structNameToPrefix(source_struct);
     }
 
     /// `groupLocalSymbolName` qualified by the struct the group is emitted in
@@ -21880,7 +21880,7 @@ pub const IrBuilder = struct {
     fn groupSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize, struct_prefix: ?[]const u8) ![]const u8 {
         return qualifiedFunctionSymbol(self.allocator, .{
             .struct_prefix = struct_prefix,
-            .function_name = self.groupSourceName(group),
+            .function_name = self.groupNameText(group.name),
             .local_group_id = if (group.is_local) group.id else null,
             .arity = group.arity,
             .clause_index = clause_index,
@@ -22046,7 +22046,7 @@ pub fn findProtocolMethodSlot(
     for (program.type_defs) |type_def| {
         switch (type_def.kind) {
             .protocol_vtable_def => |vt| {
-                if (!namesEqlDotSanitized(vt.protocol_name, protocol_name)) continue;
+                if (!std.mem.eql(u8, vt.protocol_name, protocol_name)) continue;
                 for (vt.methods, 0..) |method, idx| {
                     if (!std.mem.eql(u8, method.name, method_name)) continue;
                     return .{
@@ -22063,18 +22063,29 @@ pub fn findProtocolMethodSlot(
     return null;
 }
 
-/// Compare two type/protocol names modulo dot-sanitization: IR value
-/// sites carry ORIGINAL (dotted) names (`Framer.LengthPrefixed`) while
-/// vtable instance defs record the module-form underscore-joined name
-/// (`Framer_LengthPrefixed`). The two spell the same nominal identity.
-fn namesEqlDotSanitized(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |a_char, b_char| {
-        const a_norm: u8 = if (a_char == '.') '_' else a_char;
-        const b_norm: u8 = if (b_char == '.') '_' else b_char;
-        if (a_norm != b_norm) return false;
-    }
-    return true;
+/// The IR type name of the vtable type of the protocol family
+/// `family_name`: `{family}VTable`. A family is a bare protocol's type name
+/// (`Socket.Stream`) or a parametric protocol instantiation's name
+/// (`Callable_Tuple_i64_i64`), the name a boxed value's `.protocol_box`
+/// carries. Its module is `ast.nativeModuleName` of this name. Every
+/// producer and consumer of a vtable type name composes it here. The caller
+/// owns the returned slice.
+pub fn protocolVTableTypeName(allocator: std.mem.Allocator, family_name: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}VTable", .{family_name});
+}
+
+/// The IR type name of the vtable instance of the protocol family
+/// `family_name` for the target type `target_type_name` (a declaration's type
+/// name `Foo.Bar`, or a specialization's `Box_i64`):
+/// `{family}VTable_for_{target}`. Its module is `ast.nativeModuleName` of
+/// this name. Every producer and consumer of a vtable instance name composes
+/// it here. The caller owns the returned slice.
+pub fn protocolVTableInstanceName(
+    allocator: std.mem.Allocator,
+    family_name: []const u8,
+    target_type_name: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}VTable_for_{s}", .{ family_name, target_type_name });
 }
 
 pub fn findProtocolImplVTable(
@@ -22085,8 +22096,8 @@ pub fn findProtocolImplVTable(
     for (program.type_defs) |type_def| {
         switch (type_def.kind) {
             .protocol_vtable_instance_def => |inst| {
-                if (!namesEqlDotSanitized(inst.protocol_name, protocol_name)) continue;
-                if (!namesEqlDotSanitized(inst.target_type_name, target_type_name)) continue;
+                if (!std.mem.eql(u8, inst.protocol_name, protocol_name)) continue;
+                if (!std.mem.eql(u8, inst.target_type_name, target_type_name)) continue;
                 return type_def.name;
             },
             else => {},
@@ -27412,22 +27423,22 @@ test "IR emits full multi-segment protocol vtable names" {
 
     const vtable = findTypeDefByName(
         .{ .functions = &.{}, .type_defs = type_defs.items, .entry = null },
-        "Domain_Protocols_RenderableVTable",
+        "Domain.Protocols.RenderableVTable",
     ) orelse return error.MissingMultiSegmentProtocolVTable;
     try std.testing.expect(vtable.kind == .protocol_vtable_def);
     const vtable_def = vtable.kind.protocol_vtable_def;
-    try std.testing.expectEqualStrings("Domain_Protocols_Renderable", vtable_def.protocol_name);
+    try std.testing.expectEqualStrings("Domain.Protocols.Renderable", vtable_def.protocol_name);
     try std.testing.expectEqual(@as(usize, 1), vtable_def.methods.len);
     try std.testing.expectEqualStrings("render", vtable_def.methods[0].name);
 
     const instance = findTypeDefByName(
         .{ .functions = &.{}, .type_defs = type_defs.items, .entry = null },
-        "Domain_Protocols_RenderableVTable_for_Domain_Models_Widget",
+        "Domain.Protocols.RenderableVTable_for_Domain.Models.Widget",
     ) orelse return error.MissingMultiSegmentProtocolVTableInstance;
     try std.testing.expect(instance.kind == .protocol_vtable_instance_def);
     const instance_def = instance.kind.protocol_vtable_instance_def;
-    try std.testing.expectEqualStrings("Domain_Protocols_Renderable", instance_def.protocol_name);
-    try std.testing.expectEqualStrings("Domain_Models_Widget", instance_def.target_type_name);
+    try std.testing.expectEqualStrings("Domain.Protocols.Renderable", instance_def.protocol_name);
+    try std.testing.expectEqualStrings("Domain.Models.Widget", instance_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), instance_def.methods.len);
 }
 
@@ -27823,9 +27834,44 @@ fn buildIrProgramForProtocolTest(
     var ir_builder = IrBuilder.init(arena_allocator, parser_box.interner);
     ir_builder.type_store = checker.store;
     ir_builder.scope_graph = &collector_box.graph;
+    ir_builder.boxed_impl_specs = mono_result.boxed_impl_specs;
     interner_out.* = @constCast(parser_box.interner);
     graph_out.* = &collector_box.graph;
     return try ir_builder.buildProgram(post_mono);
+}
+
+test "a call's argument is prepared for the function of the struct its qualifier names in full" {
+    // The first struct's name ends in the second one's, which the call names
+    // in full, and only the first one's function takes a boxed `Label`. A
+    // lookup that took a struct by its last name part boxed the argument for
+    // it.
+    inline for (.{ "Pla_in", "Plain" }) |name| {
+        const source = "pub protocol Label {\n" ++
+            "  fn label(labeled) -> String\n" ++
+            "}\n\n" ++
+            "pub struct Card {\n" ++
+            "  title :: String\n" ++
+            "}\n\n" ++
+            "pub impl Label for Card {\n" ++
+            "  pub fn label(card :: Card) -> String { card.title }\n" ++
+            "}\n\n" ++
+            "pub struct Zoo." ++ name ++ " {\n" ++
+            "  pub fn show(labeled :: Label) -> String { Label.label(labeled) }\n" ++
+            "}\n\n" ++
+            "pub struct " ++ name ++ " {\n" ++
+            "  pub fn show(card :: Card) -> String { card.title }\n" ++
+            "}\n\n" ++
+            "pub struct Demo {\n" ++
+            "  pub fn demo(card :: Card) -> String { " ++ name ++ ".show(card) }\n" ++
+            "}\n";
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var interner: *ast.StringInterner = undefined;
+        var graph: *const scope_mod.ScopeGraph = undefined;
+        const program = try buildIrProgramForProtocolTest(arena.allocator(), source, &interner, &graph);
+        const demo = try irFunctionByLocalNameForTest(program, "demo__1");
+        try std.testing.expectEqual(@as(usize, 0), try instructionTagCountForTest(demo.body[0].instructions, .box_as_protocol));
+    }
 }
 
 test "IR emits protocol_vtable_def for every reachable pub protocol" {
@@ -27993,8 +28039,8 @@ test "D2: a concrete impl's vtable instance names the module its target's functi
 
     const cases = [_]struct { instance_name: []const u8, impl_module: []const u8, method_local_name: []const u8 }{
         .{ .instance_name = "LabelVTable_for_Foo_Bar", .impl_module = "Foo__Bar", .method_local_name = "display__label__1" },
-        .{ .instance_name = "LabelVTable_for_Tool_Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "display__label__1" },
-        .{ .instance_name = "Holder_StringVTable_for_Tool_Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "held__1" },
+        .{ .instance_name = "LabelVTable_for_Tool.Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "display__label__1" },
+        .{ .instance_name = "Holder_StringVTable_for_Tool.Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "held__1" },
     };
     for (cases) |case| {
         const instance = findTypeDefByName(program, case.instance_name) orelse return error.MissingVTableInstance;
@@ -28009,6 +28055,233 @@ test "D2: a concrete impl's vtable instance names the module its target's functi
         }
         try std.testing.expect(method_found);
     }
+}
+
+test "module-naming: dotted and underscored protocols and impl targets get distinct vtables and instances" {
+    // A vtable family, a vtable instance and its target are named by the
+    // declarations' type names (`Socket.Stream`, `Foo.Bar`), never their
+    // dot-flattened forms: `Socket.Stream` and `Socket_Stream` (and the
+    // targets `Foo.Bar` and `Foo_Bar`) each flattened to one name, so the
+    // second vtable replaced the first.
+    const source =
+        \\pub protocol Socket.Stream {
+        \\  fn read(stream) -> String
+        \\}
+        \\pub protocol Socket_Stream {
+        \\  fn count(stream) -> i64
+        \\}
+        \\pub protocol Label {
+        \\  fn display_label(labeled) -> String
+        \\}
+        \\pub struct Foo.Bar {
+        \\  name :: String = "dotted"
+        \\}
+        \\pub struct Foo_Bar {
+        \\  size :: i64 = 3
+        \\}
+        \\pub impl Socket.Stream for Foo.Bar {
+        \\  pub fn read(item :: Foo.Bar) -> String { item.name }
+        \\}
+        \\pub impl Socket_Stream for Foo_Bar {
+        \\  pub fn count(item :: Foo_Bar) -> i64 { item.size }
+        \\}
+        \\pub impl Label for Foo.Bar {
+        \\  pub fn display_label(item :: Foo.Bar) -> String { item.name }
+        \\}
+        \\pub impl Label for Foo_Bar {
+        \\  pub fn display_label(_item :: Foo_Bar) -> String { "underscored" }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn dummy() -> i64 { 0 }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    // No two type definitions share a name (each name is one module).
+    for (program.type_defs, 0..) |type_def, index| {
+        for (program.type_defs[index + 1 ..]) |other| {
+            if (std.mem.eql(u8, type_def.name, other.name)) {
+                std.debug.print("duplicate type definition name: {s}\n", .{type_def.name});
+                return error.DuplicateTypeDefinitionName;
+            }
+        }
+    }
+
+    const vtable_cases = [_]struct { name: []const u8, protocol_name: []const u8, method_name: []const u8 }{
+        .{ .name = "Socket.StreamVTable", .protocol_name = "Socket.Stream", .method_name = "read" },
+        .{ .name = "Socket_StreamVTable", .protocol_name = "Socket_Stream", .method_name = "count" },
+    };
+    for (vtable_cases) |case| {
+        const vtable = findTypeDefByName(program, case.name) orelse return error.MissingVTable;
+        const vtable_def = vtable.kind.protocol_vtable_def;
+        try std.testing.expectEqualStrings(case.protocol_name, vtable_def.protocol_name);
+        try std.testing.expectEqualStrings(case.method_name, vtable_def.methods[0].name);
+    }
+
+    const instance_cases = [_]struct { name: []const u8, protocol_name: []const u8, target_type_name: []const u8, impl_module: []const u8 }{
+        .{ .name = "Socket.StreamVTable_for_Foo.Bar", .protocol_name = "Socket.Stream", .target_type_name = "Foo.Bar", .impl_module = "Foo.Bar" },
+        .{ .name = "Socket_StreamVTable_for_Foo_Bar", .protocol_name = "Socket_Stream", .target_type_name = "Foo_Bar", .impl_module = "Foo__Bar" },
+        .{ .name = "LabelVTable_for_Foo.Bar", .protocol_name = "Label", .target_type_name = "Foo.Bar", .impl_module = "Foo.Bar" },
+        .{ .name = "LabelVTable_for_Foo_Bar", .protocol_name = "Label", .target_type_name = "Foo_Bar", .impl_module = "Foo__Bar" },
+    };
+    for (instance_cases) |case| {
+        const instance = findTypeDefByName(program, case.name) orelse return error.MissingVTableInstance;
+        const inst_def = instance.kind.protocol_vtable_instance_def;
+        try std.testing.expectEqualStrings(case.protocol_name, inst_def.protocol_name);
+        try std.testing.expectEqualStrings(case.target_type_name, inst_def.target_type_name);
+        try std.testing.expectEqualStrings(case.impl_module, inst_def.impl_module orelse return error.TestUnexpectedResult);
+    }
+}
+
+test "module-naming: a boxed parametric target of a dotted struct names its defining struct's module" {
+    // The 3.7.d instance imports the module that publishes the impl's
+    // specialized methods: the defining struct's packed symbol prefix
+    // (`Probe.Box.Cell`, `Probe.Entry__Cell`), the module those methods are
+    // emitted into. It was the underscore-joined name (`Probe_Box_Cell`),
+    // which names no module. A dotted parametric protocol's boxed
+    // instantiation got no instance at all: its protocol was looked up by
+    // its dotted name as a one-part name.
+    const source =
+        \\pub protocol Probe.Holder(member) {
+        \\  fn held(holder) -> member
+        \\}
+        \\pub struct Probe.Box.Cell(member) {
+        \\  item :: member
+        \\}
+        \\pub struct Probe.Entry_Cell(member) {
+        \\  item :: member
+        \\}
+        \\pub impl Probe.Holder(member) for Probe.Box.Cell(member) {
+        \\  pub fn held(cell :: Probe.Box.Cell(member)) -> member { cell.item }
+        \\}
+        \\pub impl Probe.Holder(member) for Probe.Entry_Cell(member) {
+        \\  pub fn held(cell :: Probe.Entry_Cell(member)) -> member { cell.item }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn box_cell(value :: i64) -> Probe.Holder(i64) {
+        \\    %Probe.Box.Cell(i64){item: value}
+        \\  }
+        \\  pub fn box_entry_cell(value :: i64) -> Probe.Holder(i64) {
+        \\    %Probe.Entry_Cell(i64){item: value}
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const cases = [_]struct { impl_module: []const u8, target_prefix: []const u8 }{
+        .{ .impl_module = "Probe.Box.Cell", .target_prefix = "Probe.Box.Cell" },
+        .{ .impl_module = "Probe.Entry__Cell", .target_prefix = "Probe.Entry_Cell" },
+    };
+    for (cases) |case| {
+        var found = false;
+        for (program.type_defs) |type_def| {
+            if (type_def.kind != .protocol_vtable_instance_def) continue;
+            const inst_def = type_def.kind.protocol_vtable_instance_def;
+            if (!std.mem.startsWith(u8, inst_def.target_type_name, case.target_prefix)) continue;
+            if (!std.mem.eql(u8, inst_def.protocol_name, "Probe.Holder_i64")) continue;
+            found = true;
+            const impl_module = inst_def.impl_module orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(case.impl_module, impl_module);
+            // The named module is where the specialized method is emitted.
+            const local_symbol = inst_def.methods[0].impl_local_symbol orelse return error.TestUnexpectedResult;
+            var method_found = false;
+            for (program.functions) |function| {
+                const struct_name = function.struct_name orelse continue;
+                if (std.mem.eql(u8, struct_name, impl_module) and std.mem.eql(u8, function.local_name, local_symbol)) method_found = true;
+            }
+            try std.testing.expect(method_found);
+        }
+        if (!found) {
+            std.debug.print("no Probe.Holder_i64 instance for target {s}\n", .{case.target_prefix});
+            return error.MissingVTableInstance;
+        }
+    }
+}
+
+test "sidecar-names: a monomorphized specialization carries its generic group's source name and declaring struct" {
+    // A specialization is named by its mangled specialization name so its
+    // symbol is distinct, but its source identity is the generic function's:
+    // a crash trace through `Mapper.pick_first` at `i64` must print
+    // `Mapper.pick_first`, not `Mapper_pick_first__i64`. The specialization
+    // is emitted in its calling struct (`UseSite`), which does not declare
+    // `pick_first`, so the struct it prints is its declaring struct
+    // (`Mapper`), kept apart from the struct it is emitted in.
+    const source =
+        \\pub struct Mapper {
+        \\  pub fn pick_first(value :: element, _other :: element) -> element { value }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn use_int() -> i64 { Mapper.pick_first(7, 8) }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var specialization_found = false;
+    for (program.functions) |function| {
+        if (std.mem.indexOf(u8, function.name, "pick") == null) continue;
+        if (std.mem.indexOf(u8, function.name, "i64") != null) {
+            specialization_found = true;
+            try std.testing.expectEqualStrings("UseSite", function.struct_name orelse return error.TestUnexpectedResult);
+        }
+        try std.testing.expectEqualStrings("pick_first", function.source_name);
+        const declaring_struct = (try function.declaringStructSourceName(alloc)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("Mapper", declaring_struct);
+    }
+    try std.testing.expect(specialization_found);
+}
+
+test "sidecar-names: a cross-struct specialization prints its underscored dotted declaring struct as written" {
+    // The declaring struct decodes through the one struct-name encoding's
+    // inverse, so `Util.Pick_Mapper` prints as the source spells it, never
+    // as its packed prefix `Util.Pick__Mapper`.
+    const source =
+        \\pub struct Util.Pick_Mapper {
+        \\  pub fn pick_first(value :: element, _other :: element) -> element { value }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn use_int() -> i64 { Util.Pick_Mapper.pick_first(7, 8) }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var specialization_found = false;
+    for (program.functions) |function| {
+        if (std.mem.indexOf(u8, function.name, "pick") == null) continue;
+        if (std.mem.indexOf(u8, function.name, "i64") == null) continue;
+        specialization_found = true;
+        try std.testing.expectEqualStrings("UseSite", function.struct_name orelse return error.TestUnexpectedResult);
+        const declaring_struct = (try function.declaringStructSourceName(alloc)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("Util.Pick_Mapper", declaring_struct);
+    }
+    try std.testing.expect(specialization_found);
 }
 
 test "IR vtable emission survives Program.clone (deep-copy correctness)" {
@@ -36391,7 +36664,7 @@ test "an overload specialization's only clause keeps its atom literal check" {
     defer arena.deinit();
     var interner: *ast.StringInterner = undefined;
     const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
-    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo__send____clause__0") > 0);
+    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo_colonsend____clause__0") > 0);
 }
 
 test "a function's only clause that matches every argument lowers without a match failure" {

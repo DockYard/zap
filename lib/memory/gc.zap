@@ -11,18 +11,21 @@
   A tracing collector frees whatever it cannot reach from its roots, so it
   is sound only where every root class has a provider for the execution
   context that owns the heap: the execution stack, the registers, the
-  image globals and the runtime roots. The compiler checks this before any
-  user code exists and refuses every other selection with one diagnostic
-  that names the target, the execution model and the missing classes.
+  image globals, the runtime roots, and the buffers of lists and maps. The
+  compiler checks this before any user code exists and refuses every other
+  selection with one diagnostic that names the target, the execution model
+  and the missing classes. At present that is every selection:
 
-    * **Concurrency off** (`runtime_concurrency: false`, or
-      `-Druntime-concurrency=off`): Memory.GC is the whole-binary manifest
-      manager on macOS and on Linux with glibc or musl.
     * **Concurrency on** (the default on aarch64 and x86_64 macOS and
       Linux): Memory.GC is refused, as the manifest manager and at a
       `Process.spawn(&f/0, Memory.GC)` site alike. A process runs on its own
-      fiber, and the runtime does not yet publish the running fiber's stack
-      segment, so no collector could bound its stack scan.
+      fiber. The runtime publishes the running fiber's stack segment, but
+      the collector does not read it yet, so it cannot bound its stack
+      scan.
+    * **Concurrency off** (`runtime_concurrency: false`, or
+      `-Druntime-concurrency=off`): the buffers of lists and maps come from
+      the C allocator, where the collector does not see what they hold. It
+      would free values that only a list or a map refers to.
     * **Windows, WebAssembly and freestanding targets**: refused. They have
       no thread-stack query and no image-segment walk.
 
@@ -71,12 +74,11 @@
       `allocate` runs a full collection before satisfying the request, so a
       long allocate-and-drop loop stays bounded in resident memory.
     * **Roots.** The collector captures the stack bottom at manager `init`
-      (for the whole-binary manifest heap this is the OS thread stack base
-      — the fixed high end of the thread's stack, so the scan covers the
-      owning heap's entry frame regardless of how deeply `init` is
-      nested), flushes callee-saved registers to the stack, and scans the
-      live stack span, the flushed registers, and the global segments for
-      pointer-like words.
+      (the OS thread stack base — the fixed high end of the thread's stack,
+      so the scan covers the owning heap's entry frame regardless of how
+      deeply `init` is nested), flushes callee-saved registers to the
+      stack, and scans the live stack span, the flushed registers, and the
+      global segments for pointer-like words.
     * **Mark.** Reachable objects are marked via an explicit worklist
       (never deep native recursion), scanning each marked object's bytes for
       further tracked-heap pointers.
