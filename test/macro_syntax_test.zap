@@ -164,6 +164,28 @@ pub struct MacroSyntaxTest {
     quote { {unquote(updated), unquote(longer)} }
   }
 
+  pub macro declared() -> Expr {
+    quote {
+      fn answer() -> i64 { 40 + 2 }
+    }
+  }
+
+  pub macro declared_by_running() -> Expr {
+    declaration = quote {
+      fn answer() -> i64 { 40 + 2 }
+    }
+    quote { unquote(declaration) }
+  }
+
+  pub macro assigned(value :: Expr) -> Expr {
+    quote { kept = unquote(value) }
+  }
+
+  pub macro assigned_by_running(value :: Expr) -> Expr {
+    assignment = quote { kept = unquote(value) }
+    quote { unquote(assignment) }
+  }
+
   # -- Arms ---------------------------------------------------------------
 
   describe("the arms of a case") {
@@ -461,6 +483,21 @@ pub struct MacroSyntaxTest {
       assert(number.value == 5)
       assert(text.value == "five")
       assert(MacroSyntaxTest.Slot.marked?())
+    }
+  }
+
+  describe("a template of one statement") {
+    # It means the same when the macro runs and hands it over.
+    test("a function is declared and called") {
+      assert(declared() == 42)
+      assert(declared_by_running() == 42)
+    }
+
+    test("an assignment is the macro's own") {
+      kept = 1
+      assigned(7)
+      assigned_by_running(7)
+      assert(kept == 1)
     }
   }
 
