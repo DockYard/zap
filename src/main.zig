@@ -6607,14 +6607,13 @@ fn optionalSourceRootSkipReason(err: anyerror) ?OptionalSourceRootSkipReason {
     };
 }
 
-/// The directories in the one at `root_path`, without the hidden ones, or why
-/// there are none.
+/// The directories in the source root at `root_path`, or why it is none.
 const OptionalSubdirectories = union(enum) {
-    present: []const std.Io.Dir.Entry,
+    present: []const []const u8,
     skipped: OptionalSourceRootSkipReason,
 
     fn list(reader: *build_inputs.Reader, root_path: []const u8) !OptionalSubdirectories {
-        return .{ .present = reader.listDirectory(root_path, .sources) catch |err| {
+        return .{ .present = reader.sourceDirectories(root_path) catch |err| {
             if (optionalSourceRootSkipReason(err)) |reason| return .{ .skipped = reason };
             return err;
         } };
@@ -6626,14 +6625,14 @@ fn appendImmediateSubdirectoryRoots(
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     root_name: []const u8,
     root_path: []const u8,
-    entries: []const std.Io.Dir.Entry,
+    subdirectories: []const []const u8,
     extent: build_inputs.SourceExtent,
 ) !void {
-    for (entries) |entry| {
-        if (entry.kind != .directory) continue;
-        const subdir = try std.fs.path.join(alloc, &.{ root_path, entry.name });
-        try source_roots.append(alloc, .{ .name = root_name, .path = subdir, .extent = extent });
-    }
+    for (subdirectories) |subdirectory| try source_roots.append(alloc, .{
+        .name = root_name,
+        .path = try std.fs.path.join(alloc, &.{ root_path, subdirectory }),
+        .extent = extent,
+    });
 }
 
 fn appendOptionalSourceRoot(
@@ -6660,9 +6659,9 @@ fn appendOptionalSourceRootWithSubdirs(
     root_path: []const u8,
 ) !?OptionalSourceRootSkipReason {
     switch (try OptionalSubdirectories.list(reader, root_path)) {
-        .present => |entries| {
+        .present => |subdirectories| {
             try source_roots.append(alloc, .{ .name = root_name, .path = root_path });
-            try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, root_path, entries, .directory);
+            try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, root_path, subdirectories, .directory);
         },
         .skipped => |reason| return reason,
     }
@@ -6677,12 +6676,12 @@ fn appendPackageSourceRoots(
     package_dir: []const u8,
 ) !void {
     const lib_dir = try std.fs.path.join(alloc, &.{ package_dir, "lib" });
-    const selected_root, const entries = switch (try OptionalSubdirectories.list(reader, lib_dir)) {
-        .present => |entries| .{ lib_dir, entries },
-        .skipped => .{ package_dir, try reader.listDirectory(package_dir, .sources) },
+    const selected_root, const subdirectories = switch (try OptionalSubdirectories.list(reader, lib_dir)) {
+        .present => |subdirectories| .{ lib_dir, subdirectories },
+        .skipped => .{ package_dir, try reader.sourceDirectories(package_dir) },
     };
     try source_roots.append(alloc, .{ .name = root_name, .path = selected_root });
-    try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, selected_root, entries, .tree);
+    try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, selected_root, subdirectories, .tree);
 }
 
 fn appendProjectSourceRoots(
@@ -21192,6 +21191,42 @@ test "manifest source roots include project lib test tools and immediate subdire
     }
 }
 
+test "a directory without sources is no change of a project's source roots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(global_io, "lib/list");
+    for ([_][]const u8{ "build.zap", "lib/app.zap", "lib/list/item.zap" }) |name| {
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = name, .data = "" });
+    }
+    const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    var roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
+    try appendProjectSourceRoots(allocator, &reader, &roots, project_root);
+    for (roots.items) |root| _ = try reader.sourceFiles(root.path, root.extent);
+
+    // What builds and programs leave.
+    for ([_][]const u8{ "zap-out/bin", "coverage", "lib/tmp", "lib/list/tmp" }) |name| try tmp_dir.dir.createDirPath(global_io, name);
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "lib/tmp/notes.txt", .data = "" });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{}), try reader.touchedSubjects(allocator));
+
+    const Addition = struct { name: []const u8, touched_root: []const u8 };
+    for ([_]Addition{
+        .{ .name = "lib/tmp/new.zap", .touched_root = "lib" },
+        .{ .name = "new.zap", .touched_root = "" },
+    }) |addition| {
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = addition.name, .data = "" });
+        const touched = try reader.touchedSubjects(allocator);
+        try testing.expectEqual(@as(usize, 1), touched.len);
+        try testing.expectEqualStrings(try std.fs.path.resolve(allocator, &.{ project_root, addition.touched_root }), touched[0]);
+        try tmp_dir.dir.deleteFile(global_io, addition.name);
+    }
+}
+
 test "manifest source roots skip absent optional project roots with typed reason" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -21312,7 +21347,7 @@ test "project source roots and source files are collected in name order" {
     var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
     defer reader.deinit();
     var source_roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
-    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path, try reader.listDirectory(root_path, .sources), .directory);
+    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path, try reader.sourceDirectories(root_path), .directory);
     var source_root_paths: std.ArrayListUnmanaged([]const u8) = .empty;
     for (source_roots.items) |source_root| try source_root_paths.append(allocator, source_root.path);
     try expectPathsUnder(root_path, &.{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot" }, source_root_paths.items);

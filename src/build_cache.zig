@@ -13,7 +13,7 @@ const build_inputs = @import("build_inputs.zig");
 const running_executable = @import("running_executable.zig");
 
 const MAGIC: u64 = 0x4e_41_4c_50_42_50_41_5a; // "ZAPBPLAN" little-endian
-const VERSION: u16 = 11;
+const VERSION: u16 = 12;
 
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOOLCHAIN_MANIFEST_BYTES: usize = 128 * 1024 * 1024;
@@ -1599,7 +1599,7 @@ test "a snapshot reads as it was written" {
                 .content_digest = testDigest(0x11),
                 .state = .{ .size = 12, .inode = 13, .mtime_nanos = 14, .ctime_nanos = 15 },
             } },
-            .{ .directory = .{ .path = "lib", .names = .sources, .listing_hash = 22 } },
+            .{ .source_files = .{ .path = "lib", .extent = .tree, .names_hash = 22 } },
             .{ .env_var = .{ .name = "PATH", .present = true, .value_hash = 33 } },
             .{ .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 44 } },
         },
@@ -2319,7 +2319,7 @@ test "snapshot validation propagates allocation failures" {
     defer allocator.free(cached_artifact_path);
 
     for ([_]build_inputs.Dependency{
-        .{ .directory = .{ .path = tmp_path, .names = .all, .listing_hash = 0 } },
+        .{ .directory = .{ .path = tmp_path, .listing_hash = 0 } },
         .{ .glob = .{ .pattern = cached_artifact_path, .result_hash = 0 } },
     }) |dependency| {
         const snapshot: Snapshot = .{

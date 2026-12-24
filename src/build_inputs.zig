@@ -67,26 +67,11 @@ pub const FileState = struct {
     }
 };
 
-/// Which names of a directory a build looks at.
-pub const ListedNames = enum(u8) {
-    /// The Zap files, and whatever can lead to more of them: directories and
-    /// links. A name that begins with a dot belongs to a tool.
-    sources,
-    all,
-
-    fn include(names: ListedNames, name: []const u8, kind: Io.File.Kind) bool {
-        return switch (names) {
-            .all => true,
-            .sources => name[0] != '.' and (kind != .file or std.mem.endsWith(u8, name, ".zap")),
-        };
-    }
-};
-
 /// Every Zap file is smaller.
 pub const source_file_limit: Io.Limit = .limited(10 * 1024 * 1024);
 
 /// Which Zap files belong to a source root.
-pub const SourceExtent = enum {
+pub const SourceExtent = enum(u8) {
     /// Those in its directory and in the directories below it.
     tree,
     /// Only those in its directory. The directory of a whole project holds
@@ -102,6 +87,7 @@ pub const Change = enum {
     file_content_changed,
     directory_presence_changed,
     directory_listing_changed,
+    source_files_changed,
     env_presence_changed,
     env_value_changed,
     glob_result_changed,
@@ -132,9 +118,16 @@ pub const Dependency = union(enum) {
     },
     directory: struct {
         path: []const u8,
-        names: ListedNames,
         /// Null when there was no such directory.
         listing_hash: ?u64,
+    },
+    /// Which Zap files a source root has. Its directories do not count: builds
+    /// and programs leave some everywhere.
+    source_files: struct {
+        path: []const u8,
+        extent: SourceExtent,
+        /// Null when there was no such directory.
+        names_hash: ?u64,
     },
     env_var: struct {
         name: []const u8,
@@ -154,10 +147,9 @@ pub const Dependency = union(enum) {
         graph_hash: u64,
     },
 
-    fn ofListing(path: []const u8, names: ListedNames, entries: ?[]const Io.Dir.Entry) Dependency {
+    fn ofListing(path: []const u8, entries: ?[]const Io.Dir.Entry) Dependency {
         return .{ .directory = .{
             .path = path,
-            .names = names,
             .listing_hash = if (entries) |present| hashEntries(present) else null,
         } };
     }
@@ -179,6 +171,7 @@ pub const Dependency = union(enum) {
         return switch (dependency) {
             .file => |file| file.path,
             .directory => |directory| directory.path,
+            .source_files => |source_files| source_files.path,
             .env_var => |variable| variable.name,
             .glob => |matches| matches.pattern,
             .reflected_struct => |reflected| reflected.struct_name,
@@ -219,13 +212,20 @@ pub const Dependency = union(enum) {
                 return if (std.mem.eql(u8, &digest, &expected_digest)) null else .file_content_changed;
             },
             .directory => |directory| {
-                const listing = listNames(allocator, io, directory.path, directory.names) catch |err| switch (err) {
+                const listing = listNames(allocator, io, directory.path) catch |err| switch (err) {
                     error.FileNotFound, error.NotDir => return if (directory.listing_hash == null) null else .directory_presence_changed,
                     else => |list_err| return list_err,
                 };
                 defer listing.deinit();
                 const expected_hash = directory.listing_hash orelse return .directory_presence_changed;
                 return if (hashEntries(listing.entries) == expected_hash) null else .directory_listing_changed;
+            },
+            .source_files => |expected| {
+                var reader: Reader = .initUnkept(allocator, io);
+                defer reader.deinit();
+                const names_hash = (try reader.sourceRoot(expected.path, expected.extent)).dependency.source_files.names_hash;
+                if ((names_hash == null) != (expected.names_hash == null)) return .directory_presence_changed;
+                return if (std.meta.eql(names_hash, expected.names_hash)) null else .source_files_changed;
             },
             .env_var => |variable| {
                 const now = ofVariable(variable.name, env.getenvRuntime(variable.name)).env_var;
@@ -245,8 +245,8 @@ pub const Dependency = union(enum) {
     fn sameSubject(dependency: Dependency, other: Dependency) bool {
         if (std.meta.activeTag(dependency) != std.meta.activeTag(other)) return false;
         return switch (dependency) {
-            .directory => |directory| directory.names == other.directory.names and
-                std.mem.eql(u8, directory.path, other.directory.path),
+            .source_files => |source_files| source_files.extent == other.source_files.extent and
+                std.mem.eql(u8, source_files.path, other.source_files.path),
             .reflected_source => |reflected| {
                 if (reflected.paths.len != other.reflected_source.paths.len) return false;
                 for (reflected.paths, other.reflected_source.paths) |path, other_path| {
@@ -263,6 +263,7 @@ pub const Dependency = union(enum) {
         return switch (dependency) {
             .file => |file| std.meta.eql(file.content_digest, other.file.content_digest),
             .directory => |directory| std.meta.eql(directory.listing_hash, other.directory.listing_hash),
+            .source_files => |source_files| std.meta.eql(source_files.names_hash, other.source_files.names_hash),
             .env_var => |variable| variable.present == other.env_var.present and
                 variable.value_hash == other.env_var.value_hash,
             .glob => |matches| matches.result_hash == other.glob.result_hash,
@@ -277,6 +278,7 @@ pub const Dependency = union(enum) {
         switch (clone) {
             .file => |*file| file.path = try allocator.dupe(u8, file.path),
             .directory => |*directory| directory.path = try allocator.dupe(u8, directory.path),
+            .source_files => |*source_files| source_files.path = try allocator.dupe(u8, source_files.path),
             .env_var => |*variable| variable.name = try allocator.dupe(u8, variable.name),
             .glob => |*matches| matches.pattern = try allocator.dupe(u8, matches.pattern),
             .reflected_struct => |*reflected| reflected.struct_name = try allocator.dupe(u8, reflected.struct_name),
@@ -328,9 +330,14 @@ pub const Dependency = union(enum) {
             },
             .directory => |directory| {
                 try writeString(writer, directory.path);
-                try writer.writeByte(@intFromEnum(directory.names));
                 try writer.writeByte(@intFromBool(directory.listing_hash != null));
                 if (directory.listing_hash) |hash| try writer.writeInt(u64, hash, .little);
+            },
+            .source_files => |source_files| {
+                try writeString(writer, source_files.path);
+                try writer.writeByte(@intFromEnum(source_files.extent));
+                try writer.writeByte(@intFromBool(source_files.names_hash != null));
+                if (source_files.names_hash) |hash| try writer.writeInt(u64, hash, .little);
             },
             .env_var => |variable| {
                 try writeString(writer, variable.name);
@@ -381,9 +388,15 @@ pub const Dependency = union(enum) {
             .directory => {
                 const path = try takeString(allocator, reader);
                 errdefer allocator.free(path);
-                const names = std.enums.fromInt(ListedNames, try takeByte(reader)) orelse return error.InvalidDependency;
                 const listing_hash: ?u64 = if (try takeBool(reader)) try takeInt(u64, reader) else null;
-                return .{ .directory = .{ .path = path, .names = names, .listing_hash = listing_hash } };
+                return .{ .directory = .{ .path = path, .listing_hash = listing_hash } };
+            },
+            .source_files => {
+                const path = try takeString(allocator, reader);
+                errdefer allocator.free(path);
+                const extent = std.enums.fromInt(SourceExtent, try takeByte(reader)) orelse return error.InvalidDependency;
+                const names_hash: ?u64 = if (try takeBool(reader)) try takeInt(u64, reader) else null;
+                return .{ .source_files = .{ .path = path, .extent = extent, .names_hash = names_hash } };
             },
             .env_var => {
                 const name = try takeString(allocator, reader);
@@ -513,7 +526,10 @@ pub const Reader = struct {
     /// when nobody keeps the dependencies.
     began_nanos: ?i128,
     files: std.StringHashMapUnmanaged(FileRead) = .empty,
-    directories: [std.enums.values(ListedNames).len]std.StringHashMapUnmanaged(?[]const Io.Dir.Entry) = @splat(.empty),
+    /// What is in a directory, or why there is nothing.
+    directories: std.StringHashMapUnmanaged(error{ FileNotFound, NotDir }![]const Io.Dir.Entry) = .empty,
+    /// By extent and path.
+    source_roots: [std.enums.values(SourceExtent).len]std.StringHashMapUnmanaged(SourceRoot) = @splat(.empty),
     /// Everything that was read, each thing once.
     dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
     /// What compile-time code has read, in this order. Whether a program has
@@ -532,6 +548,12 @@ pub const Reader = struct {
         /// What the file system said about the file right before.
         state: ?FileState,
         dependency_index: usize,
+    };
+
+    const SourceRoot = struct {
+        /// The Zap files, relative to the root and in the order of the names.
+        file_names: []const []const u8,
+        dependency: Dependency,
     };
 
     pub const InitError = std.mem.Allocator.Error || Io.Dir.CreateDirPathOpenError || Io.File.OpenError || Io.File.StatError;
@@ -586,7 +608,7 @@ pub const Reader = struct {
             const content = read.content orelse return error.FileNotFound;
             return if (limit.toInt()) |max_bytes| if (content.len >= max_bytes) error.StreamTooLong else content else content;
         }
-        if (reader.listingShowsAbsence(key)) return error.FileNotFound;
+        if (reader.sourceRootShowsAbsence(key)) return error.FileNotFound;
 
         const file = Io.Dir.cwd().openFile(reader.io, path, .{}) catch |err| {
             if (err == error.FileNotFound or err == error.NotDir) try reader.recordFile(key, null, null);
@@ -619,7 +641,7 @@ pub const Reader = struct {
     /// directory at `path` and below it.
     pub fn readTreeForZig(reader: *Reader, path: []const u8, suffix: []const u8) (ReadFileError || ListError)!void {
         const allocator = reader.arena.allocator();
-        for (try reader.listDirectory(path, .all)) |entry| {
+        for (try reader.listDirectory(path)) |entry| {
             const entry_path = try std.fs.path.join(allocator, &.{ path, entry.name });
             switch (entry.kind) {
                 .directory => try reader.readTreeForZig(entry_path, suffix),
@@ -672,66 +694,154 @@ pub const Reader = struct {
         return try dependency.change(allocator, reader.io, null) == null;
     }
 
-    /// The names in the directory at `path` that `names` includes, sorted.
-    pub fn listDirectory(reader: *Reader, path: []const u8, names: ListedNames) ListError![]const Io.Dir.Entry {
+    /// The names in the directory at `path`, sorted. The build depends on each.
+    pub fn listDirectory(reader: *Reader, path: []const u8) ListError![]const Io.Dir.Entry {
+        const allocator = reader.arena.allocator();
+        const listing = reader.directoryEntries(path);
+        const entries: ?[]const Io.Dir.Entry = listing catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => |list_err| return list_err,
+        };
+        const dependency: Dependency = .ofListing(try withoutCurrentDirectories(allocator, path), entries);
+        try appendDependency(allocator, &reader.dependencies, dependency);
+        try reader.tellWitness(dependency);
+        return listing;
+    }
+
+    /// What is in the directory at `path`, sorted. The caller records what the
+    /// build depends on.
+    fn directoryEntries(reader: *Reader, path: []const u8) ListError![]const Io.Dir.Entry {
         const allocator = reader.arena.allocator();
         const key = try withoutCurrentDirectories(allocator, path);
-        const directories = &reader.directories[@intFromEnum(names)];
-        if (directories.get(key)) |maybe_entries| {
-            try reader.tellWitness(.ofListing(key, names, maybe_entries));
-            return maybe_entries orelse error.FileNotFound;
-        }
+        if (reader.directories.get(key)) |entries| return entries;
 
-        const listing = listNames(allocator, reader.io, path, names) catch |err| {
-            if (err == error.FileNotFound or err == error.NotDir) try reader.recordDirectory(key, names, null);
-            return err;
+        const listing = listNames(allocator, reader.io, path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => |missing| {
+                try reader.directories.put(allocator, key, missing);
+                return missing;
+            },
+            else => |list_err| return list_err,
         };
-        try reader.recordDirectory(key, names, listing.entries);
+        try reader.directories.put(allocator, key, listing.entries);
         return listing.entries;
     }
 
     /// The Zap files in the directory at `path`, as far as `extent` goes, in the
     /// order of the names. Whoever wants the ones behind a link has to name them.
     pub fn sourceFiles(reader: *Reader, path: []const u8, extent: SourceExtent) ListError![]const []const u8 {
-        var source_files: std.ArrayListUnmanaged([]const u8) = .empty;
-        try reader.appendSourceFiles(&source_files, path, extent);
-        return source_files.items;
+        const allocator = reader.arena.allocator();
+        const root = try reader.sourceRoot(path, extent);
+        // Says why there is none, if so.
+        _ = try reader.directoryEntries(path);
+        const source_files = try allocator.alloc([]const u8, root.file_names.len);
+        for (source_files, root.file_names) |*source_file, name| source_file.* = try std.fs.path.join(allocator, &.{ path, name });
+        return source_files;
     }
 
-    fn appendSourceFiles(
+    /// The directories in the source root at `path`. The build does not depend
+    /// on which there are, only on the Zap files in them.
+    pub fn sourceDirectories(reader: *Reader, path: []const u8) ListError![]const []const u8 {
+        _ = try reader.sourceFiles(path, .tree);
+        var names: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (try reader.directoryEntries(path)) |entry| {
+            if (entry.kind == .directory and !isHidden(entry.name)) try names.append(reader.arena.allocator(), entry.name);
+        }
+        return names.items;
+    }
+
+    /// What this build has found in the source root at `path`, on which it
+    /// depends from now on.
+    fn sourceRoot(reader: *Reader, path: []const u8, extent: SourceExtent) ListError!SourceRoot {
+        const allocator = reader.arena.allocator();
+        const key = try withoutCurrentDirectories(allocator, path);
+        const roots = &reader.source_roots[@intFromEnum(extent)];
+        if (roots.get(key)) |root| {
+            try reader.tellWitness(root.dependency);
+            return root;
+        }
+
+        var file_names: std.ArrayListUnmanaged([]const u8) = .empty;
+        var hasher = std.hash.Wyhash.init(0);
+        const exists = if (reader.appendSources(&file_names, &hasher, path, "", extent)) true else |err| switch (err) {
+            error.FileNotFound, error.NotDir => false,
+            else => |list_err| return list_err,
+        };
+        const root: SourceRoot = .{
+            .file_names = file_names.items,
+            .dependency = .{ .source_files = .{
+                .path = key,
+                .extent = extent,
+                .names_hash = if (exists) hasher.final() else null,
+            } },
+        };
+        try roots.put(allocator, key, root);
+        try reader.dependencies.append(allocator, root.dependency);
+        try reader.tellWitness(root.dependency);
+        return root;
+    }
+
+    /// Finds what is in the directory `directory_name` of the source root. The
+    /// hash gets the name of everything that is a Zap file or can lead to one.
+    fn appendSources(
         reader: *Reader,
-        source_files: *std.ArrayListUnmanaged([]const u8),
-        directory_path: []const u8,
+        file_names: *std.ArrayListUnmanaged([]const u8),
+        hasher: *std.hash.Wyhash,
+        root_path: []const u8,
+        directory_name: []const u8,
         extent: SourceExtent,
     ) ListError!void {
         const allocator = reader.arena.allocator();
-        for (try reader.listDirectory(directory_path, .sources)) |entry| switch (entry.kind) {
-            .file => try source_files.append(allocator, try std.fs.path.join(allocator, &.{ directory_path, entry.name })),
-            .directory => if (extent == .tree) {
-                try reader.appendSourceFiles(source_files, try std.fs.path.join(allocator, &.{ directory_path, entry.name }), extent);
-            },
-            else => {},
-        };
+        for (try reader.directoryEntries(try std.fs.path.join(allocator, &.{ root_path, directory_name }))) |entry| {
+            if (isHidden(entry.name)) continue;
+            const name = try std.fs.path.join(allocator, &.{ directory_name, entry.name });
+            if (entry.kind == .directory) {
+                if (extent == .tree) reader.appendSources(file_names, hasher, root_path, name, extent) catch |err| switch (err) {
+                    // Somebody has just deleted it.
+                    error.FileNotFound, error.NotDir => {},
+                    else => |list_err| return list_err,
+                };
+                continue;
+            }
+            const can_be_directory = entry.kind == .sym_link or entry.kind == .unknown;
+            if (!isZapFile(name) and !(can_be_directory and extent == .tree)) continue;
+            hasher.update(&.{@intFromEnum(entry.kind)});
+            hashName(hasher, name);
+            if (entry.kind == .file) try file_names.append(allocator, name);
+        }
     }
 
-    /// Whether this build has listed a directory in which `path`, or a
-    /// directory on the way to it, is missing.
-    fn listingShowsAbsence(reader: *const Reader, path: []const u8) bool {
-        var child = path;
-        var child_kind: Io.File.Kind = .file;
-        while (!std.mem.eql(u8, child, ".") and !std.mem.eql(u8, std.fs.path.basename(child), "..")) {
-            const name = std.fs.path.basename(child);
-            const parent = std.fs.path.dirname(child) orelse if (std.fs.path.isAbsolute(child)) return false else ".";
-            for (std.enums.values(ListedNames)) |names| {
-                if (!names.include(name, child_kind)) continue;
-                const entries = (reader.directories[@intFromEnum(names)].get(parent) orelse continue) orelse return true;
-                for (entries) |entry| {
-                    if (std.mem.eql(u8, entry.name, name)) return false;
-                }
-                return true;
+    /// Whether what this build has found in a source root shows that there is no
+    /// file at `path`. Then nobody has to look, and the build depends on that
+    /// source root instead of on the missing file.
+    fn sourceRootShowsAbsence(reader: *const Reader, path: []const u8) bool {
+        if (!isZapFile(path)) return false;
+        var root = std.fs.path.dirname(path) orelse ".";
+        var is_parent = true;
+        while (true) : (is_parent = false) {
+            for (std.enums.values(SourceExtent)) |extent| {
+                const source_root = reader.source_roots[@intFromEnum(extent)].get(root) orelse continue;
+                if (source_root.dependency.source_files.names_hash == null) return true;
+                if ((extent == .tree or is_parent) and reader.listingsShowAbsence(root, path)) return true;
             }
-            child = parent;
-            child_kind = .directory;
+            if (std.mem.eql(u8, root, ".") or std.mem.eql(u8, std.fs.path.basename(root), "..")) return false;
+            root = std.fs.path.dirname(root) orelse if (std.fs.path.isAbsolute(root)) return false else ".";
+        }
+    }
+
+    /// Whether one of the names on the way from the directory `root` to `path`
+    /// is not where it should be.
+    fn listingsShowAbsence(reader: *const Reader, root: []const u8, path: []const u8) bool {
+        var directory = root;
+        const first_name = if (std.mem.eql(u8, root, ".")) 0 else root.len;
+        var names = std.mem.tokenizeScalar(u8, path[first_name..], '/');
+        while (names.next()) |name| {
+            if (isHidden(name)) return false;
+            const entries = (reader.directories.get(directory) orelse return false) catch return true;
+            const entry = for (entries) |entry| {
+                if (mayBeOneName(entry.name, name)) break entry;
+            } else return true;
+            if (entry.kind != .directory or !std.mem.eql(u8, entry.name, name)) return false;
+            directory = path[0 .. first_name + names.index];
         }
         return false;
     }
@@ -757,7 +867,7 @@ pub const Reader = struct {
     pub fn fileDependency(reader: *Reader, path: []const u8) std.mem.Allocator.Error!?Dependency {
         const key = try withoutCurrentDirectories(reader.arena.allocator(), path);
         if (reader.files.get(key)) |read| return reader.dependencies.items[read.dependency_index];
-        return if (reader.listingShowsAbsence(key)) .{ .file = .{ .path = key, .content_digest = null } } else null;
+        return if (reader.sourceRootShowsAbsence(key)) .{ .file = .{ .path = key, .content_digest = null } } else null;
     }
 
     /// `readFile` for compile-time code.
@@ -840,12 +950,13 @@ pub const Reader = struct {
                 return dependency.sameFinding((try reader.fileDependency(expected.path)).?);
             },
             .directory => |expected| {
-                const entries: ?[]const Io.Dir.Entry = reader.listDirectory(expected.path, expected.names) catch |err| switch (err) {
+                const entries: ?[]const Io.Dir.Entry = reader.listDirectory(expected.path) catch |err| switch (err) {
                     error.FileNotFound, error.NotDir => null,
                     else => |list_err| return list_err,
                 };
-                return dependency.sameFinding(.ofListing(expected.path, expected.names, entries));
+                return dependency.sameFinding(.ofListing(expected.path, entries));
             },
+            .source_files => |expected| return dependency.sameFinding((try reader.sourceRoot(expected.path, expected.extent)).dependency),
             .env_var => |expected| return dependency.sameFinding(.ofVariable(expected.name, try reader.variable(expected.name))),
             .glob => |expected| return dependency.sameFinding(.ofMatches(expected.pattern, try reader.match(expected.pattern))),
             .reflected_struct, .reflected_source => return true,
@@ -864,19 +975,6 @@ pub const Reader = struct {
             .content_digest = if (content) |text| contentDigest(text) else null,
             .state = reader.provenState(state),
         } });
-    }
-
-    fn recordDirectory(
-        reader: *Reader,
-        key: []const u8,
-        names: ListedNames,
-        entries: ?[]const Io.Dir.Entry,
-    ) std.mem.Allocator.Error!void {
-        const allocator = reader.arena.allocator();
-        const dependency: Dependency = .ofListing(key, names, entries);
-        try reader.directories[@intFromEnum(names)].put(allocator, key, entries);
-        try reader.dependencies.append(allocator, dependency);
-        try reader.tellWitness(dependency);
     }
 
     /// `state`, in which a file was right before it was read, if the file keeps
@@ -933,21 +1031,29 @@ fn listNames(
     allocator: std.mem.Allocator,
     io: Io,
     path: []const u8,
-    names: ListedNames,
 ) Reader.ListError!directory_listing.SortedListing {
     var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
-    var listing = try directory_listing.sorted(allocator, io, dir);
-    errdefer listing.deinit();
-    const entries = try listing.arena.allocator().dupe(Io.Dir.Entry, listing.entries);
-    var included_count: usize = 0;
-    for (entries) |entry| {
-        if (!names.include(entry.name, entry.kind)) continue;
-        entries[included_count] = entry;
-        included_count += 1;
+    return directory_listing.sorted(allocator, io, dir);
+}
+
+/// Whether the name belongs to a tool, and not to somebody's sources.
+fn isHidden(name: []const u8) bool {
+    return name[0] == '.';
+}
+
+fn isZapFile(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".zap");
+}
+
+/// Whether some file system finds the same file by both names. There are some
+/// that ignore case, and some that ignore how Unicode composes a letter. Of two
+/// names in ASCII, case is all that they can ignore.
+fn mayBeOneName(name: []const u8, other_name: []const u8) bool {
+    for ([_][]const u8{ name, other_name }) |spelling| {
+        for (spelling) |byte| if (!std.ascii.isAscii(byte)) return true;
     }
-    listing.entries = entries[0..included_count];
-    return listing;
+    return std.ascii.eqlIgnoreCase(name, other_name);
 }
 
 fn hashEntries(entries: []const Io.Dir.Entry) u64 {
@@ -1219,13 +1325,14 @@ test "a file that appears or vanishes has changed" {
     const nested_path = try build.pathTo("lib/app.zap");
     try testing.expectError(error.NotDir, build.reader.readFile(nested_path, .unlimited));
     try build.expectChange((try build.reader.fileDependency(nested_path)).?, null, 0);
-    try testing.expectError(error.NotDir, build.reader.listDirectory(try build.pathTo("lib"), .sources));
+    try testing.expectError(error.NotDir, build.reader.sourceFiles(try build.pathTo("lib"), .tree));
     try build.expectChange(build.reader.dependencies.getLast(), null, 0);
     for ([_]Dependency{
         .{ .file = .{ .path = try build.pathTo("lib/app.zap"), .content_digest = @splat(1) } },
         .{ .file = .{ .path = try build.pathTo("lib/app.zap"), .content_digest = null } },
-        .{ .directory = .{ .path = try build.pathTo("lib"), .names = .sources, .listing_hash = 1 } },
-    }, [_]?Change{ .file_missing, null, .directory_presence_changed }) |dependency, expected| {
+        .{ .directory = .{ .path = try build.pathTo("lib"), .listing_hash = 1 } },
+        .{ .source_files = .{ .path = try build.pathTo("lib"), .extent = .tree, .names_hash = 1 } },
+    }, [_]?Change{ .file_missing, null, .directory_presence_changed, .directory_presence_changed }) |dependency, expected| {
         try build.expectChange(dependency, expected, 0);
     }
 }
@@ -1261,80 +1368,138 @@ test "a pipe can be read, but nothing vouches for it, and nobody waits for it" {
     try build.expectChange((try build.reader.fileDependency(path)).?, .file_not_regular, 0);
 }
 
-test "a directory has changed when a source or a directory is added, and only then" {
+test "a source root has changed when a Zap file or a link in it has, and only then" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var build = try BuildForTest.begin();
     defer build.end();
-    try build.tmp_dir.dir.createDirPath(testing.io, "lib/deep");
+    for ([_][]const u8{ "lib/deep", "lib/empty" }) |name| try build.tmp_dir.dir.createDirPath(testing.io, name);
     const lib_path = try build.pathTo("lib");
-    FileClockForTest.save(try build.pathTo("lib/app.zap"), "text");
+    for ([_][]const u8{ "lib/app.zap", "lib/deep/part.zap" }) |name| FileClockForTest.save(try build.pathTo(name), "text");
 
-    const entries = try build.reader.listDirectory(lib_path, .sources);
-    try testing.expectEqual(@as(usize, 2), entries.len);
-    try testing.expectEqualStrings("app.zap", entries[0].name);
-    try testing.expectEqualStrings("deep", entries[1].name);
-    const dependency = build.reader.dependencies.items[build.reader.dependencies.items.len - 1];
-    try build.expectChange(dependency, null, 0);
+    try testing.expectEqual(@as(usize, 2), (try build.reader.sourceFiles(lib_path, .tree)).len);
+    try testing.expectEqual(@as(usize, 1), (try build.reader.sourceFiles(lib_path, .directory)).len);
+    const dependencies = build.reader.dependencies.items;
+    try testing.expectEqual(@as(usize, 2), dependencies.len);
 
-    // What tools leave there, a hidden directory, and a saved source.
-    for ([_][]const u8{ "lib/app.zap~", "lib/.app.zap.swp", "lib/._app.zap", "lib/notes.md", "lib/app.zap" }) |name| {
+    // A saved source, what tools, builds and programs leave there, and what
+    // they delete.
+    for ([_][]const u8{ "lib/more/deep", "lib/.tool" }) |name| try build.tmp_dir.dir.createDirPath(testing.io, name);
+    for ([_][]const u8{ "lib/app.zap", "lib/app.zap~", "lib/.app.zap.swp", "lib/._app.zap", "lib/notes.md", "lib/more/deep/notes.md", "lib/.tool/app.zap" }) |name| {
         FileClockForTest.save(try build.pathTo(name), "other");
     }
-    try build.tmp_dir.dir.createDirPath(testing.io, "lib/.tool");
-    try build.expectChange(dependency, null, 0);
+    try build.tmp_dir.dir.deleteDir(testing.io, "lib/empty");
+    for (dependencies) |dependency| try build.expectChange(dependency, null, 0);
 
-    FileClockForTest.save(try build.pathTo("lib/extra.zap"), "text");
-    try build.expectChange(dependency, .directory_listing_changed, 0);
-    // The build goes on with what it has seen.
-    try testing.expectEqual(@as(usize, 2), (try build.reader.listDirectory(lib_path, .sources)).len);
-    try build.tmp_dir.dir.deleteFile(testing.io, "lib/extra.zap");
-    // A link can lead to sources too, so it is a name like theirs.
-    try build.tmp_dir.dir.symLink(testing.io, "../elsewhere", "lib/link", .{});
-    try build.expectChange(dependency, .directory_listing_changed, 0);
-    try build.tmp_dir.dir.deleteFile(testing.io, "lib/link");
-    try build.tmp_dir.dir.createDirPath(testing.io, "lib/more");
-    try build.expectChange(dependency, .directory_listing_changed, 0);
+    // A link can lead to sources, so its name counts like theirs.
+    const Addition = struct { name: []const u8, is_link: bool = false, changes: [2]?Change };
+    for ([_]Addition{
+        .{ .name = "lib/extra.zap", .changes = .{ .source_files_changed, .source_files_changed } },
+        .{ .name = "lib/more/deep/extra.zap", .changes = .{ .source_files_changed, null } },
+        .{ .name = "lib/extra.zap", .is_link = true, .changes = .{ .source_files_changed, .source_files_changed } },
+        .{ .name = "lib/link", .is_link = true, .changes = .{ .source_files_changed, null } },
+    }) |addition| {
+        if (addition.is_link)
+            try build.tmp_dir.dir.symLink(testing.io, "../elsewhere", addition.name, .{})
+        else
+            FileClockForTest.save(try build.pathTo(addition.name), "text");
+        for (dependencies, addition.changes) |dependency, change| try build.expectChange(dependency, change, 0);
+        // The build goes on with what it has seen.
+        try testing.expectEqual(@as(usize, 2), (try build.reader.sourceFiles(lib_path, .tree)).len);
+        try build.tmp_dir.dir.deleteFile(testing.io, addition.name);
+    }
+
     try build.tmp_dir.dir.deleteTree(testing.io, "lib");
-    try build.expectChange(dependency, .directory_presence_changed, 0);
-
+    for (dependencies) |dependency| try build.expectChange(dependency, .directory_presence_changed, 0);
     try build.beginAgain();
-    try testing.expectError(error.FileNotFound, build.reader.listDirectory(lib_path, .sources));
+    try testing.expectError(error.FileNotFound, build.reader.sourceFiles(lib_path, .tree));
     const absent = build.reader.dependencies.items[0];
     try build.expectChange(absent, null, 0);
     try build.tmp_dir.dir.createDirPath(testing.io, "lib");
     try build.expectChange(absent, .directory_presence_changed, 0);
 }
 
-test "a listing says which files there are not" {
+test "a directory has changed when any name in it has" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    try build.tmp_dir.dir.createDirPath(testing.io, "unit/deep");
+    const unit_path = try build.pathTo("unit");
+    try testing.expectEqual(@as(usize, 1), (try build.reader.listDirectory(unit_path)).len);
+    const dependency = build.reader.dependencies.items[0];
+    try build.expectChange(dependency, null, 0);
+    FileClockForTest.save(try build.pathTo("unit/notes.txt"), "text");
+    try build.expectChange(dependency, .directory_listing_changed, 0);
+    try testing.expectEqual(@as(usize, 1), (try build.reader.listDirectory(unit_path)).len);
+    try build.tmp_dir.dir.deleteTree(testing.io, "unit");
+    try build.expectChange(dependency, .directory_presence_changed, 0);
+}
+
+test "the files of a source root say which others there are not" {
     var build = try BuildForTest.begin();
     defer build.end();
     try build.tmp_dir.dir.createDirPath(testing.io, "lib/deep");
-    _ = try build.reader.listDirectory(try build.pathTo("lib"), .sources);
+    _ = try build.reader.sourceFiles(try build.pathTo("lib"), .tree);
+    _ = try build.reader.sourceFiles(build.root, .directory);
+    try testing.expectError(error.FileNotFound, build.reader.sourceFiles(try build.pathTo("test"), .directory));
     const recorded = build.reader.dependencies.items.len;
 
-    for ([_][]const u8{ "lib/app.zap", "lib/none/app.zap", "lib/none/.app" }) |name| {
+    for ([_][]const u8{ "lib/app.zap", "lib/deep/app.zap", "lib/none/app.zap", "app.zap", "test/app.zap", "test/none/app.zap" }) |name| {
         const path = try build.pathTo(name);
         try testing.expectError(error.FileNotFound, build.reader.readFile(path, .unlimited));
         try testing.expectEqual(null, (try build.reader.fileDependency(path)).?.file.content_digest);
     }
     try testing.expectEqual(recorded, build.reader.dependencies.items.len);
-    // Nobody has looked into this directory, or at the one beside it, and the
-    // listing is about sources only.
-    for ([_][]const u8{ "lib/deep/app.zap", "test/app.zap", "lib/app.txt", "lib/.app.zap" }) |name| {
+    // Of the project's directory only the files in it count. And the others are
+    // about Zap files that do not belong to a tool.
+    const others = [_][]const u8{ "none/app.zap", "lib/app.txt", "lib/none/app.txt", "lib/.app.zap", "lib/.tool/app.zap" };
+    for (others) |name| {
         try testing.expectEqual(null, try build.reader.fileDependency(try build.pathTo(name)));
         try testing.expectError(error.FileNotFound, build.reader.readFile(try build.pathTo(name), .unlimited));
     }
-    try testing.expectEqual(recorded + 4, build.reader.dependencies.items.len);
+    try testing.expectEqual(recorded + others.len, build.reader.dependencies.items.len);
 
-    FileClockForTest.save(try build.pathTo("lib/deep/app.zap"), "text");
+    try build.tmp_dir.dir.createDirPath(testing.io, "none");
+    FileClockForTest.save(try build.pathTo("none/app.zap"), "text");
     try build.expectChange(build.reader.dependencies.items[recorded], .file_unexpectedly_present, 0);
+}
+
+test "two spellings may name one file" {
+    for ([_][2][]const u8{ .{ "assets", "assets" }, .{ "assets", "Assets" }, .{ "caf\u{e9}", "cafe\u{301}" }, .{ "k", "\u{212a}" } }) |names| {
+        try testing.expect(mayBeOneName(names[0], names[1]));
+        try testing.expect(mayBeOneName(names[1], names[0]));
+    }
+    for ([_][2][]const u8{ .{ "assets", "asset" }, .{ "a_b", "a-b" }, .{ "a[", "a{" } }) |names| try testing.expect(!mayBeOneName(names[0], names[1]));
+}
+
+test "a listing says nothing about another spelling of a name in it" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    try build.tmp_dir.dir.createDirPath(testing.io, "lib/assets");
+    FileClockForTest.save(try build.pathTo("lib/app.zap"), "text");
+    _ = try build.reader.sourceFiles(try build.pathTo("lib"), .tree);
+    var recorded = build.reader.dependencies.items.len;
+
+    // Not every file system tells these from "assets" and "app.zap", so the
+    // build looks, and depends on what it finds.
+    for ([_][]const u8{ "lib/Assets/item.zap", "lib/App.zap", "lib/\u{e4}pp.zap" }) |name| {
+        _ = build.reader.readFile(try build.pathTo(name), .unlimited) catch |err| try testing.expectEqual(error.FileNotFound, err);
+        recorded += 1;
+        try testing.expectEqual(recorded, build.reader.dependencies.items.len);
+    }
+    try testing.expectError(error.FileNotFound, build.reader.readFile(try build.pathTo("lib/other.zap"), .unlimited));
+    try testing.expectEqual(recorded, build.reader.dependencies.items.len);
 }
 
 test "no listing says anything about where the build is" {
     var reader: Reader = .initUnkept(testing.allocator, testing.io);
     defer reader.deinit();
-    _ = try reader.listDirectory(".", .all);
-    for ([_][]const u8{ ".", "..", "../..", "/" }) |path| try testing.expect(!reader.listingShowsAbsence(path));
-    try testing.expect(reader.listingShowsAbsence("no-such-directory/app.zap"));
+    _ = try reader.sourceFiles(".", .directory);
+    try testing.expectError(error.FileNotFound, reader.sourceFiles("no-such-directory", .tree));
+    for ([_][]const u8{ ".", "..", "../..", "/", "../app.zap", "/app.zap", "elsewhere/app.zap" }) |path| {
+        try testing.expect(!reader.sourceRootShowsAbsence(path));
+    }
+    for ([_][]const u8{ "no-such-file.zap", "no-such-directory/app.zap" }) |path| {
+        try testing.expect(reader.sourceRootShowsAbsence(path));
+    }
 }
 
 test "the source files of a root are those that its extent includes" {
@@ -1459,7 +1624,7 @@ test "a watch session sees what is touched after a build has read it" {
     for ([_]i96{ 0, 60 }) |age_seconds| {
         FileClockForTest.tick(age_seconds);
         try build.reader.restart(build.root);
-        _ = try build.reader.listDirectory(try build.pathTo("lib"), .sources);
+        _ = try build.reader.sourceFiles(try build.pathTo("lib"), .tree);
         _ = try build.reader.readFile(app_path, .unlimited);
         try testing.expectError(error.FileNotFound, build.reader.readFile(lock_path, .unlimited));
         _ = try build.reader.variable("ZAP_TEST_NO_SUCH_VARIABLE");
@@ -1490,7 +1655,7 @@ test "a witness is told all that is asked for, also what was read before" {
     FileClockForTest.save(app_path, "text");
     const ask = struct {
         fn ask(reader: *Reader, list_path: []const u8, file_path: []const u8, missing_path: []const u8) !void {
-            _ = try reader.listDirectory(list_path, .sources);
+            _ = try reader.sourceFiles(list_path, .tree);
             _ = try reader.readFile(file_path, .unlimited);
             try testing.expectError(error.FileNotFound, reader.readFile(missing_path, .unlimited));
         }
@@ -1513,13 +1678,13 @@ test "what compile-time code reads is recorded apart as well" {
     var build = try BuildForTest.begin();
     defer build.end();
     const note_path = try build.pathTo("note.txt");
-    const missing_path = try build.pathTo("missing.txt");
-    const pattern = try build.pathTo("*.txt");
+    const missing_path = try build.pathTo("missing.zap");
+    const pattern = try build.pathTo("*.*");
     FileClockForTest.save(note_path, "text");
     _ = try build.reader.readFile(note_path, .unlimited);
     _ = try build.reader.match(pattern);
-    // It shows that there is no other text.
-    _ = try build.reader.listDirectory(build.root, .all);
+    // They show that there is no Zap file.
+    _ = try build.reader.sourceFiles(build.root, .directory);
     try testing.expectEqual(@as(usize, 0), build.reader.compile_time.items.len);
 
     try testing.expectEqualStrings("text", try build.reader.readFileAtCompileTime(note_path, .unlimited));
@@ -1549,7 +1714,7 @@ test "a build takes over the result of an earlier evaluation with all that it de
     _ = try build.reader.readFileAtCompileTime(list_path, .unlimited);
     _ = try build.reader.matchAtCompileTime(try build.pathTo("*.txt"));
     _ = try build.reader.variableAtCompileTime("ZAP_TEST_NO_SUCH_VARIABLE");
-    _ = try build.reader.listDirectory(try build.pathTo("lib"), .sources);
+    _ = try build.reader.sourceFiles(try build.pathTo("lib"), .tree);
     const dependencies = try cloneDependencies(testing.allocator, build.reader.dependencies.items);
     defer deinitDependencies(testing.allocator, dependencies);
     try testing.expectEqual(@as(usize, 5), dependencies.len);
@@ -1593,8 +1758,10 @@ const dependencies_for_test = [_]Dependency{
         .state = .{ .size = 12, .inode = 13, .mtime_nanos = 14, .ctime_nanos = -15 },
     } },
     .{ .file = .{ .path = "", .content_digest = null } },
-    .{ .directory = .{ .path = "lib", .names = .sources, .listing_hash = 22 } },
-    .{ .directory = .{ .path = "test", .names = .all, .listing_hash = null } },
+    .{ .directory = .{ .path = "unit", .listing_hash = 22 } },
+    .{ .directory = .{ .path = "none", .listing_hash = null } },
+    .{ .source_files = .{ .path = "lib", .extent = .tree, .names_hash = 23 } },
+    .{ .source_files = .{ .path = "test", .extent = .directory, .names_hash = null } },
     .{ .env_var = .{ .name = "PATH", .value_hash = 33, .present = true } },
     .{ .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 44 } },
     .{ .reflected_struct = .{ .struct_name = "App", .interface_hash = 55 } },
@@ -1634,7 +1801,7 @@ test "two findings about one thing both stay" {
     try testing.expectEqual(dependencies_for_test.len, dependencies.items.len);
 
     try appendDependency(testing.allocator, &dependencies, .{ .file = .{ .path = "lib/app.zap", .content_digest = @splat(0x12) } });
-    try appendDependency(testing.allocator, &dependencies, .{ .directory = .{ .path = "lib", .names = .all, .listing_hash = 22 } });
+    try appendDependency(testing.allocator, &dependencies, .{ .source_files = .{ .path = "lib", .extent = .directory, .names_hash = 23 } });
     try testing.expectEqual(dependencies_for_test.len + 2, dependencies.items.len);
 }
 
@@ -1650,5 +1817,5 @@ test "the clock of a file system leaves no file behind" {
     try testing.expect(try fileSystemTime(testing.io, cache_directory) >= first);
     var reader = try Reader.init(testing.allocator, testing.io, root);
     defer reader.deinit();
-    try testing.expectEqual(@as(usize, 0), (try reader.listDirectory(cache_directory, .all)).len);
+    try testing.expectEqual(@as(usize, 0), (try reader.listDirectory(cache_directory)).len);
 }
