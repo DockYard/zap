@@ -358,6 +358,7 @@ pub const Machine = struct {
             .borrow_value => |x| try self.set(frame, x.dest, try self.get(frame, x.source)),
             .copy_value => |x| try self.lend(frame, x.dest, x.source),
             .share_value => |x| try self.lend(frame, x.dest, x.source),
+            .optional_unwrap => |x| try self.set(frame, x.dest, try self.get(frame, x.source)),
             .int_widen, .float_widen => |x| try self.set(frame, x.dest, try self.get(frame, x.source)),
             .retain => |x| {
                 const value = try self.get(frame, x.value);
@@ -581,6 +582,11 @@ pub const Machine = struct {
             .bool_or => .{ .bool = left.bool or right.bool },
             else => self.unsupported("{s} of bools", .{@tagName(op)}),
         };
+        if (left == .nil or right == .nil) return switch (op) {
+            .eq => .{ .bool = left == .nil and right == .nil },
+            .neq => .{ .bool = left != .nil or right != .nil },
+            else => self.unsupported("{s} of nil", .{@tagName(op)}),
+        };
         if (left != .int or right != .int) return self.unsupported("{s} of a {s}", .{ @tagName(op), @tagName(left) });
         return switch (op) {
             .add => .{ .int = left.int +% right.int },
@@ -696,7 +702,7 @@ pub const ProgramMaker = struct {
     /// The kinds of values that the program uses.
     kinds: []const Kind = std.enums.values(Kind),
 
-    pub const Kind = enum { number, list, rows, map, pair, holder, cargo, closure };
+    pub const Kind = enum { number, list, rows, map, pair, nest, maybe, holder, cargo, closure };
     const Name = struct { text: []const u8, kind: Kind };
     /// A loop has the number of its rounds as one more parameter.
     const Function = struct { name: []const u8, params: []const Kind, result: Kind, is_loop: bool = false };
@@ -774,6 +780,28 @@ pub const ProgramMaker = struct {
         \\  }
         \\}
         },
+        .{ .name = "P", .source =
+        \\pub struct P {
+        \\  pub fn kept(items :: [i64]) -> [i64] | nil {
+        \\    items
+        \\  }
+        \\
+        \\  pub fn none() -> [i64] | nil {
+        \\    nil
+        \\  }
+        \\}
+        },
+        .{ .name = "G", .source =
+        \\pub struct G {
+        \\  pub fn same(value :: t) -> t {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn both(left :: a, right :: b) -> {a, b} {
+        \\    {left, right}
+        \\  }
+        \\}
+        },
         .{ .name = "Holder", .source =
         \\pub struct Holder {
         \\  items :: [i64]
@@ -795,6 +823,8 @@ pub const ProgramMaker = struct {
             .rows => "[[i64]]",
             .map => "%{i64 => i64}",
             .pair => "{[i64], i64}",
+            .nest => "{{[i64], i64}, [[i64]]}",
+            .maybe => "[i64] | nil",
             .holder => "Holder",
             .cargo => "Cargo",
             .closure => "fn(i64) -> i64",
@@ -880,6 +910,8 @@ pub const ProgramMaker = struct {
             .rows => try self.write("R.length({s}) + L.length(R.first({s}))", .{ name, name }),
             .map => try self.write("M.size({s}) + M.get({s}, 1, 0)", .{ name, name }),
             .pair => try self.write("(case {s} {{ {{items, count}} -> L.length(items) + count }})", .{name}),
+            .nest => try self.write("(case {s} {{ {{{{items, count}}, rows}} -> L.length(items) + count + R.length(rows) }})", .{name}),
+            .maybe => try self.write("(case {s} {{ nil -> 0  items -> L.length(items) }})", .{name}),
             .holder => try self.write("L.length({s}.items) + {s}.count", .{ name, name }),
             .cargo => try self.write("(case {s} {{ Cargo.Load(items) -> L.length(items)  Cargo.Nothing -> 0 }})", .{name}),
             .closure => try self.write("{s}(1)", .{name}),
@@ -895,15 +927,45 @@ pub const ProgramMaker = struct {
             if (kind != .closure) break kind;
         } else unreachable;
         const name = try std.fmt.allocPrint(self.arena, "f{d}", .{index});
-        try self.write("  pub fn {s}(", .{name});
-        for (params, 0..) |param, position| {
-            if (position > 0) try self.write(", ", .{});
-            try self.write("{s} :: {s}", .{ try self.newName(param), typeOf(param) });
+        // Some functions have a clause of their own for some of the values that
+        // one parameter can have.
+        const special = self.below(params.len);
+        const clauses: usize = switch (params[special]) {
+            .number, .pair, .list => if (self.below(3) == 0) 2 else 1,
+            else => 1,
+        };
+        for (0..clauses) |clause| {
+            self.names.clearRetainingCapacity();
+            try self.write("  pub fn {s}(", .{name});
+            for (params, 0..) |param, position| {
+                if (position > 0) try self.write(", ", .{});
+                try self.parameter(param, clause + 1 < clauses and position == special);
+            }
+            try self.write(") -> {s} {{\n", .{typeOf(result)});
+            try self.blockBody(result, 2, self.below(3));
+            try self.write("  }}\n\n", .{});
         }
-        try self.write(") -> {s} {{\n", .{typeOf(result)});
-        try self.blockBody(result, 2, self.below(3));
-        try self.write("  }}\n\n", .{});
         try self.functions.append(self.arena, .{ .name = name, .params = params, .result = result });
+    }
+
+    /// A parameter in the head of a function. A `special` one takes only some
+    /// of the values.
+    fn parameter(self: *ProgramMaker, kind: Kind, special: bool) OutOfMemory!void {
+        switch (kind) {
+            .number => if (special) try self.write("1", .{}) else try self.write("{s}", .{try self.newName(kind)}),
+            .list => if (special)
+                try self.write("[{s} | {s}]", .{ try self.newName(.number), try self.newName(.list) })
+            else
+                try self.write("{s}", .{try self.newName(kind)}),
+            .pair => if (special)
+                try self.write("{{{s}, 1}}", .{try self.newName(.list)})
+            else if (self.random.boolean())
+                try self.write("{{{s}, {s}}}", .{ try self.newName(.list), try self.newName(.number) })
+            else
+                try self.write("{s}", .{try self.newName(kind)}),
+            else => try self.write("{s}", .{try self.newName(kind)}),
+        }
+        try self.write(" :: {s}", .{typeOf(kind)});
     }
 
     /// A function that calls itself in tail position. One parameter grows
@@ -981,6 +1043,7 @@ pub const ProgramMaker = struct {
         if (self.uses(.pair) and self.below(5) == 0) {
             const value = try self.expressionText(.pair, 1);
             const items = try self.newName(.list);
+            if (self.below(4) == 0) return self.write("{{{s}, _}} = {s}\n", .{ items, value });
             const number = try self.newName(.number);
             return self.write("{{{s}, {s}}} = {s}\n", .{ items, number, value });
         }
@@ -993,6 +1056,11 @@ pub const ProgramMaker = struct {
     fn expression(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
         if (self.random.boolean()) if (self.pick(kind)) |name| return self.write("{s}", .{name});
         if (depth == 0) return self.leaf(kind);
+        if (self.below(12) == 0) {
+            try self.write("G.same(", .{});
+            try self.expression(kind, depth - 1);
+            return self.write(")", .{});
+        }
         if (self.below(4) == 0) return self.branch(kind, depth - 1);
         if (self.below(4) == 0) for (self.functions.items) |callee| {
             if (callee.result != kind or self.random.boolean()) continue;
@@ -1083,13 +1151,17 @@ pub const ProgramMaker = struct {
                 try self.expression(.number, depth - 1);
                 try self.write(")", .{});
             },
-            .pair => {
-                try self.write("{{", .{});
-                try self.expression(.list, depth - 1);
+            .pair, .nest => {
+                const by_call = self.below(4) == 0;
+                try self.write("{s}", .{if (by_call) "G.both(" else "{"});
+                try self.expression(if (kind == .pair) .list else .pair, depth - 1);
                 try self.write(", ", .{});
-                try self.expression(.number, depth - 1);
-                try self.write("}}", .{});
+                try self.expression(if (kind == .pair) .number else .rows, depth - 1);
+                try self.write("{s}", .{if (by_call) ")" else "}"});
             },
+            // As an argument or the result of a function a list is one that
+            // may be nil.
+            .maybe => try self.write("P.kept({s})", .{try self.expressionText(.list, depth - 1)}),
             .holder => {
                 try self.write("%Holder{{items: ", .{});
                 try self.expression(.list, depth - 1);
@@ -1130,6 +1202,8 @@ pub const ProgramMaker = struct {
             .rows => try self.write("[[{d}]]", .{self.below(9)}),
             .map => try self.write("%{{1 => {d}}}", .{self.below(9)}),
             .pair => try self.write("{{[{d}], {d}}}", .{ self.below(9), self.below(9) }),
+            .nest => try self.write("{{{{[{d}], {d}}}, [[{d}]]}}", .{ self.below(9), self.below(9), self.below(9) }),
+            .maybe => if (self.random.boolean()) try self.write("P.kept([{d}])", .{self.below(9)}) else try self.write("P.none()", .{}),
             .holder => try self.write("%Holder{{items: [{d}], count: {d}}}", .{ self.below(9), self.below(9) }),
             .cargo => if (self.random.boolean()) try self.write("Cargo.Nothing", .{}) else try self.write("Cargo.Load([{d}])", .{self.below(9)}),
             .closure => unreachable,
@@ -1205,6 +1279,18 @@ pub const ProgramMaker = struct {
                 .pair => {
                     try self.scrutinee(.pair, depth);
                     try self.write(" {{\n    {{{s}, {s}}} -> ", .{ try self.newName(.list), try self.newName(.number) });
+                    try self.arm(kind, depth);
+                },
+                .nest => {
+                    try self.scrutinee(.nest, depth);
+                    try self.write(" {{\n    {{{{{s}, {s}}}, {s}}} -> ", .{ try self.newName(.list), try self.newName(.number), try self.newName(.rows) });
+                    try self.arm(kind, depth);
+                },
+                .maybe => {
+                    try self.scrutinee(.maybe, depth);
+                    try self.write(" {{\n    nil -> ", .{});
+                    try self.arm(kind, depth);
+                    try self.write("    {s} -> ", .{try self.newName(.list)});
                     try self.arm(kind, depth);
                 },
                 .cargo => {
@@ -1316,15 +1402,59 @@ const Settings = struct {
     mode: compiler.FrontendOptimizeMode = .debug,
 };
 
-/// Runs a fixed set of programs, or as many as `ZAP_OWNERSHIP_PROGRAMS` says,
-/// which a change in the passes deserves. What it finds it prints together with
-/// the program.
-fn checkPrograms(settings: Settings) !void {
-    const count = if (std.c.getenv("ZAP_OWNERSHIP_PROGRAMS")) |text| try std.fmt.parseInt(usize, std.mem.span(text), 10) else 60;
-    const options = compiler.CompileOptions{
+/// Compiles `programs` together, runs each of them with some numbers and returns
+/// how many went wrong. It prints those, with what was wrong.
+fn countFailures(arena: std.mem.Allocator, programs: []const ProgramMaker.Unit, settings: Settings) !usize {
+    const compiled = compilePrograms(arena, programs, .{
         .declared_caps = elision.canonicalCaps(settings.model),
         .frontend_optimize_mode = settings.mode,
+    }) catch |err| {
+        if (programs.len == 1) {
+            std.debug.print("{s}does not compile: {t}\n\n", .{ programs[0].source, err });
+            return 1;
+        }
+        // One by one, and with the compiler's message this time.
+        diagnostics.setStderrEnabled(true);
+        defer diagnostics.setStderrEnabled(false);
+        var failed: usize = 0;
+        for (programs) |program| failed += try countFailures(arena, &.{program}, settings);
+        return if (failed == 0) err else failed;
     };
+    var failed: usize = 0;
+    for (programs) |program| {
+        const run = try std.fmt.allocPrint(arena, "{s}__run__1", .{program.name});
+        for (1..4) |argument| {
+            var machine = Machine{
+                .arena = arena,
+                .program = &compiled,
+                .sharing = if (settings.model == .individual_no_refcount) .copied else .counted,
+            };
+            _ = machine.run(run, &.{.{ .int = @intCast(argument) }}) catch |err| {
+                failed += 1;
+                std.debug.print("{s}run({d}), {t}: {s}\n\n", .{ program.source, argument, err, machine.fault });
+                break;
+            };
+        }
+    }
+    return failed;
+}
+
+/// Runs a fixed set of random programs. A change in the passes deserves more of
+/// them, as many as `ZAP_OWNERSHIP_PROGRAMS` says. With `ZAP_OWNERSHIP_PROGRAM`
+/// it runs the program in that file instead: a struct `Case` whose function
+/// `run` takes a number and returns one (`ZAP_DUMP_IR_FN` prints what became of
+/// a function).
+fn checkPrograms(settings: Settings) !void {
+    if (std.c.getenv("ZAP_OWNERSHIP_PROGRAM")) |path| {
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, std.mem.span(path), arena, .unlimited);
+        diagnostics.setStderrEnabled(true);
+        defer diagnostics.setStderrEnabled(false);
+        return std.testing.expectEqual(@as(usize, 0), try countFailures(arena, &.{.{ .name = "Case", .source = source }}, settings));
+    }
+    const count = if (std.c.getenv("ZAP_OWNERSHIP_PROGRAMS")) |text| try std.fmt.parseInt(usize, std.mem.span(text), 10) else 60;
     var failed: usize = 0;
     var first: usize = 0;
     while (first < count) : (first += 10) {
@@ -1342,40 +1472,13 @@ fn checkPrograms(settings: Settings) !void {
             };
             program.* = try maker.make();
         }
-        const compiled = compilePrograms(arena, &programs, options) catch |err| {
-            // One by one, and with the compiler's message this time.
-            diagnostics.setStderrEnabled(true);
-            defer diagnostics.setStderrEnabled(false);
-            for (programs) |program| {
-                _ = compilePrograms(arena, &.{program}, options) catch |reason| {
-                    failed += 1;
-                    std.debug.print("{s}does not compile: {t}\n\n", .{ program.source, reason });
-                };
-            }
-            if (failed == 0) return err;
-            continue;
-        };
-        for (programs) |program| {
-            const run = try std.fmt.allocPrint(arena, "{s}__run__1", .{program.name});
-            for (1..4) |argument| {
-                var machine = Machine{
-                    .arena = arena,
-                    .program = &compiled,
-                    .sharing = if (settings.model == .individual_no_refcount) .copied else .counted,
-                };
-                _ = machine.run(run, &.{.{ .int = @intCast(argument) }}) catch |err| {
-                    failed += 1;
-                    std.debug.print("{s}run({d}), {t}: {s}\n\n", .{ program.source, argument, err, machine.fault });
-                    break;
-                };
-            }
-        }
+        failed += try countFailures(arena, &programs, settings);
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
 
-/// Everything but tuples (#549) and unions (#567).
-const kinds_that_work = [_]ProgramMaker.Kind{ .number, .list, .rows, .map, .holder, .closure };
+/// Everything but unions (#567) and lists that may be nil (#484).
+const kinds_that_work = [_]ProgramMaker.Kind{ .number, .list, .rows, .map, .pair, .nest, .holder, .closure };
 
 test "ownership machine: random programs give every reference back exactly once with counted references" {
     try checkPrograms(.{ .kinds = &kinds_that_work });
