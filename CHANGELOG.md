@@ -92,25 +92,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them. Delete them by hand once no such zap is left.
 - Some programs that compiled by mistake are errors now. In most of them a value
   had no type, or the wrong one, and nobody was told:
+  - What a macro gets is checked like other code, such as the body of a `test`.
+    The guard of an arm, the type of a `rescue` arm and that of the variable of a
+    `for` were dropped there. A test may now fail to compile, or fail, because
+    one of them is wrong: correct it. (#458)
   - The last word of a type's name no longer stands for the type. With a struct
     `Shapes.Box`, write `box :: Shapes.Box`, not `box :: Box`; the same in
     fields, results, type arguments, `raises`, `rescue`, `extends`, `impl` and
     the signatures of a protocol. (#511)
   - A struct that holds only functions is no type. Write `value :: i64`, not
     `value :: Integer`. As the type argument of a generic struct,
-    `Length(Meters)`, use a union or a struct with a field instead; #604 asks
-    whether that should be allowed. (#511)
+    `Length(Meters)`, use a union or a struct with a field instead. (#511)
+  - A name that nothing has is an error in the signatures of a protocol and in
+    the header of an `impl`, too, whether anything uses them or not. (#511)
   - `List` and `Map` alone are no types. Write `[i64]` or `List(i64)`, and
     `%{Atom => i64}` or `Map(Atom, i64)`. (#511)
   - `Expr`, `Pat`, `Type`, `Decl`, `Ident` and `Block` are kinds of syntax only
     in the signature of a macro. An ordinary function that takes every value
-    says `value :: any`. A type of your own may have one of these names. (#585)
+    says `value :: any`. A type of your own may have one of these names, except
+    `Type`, which the library has. (#585)
   - A struct literal or update names its struct in full. For a `Shapes.Box`,
     write `%Shapes.Box{box | height: 3}`, not `%Box{box | height: 3}`. An
     unknown name is an error, and no longer a value without a type. (#459)
   - A struct update sets only fields that the struct has, and each of them once.
     Leave out the others; they did nothing. If it names type arguments, they are
     those of the value: `%Slot(i64){slot | value: 3}`. (#459)
+  - The guard of an arm in a macro has to be `true` or `false` when the macro
+    runs. It cannot ask for a value that only the running program has: put the
+    `case` into the `quote` for that. (#458)
   - A function that a macro declares belongs to the block of the macro. Call it
     in the same `quote`, or let the macro declare it in the body of a struct.
     (#458)
