@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lists and maps that something keeps, in the release modes (#543).
+# Lists and maps that something keeps, in the release modes (#543, #571).
 #
 # A list or map is a value: whoever holds one keeps seeing what it holds,
 # whatever becomes of the value that it came from. In release modes the compiler
@@ -8,8 +8,9 @@
 # name, and nothing stops the program. Debug leaves the decision to the reference
 # count, so a suite that runs in Debug only cannot find that.
 #
-# test/kept_values_test.zap, which keeps values in every way there is, runs here in a
-# release mode. The other cells run random programs: script_fixtures/kept_values/generate.py
+# Two suites run here in a release mode: test/kept_values_test.zap keeps values in
+# every way there is, and test/replaced_calls_test.zap calls functions that call the
+# runtime. The other cells run random programs: script_fixtures/kept_values/generate.py
 # writes programs whose right results it knows, so each cell runs programs of its own.
 #
 # The programs run with the default manager in every optimize mode, and in ReleaseFast
@@ -20,7 +21,7 @@
 #
 # ReleaseSafe also notices a wrong decision that happens to do no harm: a binary with
 # safety checks looks at the reference count where it changes a value on the
-# compiler's word, and stops (`ArcRuntime.expectSoleOwner`). So the suite runs there.
+# compiler's word, and stops (`ArcRuntime.expectSoleOwner`). So the suites run there.
 #
 # Usage: script_fixtures/run_kept_values.sh [first seed]
 #   CELLS="Memory.ARC:ReleaseFast ..."  other cells, one program each
@@ -96,9 +97,10 @@ generated_cell() {
 export -f run_program show_output suite_cell generated_cell
 
 fail=0
-echo "== a suite, and random programs that keep, hand on and change lists and maps =="
+echo "== two suites, and random programs that keep, hand on and change lists and maps =="
 {
   echo "suite_cell test/kept_values_test.zap"
+  echo "suite_cell test/replaced_calls_test.zap"
   seed=$first_seed
   for cell in $CELLS; do
     for ((program = 0; program < PROGRAMS; program++)); do
