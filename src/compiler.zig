@@ -16527,6 +16527,48 @@ test "compileStructByStruct isolates per-struct diagnostics" {
     try std.testing.expect(found_clean_b);
 }
 
+test "compileStructByStruct refuses an unknown type in the signature of a protocol" {
+    // Each struct is checked by itself, and a protocol belongs to none of them.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/counted.zap",
+            .source = "pub protocol Counted(item) {\n" ++
+                "  fn first(value, among :: Missing) -> item\n" ++
+                "  fn every(value) -> [Absent]\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/first.zap",
+            .source = "pub struct First {\n" ++
+                "  pub fn one() -> i64 { 1 }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/second.zap",
+            .source = "pub struct Second {\n" ++
+                "  pub fn two() -> i64 { 2 }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "First", "Second" };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, .{
+        .show_progress = false,
+        .struct_order = &struct_order,
+    });
+    _ = compileStructByStruct(alloc, &ctx, &struct_order, .{ .show_progress = false }) catch {};
+
+    // Once each, however many structs there are.
+    const diagnostics = ctx.diag_engine.diagnostics.items;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.len);
+    try std.testing.expectEqualStrings("I cannot find a type named `Missing`", diagnostics[0].message);
+    try std.testing.expectEqualStrings("I cannot find a type named `Absent`", diagnostics[1].message);
+}
+
 test "compileStructByStruct dedupes a struct that appears twice in struct_order" {
     // Regression for the duplicate-name IR-function bug. If discovery
     // ever regresses and produces a `struct_order` that lists the

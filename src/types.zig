@@ -19211,6 +19211,175 @@ test "the last word of a type's name is refused wherever a type is written" {
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
+test "a type that was refused is compared with nothing" {
+    // `Nope` stands where it is refused; the rest of each program uses it.
+    const programs = [_][]const u8{
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(%Shapes.Box{}) }
+        \\  fn first(_box :: TYPE) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first([%Shapes.Box{}]) }
+        \\  fn first(_boxes :: [TYPE]) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first({%Shapes.Box{}, 1}) }
+        \\  fn first(_pair :: {TYPE, i64}) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(%{a: %Shapes.Box{}}) }
+        \\  fn first(_boxes :: %{Atom => TYPE}) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(%{a: [%Shapes.Box{}]}) }
+        \\  fn first(_boxes :: %{Atom => [TYPE]}) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(%Slot(i64){}) }
+        \\  fn first(_slot :: Slot(TYPE)) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(Maybe.Some(1)) }
+        \\  fn first(_maybe :: Maybe(TYPE)) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(%Shapes.Box{}) }
+        \\  fn first(_box :: TYPE | i64) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(fn(value :: i64) -> i64 { value }) }
+        \\  fn first(_action :: fn(TYPE) -> i64) -> i64 { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(&same/1) }
+        \\  fn first(_action :: fn(i64) -> TYPE) -> i64 { 1 }
+        \\  fn same(value :: i64) -> i64 { value }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first([1]) }
+        \\  fn first(_boxes :: [TYPE]) -> i64 { 1 }
+        \\  fn first(_pair :: {i64, i64}) -> i64 { 2 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { second(%Shapes.Box{}, 2) }
+        \\  fn second(_box :: TYPE, value :: item) -> item { value }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { second([%Shapes.Box{}], {1, 2}) }
+        \\  fn second(_boxes :: [TYPE], _pair :: {item, item}) -> item { 1 }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 {
+        \\    fn count(_boxes :: [TYPE]) -> i64 { 1 }
+        \\    count([%Shapes.Box{}])
+        \\  }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { apply(fn(value :: i64) -> i64 { value }) }
+        \\  fn apply(action :: TYPE) -> i64 { action(1) }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { apply(fn(value :: i64) -> i64 { value }) }
+        \\  fn apply(action :: fn(TYPE) -> i64) -> i64 { action(1) }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { first(boxes()) }
+        \\  fn first(_numbers :: [i64]) -> i64 { 1 }
+        \\  fn boxes() -> [TYPE] { [%Shapes.Box{}] }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { boxes().number }
+        \\  fn boxes() -> Slot(TYPE) { %Slot(i64){} }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  fn wrap(box :: TYPE) -> [i64] { [box] }
+        \\  fn pair(box :: TYPE) -> {i64, String} { {box, "a"} }
+        \\  fn width(box :: TYPE) -> i64 { box.width + 1 }
+        \\  fn sized(box :: TYPE) -> String { Shapes.Sized.size(box) }
+        \\}
+        ,
+        \\pub protocol Enumerable(element) {
+        \\  fn next(state :: unique Enumerable(element)) -> {Atom, element, Enumerable(element)}
+        \\  fn dispose(state :: unique Enumerable(element)) -> Nil
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  fn widths(boxes :: [TYPE]) -> [i64] { for box <- boxes { box.width } }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  box :: TYPE
+        \\}
+        \\
+        \\pub struct User {
+        \\  pub fn run() -> Probe { %Probe{box: %Shapes.Box{}} }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  boxes :: [TYPE]
+        \\}
+        \\
+        \\pub struct User {
+        \\  pub fn run() -> Probe { %Probe{boxes: [%Shapes.Box{}]} }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  number :: TYPE = 1
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  numbers :: [TYPE] = [1]
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  numbers :: [TYPE]
+        \\}
+        \\
+        \\pub struct User extends Probe {
+        \\  numbers :: [i64]
+        \\
+        \\  pub fn run() -> User { %User{numbers: [1]} }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  @limits :: [TYPE] = [1, 2]
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  fn fail() -> i64 raises Shapes.Box { 1 }
+        \\  fn fail_otherwise() -> i64 raises Paper.Card { 1 }
+        \\  pub fn run() -> i64 raises (Shapes.Box | TYPE) { fail() + fail_otherwise() }
+        \\}
+        ,
+    };
+    var wrong: usize = 0;
+    for (programs) |program| {
+        expectUnknownTypeNameForTest(program, "Nope", null) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
 test "the last word of a type's name is refused as the type of a for variable" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

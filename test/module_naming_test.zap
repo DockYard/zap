@@ -206,6 +206,24 @@ pub impl ModuleNamingTest.Holder(value) for ModuleNamingTest.Box.Cell(value) {
   }
 }
 
+@doc = """
+  A union without payloads whose name is how the name `ModuleNamingTest.Shade`
+  ends.
+  """
+
+pub union Shade {
+  Light,
+  Dark
+}
+
+@doc = """
+  A data struct whose name ends in `Shade`, the full name of a union.
+  """
+
+pub struct ModuleNamingTest.Shade {
+  depth :: i64
+}
+
 pub struct ModuleNamingTest {
   use Zest.Case
 
@@ -245,6 +263,41 @@ pub struct ModuleNamingTest {
       shifted = ModuleNamingTest.Shifter.all_shifted(%ModuleNamingTest.Shift.Amount{amount: 3}, [2, 4])
       assert(List.head(shifted) == 5)
       assert(List.last(shifted) == 7)
+    }
+  }
+
+  describe("a struct whose name ends in the full name of a union") {
+    test("is what a function returns, by itself and in an Option") {
+      assert(shade_of(3).depth == 3)
+      assert(depth_of(shade_from(4)) == 4)
+      assert(depth_of(shade_from(0)) == 0)
+    }
+
+    test("is what a list and a map hold") {
+      assert(List.head([shade_of(5)]).depth == 5)
+      assert(Map.get(%{wall: shade_of(6)}, :wall, shade_of(0)).depth == 6)
+      shades = for depth <- [7, 8] { shade_of(depth) }
+      assert(List.last(shades).depth == 8)
+    }
+
+    test("leaves the union to its own values") {
+      shades = [Shade.Dark, Shade.Light]
+      assert(List.head(shades) == Shade.Dark)
+    }
+  }
+
+  fn shade_of(depth :: i64) -> ModuleNamingTest.Shade {
+    %ModuleNamingTest.Shade{depth: depth}
+  }
+
+  fn shade_from(depth :: i64) -> Option(ModuleNamingTest.Shade) {
+    if depth == 0 { Option.None } else { Option.Some(shade_of(depth)) }
+  }
+
+  fn depth_of(shade :: Option(ModuleNamingTest.Shade)) -> i64 {
+    case shade {
+      Option.Some(found) -> found.depth
+      Option.None -> 0
     }
   }
 
