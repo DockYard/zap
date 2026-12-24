@@ -522,7 +522,8 @@ expect_watch_line() {
 
 expect_in_watch_log() {
   # expect_in_watch_log <description> <text> [<grep option>] — the session says
-  # this. One that has said nothing for two minutes is waiting.
+  # this, before it has waited for changes for two minutes. A build may be
+  # silent for longer when the machine is busy.
   local size=0 new_size quiet_since=$SECONDS
   while kill -0 "$watch_pid" 2>/dev/null; do
     if grep -qF ${3:+"$3"} -- "$2" "$watch_log"; then
@@ -530,7 +531,7 @@ expect_in_watch_log() {
       return
     fi
     new_size=$(wc -c <"$watch_log")
-    if [ "$new_size" -ne "$size" ]; then
+    if [ "$new_size" -ne "$size" ] || [ "$(tail -n 1 "$watch_log")" != "[watching for changes...]" ]; then
       size=$new_size
       quiet_since=$SECONDS
     elif [ $((SECONDS - quiet_since)) -ge 120 ]; then
