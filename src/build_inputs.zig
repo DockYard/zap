@@ -105,6 +105,7 @@ pub const Change = enum {
     env_presence_changed,
     env_value_changed,
     glob_result_changed,
+    path_leads_elsewhere,
     /// What a program has seen of itself can only be compared while it is
     /// compiled.
     reflection_unavailable,
@@ -118,7 +119,7 @@ pub const CheckStats = struct {
 
 pub const CheckError = std.mem.Allocator.Error || Io.Dir.StatFileError || Io.File.OpenError ||
     Io.File.ReadPositionalError || Io.Dir.OpenError || Io.Dir.Iterator.Error || Io.Dir.AccessError ||
-    error{StreamTooLong};
+    Io.Dir.RealPathFileError || error{StreamTooLong};
 
 /// Something that a build has read, and what it found.
 pub const Dependency = union(enum) {
@@ -135,6 +136,11 @@ pub const Dependency = union(enum) {
         names: ListedNames,
         /// Null when there was no such directory.
         listing_hash: ?u64,
+    },
+    /// Where a path leads that goes through a link.
+    real_path: struct {
+        path: []const u8,
+        target_hash: u64,
     },
     env_var: struct {
         name: []const u8,
@@ -162,6 +168,10 @@ pub const Dependency = union(enum) {
         } };
     }
 
+    fn ofRealPath(path: []const u8, target: []const u8) Dependency {
+        return .{ .real_path = .{ .path = path, .target_hash = std.hash.Wyhash.hash(0, target) } };
+    }
+
     pub fn ofVariable(name: []const u8, value: ?[]const u8) Dependency {
         return .{ .env_var = .{
             .name = name,
@@ -179,6 +189,7 @@ pub const Dependency = union(enum) {
         return switch (dependency) {
             .file => |file| file.path,
             .directory => |directory| directory.path,
+            .real_path => |real| real.path,
             .env_var => |variable| variable.name,
             .glob => |matches| matches.pattern,
             .reflected_struct => |reflected| reflected.struct_name,
@@ -227,6 +238,14 @@ pub const Dependency = union(enum) {
                 const expected_hash = directory.listing_hash orelse return .directory_presence_changed;
                 return if (hashEntries(listing.entries) == expected_hash) null else .directory_listing_changed;
             },
+            .real_path => |real| {
+                const target = Io.Dir.cwd().realPathFileAlloc(io, real.path, allocator) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir => return .path_leads_elsewhere,
+                    else => |path_err| return path_err,
+                };
+                defer allocator.free(target);
+                return if (dependency.sameFinding(ofRealPath(real.path, target))) null else .path_leads_elsewhere;
+            },
             .env_var => |variable| {
                 const now = ofVariable(variable.name, env.getenvRuntime(variable.name)).env_var;
                 if (now.present != variable.present) return .env_presence_changed;
@@ -263,6 +282,7 @@ pub const Dependency = union(enum) {
         return switch (dependency) {
             .file => |file| std.meta.eql(file.content_digest, other.file.content_digest),
             .directory => |directory| std.meta.eql(directory.listing_hash, other.directory.listing_hash),
+            .real_path => |real| real.target_hash == other.real_path.target_hash,
             .env_var => |variable| variable.present == other.env_var.present and
                 variable.value_hash == other.env_var.value_hash,
             .glob => |matches| matches.result_hash == other.glob.result_hash,
@@ -277,6 +297,7 @@ pub const Dependency = union(enum) {
         switch (clone) {
             .file => |*file| file.path = try allocator.dupe(u8, file.path),
             .directory => |*directory| directory.path = try allocator.dupe(u8, directory.path),
+            .real_path => |*real| real.path = try allocator.dupe(u8, real.path),
             .env_var => |*variable| variable.name = try allocator.dupe(u8, variable.name),
             .glob => |*matches| matches.pattern = try allocator.dupe(u8, matches.pattern),
             .reflected_struct => |*reflected| reflected.struct_name = try allocator.dupe(u8, reflected.struct_name),
@@ -332,6 +353,10 @@ pub const Dependency = union(enum) {
                 try writer.writeByte(@intFromBool(directory.listing_hash != null));
                 if (directory.listing_hash) |hash| try writer.writeInt(u64, hash, .little);
             },
+            .real_path => |real| {
+                try writeString(writer, real.path);
+                try writer.writeInt(u64, real.target_hash, .little);
+            },
             .env_var => |variable| {
                 try writeString(writer, variable.name);
                 try writer.writeInt(u64, variable.value_hash, .little);
@@ -384,6 +409,11 @@ pub const Dependency = union(enum) {
                 const names = std.enums.fromInt(ListedNames, try takeByte(reader)) orelse return error.InvalidDependency;
                 const listing_hash: ?u64 = if (try takeBool(reader)) try takeInt(u64, reader) else null;
                 return .{ .directory = .{ .path = path, .names = names, .listing_hash = listing_hash } };
+            },
+            .real_path => {
+                const path = try takeString(allocator, reader);
+                errdefer allocator.free(path);
+                return .{ .real_path = .{ .path = path, .target_hash = try takeInt(u64, reader) } };
             },
             .env_var => {
                 const name = try takeString(allocator, reader);
@@ -516,8 +546,8 @@ pub const Reader = struct {
     directories: [std.enums.values(ListedNames).len]std.StringHashMapUnmanaged(?[]const Io.Dir.Entry) = @splat(.empty),
     /// Everything that was read, each thing once.
     dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
-    /// What compile-time code has read, in this order. Whether a program has
-    /// such inputs, and which, is only known once it has been compiled.
+    /// What only the compile finds out: what compile-time code reads, and what
+    /// the Zig compiler reads by itself (`ZigReport`).
     compile_time: std.ArrayListUnmanaged(Dependency) = .empty,
     /// The files that the Zig compiler reads by itself (`readFileForZig`).
     for_zig: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -537,6 +567,7 @@ pub const Reader = struct {
     pub const InitError = std.mem.Allocator.Error || Io.Dir.CreateDirPathOpenError || Io.File.OpenError || Io.File.StatError;
     pub const ReadFileError = Io.Dir.ReadFileAllocError || Io.File.StatError;
     pub const ListError = std.mem.Allocator.Error || Io.Dir.OpenError || Io.Dir.Iterator.Error;
+    pub const RealPathError = std.mem.Allocator.Error || Io.Dir.RealPathFileError;
 
     /// A reader for a build that keeps its caches in `cache_directory`.
     pub fn init(allocator: std.mem.Allocator, io: Io, cache_directory: []const u8) InitError!Reader {
@@ -603,6 +634,24 @@ pub const Reader = struct {
         };
         try reader.recordFile(key, content, if (stat.kind == .file) .of(stat) else null);
         return content;
+    }
+
+    /// Where `path` leads, without any link. Null when there is nothing. Links
+    /// can be made to lead elsewhere, so the build depends on those that it has
+    /// followed.
+    pub fn realPath(reader: *Reader, path: []const u8) RealPathError!?[]const u8 {
+        const allocator = reader.arena.allocator();
+        const target = Io.Dir.cwd().realPathFileAlloc(reader.io, path, allocator) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
+            else => |path_err| return path_err,
+        };
+        const working_directory = try Io.Dir.cwd().realPathFileAlloc(reader.io, ".", allocator);
+        if (!std.mem.eql(u8, target, try std.fs.path.resolve(allocator, &.{ working_directory, path }))) {
+            const dependency: Dependency = .ofRealPath(try withoutCurrentDirectories(allocator, path), target);
+            try appendDependency(allocator, &reader.dependencies, dependency);
+            try reader.tellWitness(dependency);
+        }
+        return target;
     }
 
     /// Reads a file that the Zig compiler will read by itself, because it
@@ -801,21 +850,26 @@ pub const Reader = struct {
         return value;
     }
 
-    fn recordAtCompileTime(reader: *Reader, dependency: Dependency) std.mem.Allocator.Error!void {
+    /// Only the compile has shown that the program depends on this, which the
+    /// build has read before.
+    pub fn recordAtCompileTime(reader: *Reader, dependency: Dependency) std.mem.Allocator.Error!void {
         try appendDependency(reader.arena.allocator(), &reader.compile_time, dependency);
     }
 
     pub const TakeOverError = CheckError || ReadFileError || ListError;
 
     /// Whether all of `dependencies`, which an earlier evaluation had, hold for
-    /// this build. It reads what it takes to tell, so if they hold, they are
-    /// now dependencies of this build as well: it uses the result of that
-    /// evaluation. Reflected ones are left to the caller.
+    /// this build. It has read all of them then, so if they hold, they are now
+    /// dependencies of this build as well: it uses the result of that
+    /// evaluation. If one of them does not, the build most likely needs the
+    /// others for its own evaluation, and `ZigReport.findings` needs to have
+    /// them read before that. Reflected ones are left to the caller.
     pub fn takeOver(reader: *Reader, dependencies: []const Dependency) TakeOverError!bool {
+        var all_hold = true;
         for (dependencies) |dependency| {
-            if (!try reader.finds(dependency)) return false;
+            if (!try reader.finds(dependency)) all_hold = false;
         }
-        return true;
+        return all_hold;
     }
 
     /// `takeOver` for the result of compile-time code.
@@ -845,6 +899,10 @@ pub const Reader = struct {
                     else => |list_err| return list_err,
                 };
                 return dependency.sameFinding(.ofListing(expected.path, expected.names, entries));
+            },
+            .real_path => |expected| {
+                const target = try reader.realPath(expected.path) orelse return false;
+                return dependency.sameFinding(.ofRealPath(expected.path, target));
             },
             .env_var => |expected| return dependency.sameFinding(.ofVariable(expected.name, try reader.variable(expected.name))),
             .glob => |expected| return dependency.sameFinding(.ofMatches(expected.pattern, try reader.match(expected.pattern))),
@@ -893,6 +951,83 @@ pub const Reader = struct {
         return state;
     }
 };
+
+/// The files that the Zig compiler says it has read by itself. It compiles the
+/// backends of memory managers and the concurrency kernel where they lie, and
+/// only it knows which files belong to them: what they import and embed.
+pub const ZigReport = struct {
+    reader: *Reader,
+    paths: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Nobody can tell the compiler that there is no memory for a path.
+    is_complete: bool = true,
+
+    /// Takes a path from the compiler, whose `context` is the report.
+    pub fn receive(context: ?*anyopaque, path: [*]const u8, path_len: usize) callconv(.c) void {
+        const report: *ZigReport = @ptrCast(@alignCast(context.?));
+        report.add(path[0..path_len]) catch {
+            report.is_complete = false;
+        };
+    }
+
+    fn add(report: *ZigReport, path: []const u8) std.mem.Allocator.Error!void {
+        const allocator = report.reader.arena.allocator();
+        try report.paths.put(allocator, try withoutCurrentDirectories(allocator, path), {});
+    }
+
+    pub const Findings = union(enum) {
+        /// This is what the compiler has read.
+        certain: []const Dependency,
+        /// The path of a file in which the compiler may have found something
+        /// else than this build.
+        uncertain: []const u8,
+    };
+
+    pub const Outcome = enum { compiled, failed };
+
+    /// What is in the files that the compiler has read. This build looks after
+    /// the compiler has. So it is only certain that both have found the same if
+    /// the file has not been touched since this build has read it before, or
+    /// else since before the build began. All files are read now, and the build
+    /// depends on them, so after another run it can tell.
+    pub fn findings(report: *const ZigReport, outcome: Outcome) (Reader.ReadFileError || CheckError)!Findings {
+        if (!report.is_complete) return error.OutOfMemory;
+        const reader = report.reader;
+        const allocator = reader.arena.allocator();
+        var dependencies: std.ArrayListUnmanaged(Dependency) = try .initCapacity(allocator, report.paths.count());
+        var maybe_uncertain_path: ?[]const u8 = null;
+        for (report.paths.keys()) |path| {
+            const was_read_before = reader.files.contains(path);
+            _ = reader.readFile(path, .unlimited) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => {},
+                // The compiler has reported it, and could not read it either.
+                else => |read_err| if (outcome == .failed) continue else return read_err,
+            };
+            const dependency = (try reader.fileDependency(path)).?;
+            dependencies.appendAssumeCapacity(dependency);
+            const is_missing = dependency.file.content_digest == null;
+            const is_certain = if (is_missing and outcome == .compiled)
+                false
+            else if (was_read_before)
+                try reader.isUntouched(allocator, dependency)
+            else
+                is_missing or dependency.file.state != null;
+            if (!is_certain) maybe_uncertain_path = path;
+        }
+        return if (maybe_uncertain_path) |path| .{ .uncertain = path } else .{ .certain = dependencies.items };
+    }
+};
+
+/// Lets `compiler.run(report)` run the Zig compiler, and once more if it is
+/// uncertain what that has read. It returns whether the compile has succeeded.
+pub fn runZig(reader: *Reader, compiler: anytype) (Reader.ReadFileError || CheckError)!ZigReport.Findings {
+    var is_second_run = false;
+    while (true) : (is_second_run = true) {
+        var report: ZigReport = .{ .reader = reader };
+        const has_compiled: bool = compiler.run(&report);
+        const findings = try report.findings(if (has_compiled) .compiled else .failed);
+        if (findings == .certain or is_second_run) return findings;
+    }
+}
 
 /// The longest step in which the time of a file can have been taken, as far as
 /// the time itself shows. A file can lie on another file system than the
@@ -1451,6 +1586,159 @@ test "a file that is saved while the Zig compiler reads it is noticed, also when
     try testing.expectEqualStrings(part_path, (try build.reader.changeUnderZig()).?.subject());
 }
 
+test "a build depends on where a path leads that goes through a link" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var build = try BuildForTest.begin();
+    defer build.end();
+    for ([_][]const u8{ "pool-1/src", "pool-2/src", "deps" }) |name| try build.tmp_dir.dir.createDirPath(testing.io, name);
+    for ([_][]const u8{ "pool-1/src/manager.zig", "pool-2/src/manager.zig" }) |name| {
+        FileClockForTest.save(try build.pathTo(name), "text");
+    }
+    try testing.expectEqualStrings(
+        try build.pathTo("pool-1/src/manager.zig"),
+        (try build.reader.realPath(try build.pathTo("pool-1/./src/manager.zig"))).?,
+    );
+    try testing.expectEqual(null, try build.reader.realPath(try build.pathTo("deps/pool/src/manager.zig")));
+    try testing.expectEqual(@as(usize, 0), build.reader.dependencies.items.len);
+
+    try build.tmp_dir.dir.symLink(testing.io, "../pool-1", "deps/pool", .{});
+    for (0..2) |_| try testing.expectEqualStrings(
+        try build.pathTo("pool-1/src/manager.zig"),
+        (try build.reader.realPath(try build.pathTo("deps/pool/src/manager.zig"))).?,
+    );
+    const dependencies = try cloneDependencies(testing.allocator, build.reader.dependencies.items);
+    defer deinitDependencies(testing.allocator, dependencies);
+    try testing.expectEqual(@as(usize, 1), dependencies.len);
+    try build.expectChange(dependencies[0], null, 0);
+    try build.beginAgain();
+    try testing.expect(try build.reader.takeOver(dependencies));
+
+    // The files behind the link are equal, but they are others.
+    try build.tmp_dir.dir.deleteFile(testing.io, "deps/pool");
+    try build.expectChange(dependencies[0], .path_leads_elsewhere, 0);
+    try testing.expect(!try build.reader.takeOver(dependencies));
+    try build.tmp_dir.dir.symLink(testing.io, "../pool-2", "deps/pool", .{});
+    try build.expectChange(dependencies[0], .path_leads_elsewhere, 0);
+    try testing.expect(!try build.reader.takeOver(dependencies));
+}
+
+/// Stands for the Zig compiler: it reads files by itself, and reports them.
+const ZigForTest = struct {
+    /// The names of the files that it reads in the directory of the build.
+    names: []const []const u8,
+    build: *BuildForTest,
+    has_compiled: bool = true,
+    /// Somebody saves the file while the compiler runs for the first time.
+    saved_meanwhile: ?[]const u8 = null,
+    run_count: usize = 0,
+
+    pub fn run(compiler: *ZigForTest, report: *ZigReport) bool {
+        compiler.run_count += 1;
+        if (compiler.saved_meanwhile) |path| if (compiler.run_count == 1) {
+            FileClockForTest.tick(1);
+            FileClockForTest.save(path, "old");
+        };
+        for (compiler.names) |name| {
+            const path = compiler.build.pathTo(name) catch @panic("out of memory");
+            ZigReport.receive(report, path.ptr, path.len);
+        }
+        return compiler.has_compiled;
+    }
+
+    fn expect(compiler: *ZigForTest, expected: ZigReport.Findings, expected_runs: usize) !void {
+        const findings = try runZig(&compiler.build.reader, compiler);
+        try testing.expectEqual(expected_runs, compiler.run_count);
+        try testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(findings));
+        switch (expected) {
+            .uncertain => |path| try testing.expectEqualStrings(path, findings.uncertain),
+            .certain => |dependencies| {
+                try testing.expectEqual(dependencies.len, findings.certain.len);
+                for (dependencies, findings.certain) |dependency, finding| {
+                    try testing.expectEqualStrings(dependency.subject(), finding.subject());
+                    try testing.expect(dependency.sameFinding(finding));
+                }
+            },
+        }
+    }
+};
+
+test "a build knows what the Zig compiler has read, also when it has not looked before" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    try build.tmp_dir.dir.createDirPath(testing.io, "unit");
+    const main_path = try build.pathTo("unit/main.zig");
+    const label_path = try build.pathTo("unit/label.txt");
+    for ([_][]const u8{ main_path, label_path }) |path| FileClockForTest.save(path, "old");
+    const old_files = [_]Dependency{
+        .{ .file = .{ .path = main_path, .content_digest = contentDigest("old") } },
+        .{ .file = .{ .path = label_path, .content_digest = contentDigest("old") } },
+    };
+    const both = [_][]const u8{ "unit/main.zig", "unit/label.txt" };
+
+    // Saved long before the build has begun.
+    FileClockForTest.tick(60);
+    try build.beginAgain();
+    var compiler: ZigForTest = .{ .names = &both, .build = &build };
+    try compiler.expect(.{ .certain = &old_files }, 1);
+    // The build depends on them now.
+    try testing.expectEqual(@as(usize, 2), build.reader.dependencies.items.len);
+
+    // Saved right before the build has begun, or while the compiler has run
+    // for the first time. The first run has shown which files there are.
+    for ([_]?[]const u8{ null, label_path }) |saved_meanwhile| {
+        FileClockForTest.save(label_path, "old");
+        try build.beginAgain();
+        compiler = .{ .names = &both, .build = &build, .saved_meanwhile = saved_meanwhile };
+        try compiler.expect(.{ .certain = &old_files }, 2);
+    }
+
+    // The same with a file that this build has read before.
+    FileClockForTest.save(label_path, "old");
+    try build.beginAgain();
+    _ = try build.reader.readFile(label_path, .unlimited);
+    compiler = .{ .names = both[1..], .build = &build };
+    try compiler.expect(.{ .certain = old_files[1..] }, 1);
+}
+
+test "a build does not know what the Zig compiler has read when it was saved meanwhile" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    const label_path = try build.pathTo("label.txt");
+    // Whether or not the times of the file prove anything (`provenState`).
+    for ([_]i96{ 0, 60 }) |age_seconds| {
+        FileClockForTest.save(label_path, "old");
+        FileClockForTest.tick(age_seconds);
+        try build.beginAgain();
+        _ = try build.reader.readFile(label_path, .unlimited);
+        // It is as before again when the build looks.
+        var compiler: ZigForTest = .{ .names = &.{"label.txt"}, .build = &build, .saved_meanwhile = label_path };
+        try compiler.expect(.{ .uncertain = label_path }, 2);
+    }
+
+    try build.tmp_dir.dir.deleteFile(testing.io, "label.txt");
+    for ([_]bool{ false, true }) |has_looked_before| {
+        try build.beginAgain();
+        if (has_looked_before) try testing.expectError(error.FileNotFound, build.reader.readFile(label_path, .unlimited));
+        var compiler: ZigForTest = .{ .names = &.{"label.txt"}, .build = &build };
+        try compiler.expect(.{ .uncertain = label_path }, 2);
+    }
+}
+
+test "a build depends on what the Zig compiler could not compile" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    try build.tmp_dir.dir.createDirPath(testing.io, "parts");
+    const missing_path = try build.pathTo("missing.zig");
+    var compiler: ZigForTest = .{ .names = &.{ "missing.zig", "parts" }, .build = &build, .has_compiled = false };
+    try compiler.expect(.{ .certain = &.{.{ .file = .{ .path = missing_path, .content_digest = null } }} }, 1);
+
+    // It was made in the meantime.
+    compiler.run_count = 0;
+    compiler.saved_meanwhile = missing_path;
+    try compiler.expect(.{ .uncertain = missing_path }, 2);
+    try build.expectTouched(&.{missing_path});
+}
+
 test "another name for a file is no change, and an old time does not hide one" {
     var build = try BuildForTest.begin();
     defer build.end();
@@ -1623,6 +1911,7 @@ const dependencies_for_test = [_]Dependency{
     .{ .file = .{ .path = "", .content_digest = null } },
     .{ .directory = .{ .path = "lib", .names = .sources, .listing_hash = 22 } },
     .{ .directory = .{ .path = "test", .names = .all, .listing_hash = null } },
+    .{ .real_path = .{ .path = "deps/pool", .target_hash = 77 } },
     .{ .env_var = .{ .name = "PATH", .value_hash = 33, .present = true } },
     .{ .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 44 } },
     .{ .reflected_struct = .{ .struct_name = "App", .interface_hash = 55 } },
