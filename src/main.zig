@@ -9572,17 +9572,6 @@ fn computeScriptContentKey(
 // Watch mode
 // ---------------------------------------------------------------------------
 
-fn freeOwnedPathSlice(allocator: std.mem.Allocator, paths: []const []const u8) void {
-    for (paths) |path| allocator.free(path);
-    allocator.free(paths);
-}
-
-fn deinitDiscoveredWatchPaths(allocator: std.mem.Allocator, discovered: *std.StringHashMap(void)) void {
-    var iter = discovered.iterator();
-    while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-    discovered.deinit();
-}
-
 const WatchRunMode = enum {
     none,
     program,
@@ -11170,105 +11159,6 @@ fn runWatchArtifact(
     }
 
     runWatchBuiltArtifact(allocator, target_name, state, run_mode, run_args);
-}
-
-const WatchPathKind = enum {
-    missing,
-    file,
-    directory,
-    other,
-};
-
-const WatchPathFingerprint = struct {
-    kind: WatchPathKind,
-    size: u64 = 0,
-    inode: u64 = 0,
-    mtime_nanos: i128 = 0,
-    ctime_nanos: i128 = 0,
-    content_digest: build_cache.FileDigest = [_]u8{0} ** @sizeOf(build_cache.FileDigest),
-    listing_hash: u64 = 0,
-};
-
-fn watchPathFingerprint(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    previous: ?WatchPathFingerprint,
-) !WatchPathFingerprint {
-    const stat = std.Io.Dir.cwd().statFile(global_io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return .{ .kind = .missing },
-        else => return err,
-    };
-
-    return switch (stat.kind) {
-        .file => blk: {
-            if (previous) |previous_fingerprint| {
-                if (previous_fingerprint.kind == .file and
-                    previous_fingerprint.size == stat.size and
-                    previous_fingerprint.inode == @as(u64, @intCast(stat.inode)) and
-                    previous_fingerprint.mtime_nanos == stat.mtime.nanoseconds and
-                    previous_fingerprint.ctime_nanos == stat.ctime.nanoseconds)
-                {
-                    break :blk previous_fingerprint;
-                }
-            }
-            const fingerprint = try build_cache.fileFingerprint(allocator, path);
-            defer allocator.free(fingerprint.path);
-            break :blk .{
-                .kind = .file,
-                .size = fingerprint.size,
-                .inode = fingerprint.inode,
-                .mtime_nanos = fingerprint.mtime_nanos,
-                .ctime_nanos = fingerprint.ctime_nanos,
-                .content_digest = fingerprint.content_digest,
-            };
-        },
-        .directory => blk: {
-            const fingerprint = try build_cache.directoryFingerprint(allocator, path, false);
-            defer allocator.free(fingerprint.path);
-            break :blk .{
-                .kind = .directory,
-                .size = stat.size,
-                .inode = @intCast(stat.inode),
-                .mtime_nanos = stat.mtime.nanoseconds,
-                .ctime_nanos = stat.ctime.nanoseconds,
-                .listing_hash = fingerprint.listing_hash,
-            };
-        },
-        else => .{
-            .kind = .other,
-            .size = stat.size,
-            .inode = @intCast(stat.inode),
-            .mtime_nanos = stat.mtime.nanoseconds,
-            .ctime_nanos = stat.ctime.nanoseconds,
-        },
-    };
-}
-
-fn watchPathFingerprintsEqual(
-    previous: WatchPathFingerprint,
-    current: WatchPathFingerprint,
-) bool {
-    return watchPathFingerprintContentEqual(previous, current) and
-        previous.size == current.size and
-        previous.inode == current.inode and
-        previous.mtime_nanos == current.mtime_nanos and
-        previous.ctime_nanos == current.ctime_nanos;
-}
-
-fn watchPathFingerprintContentEqual(
-    previous: WatchPathFingerprint,
-    current: WatchPathFingerprint,
-) bool {
-    if (previous.kind != current.kind) return false;
-    return switch (previous.kind) {
-        .missing => true,
-        .file => std.mem.eql(u8, previous.content_digest[0..], current.content_digest[0..]),
-        .directory => previous.listing_hash == current.listing_hash,
-        .other => previous.size == current.size and
-            previous.inode == current.inode and
-            previous.mtime_nanos == current.mtime_nanos and
-            previous.ctime_nanos == current.ctime_nanos,
-    };
 }
 
 const MANIFEST_DAEMON_DIR = ".zap-cache/daemon";
