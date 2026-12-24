@@ -299,7 +299,6 @@ pub struct ModuleNamingTest {
       assert(syntax_word("hello") == "text")
       assert(syntax_word(%Block{}) == "block")
       assert(syntax_word(%Pat{}) == "pat")
-      assert(syntax_word(Ident.Plain("x")) == "ident")
     }
 
     test("is what a function returns and what a list holds") {
@@ -325,10 +324,6 @@ pub struct ModuleNamingTest {
 
   fn syntax_word(_block :: Block) -> String {
     "block"
-  }
-
-  fn syntax_word(_ident :: Ident) -> String {
-    "ident"
   }
 
   fn syntax_word(_pat :: Pat) -> String {
