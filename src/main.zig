@@ -5,7 +5,11 @@ const zap = @import("zap");
 const compiler = zap.compiler;
 const ir = zap.ir;
 const build_cache = zap.build_cache;
+const build_inputs = zap.build_inputs;
+const plain_value = zap.plain_value;
 const atomic_publication = zap.atomic_publication;
+const file_lease = zap.file_lease;
+const running_executable = zap.running_executable;
 const zir_backend = zap.zir_backend;
 const zir_builder = zap.zir_builder;
 const zig_lib_archive = @import("zig_lib_archive");
@@ -116,9 +120,19 @@ extern "c" fn zap_fork_run_subtool(
     argv: [*]const [*:0]const u8,
 ) callconv(.c) c_int;
 
+/// Tell the embedded Zig compiler how this executable is started again, for
+/// the subcommands that it runs as processes of their own. See
+/// `zap_fork_set_self_exe_path` in the Zig fork.
+extern "c" fn zap_fork_set_self_exe_path(path: [*:0]const u8) callconv(.c) void;
+
 pub fn main(init: std.process.Init) !void {
     // Use Io and allocator from Init — no manual setup needed.
     global_io = init.io;
+    // As early as possible, because zap can be installed again at any time.
+    // If it fails, whoever needs the executable fails too, and says so.
+    if (running_executable.get(global_io)) |executable| {
+        zap_fork_set_self_exe_path(executable.pathToStartAgain());
+    } else |_| {}
     // Phase 4.c: capture the live env map so `zap run` can thread the
     // leak-report knobs into the child binary it spawns (see
     // `propagateLeakReportEnv` / `runBinary`).
@@ -185,16 +199,28 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, command, "addr2line")) {
         try cmdAddr2line(allocator, args[2..]);
     } else if (std.mem.eql(u8, command, "__manifest-incremental-daemon")) {
-        if (args.len != 3) {
+        const is_complete = args.len == 4 or args.len == 5;
+        const start_lock_fd = std.fmt.parseInt(std.posix.fd_t, if (is_complete) args[3] else "", 10) catch {
+            std.debug.print("Error: only zap itself starts its incremental daemon\n", .{});
             std.process.exit(2);
-        }
-        runManifestIncrementalDaemon(allocator, args[2]) catch |err| {
-            std.debug.print("Error: manifest incremental daemon failed to start: {s}\n", .{@errorName(err)});
+        };
+        // The zap that started this daemon knows where it comes from, and
+        // builds with the identity that belongs to that.
+        running_executable.wasStartedFrom(global_io, args[0]) catch |err| {
+            std.debug.print("Error: the incremental daemon cannot find its executable: {t}\n", .{err});
+            std.process.exit(2);
+        };
+        // Linux names a process after the file that it was started from,
+        // which is /proc/self/exe.
+        if (builtin.os.tag == .linux) _ = std.c.pthread_setname_np(std.c.pthread_self(), "zap");
+        const first_request_path = if (args.len == 5) args[4] else null;
+        runManifestIncrementalDaemon(allocator, args[2], start_lock_fd, first_request_path) catch |err| {
+            std.debug.print("Error: the incremental daemon failed: {t}\n", .{err});
             std.process.exit(2);
         };
     } else if (std.mem.eql(u8, command, "__manifest-incremental-daemon-shutdown-all")) {
         shutdownManifestDaemonsInCwd(allocator) catch |err| {
-            std.debug.print("Error: manifest incremental daemon shutdown failed: {s}\n", .{@errorName(err)});
+            std.debug.print("Error: could not shut down the incremental daemon: {s}\n", .{manifestDaemonErrorText(err)});
             std.process.exit(2);
         };
     } else {
@@ -488,7 +514,7 @@ fn cmdRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 
     // Normal run: build, run, exit with the binary's exit code
-    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact.path, parsed.run_args, global_env_map) catch |err| {
+    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact.run_path, parsed.run_args, global_env_map) catch |err| {
         std.debug.print("Error running program: {}\n", .{err});
         std.process.exit(1);
     };
@@ -509,7 +535,7 @@ fn cmdRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
 ///   4. OS temp dir (`TMPDIR`, else `/tmp`)
 ///
 /// This returns ONLY the base; the uniform `zap/scripts/<content-key>`
-/// suffix is appended by `scriptArtifactDirForKey` so the on-disk
+/// suffix is appended by `scriptArtifactsDirectory` so the on-disk
 /// layout is identical across every precedence source (the
 /// content-addressed skip-recompile contract depends on a stable,
 /// source-independent layout — a per-source suffix would make the
@@ -528,16 +554,115 @@ fn resolveScriptCacheRoot(alloc: std.mem.Allocator) ![]const u8 {
     return alloc.dupe(u8, tmp);
 }
 
-/// The content-addressed script artifact directory for `content_key`:
-/// `<resolveScriptCacheRoot()>/zap/scripts/<content_key>`. The
-/// directory (and its parents) is created. This is process-shared and
-/// stable: two invocations with the same content key resolve to the
-/// SAME directory, which is exactly what makes the skip-recompile fast
+/// The directory that holds the script artifacts, one directory per key:
+/// `<resolveScriptCacheRoot()>/zap/scripts`. It is process-shared and
+/// stable: two invocations with the same key resolve to the SAME
+/// directory, which is exactly what makes the skip-recompile fast
 /// path possible while still keeping every byte out of the script's
 /// own directory.
-fn scriptArtifactDirForKey(alloc: std.mem.Allocator, content_key: []const u8) ![]const u8 {
-    const root = try resolveScriptCacheRoot(alloc);
-    const dir = try std.fs.path.join(alloc, &.{ root, "zap", "scripts", content_key });
+fn scriptArtifactsDirectory(alloc: std.mem.Allocator) ![]const u8 {
+    return std.fs.path.join(alloc, &.{ try resolveScriptCacheRoot(alloc), "zap", "scripts" });
+}
+
+/// A script or a single test file whose artifact is kept under a key, and what
+/// is run with it.
+const KeptScriptArtifact = struct {
+    /// "script" or "test", for messages.
+    label: []const u8,
+    config: zap.builder.BuildConfig,
+    artifacts_dir: []const u8,
+    /// See `build_cache.recordProgramKeyHex`.
+    known_key: []const u8,
+    filename: []const u8,
+    run_args: []const []const u8,
+
+    /// Runs the artifact of an earlier run and ends this process, if there is
+    /// one that this run would compile again. The detectable
+    /// `[script-cache hit]` marker goes to stderr (via std.debug.print,
+    /// mirroring the manifest path's `[cached]` signal), so the program's own
+    /// stdout is never polluted.
+    fn runIfPresent(kept: KeptScriptArtifact, allocator: std.mem.Allocator, alloc: std.mem.Allocator, reader: *build_inputs.Reader) !void {
+        const key = build_cache.recordedProgramKeyHex(alloc, reader, kept.artifacts_dir, kept.known_key) catch |err| {
+            std.debug.print("Error: could not check the compile-time inputs of the {s} in {s}: {s}\n", .{ kept.label, kept.artifacts_dir, @errorName(err) });
+            std.process.exit(1);
+        } orelse return;
+        const published_path = try std.fs.path.join(alloc, &.{ kept.artifacts_dir, key, kept.filename });
+        switch (cachedArtifactAccess(published_path) catch |err| {
+            std.debug.print("Error: could not access cached {s} artifact {s}: {s}\n", .{ kept.label, published_path, @errorName(err) });
+            std.process.exit(1);
+        }) {
+            .present => {},
+            .missing => return,
+        }
+        const debug_symbols_ready = artifactHasRequiredDebugSymbols(alloc, kept.config, published_path) catch |err| {
+            std.debug.print("Error: could not validate cached {s} debug symbols for {s}: {s}\n", .{ kept.label, published_path, @errorName(err) });
+            std.process.exit(1);
+        };
+        const symbol_table_sidecar_ready = artifactHasRequiredSymbolTableSidecar(alloc, published_path) catch |err| {
+            std.debug.print("Error: could not validate cached {s} symbol table sidecar for {s}: {s}\n", .{ kept.label, published_path, @errorName(err) });
+            std.process.exit(1);
+        };
+        if (!debug_symbols_ready) {
+            std.debug.print("[script-cache miss] {s} debug symbols missing\n", .{published_path});
+        } else if (!symbol_table_sidecar_ready) {
+            std.debug.print("[script-cache miss] {s} symbol table sidecar missing\n", .{published_path});
+        } else {
+            std.debug.print("[script-cache hit] {s}\n", .{published_path});
+            runScriptArtifactAndExit(allocator, kept.config.target, published_path, kept.run_args);
+        }
+    }
+
+    /// Publishes the artifact that this run has compiled in `staging_dir`,
+    /// runs it and ends this process.
+    fn publishAndRun(
+        kept: KeptScriptArtifact,
+        allocator: std.mem.Allocator,
+        alloc: std.mem.Allocator,
+        reader: *const build_inputs.Reader,
+        staged_path: []const u8,
+        staging_dir: []const u8,
+    ) !noreturn {
+        const key = build_cache.recordProgramKeyHex(alloc, reader, kept.artifacts_dir, kept.known_key) catch |err| {
+            std.debug.print("Error: could not record the compile-time inputs of the {s} in {s}: {s}\n", .{ kept.label, kept.artifacts_dir, @errorName(err) });
+            std.process.exit(1);
+        };
+        const key_dir = try std.fs.path.join(alloc, &.{ kept.artifacts_dir, key });
+        std.Io.Dir.cwd().createDirPath(global_io, key_dir) catch |err| {
+            std.debug.print("Error: could not create {s} artifact directory: {s}\n", .{ kept.label, @errorName(err) });
+            std.process.exit(1);
+        };
+        const published_path = try std.fs.path.join(alloc, &.{ key_dir, kept.filename });
+        publishScriptArtifactToCache(alloc, kept.config, kept.label, staged_path, published_path, staging_dir) catch |err| {
+            std.debug.print("Error: {s} artifact publish failed: {s}\n", .{ kept.label, @errorName(err) });
+            std.process.exit(1);
+        };
+        // The same tail as for a kept artifact, so both keep the same
+        // run-or-report contract.
+        runScriptArtifactAndExit(allocator, kept.config.target, published_path, kept.run_args);
+    }
+};
+
+var staging_sequence: std.atomic.Value(u64) = .init(0);
+
+/// A name that nobody else gives to anything.
+fn uniqueStagingName(alloc: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    // Monotonic clock + a process-private atomic sequence + the PID
+    // keep concurrent runs and back-to-back invocations from sharing
+    // a staging directory without pulling in a CSPRNG.
+    const ts = std.Io.Timestamp.now(global_io, .awake);
+    const seq = staging_sequence.fetchAdd(1, .monotonic);
+    const pid = std.c.getpid();
+    return std.fmt.allocPrint(alloc, "{d}-{d}-{d}", .{ pid, ts.nanoseconds, seq });
+}
+
+/// Creates a directory in `staging_root` that belongs to one build alone. The
+/// build links there, and publishes its program into the cache only when it is
+/// complete.
+fn makeStagingDir(alloc: std.mem.Allocator, staging_root: []const u8) ![]const u8 {
+    const unique = try uniqueStagingName(alloc);
+    defer alloc.free(unique);
+    const dir = try std.fs.path.join(alloc, &.{ staging_root, unique });
+    errdefer alloc.free(dir);
     try std.Io.Dir.cwd().createDirPath(global_io, dir);
     return dir;
 }
@@ -548,26 +673,36 @@ fn scriptArtifactDirForKey(alloc: std.mem.Allocator, content_key: []const u8) ![
 /// race on the same content key each stage in their own directory and
 /// then atomically rename the finished binary into place, so no run
 /// ever observes a half-written executable.
-var script_stage_seq: std.atomic.Value(u64) = .init(0);
-
 fn makeScriptStagingDir(alloc: std.mem.Allocator) ![]const u8 {
     const root = try resolveScriptCacheRoot(alloc);
-    // Monotonic clock + a process-private atomic sequence + the PID
-    // keep concurrent runs and back-to-back invocations from sharing
-    // a staging directory without pulling in a CSPRNG.
-    const ts = std.Io.Timestamp.now(global_io, .awake);
-    const seq = script_stage_seq.fetchAdd(1, .monotonic);
-    const pid = std.c.getpid();
-    const unique = try std.fmt.allocPrint(alloc, "{d}-{d}-{d}", .{ pid, ts.nanoseconds, seq });
     // Staging lives under `zap/.staging` — a SIBLING of
     // `zap/scripts`, NOT inside it — so the content-key directory
     // namespace under `zap/scripts/<key>` stays pristine (a staging
     // entry there would be indistinguishable from a key dir). It is
     // still under the same cache root, so publishing into
     // `zap/scripts/<key>` is a same-filesystem atomic rename.
-    const dir = try std.fs.path.join(alloc, &.{ root, "zap", ".staging", unique });
-    try std.Io.Dir.cwd().createDirPath(global_io, dir);
-    return dir;
+    return makeStagingDir(alloc, try std.fs.path.join(alloc, &.{ root, "zap", ".staging" }));
+}
+
+test "every build gets a staging directory of its own" {
+    const allocator = std.testing.allocator;
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const staging_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(staging_root);
+
+    const first = try makeStagingDir(allocator, staging_root);
+    defer allocator.free(first);
+    const second = try makeStagingDir(allocator, staging_root);
+    defer allocator.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    for ([_][]const u8{ first, second }) |staging_dir| {
+        try std.testing.expectEqualStrings(staging_root, std.fs.path.dirname(staging_dir).?);
+        try std.testing.expectEqual(CachedArtifactAccessResult.present, try cachedArtifactAccess(staging_dir));
+    }
 }
 
 /// Enforce the single-file script contract on the parsed script. D1:
@@ -866,7 +1001,7 @@ pub const DebugInfoPolicyResolution = struct {
     /// False for the release-mode defaults and the explicit
     /// `-Ddebug-info=split` override — both compile WITH DWARF
     /// (`in_binary = .full`) so dsymutil can extract a sibling, and
-    /// then `stripDarwinDebugMapOrExit` removes the debug-map from
+    /// then `stripDarwinDebugMap` removes the debug-map from
     /// the published binary so the shipped artifact matches the
     /// split-debug contract (stripped main + sibling .dSYM).
     /// `-Ddebug-info=none` resolves to false here too: there is no
@@ -942,8 +1077,8 @@ pub fn resolveDebugInfoPolicy(
     // never reaches the binary and dsymutil produces an empty dSYM —
     // the spec-defined split shape never materializes. The compile-
     // then-strip sequence is implemented by
-    // `generateDarwinDebugSymbolsOrExit` (dsymutil pass) followed by
-    // `stripDarwinDebugMapOrExit` (Mach-O post-link `strip -S`),
+    // `generateDarwinDebugSymbols` (dsymutil pass) followed by
+    // `stripDarwinDebugMap` (Mach-O post-link `strip -S`),
     // driven by `want_split_debug` on the resolved policy.
     const in_binary: zir_backend.DebugInfoPolicy = blk: {
         if (override) |ov| {
@@ -1548,8 +1683,32 @@ fn cmdRunScript(
         }
     }
 
+    try buildAgainForChangedInputs(runScript, .{
+        allocator,
+        script_path,
+        zap_lib_dir_override,
+        overrides,
+        forwarded.items,
+    });
+}
+
+/// Runs the script with these arguments, and compiles it first unless there is
+/// a kept artifact of it. Ends this process with the script's exit code.
+fn runScript(
+    allocator: std.mem.Allocator,
+    script_path: []const u8,
+    zap_lib_dir_override: ?[]const u8,
+    overrides: BuildOverrides,
+    run_args: []const []const u8,
+) !noreturn {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
     // ----- Read the script ------------------------------------------------
-    const script_source = std.Io.Dir.cwd().readFileAlloc(global_io, script_path, alloc, .limited(10 * 1024 * 1024)) catch |err| {
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    const script_source = reader.readFile(script_path, build_inputs.source_file_limit) catch |err| {
         std.debug.print("Error: could not read script '{s}': {}\n", .{ script_path, err });
         std.process.exit(1);
     };
@@ -1610,7 +1769,7 @@ fn cmdRunScript(
     try source_roots.append(alloc, .{ .name = "zap_stdlib", .path = zap_lib });
     {
         const zap_subdir = try std.fs.path.join(alloc, &.{ zap_lib, "zap" });
-        _ = try appendOptionalSourceRoot(alloc, &source_roots, "zap_stdlib", zap_subdir);
+        _ = try appendOptionalSourceRoot(alloc, &reader, &source_roots, "zap_stdlib", zap_subdir);
     }
 
     // ----- Assemble source units: ALL stdlib + the ONE synthetic unit ----
@@ -1619,7 +1778,7 @@ fn cmdRunScript(
     // hoisted into the reserved `__ZapScriptMain` wrapper while its
     // own structs/protocols/impls compile as normal modules.
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    zap.builder.readStdlibSourceUnits(alloc, zap_lib, &source_units) catch |err| {
+    zap.builder.readStdlibSourceUnits(alloc, &reader, zap_lib, &source_units) catch |err| {
         std.debug.print("Error: could not read Zap stdlib sources: {}\n", .{err});
         std.process.exit(1);
     };
@@ -1658,7 +1817,7 @@ fn cmdRunScript(
     // change to ANY input yields a distinct directory (no stale-binary
     // false hit). Identity-digest failures are HARD errors: a silent zero
     // digest would collapse distinct stdlibs/compilers into one key.
-    const stdlib_identity_digest = hashStdlibIdentity(alloc, zap_lib) catch |err| {
+    const stdlib_identity_digest = hashStdlibIdentity(alloc, &reader, zap_lib) catch |err| {
         std.debug.print("Error: could not hash Zap stdlib identity for the script cache key: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -1689,6 +1848,7 @@ fn cmdRunScript(
         .runtime_concurrency = config.runtime_concurrency,
         .concurrency_kernel_key = scriptConcurrencyKernelKey(
             alloc,
+            &reader,
             config,
             zap_lib,
             zig_lib_dir,
@@ -1701,52 +1861,26 @@ fn cmdRunScript(
         std.process.exit(1);
     };
 
-    // The stable content-key directory (`<cache root>/zap/scripts/<key>`)
-    // and the published binary path within it. NEVER the script's own
-    // directory — the core no-litter invariant is preserved.
-    const key_dir = scriptArtifactDirForKey(alloc, content_key) catch |err| {
-        std.debug.print("Error: could not create script artifact directory: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    const artifact_filename = buildArtifactFilename(alloc, config) catch {
-        std.debug.print("Error: out of memory resolving script artifact filename\n", .{});
-        std.process.exit(1);
-    };
-    const published_path = try std.fs.path.join(alloc, &.{ key_dir, artifact_filename });
-
-    // ----- Fast path: a valid cached binary for this exact key ----------
-    // If the published binary already exists for this content key, the
-    // frontend + backend + link are skipped ENTIRELY — we just run it.
-    // The detectable `[script-cache hit]` marker goes to stderr (via
-    // std.debug.print, mirroring the manifest path's `[cached]`
-    // signal), so the script's own stdout is never polluted. The
-    // run-or-report contract (foreign-target reporting, arg
-    // forwarding, exit-code propagation) is identical to a fresh
-    // build because both paths go through `runScriptArtifactAndExit`.
-    switch (cachedArtifactAccess(published_path) catch |err| {
-        std.debug.print("Error: could not access cached script artifact {s}: {s}\n", .{ published_path, @errorName(err) });
-        std.process.exit(1);
-    }) {
-        .present => {
-            const debug_symbols_ready = artifactHasRequiredDebugSymbols(alloc, config, published_path) catch |err| {
-                std.debug.print("Error: could not validate cached script debug symbols for {s}: {s}\n", .{ published_path, @errorName(err) });
-                std.process.exit(1);
-            };
-            const symbol_table_sidecar_ready = artifactHasRequiredSymbolTableSidecar(alloc, published_path) catch |err| {
-                std.debug.print("Error: could not validate cached script symbol table sidecar for {s}: {s}\n", .{ published_path, @errorName(err) });
-                std.process.exit(1);
-            };
-            if (!debug_symbols_ready) {
-                std.debug.print("[script-cache miss] {s} debug symbols missing\n", .{published_path});
-            } else if (!symbol_table_sidecar_ready) {
-                std.debug.print("[script-cache miss] {s} symbol table sidecar missing\n", .{published_path});
-            } else {
-                std.debug.print("[script-cache hit] {s}\n", .{published_path});
-                runScriptArtifactAndExit(allocator, config.target, published_path, forwarded.items);
-            }
+    // ----- Fast path: a valid kept binary for this key -------------------
+    // If the binary already exists, the frontend + backend + link are
+    // skipped ENTIRELY — we just run it. It lies in the shared cache,
+    // NEVER in the script's own directory: the core no-litter invariant
+    // is preserved.
+    const kept: KeptScriptArtifact = .{
+        .label = "script",
+        .config = config,
+        .artifacts_dir = scriptArtifactsDirectory(alloc) catch |err| {
+            std.debug.print("Error: could not resolve the script artifact directory: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
         },
-        .missing => {},
-    }
+        .known_key = content_key,
+        .filename = buildArtifactFilename(alloc, config) catch {
+            std.debug.print("Error: out of memory resolving script artifact filename\n", .{});
+            std.process.exit(1);
+        },
+        .run_args = run_args,
+    };
+    try kept.runIfPresent(allocator, alloc, &reader);
 
     // ----- Miss: compile into a PRIVATE staging dir, then publish -------
     // Concurrent identical runs race to produce the same content key;
@@ -1768,7 +1902,8 @@ fn cmdRunScript(
     // directly. The script's own module is exempt from
     // one-struct-per-file validation by never running that loop here
     // (D1).
-    const artifact = try compileAndLinkOrIce(allocator, alloc, "Z9100", .{
+    const artifact = compileAndLinkOrIce(allocator, alloc, "Z9100", .{
+        .reader = &reader,
         .config = config,
         .source_roots = source_roots.items,
         .source_units = source_units.items,
@@ -1791,7 +1926,10 @@ fn cmdRunScript(
         // the `-Dtarget=`/`-Dcpu=` overrides applied above);
         // `compileAndLink` reads them off `config` — one channel.
         .layout = .{ .script = .{ .base_dir = staging_dir } },
-    });
+    }) catch |err| {
+        try cleanupRequiredPublishedArtifactStaging("script", staging_dir);
+        return err;
+    };
     defer artifact.deinit(allocator);
 
     if (artifact.kind != .bin) {
@@ -1799,21 +1937,7 @@ fn cmdRunScript(
         std.process.exit(1);
     }
 
-    publishScriptArtifactToCache(
-        alloc,
-        config,
-        "script",
-        artifact.path,
-        published_path,
-        staging_dir,
-    ) catch |err| {
-        std.debug.print("Error: script artifact publish failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-
-    // Run the published binary (identical run-or-report contract as
-    // the fast path — one shared tail, no duplication).
-    runScriptArtifactAndExit(allocator, config.target, published_path, forwarded.items);
+    try kept.publishAndRun(allocator, alloc, &reader, artifact.path, staging_dir);
 }
 
 const LeakReportEnvPropagationError = error{
@@ -2105,7 +2229,32 @@ fn cmdTestScript(
         parsed.run_args,
     );
 
-    const test_source = std.Io.Dir.cwd().readFileAlloc(global_io, test_path, alloc, .limited(10 * 1024 * 1024)) catch |err| {
+    try buildAgainForChangedInputs(runTestFile, .{
+        allocator,
+        test_path,
+        parsed.zap_lib_dir,
+        parsed.build_overrides,
+        parsed.collect_arc_stats,
+        test_run_args.items,
+    });
+}
+
+/// `runScript` for a file with tests.
+fn runTestFile(
+    allocator: std.mem.Allocator,
+    test_path: []const u8,
+    zap_lib_dir_override: ?[]const u8,
+    overrides: BuildOverrides,
+    collect_arc_stats: bool,
+    run_args: []const []const u8,
+) !noreturn {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    const test_source = reader.readFile(test_path, build_inputs.source_file_limit) catch |err| {
         std.debug.print("Error: could not read test file '{s}': {}\n", .{ test_path, err });
         std.process.exit(1);
     };
@@ -2114,7 +2263,7 @@ fn cmdTestScript(
         else => return err,
     };
 
-    const zap_lib_dir = resolveZapLibDir(alloc, parsed.zap_lib_dir, null) catch {
+    const zap_lib_dir = resolveZapLibDir(alloc, zap_lib_dir_override, null) catch {
         std.debug.print("Error: could not resolve Zap stdlib directory\n", .{});
         std.process.exit(1);
     };
@@ -2132,11 +2281,11 @@ fn cmdTestScript(
     try source_roots.append(alloc, .{ .name = "zap_stdlib", .path = zap_lib });
     {
         const zap_subdir = try std.fs.path.join(alloc, &.{ zap_lib, "zap" });
-        _ = try appendOptionalSourceRoot(alloc, &source_roots, "zap_stdlib", zap_subdir);
+        _ = try appendOptionalSourceRoot(alloc, &reader, &source_roots, "zap_stdlib", zap_subdir);
     }
 
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    zap.builder.readStdlibSourceUnits(alloc, zap_lib, &source_units) catch |err| {
+    zap.builder.readStdlibSourceUnits(alloc, &reader, zap_lib, &source_units) catch |err| {
         std.debug.print("Error: could not read Zap stdlib sources: {}\n", .{err});
         std.process.exit(1);
     };
@@ -2155,10 +2304,10 @@ fn cmdTestScript(
         std.process.exit(1);
     };
     config.name = "zap_test";
-    applyBuildOverrides(&config, parsed.build_overrides);
+    applyBuildOverrides(&config, overrides);
     const test_optimize_policy = optimizePolicyForBuildConfig(config.optimize);
 
-    const stdlib_identity_digest = hashStdlibIdentity(alloc, zap_lib) catch |err| {
+    const stdlib_identity_digest = hashStdlibIdentity(alloc, &reader, zap_lib) catch |err| {
         std.debug.print("Error: could not hash Zap stdlib identity for the test cache key: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -2190,6 +2339,7 @@ fn cmdTestScript(
         .runtime_concurrency = config.runtime_concurrency,
         .concurrency_kernel_key = scriptConcurrencyKernelKey(
             alloc,
+            &reader,
             config,
             zap_lib,
             zig_lib_dir,
@@ -2202,47 +2352,29 @@ fn cmdTestScript(
         std.process.exit(1);
     };
 
-    const key_dir = scriptArtifactDirForKey(alloc, content_key) catch |err| {
-        std.debug.print("Error: could not create test artifact directory: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    const artifact_filename = buildArtifactFilename(alloc, config) catch {
-        std.debug.print("Error: out of memory resolving test artifact filename\n", .{});
-        std.process.exit(1);
-    };
-    const published_path = try std.fs.path.join(alloc, &.{ key_dir, artifact_filename });
-
-    switch (cachedArtifactAccess(published_path) catch |err| {
-        std.debug.print("Error: could not access cached test artifact {s}: {s}\n", .{ published_path, @errorName(err) });
-        std.process.exit(1);
-    }) {
-        .present => {
-            const debug_symbols_ready = artifactHasRequiredDebugSymbols(alloc, config, published_path) catch |err| {
-                std.debug.print("Error: could not validate cached test debug symbols for {s}: {s}\n", .{ published_path, @errorName(err) });
-                std.process.exit(1);
-            };
-            const symbol_table_sidecar_ready = artifactHasRequiredSymbolTableSidecar(alloc, published_path) catch |err| {
-                std.debug.print("Error: could not validate cached test symbol table sidecar for {s}: {s}\n", .{ published_path, @errorName(err) });
-                std.process.exit(1);
-            };
-            if (!debug_symbols_ready) {
-                std.debug.print("[script-cache miss] {s} debug symbols missing\n", .{published_path});
-            } else if (!symbol_table_sidecar_ready) {
-                std.debug.print("[script-cache miss] {s} symbol table sidecar missing\n", .{published_path});
-            } else {
-                std.debug.print("[script-cache hit] {s}\n", .{published_path});
-                runScriptArtifactAndExit(allocator, config.target, published_path, test_run_args.items);
-            }
+    const kept: KeptScriptArtifact = .{
+        .label = "test",
+        .config = config,
+        .artifacts_dir = scriptArtifactsDirectory(alloc) catch |err| {
+            std.debug.print("Error: could not resolve the test artifact directory: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
         },
-        .missing => {},
-    }
+        .known_key = content_key,
+        .filename = buildArtifactFilename(alloc, config) catch {
+            std.debug.print("Error: out of memory resolving test artifact filename\n", .{});
+            std.process.exit(1);
+        },
+        .run_args = run_args,
+    };
+    try kept.runIfPresent(allocator, alloc, &reader);
 
     const staging_dir = makeScriptStagingDir(alloc) catch |err| {
         std.debug.print("Error: could not create test staging directory: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
 
-    const artifact = try compileAndLinkOrIce(allocator, alloc, "Z9102", .{
+    const artifact = compileAndLinkOrIce(allocator, alloc, "Z9102", .{
+        .reader = &reader,
         .config = config,
         .source_roots = source_roots.items,
         .source_units = source_units.items,
@@ -2260,9 +2392,12 @@ fn cmdTestScript(
         .compiler_identity_digest = compiler_identity_digest,
         .zig_lib_identity_digest = zig_lib_identity_digest,
         .project_root = std.fs.path.dirname(zap_lib) orelse zap_lib,
-        .collect_arc_stats = parsed.collect_arc_stats,
+        .collect_arc_stats = collect_arc_stats,
         .layout = .{ .script = .{ .base_dir = staging_dir } },
-    });
+    }) catch |err| {
+        try cleanupRequiredPublishedArtifactStaging("test", staging_dir);
+        return err;
+    };
     defer artifact.deinit(allocator);
 
     if (artifact.kind != .bin) {
@@ -2270,19 +2405,7 @@ fn cmdTestScript(
         std.process.exit(1);
     }
 
-    publishScriptArtifactToCache(
-        alloc,
-        config,
-        "test",
-        artifact.path,
-        published_path,
-        staging_dir,
-    ) catch |err| {
-        std.debug.print("Error: test artifact publish failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-
-    runScriptArtifactAndExit(allocator, config.target, published_path, test_run_args.items);
+    try kept.publishAndRun(allocator, alloc, &reader, artifact.path, staging_dir);
 }
 
 fn buildPipelineRunArgs(
@@ -2345,14 +2468,14 @@ fn runPipelineArtifactAndExit(
     // to opt out and run the binary directly (a single un-supervised process).
     const isolate = std.c.getenv("ZAP_ZEST_NO_ISOLATE") == null;
     const exit_code = if (isolate)
-        superviseTestRun(allocator, artifact.path, run_args, global_env_map) catch |err| {
+        superviseTestRun(allocator, artifact.run_path, run_args, global_env_map) catch |err| {
             switch (mode) {
                 .tests => std.debug.print("Error running tests: {}\n", .{err}),
             }
             std.process.exit(1);
         }
     else
-        compiler.runBinaryWithEnv(allocator, global_io, artifact.path, run_args, global_env_map) catch |err| {
+        compiler.runBinaryWithEnv(allocator, global_io, artifact.run_path, run_args, global_env_map) catch |err| {
             switch (mode) {
                 .tests => std.debug.print("Error running tests: {}\n", .{err}),
             }
@@ -2735,12 +2858,12 @@ fn cmdTest(allocator: std.mem.Allocator, args: []const []const u8) !void {
     // pipeline path).
     std.debug.print("Running tests\n", .{});
     const exit_code = if (std.c.getenv("ZAP_ZEST_NO_ISOLATE") == null)
-        superviseTestRun(allocator, artifact.path, test_run_args.items, global_env_map) catch |err| {
+        superviseTestRun(allocator, artifact.run_path, test_run_args.items, global_env_map) catch |err| {
             std.debug.print("Error running tests: {}\n", .{err});
             std.process.exit(1);
         }
     else
-        compiler.runBinary(allocator, global_io, artifact.path, test_run_args.items) catch |err| {
+        compiler.runBinary(allocator, global_io, artifact.run_path, test_run_args.items) catch |err| {
             std.debug.print("Error running tests: {}\n", .{err});
             std.process.exit(1);
         };
@@ -2785,7 +2908,7 @@ fn cmdDoc(allocator: std.mem.Allocator, args: []const []const u8) !void {
         std.process.exit(1);
     }
 
-    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact.path, parsed.run_args, global_env_map) catch |err| {
+    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact.run_path, parsed.run_args, global_env_map) catch |err| {
         std.debug.print("Error running doc generator: {}\n", .{err});
         std.process.exit(1);
     };
@@ -2842,7 +2965,9 @@ fn cmdDeps(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     const project_root = try discoverBuildFile(allocator, null);
     const build_file_path = try std.fs.path.join(allocator, &.{ project_root, "build.zap" });
-    const build_source = std.Io.Dir.cwd().readFileAlloc(global_io, build_file_path, allocator, .limited(10 * 1024 * 1024)) catch {
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    const build_source = reader.readFile(build_file_path, build_inputs.source_file_limit) catch {
         std.debug.print("Error: could not read build.zap\n", .{});
         std.process.exit(1);
     };
@@ -2851,14 +2976,14 @@ fn cmdDeps(allocator: std.mem.Allocator, args: []const []const u8) !void {
         std.debug.print("Error: could not resolve Zap stdlib directory\n", .{});
         std.process.exit(1);
     };
-    const config = zap.builder.ctfeManifest(allocator, build_source, "default", null, .empty, zap_lib_dir) catch {
+    const config = zap.builder.ctfeManifest(allocator, &reader, build_source, "default", null, .empty, zap_lib_dir) catch {
         std.debug.print("Error: could not evaluate build.zap manifest via CTFE\n", .{});
         std.process.exit(1);
     };
 
     var existing_lockfile: ?zap.lockfile.OwnedLockfile = null;
     defer if (existing_lockfile) |*lockfile| lockfile.deinit();
-    const read_result = try zap.lockfile.readLockfile(allocator, project_root);
+    const read_result = try zap.lockfile.readLockfile(allocator, &reader, project_root);
     switch (read_result) {
         .absent => {},
         .present => |lockfile| existing_lockfile = lockfile,
@@ -2921,7 +3046,7 @@ fn cmdDeps(allocator: std.mem.Allocator, args: []const []const u8) !void {
         }
     }
 
-    try zap.lockfile.writeLockfile(allocator, project_root, lock_entries.items);
+    try zap.lockfile.writeLockfile(allocator, &reader, project_root, lock_entries.items);
     std.debug.print("Updated zap.lock\n", .{});
 }
 
@@ -3491,7 +3616,6 @@ fn cmdInit(allocator: std.mem.Allocator) !void {
 const ZapLibDirError = error{
     InvalidZapLibDir,
     ZapLibDirAccessFailed,
-    ZapLibDirCanonicalizeFailed,
     ZapLibDirResolveFailed,
     OutOfMemory,
 };
@@ -3553,40 +3677,17 @@ fn zapLibDirContainsKernel(allocator: std.mem.Allocator, dir: []const u8) ZapLib
 
 /// Resolve the executable-relative Zap stdlib directory.
 ///
-/// The executable path is first canonicalised through realpath so that
-/// an installed binary symlinked into `PATH` resolves to its real
-/// install prefix (and a dev `zig-out/bin/zap` checkout, whose realpath
-/// is already canonical, is a safe no-op). The resolver then walks up
-/// from the real executable directory looking for a `lib/` directory
-/// that contains `kernel.zap`. Returns null when no such directory is
-/// found. Executable path, realpath, allocation, and access failures are
-/// infrastructure errors and are returned to the caller rather than being
-/// treated as lower-precedence absence.
+/// The path of the running executable has no symbolic links in it, so an
+/// installed binary that is linked into `PATH` leads to its real install
+/// prefix. The resolver walks up from its directory looking for a `lib/`
+/// directory that contains `kernel.zap`. Returns null when no such directory
+/// is found. A failure to find the executable, and allocation and access
+/// failures, are infrastructure errors and are returned to the caller rather
+/// than being treated as lower-precedence absence.
 fn resolveExeRelativeZapLibDir(allocator: std.mem.Allocator) ZapLibDirError!?[]const u8 {
-    const exe_path = std.process.executablePathAlloc(global_io, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ZapLibDirResolveFailed,
-    };
-    defer allocator.free(exe_path);
+    const executable = running_executable.get(global_io) catch return error.ZapLibDirResolveFailed;
 
-    // Canonicalise through realpath so symlinked install locations
-    // resolve to their real prefix. realpath of an already-canonical
-    // dev path is a safe no-op. Failure here is not semantic absence: it
-    // means the executable location could not be trusted as a discovery
-    // root, so the resolver must surface it.
-    //
-    // `realPathFileAlloc` returns a sentinel-terminated `[:0]u8` whose
-    // backing allocation is `len + 1` bytes; it must be freed through
-    // the sentinel slice (freeing a coerced `[]const u8` would
-    // under-count by one byte and trip the testing allocator).
-    const real_exe_path_z = std.Io.Dir.cwd().realPathFileAlloc(global_io, exe_path, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ZapLibDirCanonicalizeFailed,
-    };
-    defer allocator.free(real_exe_path_z);
-    const real_exe_path: []const u8 = real_exe_path_z;
-
-    var dir_path = std.fs.path.dirname(real_exe_path);
+    var dir_path = std.fs.path.dirname(executable.path);
     while (dir_path) |dp| {
         const lib_dir = std.fs.path.join(allocator, &.{ dp, "lib" }) catch return error.OutOfMemory;
         const contains_kernel = zapLibDirContainsKernel(allocator, lib_dir) catch |err| {
@@ -3703,7 +3804,11 @@ fn resolveZapLibDir(allocator: std.mem.Allocator, flag: ?[]const u8, project_roo
 // ---------------------------------------------------------------------------
 
 const BuildArtifact = struct {
+    /// Where the user finds the program. Any other build may replace it there.
     path: []const u8,
+    /// Where zap runs it from: the cache entry of a manifest build, which has
+    /// this program and no other. Owned like `path`.
+    run_path: []const u8,
     kind: zap.builder.BuildConfig.Kind,
     /// The effective cross-compile target the artifact was built for
     /// (post-override `config.target`): `null` ⇒ native host build, a
@@ -3720,21 +3825,19 @@ const BuildArtifact = struct {
     /// pipeline override survives every build path.
     pipeline: ?zap.builder.BuildConfig.Pipeline = null,
 
-    /// Free both owned allocations (`path` and, when non-null,
-    /// `target`). Use this everywhere the whole artifact is discarded
-    /// so the `target` dup can never be leaked by a site that only
-    /// remembered to free `path`. When only `path` ownership is
-    /// transferred out (watch mode moves it into `output_path`), free
-    /// `target` directly with `freeTargetOnly` instead.
+    /// Free every owned allocation. Use this everywhere the whole artifact is
+    /// discarded so no dup can be leaked by a site that only remembered to free
+    /// `path`. When only `path` ownership is transferred out (watch mode moves
+    /// it into `output_path`), use `freeAllButPath` instead.
     fn deinit(self: BuildArtifact, gpa: std.mem.Allocator) void {
         gpa.free(self.path);
-        if (self.target) |t| gpa.free(t);
-        if (self.pipeline) |pipeline| freeBuildPipeline(gpa, pipeline);
+        self.freeAllButPath(gpa);
     }
 
-    /// Free metadata dups, for the watch-mode site that moves `path`
+    /// Free the other dups, for the watch-mode site that moves `path`
     /// ownership into a longer-lived `output_path` variable.
-    fn freeTargetOnly(self: BuildArtifact, gpa: std.mem.Allocator) void {
+    fn freeAllButPath(self: BuildArtifact, gpa: std.mem.Allocator) void {
+        gpa.free(self.run_path);
         if (self.target) |t| gpa.free(t);
         if (self.pipeline) |pipeline| freeBuildPipeline(gpa, pipeline);
     }
@@ -3838,12 +3941,15 @@ const ScopedProgressNode = struct {
 fn makeBuildArtifact(
     allocator: std.mem.Allocator,
     path: []const u8,
+    run_path: []const u8,
     kind: zap.builder.BuildConfig.Kind,
     target: ?[]const u8,
     pipeline: ?zap.builder.BuildConfig.Pipeline,
 ) !BuildArtifact {
     const path_copy = try allocator.dupe(u8, path);
     errdefer allocator.free(path_copy);
+    const run_path_copy = try allocator.dupe(u8, run_path);
+    errdefer allocator.free(run_path_copy);
 
     const target_copy = if (target) |target_value|
         try allocator.dupe(u8, target_value)
@@ -3856,6 +3962,7 @@ fn makeBuildArtifact(
 
     return .{
         .path = path_copy,
+        .run_path = run_path_copy,
         .kind = kind,
         .target = target_copy,
         .pipeline = pipeline_copy,
@@ -4199,17 +4306,51 @@ fn copyFileCwd(source_path: []const u8, destination_path: []const u8) !void {
     ));
 }
 
+/// Make the tree at `destination_path` a copy of the one at `source_path`.
+/// Other builds may do that at the same time, with trees of their own. Trees
+/// come and go as a whole there, so in the end one of the copies is in place,
+/// and it is complete.
 fn copyTreeCwd(
     allocator: std.mem.Allocator,
     source_path: []const u8,
     destination_path: []const u8,
 ) !void {
-    switch (try cachedArtifactAccess(destination_path)) {
-        .present => try std.Io.Dir.cwd().deleteTree(global_io, destination_path),
-        .missing => {},
-    }
-    try std.Io.Dir.cwd().createDirPath(global_io, destination_path);
+    const unique = try uniqueStagingName(allocator);
+    defer allocator.free(unique);
+    const copy_path = try std.fmt.allocPrint(allocator, "{s}.{s}.new", .{ destination_path, unique });
+    defer allocator.free(copy_path);
+    const replaced_path = try std.fmt.allocPrint(allocator, "{s}.{s}.old", .{ destination_path, unique });
+    defer allocator.free(replaced_path);
 
+    const cwd = std.Io.Dir.cwd();
+    errdefer cwd.deleteTree(global_io, copy_path) catch {};
+    try copyTreeToNewDirectory(allocator, source_path, copy_path);
+    for (0..max_tree_replacements) |_| {
+        cwd.rename(copy_path, cwd, destination_path, global_io) catch |err| {
+            if (err != error.DirNotEmpty) return err;
+            // A directory only takes the place of an empty one.
+            cwd.rename(destination_path, cwd, replaced_path, global_io) catch |move_err| {
+                // Another build has moved it away just now.
+                if (move_err != error.FileNotFound) return move_err;
+            };
+            try cwd.deleteTree(global_io, replaced_path);
+            continue;
+        };
+        return;
+    }
+    return error.TreeReplacedTooOften;
+}
+
+/// How often `copyTreeCwd` finds yet another tree in the place of the last one
+/// before it gives up. Each time another build has been faster.
+const max_tree_replacements = 100;
+
+fn copyTreeToNewDirectory(
+    allocator: std.mem.Allocator,
+    source_path: []const u8,
+    destination_path: []const u8,
+) !void {
+    try std.Io.Dir.cwd().createDirPath(global_io, destination_path);
     var source_dir = try std.Io.Dir.cwd().openDir(global_io, source_path, .{ .iterate = true });
     defer source_dir.close(global_io);
     var destination_dir = try std.Io.Dir.cwd().openDir(global_io, destination_path, .{});
@@ -4235,6 +4376,63 @@ fn copyTreeCwd(
     }
 }
 
+test "builds that copy a tree to the same place at the same time do not disturb each other" {
+    const allocator = std.testing.allocator;
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const file_names = [_][]const u8{ "Contents/Info.plist", "Contents/Resources/DWARF/app", "Contents/Resources/Relocations/app.yml" };
+    const Build = struct {
+        source_path: []const u8,
+        destination_path: []const u8,
+        outcome: anyerror!void = {},
+
+        fn copyOften(build: *@This()) void {
+            build.outcome = for (0..100) |_| {
+                copyTreeCwd(std.testing.allocator, build.source_path, build.destination_path) catch |err| break err;
+            } else {};
+        }
+    };
+    const destination_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out", "app.dSYM" });
+    defer allocator.free(destination_path);
+    try tmp_dir.dir.createDirPath(global_io, "zap-out");
+    var builds: [3]Build = undefined;
+    for (&builds, [_][]const u8{ "debug", "safe", "small" }) |*build, mode| {
+        for (file_names) |file_name| {
+            const source_file = try std.fs.path.join(allocator, &.{ mode, file_name });
+            defer allocator.free(source_file);
+            try tmp_dir.dir.createDirPath(global_io, std.fs.path.dirname(source_file).?);
+            try tmp_dir.dir.writeFile(global_io, .{ .sub_path = source_file, .data = mode });
+        }
+        build.* = .{ .source_path = try std.fs.path.join(allocator, &.{ tmp_path, mode }), .destination_path = destination_path };
+    }
+    defer for (builds) |build| allocator.free(build.source_path);
+
+    var threads: [builds.len]std.Thread = undefined;
+    for (&threads, &builds) |*thread, *build| thread.* = try std.Thread.spawn(.{}, Build.copyOften, .{build});
+    for (threads) |thread| thread.join();
+    for (builds) |build| try build.outcome;
+
+    // One of the copies is there, and all of it.
+    var first_mode_buffer: [16]u8 = undefined;
+    const first_mode = try tmp_dir.dir.readFile(global_io, "zap-out/app.dSYM/" ++ file_names[0], &first_mode_buffer);
+    for (file_names[1..]) |file_name| {
+        const installed_file = try std.fs.path.join(allocator, &.{ destination_path, file_name });
+        defer allocator.free(installed_file);
+        try expectFileContents(allocator, installed_file, first_mode);
+    }
+    // And nothing else.
+    var output_dir = try tmp_dir.dir.openDir(global_io, "zap-out", .{ .iterate = true });
+    defer output_dir.close(global_io);
+    var entries = output_dir.iterate();
+    while (try entries.next(global_io)) |entry| try std.testing.expectEqualStrings("app.dSYM", entry.name);
+}
+
 /// Make the `<artifact>.zap-symbols` sidecar at `destination_artifact_path`
 /// the one at `source_artifact_path`. The program's crash reporter loads
 /// `<its own path>.zap-symbols`, so a sidecar travels with its binary. A
@@ -4257,6 +4455,31 @@ fn mirrorSymbolTableSidecar(
     }
 }
 
+/// The debug database that the linker writes beside a program for Windows.
+fn debugDatabasePath(alloc: std.mem.Allocator, artifact_path: []const u8) error{OutOfMemory}![]const u8 {
+    const extension = std.fs.path.extension(artifact_path);
+    return std.fmt.allocPrint(alloc, "{s}.pdb", .{artifact_path[0 .. artifact_path.len - extension.len]});
+}
+
+/// Copy the artifact with the files that belong to it, whatever its target:
+/// its symbol table sidecar, and its debug database if the linker wrote one.
+fn copyArtifactWithCompanions(
+    allocator: std.mem.Allocator,
+    source_artifact_path: []const u8,
+    destination_artifact_path: []const u8,
+) !void {
+    try copyFileCwd(source_artifact_path, destination_artifact_path);
+    try mirrorSymbolTableSidecar(allocator, source_artifact_path, destination_artifact_path);
+    const source_database_path = try debugDatabasePath(allocator, source_artifact_path);
+    defer allocator.free(source_database_path);
+    const destination_database_path = try debugDatabasePath(allocator, destination_artifact_path);
+    defer allocator.free(destination_database_path);
+    switch (try cachedArtifactAccess(source_database_path)) {
+        .present => try copyFileCwd(source_database_path, destination_database_path),
+        .missing => {},
+    }
+}
+
 /// Install the identity-keyed cached artifact at `cached_artifact_path`,
 /// its symbol table sidecar, and its debug-symbol bundle when
 /// `debug_symbols_required`, at the installed path `output_path`.
@@ -4267,8 +4490,7 @@ fn installCachedManifestArtifact(
     debug_symbols_required: bool,
 ) !void {
     if (!std.mem.eql(u8, cached_artifact_path, output_path)) {
-        try copyFileCwd(cached_artifact_path, output_path);
-        try mirrorSymbolTableSidecar(allocator, cached_artifact_path, output_path);
+        try copyArtifactWithCompanions(allocator, cached_artifact_path, output_path);
     }
     if (debug_symbols_required) {
         const cached_dsym_path = try debugSymbolBundlePath(allocator, cached_artifact_path);
@@ -4279,25 +4501,24 @@ fn installCachedManifestArtifact(
     }
 }
 
-/// Publish the artifact linked at `output_path`, its symbol table sidecar,
+/// Publish the artifact linked at `link_path`, its symbol table sidecar,
 /// and its debug-symbol bundle when `config` needs one, into the
 /// identity-keyed cache entry `cached_artifact_path`.
 fn publishManifestArtifactToCache(
     allocator: std.mem.Allocator,
     config: zap.builder.BuildConfig,
-    output_path: []const u8,
+    link_path: []const u8,
     cached_artifact_path: []const u8,
 ) !void {
-    if (!std.mem.eql(u8, output_path, cached_artifact_path)) {
-        try copyFileCwd(output_path, cached_artifact_path);
-        try mirrorSymbolTableSidecar(allocator, output_path, cached_artifact_path);
+    if (!std.mem.eql(u8, link_path, cached_artifact_path)) {
+        try copyArtifactWithCompanions(allocator, link_path, cached_artifact_path);
     }
     if (needsDarwinDebugSymbols(config)) {
-        const output_dsym_path = try debugSymbolBundlePath(allocator, output_path);
-        defer allocator.free(output_dsym_path);
+        const linked_dsym_path = try debugSymbolBundlePath(allocator, link_path);
+        defer allocator.free(linked_dsym_path);
         const cached_dsym_path = try debugSymbolBundlePath(allocator, cached_artifact_path);
         defer allocator.free(cached_dsym_path);
-        try copyTreeCwd(allocator, output_dsym_path, cached_dsym_path);
+        try copyTreeCwd(allocator, linked_dsym_path, cached_dsym_path);
     }
 }
 
@@ -4407,6 +4628,30 @@ test "manifest artifact publish and install remove a stale sidecar when the sour
     try std.testing.expectEqual(CachedArtifactAccessResult.missing, try symbolTableSidecarFileAccess(paths.installed_sidecar));
 }
 
+test "manifest artifact publish then install carry the debug database of a Windows program" {
+    const allocator = std.testing.allocator;
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try ManifestSidecarTestPaths.init(allocator, tmp_dir);
+    defer paths.deinit(allocator);
+
+    // The linker leaves out the extension of the program, if it has one.
+    try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = paths.link_artifact, .data = "binary" });
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "link/app.pdb", .data = "database" });
+    const database_of_an_exe = try debugDatabasePath(allocator, "zap-out/bin/app.exe");
+    defer allocator.free(database_of_an_exe);
+    try std.testing.expectEqualStrings("zap-out/bin/app.pdb", database_of_an_exe);
+
+    try publishManifestArtifactToCache(allocator, manifestSymbolTableSidecarTestConfig(), paths.link_artifact, paths.cached_artifact);
+    try installCachedManifestArtifact(allocator, paths.cached_artifact, paths.installed_artifact, false);
+    const installed_database = try debugDatabasePath(allocator, paths.installed_artifact);
+    defer allocator.free(installed_database);
+    try expectFileContents(allocator, installed_database, "database");
+}
+
 const DarwinDebugSymbolError = error{
     OutOfMemory,
     DsymutilFailed,
@@ -4464,18 +4709,20 @@ fn generateDarwinDebugSymbols(
     }
 }
 
-fn generateDarwinDebugSymbolsOrExit(
+/// Extract the debug symbols that `config` needs beside the artifact. When
+/// this fails, the user has read why.
+fn generateRequiredDarwinDebugSymbols(
     alloc: std.mem.Allocator,
     config: zap.builder.BuildConfig,
     artifact_path: []const u8,
     progress: ?*zap.progress.Reporter,
-) void {
+) DarwinDebugSymbolError!void {
     if (!needsDarwinDebugSymbols(config)) return;
     generateDarwinDebugSymbols(alloc, artifact_path, progress) catch |err| {
         if (err == error.OutOfMemory) {
             std.debug.print("Error: out of memory generating debug symbols for {s}\n", .{artifact_path});
         }
-        std.process.exit(1);
+        return err;
     };
     // Phase 0 Gap D: when the user asked for `-Ddebug-info=split`,
     // the Mach-O contract is "stripped main binary + sibling .dSYM".
@@ -4484,7 +4731,13 @@ fn generateDarwinDebugSymbolsOrExit(
     // the dSYM exists, strip those bytes so the published binary
     // matches the documented split shape.
     if (needsDarwinDebugMapStripAfterDsymutil(config)) {
-        stripDarwinDebugMapOrExit(alloc, artifact_path, progress);
+        stripDarwinDebugMap(alloc, artifact_path, progress) catch |err| {
+            std.debug.print(
+                "Error: post-dsymutil strip failed for split artifact {s}: {s}\n",
+                .{ artifact_path, @errorName(err) },
+            );
+            return err;
+        };
     }
 }
 
@@ -4522,20 +4775,6 @@ fn stripDarwinDebugMap(
         printProcessOutput(result.stdout, result.stderr);
         return error.DebugSymbolPublishFailed;
     }
-}
-
-fn stripDarwinDebugMapOrExit(
-    alloc: std.mem.Allocator,
-    artifact_path: []const u8,
-    progress: ?*zap.progress.Reporter,
-) void {
-    stripDarwinDebugMap(alloc, artifact_path, progress) catch |err| {
-        std.debug.print(
-            "Error: post-dsymutil strip failed for split artifact {s}: {s}\n",
-            .{ artifact_path, @errorName(err) },
-        );
-        std.process.exit(1);
-    };
 }
 
 fn cleanupRedundantStagedDebugSymbols(staged_dsym_path: []const u8) DarwinDebugSymbolError!void {
@@ -5155,26 +5394,23 @@ fn tryManifestSnapshotHit(
     progress: ?*zap.progress.Reporter,
     progress_node: ?zap.progress.Node,
 ) !?BuildArtifact {
-    var stable_snapshot = build_cache.readStableSnapshot(scratch_allocator, snapshot_path) catch |err| switch (err) {
-        error.FileNotFound => {
-            if (progress_node) |node| node.cacheMiss("snapshot", "snapshot_missing");
-            incrementalTrace("manifest-snapshot result=miss reason=snapshot_missing path={s}", .{snapshot_path});
-            return null;
-        },
-        else => {
+    var snapshot = build_cache.readSnapshot(scratch_allocator, snapshot_path) catch |err| {
+        const reason = build_cache.whyCacheFileIsUnusable(err) orelse {
             incrementalTrace(
                 "manifest-snapshot result=error reason={s} path={s}",
                 .{ @errorName(err), snapshot_path },
             );
             return err;
-        },
+        };
+        if (progress_node) |node| node.cacheMiss("snapshot", reason);
+        incrementalTrace("manifest-snapshot result=miss reason={s} path={s}", .{ reason, snapshot_path });
+        return null;
     };
-    defer stable_snapshot.deinit(scratch_allocator);
+    defer snapshot.deinit(scratch_allocator);
 
     var validation_stats: build_cache.ValidationStats = .{};
-    switch (try build_cache.validateSnapshot(scratch_allocator, stable_snapshot.snapshot, .{
+    switch (try build_cache.validateSnapshot(scratch_allocator, snapshot, .{
         .invocation_identity = invocation_identity,
-        .snapshot_mtime_nanos = stable_snapshot.mtime_nanos,
         .stats = &validation_stats,
     })) {
         .valid => {},
@@ -5205,9 +5441,9 @@ fn tryManifestSnapshotHit(
 
     installCachedManifestArtifact(
         scratch_allocator,
-        stable_snapshot.snapshot.cached_artifact_path,
-        stable_snapshot.snapshot.output_path,
-        stable_snapshot.snapshot.debug_symbols_required,
+        snapshot.cached_artifact_path,
+        snapshot.output_path,
+        snapshot.debug_symbols_required,
     ) catch |err| {
         incrementalTrace(
             "manifest-snapshot result=error reason=install_failed:{s} path={s}",
@@ -5219,30 +5455,26 @@ fn tryManifestSnapshotHit(
     if (progress_node) |node| node.cacheHit("snapshot", snapshot_path);
     incrementalTrace(
         "manifest-snapshot result=hit path={s} output={s}",
-        .{ snapshot_path, stable_snapshot.snapshot.output_path },
+        .{ snapshot_path, snapshot.output_path },
     );
     if (progress) |reporter| {
-        reporter.event("[cached] {s}\n", .{stable_snapshot.snapshot.output_path});
+        reporter.event("[cached] {s}\n", .{snapshot.output_path});
     } else {
-        std.debug.print("[cached] {s}\n", .{stable_snapshot.snapshot.output_path});
+        std.debug.print("[cached] {s}\n", .{snapshot.output_path});
     }
-    const path = try artifact_allocator.dupe(u8, stable_snapshot.snapshot.output_path);
-    errdefer artifact_allocator.free(path);
-    const target = if (stable_snapshot.snapshot.target) |target_path| blk: {
-        break :blk try artifact_allocator.dupe(u8, target_path);
-    } else null;
-    errdefer if (target) |target_value| artifact_allocator.free(target_value);
-    const pipeline = try configPipelineFromBuildCache(artifact_allocator, stable_snapshot.snapshot.pipeline);
-    errdefer if (pipeline) |pipeline_value| freeBuildPipeline(artifact_allocator, pipeline_value);
-    return .{
-        .path = path,
-        .kind = configKindFromBuildCache(stable_snapshot.snapshot.kind),
-        .target = target,
-        .pipeline = pipeline,
-    };
+    const pipeline = try configPipelineFromBuildCache(scratch_allocator, snapshot.pipeline);
+    defer if (pipeline) |pipeline_value| freeBuildPipeline(scratch_allocator, pipeline_value);
+    return try makeBuildArtifact(
+        artifact_allocator,
+        snapshot.output_path,
+        snapshot.cached_artifact_path,
+        configKindFromBuildCache(snapshot.kind),
+        snapshot.target,
+        pipeline,
+    );
 }
 
-test "manifest snapshot hit propagates stable snapshot read allocation failures" {
+test "manifest snapshot hit propagates snapshot read allocation failures" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -5276,6 +5508,46 @@ test "manifest snapshot hit propagates stable snapshot read allocation failures"
         ),
     );
     try std.testing.expect(failing_allocator.has_induced_failure);
+}
+
+test "a cached program is installed for the user and run from its cache entry" {
+    const allocator = std.testing.allocator;
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
+    defer allocator.free(cached_artifact_path);
+    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
+    defer allocator.free(output_path);
+    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/target.build-plan" });
+    defer allocator.free(snapshot_path);
+
+    try tmp_dir.dir.createDirPath(global_io, ".zap-cache/o/abcd");
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "this program" });
+    // Another build has installed its program there, and can do so again at any
+    // moment.
+    try tmp_dir.dir.createDirPath(global_io, "zap-out/bin");
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "zap-out/bin/app", .data = "another program" });
+    const invocation_identity = testBuildCacheDigest(1);
+    try build_cache.writeSnapshotAtomic(allocator, snapshot_path, .{
+        .invocation_identity = invocation_identity,
+        .cache_key_hex = "abcd",
+        .cached_artifact_path = cached_artifact_path,
+        .output_path = output_path,
+        .kind = .bin,
+        .debug_symbols_required = false,
+    });
+
+    const artifact = (try tryManifestSnapshotHit(allocator, allocator, snapshot_path, invocation_identity, null, null)) orelse
+        return error.TestExpectedHit;
+    defer artifact.deinit(allocator);
+    try std.testing.expectEqualStrings(output_path, artifact.path);
+    try expectFileContents(allocator, output_path, "this program");
+    try std.testing.expectEqualStrings(cached_artifact_path, artifact.run_path);
 }
 
 test "manifest snapshot hit propagates cached artifact installation failures" {
@@ -5344,72 +5616,98 @@ fn manifestEvalCachePath(
 
 fn tryReadManifestEvalCache(
     allocator: std.mem.Allocator,
-    scratch_allocator: std.mem.Allocator,
+    build_reader: *build_inputs.Reader,
     path: []const u8,
     invocation_identity: build_cache.InvocationIdentity,
 ) !?CachedManifestEval {
-    return readManifestEvalCache(allocator, scratch_allocator, path, invocation_identity) catch |err| {
-        switch (err) {
-            error.FileNotFound,
-            error.StaleManifestEvalCache,
-            => {
-                incrementalTrace(
-                    "manifest-eval-cache result=miss reason={s} path={s}",
-                    .{ @errorName(err), path },
-                );
-                return null;
-            },
-            else => {
-                incrementalTrace(
-                    "manifest-eval-cache result=error reason={s} path={s}",
-                    .{ @errorName(err), path },
-                );
-                return err;
-            },
-        }
+    return readManifestEvalCache(allocator, build_reader, path, invocation_identity) catch |err| {
+        const maybe_reason = if (err == error.StaleManifestEvalCache) "stale" else build_cache.whyCacheFileIsUnusable(err);
+        const reason = maybe_reason orelse {
+            incrementalTrace(
+                "manifest-eval-cache result=error reason={s} path={s}",
+                .{ @errorName(err), path },
+            );
+            return err;
+        };
+        incrementalTrace("manifest-eval-cache result=miss reason={s} path={s}", .{ reason, path });
+        return null;
     };
 }
 
+/// The stored evaluation, if the build that `build_reader` reads for finds all
+/// that it depends on. Then the build depends on all that too.
 fn readManifestEvalCache(
     allocator: std.mem.Allocator,
-    scratch_allocator: std.mem.Allocator,
+    build_reader: *build_inputs.Reader,
     path: []const u8,
     invocation_identity: build_cache.InvocationIdentity,
 ) !CachedManifestEval {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(global_io, path, scratch_allocator, .limited(MAX_MANIFEST_EVAL_CACHE_BYTES));
-    defer scratch_allocator.free(bytes);
-
-    var reader: std.Io.Reader = .fixed(bytes);
-    if (try reader.takeInt(u32, .little) != MANIFEST_EVAL_CACHE_MAGIC) return error.InvalidManifestEvalCache;
-    if (try reader.takeInt(u16, .little) != MANIFEST_EVAL_CACHE_VERSION) return error.InvalidManifestEvalCache;
-
-    var stored_identity: build_cache.InvocationIdentity = undefined;
-    try reader.readSliceAll(&stored_identity);
-    if (!std.mem.eql(u8, stored_identity[0..], invocation_identity[0..])) return error.StaleManifestEvalCache;
+    const bytes = try build_cache.readCacheFile(allocator, path, MAX_MANIFEST_EVAL_CACHE_BYTES);
+    defer allocator.free(bytes);
 
     var cache_arena = std.heap.ArenaAllocator.init(allocator);
     errdefer cache_arena.deinit();
-    const cache_allocator = cache_arena.allocator();
-
-    const config = try readManifestEvalBuildConfig(cache_allocator, &reader);
-    const dependencies = try readManifestEvalCtDependencies(cache_allocator, &reader);
-    const result_hash = try reader.takeInt(u64, .little);
-    if (reader.seek != reader.end) return error.InvalidManifestEvalCache;
-
-    const dependencies_valid = try zap.ctfe.PersistentCache.validateDependencies(scratch_allocator, dependencies, null, null);
-    if (!dependencies_valid) {
-        return error.StaleManifestEvalCache;
-    }
+    const manifest_eval = decodeManifestEval(cache_arena.allocator(), bytes, invocation_identity) catch |err| switch (err) {
+        error.OutOfMemory, error.StaleManifestEvalCache => |decode_err| return decode_err,
+        else => return error.DamagedCacheFile,
+    };
+    if (!try build_reader.takeOver(manifest_eval.dependencies)) return error.StaleManifestEvalCache;
 
     incrementalTrace("manifest-eval-cache result=hit path={s}", .{path});
-    return .{
-        .arena = cache_arena,
-        .eval = .{
-            .config = config,
-            .dependencies = dependencies,
-            .result_hash = result_hash,
-        },
-    };
+    return .{ .arena = cache_arena, .eval = manifest_eval };
+}
+
+/// Reads what `serializeManifestEval` has written.
+fn decodeManifestEval(
+    cache_allocator: std.mem.Allocator,
+    bytes: []const u8,
+    invocation_identity: build_cache.InvocationIdentity,
+) !zap.builder.ManifestEval {
+    var reader: std.Io.Reader = .fixed(bytes);
+    if (try reader.takeInt(u32, .little) != MANIFEST_EVAL_CACHE_MAGIC) return error.InvalidManifestEval;
+    if (try reader.takeInt(u16, .little) != MANIFEST_EVAL_CACHE_VERSION) return error.InvalidManifestEval;
+
+    var stored_identity: build_cache.InvocationIdentity = undefined;
+    try reader.readSliceAll(&stored_identity);
+    // The identity covers the compiler. So an entry of another zap, whose
+    // format can be another one, ends here and needs no version of its own.
+    if (!std.mem.eql(u8, stored_identity[0..], invocation_identity[0..])) return error.StaleManifestEvalCache;
+
+    const config = try plain_value.read(zap.builder.BuildConfig, cache_allocator, &reader);
+    const dependencies = try build_inputs.readDependencies(cache_allocator, &reader);
+    const result_hash = try reader.takeInt(u64, .little);
+    if (reader.seek != reader.end) return error.InvalidManifestEval;
+    return .{ .config = config, .dependencies = dependencies, .result_hash = result_hash };
+}
+
+/// The evaluation of `build_source` for one target: the stored one, if the build
+/// finds all that it depends on, or else a new one, which is stored. The result
+/// lives in `alloc`, an arena.
+fn storedOrNewManifestEval(
+    alloc: std.mem.Allocator,
+    build_reader: *build_inputs.Reader,
+    path: []const u8,
+    invocation_identity: build_cache.InvocationIdentity,
+    build_source: []const u8,
+    target_name: []const u8,
+    build_opts: std.StringHashMapUnmanaged([]const u8),
+    build_overrides: BuildOverrides,
+    zap_lib_dir: ?[]const u8,
+    progress: ?*zap.progress.Reporter,
+) !zap.builder.ManifestEval {
+    if (try tryReadManifestEvalCache(alloc, build_reader, path, invocation_identity)) |stored| return stored.eval;
+    const evaluated = try zap.builder.ctfeManifestDetailedWithProgress(
+        alloc,
+        build_reader,
+        build_source,
+        target_name,
+        build_overrides.target,
+        build_opts,
+        zap_lib_dir,
+        progress,
+    );
+    try writeRequiredManifestEvalCache(alloc, path, invocation_identity, evaluated);
+    return evaluated;
 }
 
 fn writeManifestEvalCache(
@@ -5457,43 +5755,6 @@ const ManifestEvalCacheFileWriter = struct {
     }
 };
 
-const ManifestEvalCacheSerializer = struct {
-    allocator: std.mem.Allocator,
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
-
-    fn init(allocator: std.mem.Allocator) ManifestEvalCacheSerializer {
-        return .{ .allocator = allocator };
-    }
-
-    fn deinit(self: *ManifestEvalCacheSerializer) void {
-        self.bytes.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    fn written(self: *const ManifestEvalCacheSerializer) []const u8 {
-        return self.bytes.items;
-    }
-
-    fn writeAll(self: *ManifestEvalCacheSerializer, bytes: []const u8) !void {
-        try self.bytes.appendSlice(self.allocator, bytes);
-    }
-
-    fn writeByte(self: *ManifestEvalCacheSerializer, byte: u8) !void {
-        try self.bytes.append(self.allocator, byte);
-    }
-
-    fn writeInt(
-        self: *ManifestEvalCacheSerializer,
-        comptime Int: type,
-        value: Int,
-        endian: std.builtin.Endian,
-    ) !void {
-        var bytes: [@sizeOf(Int)]u8 = undefined;
-        std.mem.writeInt(Int, &bytes, value, endian);
-        try self.writeAll(&bytes);
-    }
-};
-
 fn writeManifestEvalCacheWithWriter(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -5501,386 +5762,24 @@ fn writeManifestEvalCacheWithWriter(
     manifest_eval: zap.builder.ManifestEval,
     file_writer: anytype,
 ) !void {
-    var serialized = ManifestEvalCacheSerializer.init(allocator);
+    var serialized: std.Io.Writer.Allocating = .init(allocator);
     defer serialized.deinit();
-
-    try serialized.writeInt(u32, MANIFEST_EVAL_CACHE_MAGIC, .little);
-    try serialized.writeInt(u16, MANIFEST_EVAL_CACHE_VERSION, .little);
-    try serialized.writeAll(&invocation_identity);
-    try writeManifestEvalBuildConfig(&serialized, manifest_eval.config);
-    try writeManifestEvalCtDependencies(&serialized, manifest_eval.dependencies);
-    try serialized.writeInt(u64, manifest_eval.result_hash, .little);
-
+    serializeManifestEval(&serialized.writer, invocation_identity, manifest_eval) catch return error.OutOfMemory;
     try file_writer.writeFileAtomic(allocator, path, serialized.written());
     incrementalTrace("manifest-eval-cache result=write path={s}", .{path});
 }
 
-fn writeManifestEvalString(writer: *ManifestEvalCacheSerializer, value: []const u8) !void {
-    const len = std.math.cast(u32, value.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, len, .little);
-    try writer.writeAll(value);
-}
-
-fn readManifestEvalString(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]const u8 {
-    const len = try reader.takeInt(u32, .little);
-    const out = try allocator.alloc(u8, len);
-    errdefer allocator.free(out);
-    try reader.readSliceAll(out);
-    return out;
-}
-
-fn writeManifestEvalOptionalString(writer: *ManifestEvalCacheSerializer, value: ?[]const u8) !void {
-    try writer.writeByte(if (value != null) 1 else 0);
-    if (value) |some| try writeManifestEvalString(writer, some);
-}
-
-fn readManifestEvalOptionalString(allocator: std.mem.Allocator, reader: *std.Io.Reader) !?[]const u8 {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => null,
-        1 => try readManifestEvalString(allocator, reader),
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalBool(writer: *ManifestEvalCacheSerializer, value: bool) !void {
-    try writer.writeByte(if (value) 1 else 0);
-}
-
-fn readManifestEvalBool(reader: *std.Io.Reader) !bool {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => false,
-        1 => true,
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalStringSlice(writer: *ManifestEvalCacheSerializer, values: []const []const u8) !void {
-    const count = std.math.cast(u32, values.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    for (values) |value| try writeManifestEvalString(writer, value);
-}
-
-fn readManifestEvalStringSlice(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]const []const u8 {
-    const count = try reader.takeInt(u32, .little);
-    const values = try allocator.alloc([]const u8, count);
-    for (values) |*value| {
-        value.* = try readManifestEvalString(allocator, reader);
-    }
-    return values;
-}
-
-fn readManifestEvalBuildKind(reader: *std.Io.Reader) !zap.builder.BuildConfig.Kind {
-    return switch (try reader.takeInt(u8, .little)) {
-        @intFromEnum(zap.builder.BuildConfig.Kind.bin) => .bin,
-        @intFromEnum(zap.builder.BuildConfig.Kind.lib) => .lib,
-        @intFromEnum(zap.builder.BuildConfig.Kind.obj) => .obj,
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn readManifestEvalOptimize(reader: *std.Io.Reader) !zap.builder.BuildConfig.Optimize {
-    return switch (try reader.takeInt(u8, .little)) {
-        @intFromEnum(zap.builder.BuildConfig.Optimize.debug) => .debug,
-        @intFromEnum(zap.builder.BuildConfig.Optimize.release_safe) => .release_safe,
-        @intFromEnum(zap.builder.BuildConfig.Optimize.release_fast) => .release_fast,
-        @intFromEnum(zap.builder.BuildConfig.Optimize.release_small) => .release_small,
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalOptionalDebugInfo(
-    writer: *ManifestEvalCacheSerializer,
-    value: ?zap.builder.BuildConfig.DebugInfo,
-) !void {
-    try writer.writeByte(if (value != null) 1 else 0);
-    if (value) |some| try writer.writeByte(@intFromEnum(some));
-}
-
-fn readManifestEvalOptionalDebugInfo(reader: *std.Io.Reader) !?zap.builder.BuildConfig.DebugInfo {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => null,
-        1 => switch (try reader.takeInt(u8, .little)) {
-            @intFromEnum(zap.builder.BuildConfig.DebugInfo.full) => .full,
-            @intFromEnum(zap.builder.BuildConfig.DebugInfo.split) => .split,
-            @intFromEnum(zap.builder.BuildConfig.DebugInfo.none) => .none,
-            else => error.InvalidManifestEvalCache,
-        },
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalOptionalBool(writer: *ManifestEvalCacheSerializer, value: ?bool) !void {
-    try writer.writeByte(if (value != null) 1 else 0);
-    if (value) |some| try writeManifestEvalBool(writer, some);
-}
-
-fn readManifestEvalOptionalBool(reader: *std.Io.Reader) !?bool {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => null,
-        1 => try readManifestEvalBool(reader),
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalBuildConfigDeps(
-    writer: *ManifestEvalCacheSerializer,
-    deps: []const zap.builder.BuildConfig.Dep,
-) !void {
-    const count = std.math.cast(u32, deps.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    for (deps) |dep| {
-        try writeManifestEvalString(writer, dep.name);
-        switch (dep.source) {
-            .path => |path| {
-                try writer.writeByte(1);
-                try writeManifestEvalString(writer, path);
-            },
-            .git => |git| {
-                try writer.writeByte(2);
-                try writeManifestEvalString(writer, git.url);
-                try writeManifestEvalOptionalString(writer, git.tag);
-                try writeManifestEvalOptionalString(writer, git.branch);
-                try writeManifestEvalOptionalString(writer, git.rev);
-            },
-        }
-        try writeManifestEvalOptionalString(writer, dep.local_override);
-    }
-}
-
-fn readManifestEvalBuildConfigDeps(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) ![]const zap.builder.BuildConfig.Dep {
-    const count = try reader.takeInt(u32, .little);
-    const deps = try allocator.alloc(zap.builder.BuildConfig.Dep, count);
-    for (deps) |*dep| {
-        const name = try readManifestEvalString(allocator, reader);
-        const source: zap.builder.BuildConfig.DepSource = switch (try reader.takeInt(u8, .little)) {
-            1 => .{ .path = try readManifestEvalString(allocator, reader) },
-            2 => .{ .git = .{
-                .url = try readManifestEvalString(allocator, reader),
-                .tag = try readManifestEvalOptionalString(allocator, reader),
-                .branch = try readManifestEvalOptionalString(allocator, reader),
-                .rev = try readManifestEvalOptionalString(allocator, reader),
-            } },
-            else => return error.InvalidManifestEvalCache,
-        };
-        dep.* = .{
-            .name = name,
-            .source = source,
-            .local_override = try readManifestEvalOptionalString(allocator, reader),
-        };
-    }
-    return deps;
-}
-
-fn writeManifestEvalBuildOpts(
-    writer: *ManifestEvalCacheSerializer,
-    build_opts: std.StringHashMapUnmanaged([]const u8),
-) !void {
-    const count = std.math.cast(u32, build_opts.count()) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    var iterator = build_opts.iterator();
-    while (iterator.next()) |entry| {
-        try writeManifestEvalString(writer, entry.key_ptr.*);
-        try writeManifestEvalString(writer, entry.value_ptr.*);
-    }
-}
-
-fn readManifestEvalBuildOpts(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) !std.StringHashMapUnmanaged([]const u8) {
-    var build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    const count = try reader.takeInt(u32, .little);
-    try build_opts.ensureUnusedCapacity(allocator, count);
-    var index: u32 = 0;
-    while (index < count) : (index += 1) {
-        const key = try readManifestEvalString(allocator, reader);
-        const value = try readManifestEvalString(allocator, reader);
-        build_opts.putAssumeCapacity(key, value);
-    }
-    return build_opts;
-}
-
-fn writeManifestEvalMemoryManager(
-    writer: *ManifestEvalCacheSerializer,
-    memory_manager: ?zap.builder.BuildConfig.MemoryManager,
-) !void {
-    try writer.writeByte(if (memory_manager != null) 1 else 0);
-    const manager = memory_manager orelse return;
-    try writeManifestEvalString(writer, manager.type_name);
-    try writeManifestEvalOptionalString(writer, manager.adapter_source_path);
-}
-
-fn readManifestEvalMemoryManager(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) !?zap.builder.BuildConfig.MemoryManager {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => null,
-        1 => .{
-            .type_name = try readManifestEvalString(allocator, reader),
-            .adapter_source_path = try readManifestEvalOptionalString(allocator, reader),
-        },
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalDocGroups(
-    writer: *ManifestEvalCacheSerializer,
-    doc_groups: []const zap.builder.BuildConfig.DocGroup,
-) !void {
-    const count = std.math.cast(u32, doc_groups.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    for (doc_groups) |group| {
-        try writeManifestEvalString(writer, group.name);
-        try writeManifestEvalStringSlice(writer, group.pages);
-    }
-}
-
-fn readManifestEvalDocGroups(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) ![]const zap.builder.BuildConfig.DocGroup {
-    const count = try reader.takeInt(u32, .little);
-    const groups = try allocator.alloc(zap.builder.BuildConfig.DocGroup, count);
-    for (groups) |*group| {
-        group.* = .{
-            .name = try readManifestEvalString(allocator, reader),
-            .pages = try readManifestEvalStringSlice(allocator, reader),
-        };
-    }
-    return groups;
-}
-
-fn writeManifestEvalBuildConfig(
-    writer: *ManifestEvalCacheSerializer,
-    config: zap.builder.BuildConfig,
-) !void {
-    try writeManifestEvalString(writer, config.name);
-    try writeManifestEvalString(writer, config.version);
-    try writer.writeByte(@intFromEnum(config.kind));
-    try writeManifestEvalOptionalString(writer, config.root);
-    try writeManifestEvalOptionalString(writer, config.asset_name);
-    try writer.writeByte(@intFromEnum(config.optimize));
-    try writeManifestEvalOptionalDebugInfo(writer, config.debug_info);
-    try writeManifestEvalOptionalBool(writer, config.frame_pointers);
-    try writeManifestEvalOptionalString(writer, config.target);
-    try writeManifestEvalOptionalString(writer, config.cpu);
-    try writeManifestEvalStringSlice(writer, config.paths);
-    try writeManifestEvalBuildConfigDeps(writer, config.deps);
-    try writeManifestEvalBuildOpts(writer, config.build_opts);
-    try writeManifestEvalMemoryManager(writer, config.memory_manager);
-    try writer.writeInt(i64, config.test_timeout, .little);
-    try writeManifestEvalOptionalString(writer, config.error_style);
-    try writeManifestEvalBool(writer, config.multiline_errors);
-    try writeManifestEvalOptionalString(writer, config.source_url);
-    try writeManifestEvalOptionalString(writer, config.landing_page);
-    try writeManifestEvalDocGroups(writer, config.doc_groups);
-    try writeDaemonPipeline(writer, config.pipeline);
-}
-
-fn readManifestEvalBuildConfig(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) !zap.builder.BuildConfig {
-    return .{
-        .name = try readManifestEvalString(allocator, reader),
-        .version = try readManifestEvalString(allocator, reader),
-        .kind = try readManifestEvalBuildKind(reader),
-        .root = try readManifestEvalOptionalString(allocator, reader),
-        .asset_name = try readManifestEvalOptionalString(allocator, reader),
-        .optimize = try readManifestEvalOptimize(reader),
-        .debug_info = try readManifestEvalOptionalDebugInfo(reader),
-        .frame_pointers = try readManifestEvalOptionalBool(reader),
-        .target = try readManifestEvalOptionalString(allocator, reader),
-        .cpu = try readManifestEvalOptionalString(allocator, reader),
-        .paths = try readManifestEvalStringSlice(allocator, reader),
-        .deps = try readManifestEvalBuildConfigDeps(allocator, reader),
-        .build_opts = try readManifestEvalBuildOpts(allocator, reader),
-        .memory_manager = try readManifestEvalMemoryManager(allocator, reader),
-        .test_timeout = try reader.takeInt(i64, .little),
-        .error_style = try readManifestEvalOptionalString(allocator, reader),
-        .multiline_errors = try readManifestEvalBool(reader),
-        .source_url = try readManifestEvalOptionalString(allocator, reader),
-        .landing_page = try readManifestEvalOptionalString(allocator, reader),
-        .doc_groups = try readManifestEvalDocGroups(allocator, reader),
-        .pipeline = try readDaemonPipeline(allocator, reader),
-    };
-}
-
-fn writeManifestEvalCtDependencies(
-    writer: *ManifestEvalCacheSerializer,
-    dependencies: []const zap.ctfe.CtDependency,
-) !void {
-    const count = std.math.cast(u32, dependencies.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    for (dependencies) |dependency| {
-        switch (dependency) {
-            .file => |file| {
-                try writer.writeByte(1);
-                try writeManifestEvalString(writer, file.path);
-                try writer.writeInt(u64, file.content_hash, .little);
-            },
-            .env_var => |env_var| {
-                try writer.writeByte(2);
-                try writeManifestEvalString(writer, env_var.name);
-                try writer.writeInt(u64, env_var.value_hash, .little);
-                try writeManifestEvalBool(writer, env_var.present);
-            },
-            .glob => |glob_dep| {
-                try writer.writeByte(3);
-                try writeManifestEvalString(writer, glob_dep.pattern);
-                try writer.writeInt(u64, glob_dep.result_hash, .little);
-            },
-            .reflected_struct => |reflected_struct| {
-                try writer.writeByte(4);
-                try writeManifestEvalString(writer, reflected_struct.struct_name);
-                try writer.writeInt(u64, reflected_struct.interface_hash, .little);
-            },
-            .reflected_source => |reflected_source| {
-                try writer.writeByte(5);
-                try writeManifestEvalStringSlice(writer, reflected_source.paths);
-                try writer.writeInt(u64, reflected_source.graph_hash, .little);
-            },
-        }
-    }
-}
-
-fn readManifestEvalCtDependencies(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) ![]const zap.ctfe.CtDependency {
-    const count = try reader.takeInt(u32, .little);
-    const dependencies = try allocator.alloc(zap.ctfe.CtDependency, count);
-    for (dependencies) |*dependency| {
-        dependency.* = switch (try reader.takeInt(u8, .little)) {
-            1 => .{ .file = .{
-                .path = try readManifestEvalString(allocator, reader),
-                .content_hash = try reader.takeInt(u64, .little),
-            } },
-            2 => .{ .env_var = .{
-                .name = try readManifestEvalString(allocator, reader),
-                .value_hash = try reader.takeInt(u64, .little),
-                .present = try readManifestEvalBool(reader),
-            } },
-            3 => .{ .glob = .{
-                .pattern = try readManifestEvalString(allocator, reader),
-                .result_hash = try reader.takeInt(u64, .little),
-            } },
-            4 => .{ .reflected_struct = .{
-                .struct_name = try readManifestEvalString(allocator, reader),
-                .interface_hash = try reader.takeInt(u64, .little),
-            } },
-            5 => .{ .reflected_source = .{
-                .paths = try readManifestEvalStringSlice(allocator, reader),
-                .graph_hash = try reader.takeInt(u64, .little),
-            } },
-            else => return error.InvalidManifestEvalCache,
-        };
-    }
-    return dependencies;
+fn serializeManifestEval(
+    writer: *std.Io.Writer,
+    invocation_identity: build_cache.InvocationIdentity,
+    manifest_eval: zap.builder.ManifestEval,
+) std.Io.Writer.Error!void {
+    try writer.writeInt(u32, MANIFEST_EVAL_CACHE_MAGIC, .little);
+    try writer.writeInt(u16, MANIFEST_EVAL_CACHE_VERSION, .little);
+    try writer.writeAll(&invocation_identity);
+    try plain_value.write(writer, manifest_eval.config);
+    try build_inputs.writeDependencies(manifest_eval.dependencies, writer);
+    try writer.writeInt(u64, manifest_eval.result_hash, .little);
 }
 
 /// The on-disk artifact filename for `config` — `<name>` for a binary,
@@ -5924,13 +5823,15 @@ const SourceRootLockfileWriter = struct {
     fn writeLockfile(
         _: SourceRootLockfileWriter,
         allocator: std.mem.Allocator,
+        reader: *build_inputs.Reader,
         project_root: []const u8,
         entries: []const zap.lockfile.LockEntry,
     ) !void {
-        try zap.lockfile.writeLockfile(allocator, project_root, entries);
+        try zap.lockfile.writeLockfile(allocator, reader, project_root, entries);
     }
 };
 
+/// The sources of a program. Their texts belong to the reader of the build.
 const ManifestSources = struct {
     allocator: std.mem.Allocator,
     source_roots: []const zap.discovery.SourceRoot,
@@ -5944,12 +5845,9 @@ const ManifestSources = struct {
     source_file_imported_by: std.StringHashMap([]const []const u8),
     source_file_compile_after_globs: std.StringHashMap([]const []const u8),
     source_file_compile_after_files: std.StringHashMap([]const []const u8),
-    mapped_files: []compiler.MappedFile,
 
     fn deinit(self: *ManifestSources) void {
         const allocator = self.allocator;
-        for (self.mapped_files) |*mapped_file| mapped_file.deinit(global_io);
-        allocator.free(self.mapped_files);
         allocator.free(self.source_units);
         for (self.owned_source_paths) |source_path| allocator.free(source_path);
         allocator.free(self.owned_source_paths);
@@ -6695,114 +6593,111 @@ fn optionalSourceRootSkipReason(err: anyerror) ?OptionalSourceRootSkipReason {
     };
 }
 
-fn optionalDirectorySkipReason(path: []const u8) !?OptionalSourceRootSkipReason {
-    var dir = std.Io.Dir.cwd().openDir(global_io, path, .{}) catch |err| {
-        if (optionalSourceRootSkipReason(err)) |reason| return reason;
-        return err;
-    };
-    dir.close(global_io);
-    return null;
-}
+/// The directories in the source root at `root_path`, or why it is none.
+const OptionalSubdirectories = union(enum) {
+    present: []const []const u8,
+    skipped: OptionalSourceRootSkipReason,
 
-fn appendImmediateSubdirectoryRootsFromOpenDir(
-    alloc: std.mem.Allocator,
-    source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
-    root_name: []const u8,
-    root_path: []const u8,
-    dir: std.Io.Dir,
-) !void {
-    const listing = try zap.directory_listing.sorted(alloc, global_io, dir);
-    defer listing.deinit();
-    for (listing.entries) |entry| {
-        if (entry.kind != .directory) continue;
-        if (entry.name.len > 0 and entry.name[0] == '.') continue;
-        const subdir = try std.fs.path.join(alloc, &.{ root_path, entry.name });
-        try source_roots.append(alloc, .{ .name = root_name, .path = subdir });
+    fn list(reader: *build_inputs.Reader, root_path: []const u8) !OptionalSubdirectories {
+        return .{ .present = reader.sourceDirectories(root_path) catch |err| {
+            if (optionalSourceRootSkipReason(err)) |reason| return .{ .skipped = reason };
+            return err;
+        } };
     }
-}
+};
 
 fn appendImmediateSubdirectoryRoots(
     alloc: std.mem.Allocator,
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     root_name: []const u8,
     root_path: []const u8,
+    subdirectories: []const []const u8,
+    extent: build_inputs.SourceExtent,
 ) !void {
-    var dir = try std.Io.Dir.cwd().openDir(global_io, root_path, .{ .iterate = true });
-    defer dir.close(global_io);
-    try appendImmediateSubdirectoryRootsFromOpenDir(alloc, source_roots, root_name, root_path, dir);
+    for (subdirectories) |subdirectory| try source_roots.append(alloc, .{
+        .name = root_name,
+        .path = try std.fs.path.join(alloc, &.{ root_path, subdirectory }),
+        .extent = extent,
+    });
 }
 
 fn appendOptionalSourceRoot(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     root_name: []const u8,
     root_path: []const u8,
 ) !?OptionalSourceRootSkipReason {
-    var dir = std.Io.Dir.cwd().openDir(global_io, root_path, .{}) catch |err| {
-        if (optionalSourceRootSkipReason(err)) |reason| return reason;
-        return err;
-    };
-    defer dir.close(global_io);
-
-    try source_roots.append(alloc, .{ .name = root_name, .path = root_path });
+    switch (try OptionalSubdirectories.list(reader, root_path)) {
+        .present => try source_roots.append(alloc, .{ .name = root_name, .path = root_path }),
+        .skipped => |reason| return reason,
+    }
     return null;
 }
 
+/// Appends a directory of the project's own, whose tree holds sources, and each
+/// directory in it.
 fn appendOptionalSourceRootWithSubdirs(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     root_name: []const u8,
     root_path: []const u8,
 ) !?OptionalSourceRootSkipReason {
-    var dir = std.Io.Dir.cwd().openDir(global_io, root_path, .{ .iterate = true }) catch |err| {
-        if (optionalSourceRootSkipReason(err)) |reason| return reason;
-        return err;
-    };
-    defer dir.close(global_io);
-
-    try source_roots.append(alloc, .{ .name = root_name, .path = root_path });
-    try appendImmediateSubdirectoryRootsFromOpenDir(alloc, source_roots, root_name, root_path, dir);
+    switch (try OptionalSubdirectories.list(reader, root_path)) {
+        .present => |subdirectories| {
+            try source_roots.append(alloc, .{ .name = root_name, .path = root_path });
+            try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, root_path, subdirectories, .directory);
+        },
+        .skipped => |reason| return reason,
+    }
     return null;
 }
 
 fn appendPackageSourceRoots(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     root_name: []const u8,
     package_dir: []const u8,
 ) !void {
     const lib_dir = try std.fs.path.join(alloc, &.{ package_dir, "lib" });
-    const selected_root = if (try optionalDirectorySkipReason(lib_dir) == null) lib_dir else package_dir;
+    const selected_root, const subdirectories = switch (try OptionalSubdirectories.list(reader, lib_dir)) {
+        .present => |subdirectories| .{ lib_dir, subdirectories },
+        .skipped => .{ package_dir, try reader.sourceDirectories(package_dir) },
+    };
     try source_roots.append(alloc, .{ .name = root_name, .path = selected_root });
-    try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, selected_root);
+    try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, selected_root, subdirectories, .tree);
 }
 
 fn appendProjectSourceRoots(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     project_root: []const u8,
 ) !void {
     const lib_dir = try std.fs.path.join(alloc, &.{ project_root, "lib" });
-    _ = try appendOptionalSourceRootWithSubdirs(alloc, source_roots, "project", lib_dir);
+    _ = try appendOptionalSourceRootWithSubdirs(alloc, reader, source_roots, "project", lib_dir);
 
     const test_dir = try std.fs.path.join(alloc, &.{ project_root, "test" });
-    _ = try appendOptionalSourceRootWithSubdirs(alloc, source_roots, "project", test_dir);
+    _ = try appendOptionalSourceRootWithSubdirs(alloc, reader, source_roots, "project", test_dir);
 
     const tools_dir = try std.fs.path.join(alloc, &.{ project_root, "tools" });
-    _ = try appendOptionalSourceRootWithSubdirs(alloc, source_roots, "project", tools_dir);
+    _ = try appendOptionalSourceRootWithSubdirs(alloc, reader, source_roots, "project", tools_dir);
 
-    try source_roots.append(alloc, .{ .name = "project", .path = project_root });
+    try source_roots.append(alloc, .{ .name = "project", .path = project_root, .extent = .directory });
 }
 
 fn appendZapStdlibSourceRoots(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     zap_lib_dir: ?[]const u8,
 ) !void {
     const zap_lib = zap_lib_dir orelse return;
     try source_roots.append(alloc, .{ .name = "zap_stdlib", .path = zap_lib });
     const zap_subdir = try std.fs.path.join(alloc, &.{ zap_lib, "zap" });
-    _ = try appendOptionalSourceRoot(alloc, source_roots, "zap_stdlib", zap_subdir);
+    _ = try appendOptionalSourceRoot(alloc, reader, source_roots, "zap_stdlib", zap_subdir);
 }
 
 fn lockEntryChanged(previous: zap.lockfile.LockEntry, current: zap.lockfile.LockEntry) bool {
@@ -6821,6 +6716,7 @@ fn lockEntryMissingOrChanged(previous: ?zap.lockfile.LockEntry, current: zap.loc
 
 fn resolveManifestSourceRoots(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     project_root: []const u8,
     config: zap.builder.BuildConfig,
     zap_lib_dir: ?[]const u8,
@@ -6828,6 +6724,7 @@ fn resolveManifestSourceRoots(
 ) ![]const zap.discovery.SourceRoot {
     return resolveManifestSourceRootsWithLockfileWriter(
         alloc,
+        reader,
         project_root,
         config,
         zap_lib_dir,
@@ -6838,6 +6735,7 @@ fn resolveManifestSourceRoots(
 
 fn resolveManifestSourceRootsWithLockfileWriter(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     project_root: []const u8,
     config: zap.builder.BuildConfig,
     zap_lib_dir: ?[]const u8,
@@ -6845,12 +6743,12 @@ fn resolveManifestSourceRootsWithLockfileWriter(
     lockfile_writer: anytype,
 ) ![]const zap.discovery.SourceRoot {
     var source_roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
-    try appendProjectSourceRoots(alloc, &source_roots, project_root);
+    try appendProjectSourceRoots(alloc, reader, &source_roots, project_root);
 
     var lockfile: ?zap.lockfile.OwnedLockfile = null;
     defer if (lockfile) |*owned| owned.deinit();
     var lockfile_present = false;
-    const read_result = try zap.lockfile.readLockfile(alloc, project_root);
+    const read_result = try zap.lockfile.readLockfile(alloc, reader, project_root);
     switch (read_result) {
         .absent => {},
         .present => |owned| {
@@ -6905,7 +6803,7 @@ fn resolveManifestSourceRootsWithLockfileWriter(
 
         if (dep.local_override) |override_path| {
             const dep_dir = try std.fs.path.join(alloc, &.{ project_root, override_path });
-            try appendPackageSourceRoots(alloc, &source_roots, dep_name, dep_dir);
+            try appendPackageSourceRoots(alloc, reader, &source_roots, dep_name, dep_dir);
             const new_lock_entry = zap.lockfile.LockEntry{
                 .name = dep.name,
                 .source_type = "path",
@@ -6925,7 +6823,7 @@ fn resolveManifestSourceRootsWithLockfileWriter(
         switch (dep.source) {
             .path => |dep_path| {
                 const dep_dir = try std.fs.path.join(alloc, &.{ project_root, dep_path });
-                try appendPackageSourceRoots(alloc, &source_roots, dep_name, dep_dir);
+                try appendPackageSourceRoots(alloc, reader, &source_roots, dep_name, dep_dir);
                 const new_lock_entry = zap.lockfile.LockEntry{
                     .name = dep.name,
                     .source_type = "path",
@@ -6942,7 +6840,7 @@ fn resolveManifestSourceRootsWithLockfileWriter(
                 const result = git_results[git_result_index];
                 git_result_index += 1;
 
-                try appendPackageSourceRoots(alloc, &source_roots, dep_name, result.path);
+                try appendPackageSourceRoots(alloc, reader, &source_roots, dep_name, result.path);
 
                 const ref = git.tag orelse git.branch orelse git.rev;
                 const new_lock_entry = zap.lockfile.LockEntry{
@@ -6964,20 +6862,11 @@ fn resolveManifestSourceRootsWithLockfileWriter(
     }
 
     if (options.write_lockfile and (!lockfile_present or lockfile_changed)) {
-        try lockfile_writer.writeLockfile(alloc, project_root, new_lock_entries.items);
+        try lockfile_writer.writeLockfile(alloc, reader, project_root, new_lock_entries.items);
     }
 
-    try appendZapStdlibSourceRoots(alloc, &source_roots, zap_lib_dir);
+    try appendZapStdlibSourceRoots(alloc, reader, &source_roots, zap_lib_dir);
     return source_roots.items;
-}
-
-fn sourceRootShouldScanRecursively(root: zap.discovery.SourceRoot) bool {
-    const basename = std.fs.path.basename(root.path);
-    return std.mem.eql(u8, basename, "lib") or
-        std.mem.eql(u8, basename, "test") or
-        std.mem.eql(u8, basename, "tools") or
-        std.mem.startsWith(u8, root.name, "dep:") or
-        std.mem.eql(u8, root.name, "zap_stdlib");
 }
 
 fn deinitOwnedPathSet(alloc: std.mem.Allocator, paths: *std.StringHashMap(void)) void {
@@ -7024,22 +6913,18 @@ fn appendUniqueOwnedSourcePath(
     return true;
 }
 
-fn appendImmediateProjectZapFiles(
+/// Appends the source files of `root` that are not in `discovered` yet. A
+/// build.zap is no source.
+fn appendSourceFilesInRoot(
     alloc: std.mem.Allocator,
-    root_path: []const u8,
+    reader: *build_inputs.Reader,
+    root: zap.discovery.SourceRoot,
     source_files: *std.ArrayListUnmanaged([]const u8),
     discovered: *std.StringHashMap(void),
 ) !void {
-    var dir = try std.Io.Dir.cwd().openDir(global_io, root_path, .{ .iterate = true });
-    defer dir.close(global_io);
-    const listing = try zap.directory_listing.sorted(alloc, global_io, dir);
-    defer listing.deinit();
-    for (listing.entries) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
-        if (std.mem.eql(u8, entry.name, "build.zap")) continue;
-        const file_path = try std.fs.path.join(alloc, &.{ root_path, entry.name });
-        _ = try appendUniqueOwnedSourcePath(alloc, source_files, discovered, file_path);
+    for (try reader.sourceFiles(root.path, root.extent)) |source_file| {
+        if (std.mem.eql(u8, std.fs.path.basename(source_file), "build.zap")) continue;
+        _ = try appendUniqueOwnedSourcePath(alloc, source_files, discovered, try alloc.dupe(u8, source_file));
     }
 }
 
@@ -7113,6 +6998,7 @@ fn projectSourceFileMatchesManifestPaths(
 
 fn appendProtocolAndImplSourceFiles(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: []const zap.discovery.SourceRoot,
     project_root: []const u8,
     manifest_paths: []const []const u8,
@@ -7130,33 +7016,16 @@ fn appendProtocolAndImplSourceFiles(
         try discovered.put(key, {});
     }
     for (source_roots) |root| {
-        const is_project_root = std.mem.eql(u8, root.name, "project");
-        if (sourceRootShouldScanRecursively(root)) {
-            if (is_project_root) {
-                // Honor the manifest `paths` scope for the project's own
-                // recursive roots; dependency and stdlib roots scan fully.
-                var scanned: std.ArrayListUnmanaged([]const u8) = .empty;
-                var scanned_seen = std.StringHashMap(void).init(alloc);
-                defer deinitOwnedPathList(alloc, &scanned);
-                defer deinitOwnedPathSet(alloc, &scanned_seen);
-                try scanZapFilesRecursive(alloc, root.path, &scanned, &scanned_seen);
-                var index: usize = 0;
-                while (index < scanned.items.len) {
-                    const candidate = scanned.items[index];
-                    if (!try projectSourceFileMatchesManifestPaths(alloc, manifest_paths, project_root, candidate)) {
-                        index += 1;
-                        continue;
-                    }
-                    _ = scanned.orderedRemove(index);
-                    _ = try appendUniqueOwnedSourcePath(alloc, source_files, &discovered, candidate);
-                }
-                continue;
-            }
-            try scanZapFilesRecursive(alloc, root.path, source_files, &discovered);
+        // A library's protocols and impls are the library's business.
+        const honors_manifest_paths = root.extent == .tree and std.mem.eql(u8, root.name, "project");
+        if (!honors_manifest_paths) {
+            try appendSourceFilesInRoot(alloc, reader, root, source_files, &discovered);
             continue;
         }
-        if (is_project_root) {
-            try appendImmediateProjectZapFiles(alloc, root.path, source_files, &discovered);
+        for (try reader.sourceFiles(root.path, root.extent)) |source_file| {
+            if (std.mem.eql(u8, std.fs.path.basename(source_file), "build.zap")) continue;
+            if (!try projectSourceFileMatchesManifestPaths(alloc, manifest_paths, project_root, source_file)) continue;
+            _ = try appendUniqueOwnedSourcePath(alloc, source_files, &discovered, try alloc.dupe(u8, source_file));
         }
     }
 }
@@ -7296,6 +7165,7 @@ fn printStructNotFoundDiscoveryDiagnostic(
 
 fn discoverManifestSources(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     project_root: []const u8,
     config: zap.builder.BuildConfig,
     source_roots: []const zap.discovery.SourceRoot,
@@ -7334,7 +7204,7 @@ fn discoverManifestSources(
     errdefer if (!level_boundaries_transferred) level_boundaries.deinit(alloc);
 
     for (config.paths) |pattern| {
-        try globCollectFiles(alloc, project_root, pattern, &explicit_source_files);
+        try globCollectFiles(alloc, reader, project_root, pattern, &explicit_source_files);
     }
 
     if (progress) |reporter| reporter.stage("Discovery: resolving source graph", .{});
@@ -7348,6 +7218,7 @@ fn discoverManifestSources(
     var discovery_err_info: zap.discovery.ErrorInfo = .{};
     var file_graph = zap.discovery.discoverWithSourceFiles(
         alloc,
+        reader,
         entry_struct,
         source_roots,
         &zap.discovery.BUILTIN_TYPE_NAMES,
@@ -7404,7 +7275,7 @@ fn discoverManifestSources(
         file_path_transferred = true;
     }
 
-    try appendProtocolAndImplSourceFiles(alloc, source_roots, project_root, config.paths, &source_files);
+    try appendProtocolAndImplSourceFiles(alloc, reader, source_roots, project_root, config.paths, &source_files);
 
     var file_index: usize = 0;
     var struct_count: u32 = 0;
@@ -7461,22 +7332,15 @@ fn discoverManifestSources(
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
     var source_units_transferred = false;
     errdefer if (!source_units_transferred) source_units.deinit(alloc);
-    var mapped_files: std.ArrayListUnmanaged(compiler.MappedFile) = .empty;
-    var mapped_files_transferred = false;
-    errdefer if (!mapped_files_transferred) {
-        for (mapped_files.items) |*mapped_file| mapped_file.deinit(global_io);
-        mapped_files.deinit(alloc);
-    };
 
     var validation_failed = false;
     for (source_files.items) |source_file| {
         if (std.mem.eql(u8, std.fs.path.basename(source_file), "build.zap")) continue;
 
-        const mapped = try compiler.mmapSourceFile(global_io, source_file, alloc);
-        try mapped_files.append(alloc, mapped);
+        const source = try reader.readFile(source_file, build_inputs.source_file_limit);
         try source_units.append(alloc, .{
             .file_path = source_file,
-            .source = mapped.bytes(),
+            .source = source,
             .primary_struct_name = source_file_to_struct.get(source_file),
         });
 
@@ -7523,7 +7387,7 @@ fn discoverManifestSources(
             break :blk rel_path;
         };
 
-        if (try compiler.validateOneStructPerFile(alloc, mapped.bytes(), lib_rel)) |err_msg| {
+        if (try compiler.validateOneStructPerFile(alloc, source, lib_rel)) |err_msg| {
             std.debug.print("Error: {s}\n", .{err_msg});
             validation_failed = true;
         }
@@ -7539,12 +7403,6 @@ fn discoverManifestSources(
     const owned_source_units = try source_units.toOwnedSlice(alloc);
     source_units_transferred = true;
     errdefer alloc.free(owned_source_units);
-    const owned_mapped_files = try mapped_files.toOwnedSlice(alloc);
-    mapped_files_transferred = true;
-    errdefer {
-        for (owned_mapped_files) |*mapped_file| mapped_file.deinit(global_io);
-        alloc.free(owned_mapped_files);
-    }
     const owned_struct_order = if (struct_order.items.len > 0) blk: {
         const slice = try struct_order.toOwnedSlice(alloc);
         struct_order_transferred = true;
@@ -7571,7 +7429,6 @@ fn discoverManifestSources(
         .source_file_imported_by = source_file_imported_by,
         .source_file_compile_after_globs = source_file_compile_after_globs,
         .source_file_compile_after_files = source_file_compile_after_files,
-        .mapped_files = owned_mapped_files,
     };
 }
 
@@ -7585,11 +7442,50 @@ fn buildTarget(
     collect_arc_stats: bool,
     zap_lib_dir_override: ?[]const u8,
 ) !BuildArtifact {
+    return buildAgainForChangedInputs(buildTargetOnce, .{
+        allocator,
+        project_root,
+        target_name,
+        build_opts,
+        build_overrides,
+        collect_arc_stats,
+        zap_lib_dir_override,
+    });
+}
+
+/// How often one command builds again because a file that the Zig compiler
+/// reads itself was saved meanwhile.
+const max_builds_of_changing_inputs = 3;
+
+/// Calls `buildOnce`, and calls it again when such a file was saved during the
+/// build. Each build reads everything anew, and has said which file it was.
+fn buildAgainForChangedInputs(
+    comptime buildOnce: anytype,
+    arguments: anytype,
+) @typeInfo(@TypeOf(buildOnce)).@"fn".return_type.? {
+    for (0..max_builds_of_changing_inputs) |_| {
+        return @call(.auto, buildOnce, arguments) catch |err| switch (err) {
+            error.InputChangedDuringBuild => continue,
+            else => |build_err| return build_err,
+        };
+    }
+    std.debug.print("Error: it was changed during each of {d} builds\n", .{max_builds_of_changing_inputs});
+    std.process.exit(1);
+}
+
+fn buildTargetOnce(
+    allocator: std.mem.Allocator,
+    project_root: []const u8,
+    target_name: []const u8,
+    build_opts: std.StringHashMapUnmanaged([]const u8),
+    build_overrides: BuildOverrides,
+    collect_arc_stats: bool,
+    zap_lib_dir_override: ?[]const u8,
+) !BuildArtifact {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const builder = zap.builder;
     // stderr writer removed in 0.16
     var progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
     const progress_reporter: ?*zap.progress.Reporter = if (progress.enabled) &progress else null;
@@ -7601,12 +7497,19 @@ fn buildTarget(
     plan_node.updateCurrentItem(target_name, "Planning target :{s}", .{target_name});
     plan_node.succeed();
 
+    const backend_cache_dir = ".zap-cache";
+    var reader = build_inputs.Reader.init(allocator, global_io, backend_cache_dir) catch |err| {
+        std.debug.print("Error: could not write to {s}: {s}\n", .{ backend_cache_dir, @errorName(err) });
+        std.process.exit(1);
+    };
+    defer reader.deinit();
+
     // Read build.zap
     var read_manifest_node = ScopedProgressNode.start(progress_reporter, progress_root, "Read manifest");
     defer read_manifest_node.deinit();
     const build_file_path = try std.fs.path.join(alloc, &.{ project_root, "build.zap" });
     read_manifest_node.updateCurrentItem(build_file_path, "Manifest: reading build.zap", .{});
-    const build_source = std.Io.Dir.cwd().readFileAlloc(global_io, build_file_path, alloc, .limited(10 * 1024 * 1024)) catch |err| {
+    const build_source = reader.readFile(build_file_path, build_inputs.source_file_limit) catch |err| {
         std.debug.print("Error reading build.zap: {}\n", .{err});
         std.process.exit(1);
     };
@@ -7672,7 +7575,6 @@ fn buildTarget(
     // the persistent single-manager daemon context cannot serve).
     const manifest_daemon_enabled = std.c.getenv("ZAP_NO_MANIFEST_DAEMON") == null;
 
-    const backend_cache_dir = ".zap-cache";
     const manifest_snapshot_path = build_cache.snapshotPath(alloc, backend_cache_dir, target_name) catch return error.OutOfMemory;
     const manifest_eval_cache_path = manifestEvalCachePath(alloc, backend_cache_dir, target_name) catch return error.OutOfMemory;
     var manifest_cache_node = ScopedProgressNode.start(progress_reporter, progress_root, "Check manifest cache");
@@ -7681,7 +7583,7 @@ fn buildTarget(
     if (try tryManifestSnapshotHit(allocator, alloc, manifest_snapshot_path, manifest_invocation_identity, progress_reporter, manifest_cache_node.node)) |artifact| {
         manifest_cache_node.succeed();
         if (manifest_daemon_enabled) {
-            switch (try warmManifestDaemon(
+            switch (warmManifestDaemon(
                 alloc,
                 manifest_invocation_identity,
                 project_root,
@@ -7690,8 +7592,9 @@ fn buildTarget(
                 build_overrides,
                 collect_arc_stats,
                 zap_lib_dir_override,
-            )) {
-                .sent, .pending_request => {},
+                launchManifestDaemon,
+            ) catch |err| exitForManifestDaemonError(alloc, manifest_invocation_identity, err, progress_root)) {
+                .sent, .not_needed => {},
             }
         }
         return artifact;
@@ -7702,7 +7605,7 @@ fn buildTarget(
         var daemon_node = ScopedProgressNode.start(progress_reporter, progress_root, "Manifest daemon");
         defer daemon_node.deinit();
         daemon_node.updateCurrentItem("querying incremental daemon", "Manifest: querying incremental daemon", .{});
-        switch (try tryManifestDaemonBuild(
+        switch (tryManifestDaemonBuild(
             allocator,
             alloc,
             manifest_invocation_identity,
@@ -7713,7 +7616,7 @@ fn buildTarget(
             collect_arc_stats,
             zap_lib_dir_override,
             daemon_node.node,
-        )) {
+        ) catch |err| exitForManifestDaemonError(alloc, manifest_invocation_identity, err, daemon_node.node)) {
             .artifact => |artifact| {
                 daemon_node.succeed();
                 if (try tryManifestSnapshotHit(allocator, alloc, manifest_snapshot_path, manifest_invocation_identity, progress_reporter, null)) |validated_artifact| {
@@ -7740,29 +7643,24 @@ fn buildTarget(
     // Compiles build.zap to IR and evaluates manifest/1 at compile time.
     var manifest_eval_node = ScopedProgressNode.start(progress_reporter, progress_root, "Evaluate manifest");
     defer manifest_eval_node.deinit();
-    var cached_manifest_eval: ?CachedManifestEval = null;
-    defer if (cached_manifest_eval) |*cached| cached.deinit();
-    manifest_eval_node.updateCurrentItem(manifest_eval_cache_path, "Manifest: checking eval cache", .{});
-    const manifest_eval = if (try tryReadManifestEvalCache(
-        allocator,
+    manifest_eval_node.updateCurrentItem(manifest_eval_cache_path, "Manifest: evaluating build.zap", .{});
+    const manifest_eval = storedOrNewManifestEval(
         alloc,
+        &reader,
         manifest_eval_cache_path,
         manifest_invocation_identity,
-    )) |cached_eval| blk: {
-        cached_manifest_eval = cached_eval;
-        manifest_eval_node.updateCurrentItem(manifest_eval_cache_path, "Manifest: using cached evaluation", .{});
-        break :blk cached_manifest_eval.?.eval;
-    } else blk: {
-        manifest_eval_node.updateCurrentItem(build_file_path, "Manifest: evaluating build.zap", .{});
-        const evaluated = builder.ctfeManifestDetailedWithProgress(alloc, build_source, target_name, build_overrides.target, build_opts, zap_lib_dir, progress_reporter) catch |err| {
-            std.debug.print("Error: failed to evaluate build.zap manifest via CTFE: {}\n", .{err});
-            std.process.exit(1);
-        };
-        writeRequiredManifestEvalCache(alloc, manifest_eval_cache_path, manifest_invocation_identity, evaluated) catch |err| {
-            std.debug.print("Error: could not write manifest evaluation cache entry: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
-        };
-        break :blk evaluated;
+        build_source,
+        target_name,
+        build_opts,
+        build_overrides,
+        zap_lib_dir,
+        progress_reporter,
+    ) catch |err| {
+        switch (err) {
+            error.CacheMetadataError => std.debug.print("Error: could not write manifest evaluation cache entry\n", .{}),
+            else => std.debug.print("Error: failed to evaluate build.zap manifest via CTFE: {}\n", .{err}),
+        }
+        std.process.exit(1);
     };
     manifest_eval_node.succeed();
     // The CLI is the ultimate per-field source of truth: overlay the
@@ -7778,14 +7676,14 @@ fn buildTarget(
     defer sources_node.deinit();
     var source_roots_node = ScopedProgressNode.start(progress_reporter, sources_node.node, "Source roots");
     defer source_roots_node.deinit();
-    const source_roots = resolveManifestSourceRoots(alloc, project_root, config, zap_lib_dir, .{}) catch |err| {
+    const source_roots = resolveManifestSourceRoots(alloc, &reader, project_root, config, zap_lib_dir, .{}) catch |err| {
         std.debug.print("Error: source-root resolution failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
     source_roots_node.succeed();
     var source_discovery_node = ScopedProgressNode.start(progress_reporter, sources_node.node, "Discover sources");
     defer source_discovery_node.deinit();
-    var manifest_sources = discoverManifestSources(alloc, project_root, config, source_roots, progress_reporter) catch |err| {
+    var manifest_sources = discoverManifestSources(alloc, &reader, project_root, config, source_roots, progress_reporter) catch |err| {
         std.debug.print("Error: source discovery failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -7796,6 +7694,7 @@ fn buildTarget(
     var compile_tail_node = ScopedProgressNode.start(progress_reporter, progress_root, "Compile/link");
     defer compile_tail_node.deinit();
     const artifact = try compileAndLinkOrIce(allocator, alloc, "Z9101", .{
+        .reader = &reader,
         .config = config,
         .source_roots = manifest_sources.source_roots,
         .source_units = manifest_sources.source_units,
@@ -7817,13 +7716,11 @@ fn buildTarget(
         .manifest_cache = .{
             .invocation_identity = manifest_invocation_identity,
             .snapshot_path = manifest_snapshot_path,
-            .build_file_path = build_file_path,
-            .dependencies = manifest_eval.dependencies,
         },
     });
     compile_tail_node.succeed();
     if (manifest_daemon_enabled) {
-        switch (try warmManifestDaemon(
+        switch (warmManifestDaemon(
             alloc,
             manifest_invocation_identity,
             project_root,
@@ -7832,12 +7729,16 @@ fn buildTarget(
             build_overrides,
             collect_arc_stats,
             zap_lib_dir_override,
-        )) {
-            .sent, .pending_request => {},
+            launchManifestDaemon,
+        ) catch |err| exitForManifestDaemonError(alloc, manifest_invocation_identity, err, progress_root)) {
+            .sent, .not_needed => {},
         }
     }
     return artifact;
 }
+
+/// Where each manifest build has a directory of its own to link in.
+const manifest_staging_root = ".zap-cache/staging";
 
 /// How and where build artifacts and compilation caches are written.
 /// The manifest path keeps the historical cwd-relative `zap-out/` +
@@ -7857,6 +7758,9 @@ const OutputLayout = union(enum) {
 };
 
 const CompileAndLinkInputs = struct {
+    /// Everything the build reads goes through it, and what it has recorded is
+    /// what the artifact depends on.
+    reader: *build_inputs.Reader,
     config: zap.builder.BuildConfig,
     source_roots: []const zap.discovery.SourceRoot,
     source_units: []const compiler.SourceUnit,
@@ -7891,8 +7795,6 @@ const CompileAndLinkInputs = struct {
 const ManifestCacheInputs = struct {
     invocation_identity: build_cache.InvocationIdentity,
     snapshot_path: []const u8,
-    build_file_path: []const u8,
-    dependencies: []const zap.ctfe.CtDependency,
 };
 
 const ManifestCacheKeyFailureStage = enum {
@@ -7932,6 +7834,8 @@ fn emitManifestCacheKeyFailureDiagnostic(failure: ManifestCacheKeyFailure, err: 
     }
 }
 
+/// The key for everything that is known before the program is compiled. What
+/// its compile-time code reads comes on top (`build_cache.recordProgramKey`).
 fn computeManifestCacheKeyHex(
     alloc: std.mem.Allocator,
     inputs: CompileAndLinkInputs,
@@ -7947,7 +7851,7 @@ fn computeManifestCacheKeyHex(
         .stage = .active_manager_source_hash,
         .active_manager_source_path = active_manager_source_path,
     };
-    const active_manager_source_digest = try hashActiveManagerSource(alloc, active_manager_source_path);
+    const active_manager_source_digest = try hashActiveManagerSource(inputs.reader, active_manager_source_path);
     const optimize_policy = optimizePolicyForBuildConfig(config.optimize);
     if (failure) |failure_info| failure_info.* = .{ .stage = .build_input_hash };
     const cache_digest = try computeBuildCacheKey(alloc, inputs.cache_source, inputs.source_units, inputs.target_name, .{
@@ -7968,20 +7872,6 @@ fn computeManifestCacheKeyHex(
     });
     if (failure) |failure_info| failure_info.* = .{ .stage = .hex_encoding };
     return digestHexAlloc(alloc, cache_digest);
-}
-
-fn writeManifestCacheMetadata(
-    alloc: std.mem.Allocator,
-    inputs: CompileAndLinkInputs,
-    config: zap.builder.BuildConfig,
-    output_path: []const u8,
-    cached_artifact_path: []const u8,
-    cache_key_hex: []const u8,
-    active_manager_source_path: []const u8,
-) !void {
-    if (inputs.manifest_cache == null) return;
-    if (inputs.progress) |reporter| reporter.stage("Cache: refreshing manifest snapshot", .{});
-    try refreshManifestSnapshot(alloc, inputs, config, output_path, cached_artifact_path, cache_key_hex, active_manager_source_path);
 }
 
 /// Shared compile-and-link tail consumed by BOTH the manifest path
@@ -8077,6 +7967,7 @@ fn compileAndLinkOrIce(
     var failure_attribution: ?zap.diagnostics.DeclarationAttribution = null;
     const rendered_before = zap.diagnostics.renderedFlushCount();
     return compileAndLink(allocator, alloc, inputs, &failure_attribution) catch |err| {
+        if (err == error.InputChangedDuringBuild) return err;
         const rendered = zap.diagnostics.renderedFlushCount() > rendered_before;
         switch (compileFailureDisposition(err, rendered)) {
             .already_reported => std.process.exit(1),
@@ -8154,6 +8045,13 @@ fn prepareRequiredOutputCacheDirs(
     try prepareRequiredOutputCacheDirsWithCreator(&creator, backend_cache_dir, out_dir);
 }
 
+/// Ends a build that has linked a program and cannot publish it, and removes
+/// what it has linked. The user has read why.
+fn endFailedPublication(staging_dir: ?[]const u8) noreturn {
+    if (staging_dir) |dir| std.Io.Dir.cwd().deleteTree(global_io, dir) catch {};
+    std.process.exit(1);
+}
+
 /// `out_failure_attribution`, when non-null, receives the declaration being
 /// lowered at the moment an internal failure happened, so `compileAndLinkOrIce`
 /// can name it in the last-resort report. Written only on the failure paths that
@@ -8207,6 +8105,7 @@ fn compileAndLink(
     defer memory_adapter_node.deinit();
     const memory_adapter_eval = builder.evaluateMemoryManagerAdapterFromSources(
         alloc,
+        inputs.reader,
         inputs.source_roots,
         inputs.source_units,
         config.memory_manager,
@@ -8380,6 +8279,10 @@ fn compileAndLink(
     };
     var concurrency_kernel_key_storage: [64]u8 = undefined;
     const concurrency_kernel_key: []const u8 = if (runtime_concurrency_enabled) blk: {
+        inputs.reader.readTreeForZig(concurrency_kernel_source_dir, ".zig") catch |err| {
+            std.debug.print("Error: could not read the concurrency kernel in {s}: {s}\n", .{ concurrency_kernel_source_dir, @errorName(err) });
+            std.process.exit(1);
+        };
         var kernel_diag_buf: [4096]u8 = undefined;
         var kernel_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &kernel_diag_buf };
         concurrency_kernel_key_storage = zap.concurrency_driver.kernelCacheKeyHex(
@@ -8411,7 +8314,7 @@ fn compileAndLink(
     var cache_inputs = inputs;
     cache_inputs.manifest_result_hash = effective_manifest_hash;
     var cache_key_failure: ManifestCacheKeyFailure = .{};
-    const cache_key_hex = computeManifestCacheKeyHex(
+    const known_key_hex = computeManifestCacheKeyHex(
         alloc,
         cache_inputs,
         config,
@@ -8422,18 +8325,22 @@ fn compileAndLink(
         emitManifestCacheKeyFailureDiagnostic(cache_key_failure, err);
         std.process.exit(1);
     };
-    input_hash_node.updateCurrentItem(cache_key_hex, "Cache: hashing build inputs", .{});
+    input_hash_node.updateCurrentItem(known_key_hex, "Cache: hashing build inputs", .{});
     input_hash_node.succeed();
-    const cached_manifest_artifact_path: ?[]const u8 = if (inputs.manifest_cache != null)
-        try build_cache.artifactPath(alloc, backend_cache_dir, cache_key_hex, output_filename)
-    else
-        null;
-
+    const artifacts_dir = try build_cache.artifactsDirectory(alloc, backend_cache_dir);
     if (inputs.manifest_cache != null) {
         var artifact_cache_node = ScopedProgressNode.start(progress, compile_parent_node, "Artifact cache check");
         defer artifact_cache_node.deinit();
+        const recorded_key_hex = build_cache.recordedProgramKeyHex(alloc, inputs.reader, artifacts_dir, known_key_hex) catch |err| {
+            std.debug.print("Error: could not check the compile-time inputs in {s}: {s}\n", .{ artifacts_dir, @errorName(err) });
+            std.process.exit(1);
+        };
+        const recorded_artifact_path: ?[]const u8 = if (recorded_key_hex) |cache_key_hex|
+            try build_cache.artifactPath(alloc, backend_cache_dir, cache_key_hex, output_filename)
+        else
+            null;
         const cache_valid = blk: {
-            const cached_path = cached_manifest_artifact_path orelse break :blk false;
+            const cached_path = recorded_artifact_path orelse break :blk false;
             artifact_cache_node.updateCurrentItem(cached_path, "Cache: checking artifact", .{});
             switch (cachedArtifactAccess(cached_path) catch |err| {
                 std.debug.print("Error: could not access cached artifact {s}: {s}\n", .{ cached_path, @errorName(err) });
@@ -8451,7 +8358,7 @@ fn compileAndLink(
         };
 
         if (cache_valid) {
-            const cached_path = cached_manifest_artifact_path.?;
+            const cached_path = recorded_artifact_path.?;
             artifact_cache_node.cacheHit("artifact", cached_path);
             installCachedManifestArtifact(alloc, cached_path, output_path, needsDarwinDebugSymbols(config)) catch |err| {
                 std.debug.print("Error: could not install cached artifact: {s}\n", .{@errorName(err)});
@@ -8461,7 +8368,7 @@ fn compileAndLink(
             var snapshot_node = ScopedProgressNode.start(progress, compile_parent_node, "Snapshot write");
             defer snapshot_node.deinit();
             snapshot_node.updateCurrentItem(inputs.manifest_cache.?.snapshot_path, "Cache: refreshing manifest snapshot", .{});
-            refreshManifestSnapshot(alloc, inputs, config, output_path, cached_path, cache_key_hex, source_selection.active_manager_source_path) catch |err| {
+            refreshManifestSnapshot(alloc, inputs, config, output_path, cached_path, recorded_key_hex.?) catch |err| {
                 std.debug.print("Error: could not refresh manifest artifact snapshot: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
             };
@@ -8472,13 +8379,9 @@ fn compileAndLink(
                 std.debug.print("[cached] {s}\n", .{output_path});
             }
             compile_parent_succeeded = true;
-            return try makeBuildArtifact(allocator, output_path, config.kind, compile_target, config.pipeline);
+            return try makeBuildArtifact(allocator, output_path, cached_path, config.kind, compile_target, config.pipeline);
         }
-        if (cached_manifest_artifact_path) |cached_path| {
-            artifact_cache_node.cacheMiss("artifact", cached_path);
-        } else {
-            artifact_cache_node.cacheMiss("artifact", output_filename);
-        }
+        artifact_cache_node.cacheMiss("artifact", recorded_artifact_path orelse output_filename);
         artifact_cache_node.succeed();
     }
 
@@ -8544,6 +8447,7 @@ fn compileAndLink(
     // backend compile below; the resolver captures its address.
     var spawn_manager_accumulator = SpawnManagerAccumulator{
         .alloc = alloc,
+        .reader = inputs.reader,
         .source_roots = inputs.source_roots,
         .source_units = inputs.source_units,
         .target_name = target_name,
@@ -8571,6 +8475,7 @@ fn compileAndLink(
         .io = global_io,
         .declared_caps = resolved_manager.declared_caps,
         .spawn_manager_resolver = spawn_manager_accumulator.resolver(),
+        .build_reader = inputs.reader,
     }) catch |err| {
         // Exit quietly only when the front end actually rendered something for
         // THIS failure. A front end that returned a user-facing error tag having
@@ -8623,6 +8528,19 @@ fn compileAndLink(
         .obj => 2,
     };
     const has_generated_executable_startup_prologue = hasGeneratedExecutableStartupPrologue(config.kind);
+    // Other builds of the project can link or install the same program at any
+    // moment, in another mode or for another client. So a manifest build links
+    // in a directory of its own, publishes what is there, and installs a copy
+    // of the cache entry. A script's whole output directory is its own.
+    const staging_dir: ?[]const u8 = if (inputs.manifest_cache != null)
+        makeStagingDir(alloc, manifest_staging_root) catch |err| {
+            std.debug.print("Error: could not create a directory to link in under {s}: {s}\n", .{ manifest_staging_root, @errorName(err) });
+            std.process.exit(1);
+        }
+    else
+        null;
+    errdefer if (staging_dir) |dir| std.Io.Dir.cwd().deleteTree(global_io, dir) catch {};
+    const link_path = if (staging_dir) |dir| try std.fs.path.join(alloc, &.{ dir, output_filename }) else output_path;
     var backend_node = ScopedProgressNode.start(progress, compile_parent_node, "ZIR/backend/link");
     defer backend_node.deinit();
     var backend_failure_attribution: ?zap.diagnostics.DeclarationAttribution = null;
@@ -8630,7 +8548,7 @@ fn compileAndLink(
         .zig_lib_dir = zig_lib_dir,
         .cache_dir = backend_cache_dir,
         .global_cache_dir = backend_cache_dir,
-        .output_path = output_path,
+        .output_path = link_path,
         .name = output_name,
         .runtime_source = compiler.getRuntimeSourceForRuntimeControls(
             resolved_manager.declared_caps,
@@ -8719,43 +8637,53 @@ fn compileAndLink(
         return err;
     };
     backend_node.succeed();
+    if (try inputs.reader.changeUnderZig()) |changed| {
+        std.debug.print("[{s} was changed during the build, so zap builds again]\n", .{changed.subject()});
+        return error.InputChangedDuringBuild;
+    }
 
     if (needsDarwinDebugSymbols(config)) {
         var debug_symbols_node = ScopedProgressNode.start(progress, compile_parent_node, "Debug symbols");
         defer debug_symbols_node.deinit();
-        generateDarwinDebugSymbolsOrExit(alloc, config, output_path, progress);
+        generateRequiredDarwinDebugSymbols(alloc, config, link_path, progress) catch endFailedPublication(staging_dir);
         debug_symbols_node.succeed();
     }
-    if (cached_manifest_artifact_path) |cached_path| {
+    // Script builds pass no `manifest_cache`: their caller publishes the
+    // artifact under a key of its own, and there is no snapshot of them.
+    var run_path: []const u8 = output_path;
+    if (inputs.manifest_cache) |manifest_cache| {
         var publish_node = ScopedProgressNode.start(progress, compile_parent_node, "Artifact publish");
         defer publish_node.deinit();
+        const cache_key_hex = build_cache.recordProgramKeyHex(alloc, inputs.reader, artifacts_dir, known_key_hex) catch |err| {
+            std.debug.print("Error: could not record the compile-time inputs in {s}: {s}\n", .{ artifacts_dir, @errorName(err) });
+            endFailedPublication(staging_dir);
+        };
+        const cached_path = try build_cache.artifactPath(alloc, backend_cache_dir, cache_key_hex, output_filename);
         publish_node.updateCurrentItem(cached_path, "Cache: publishing content-addressed artifact", .{});
-        publishManifestArtifactToCache(alloc, config, output_path, cached_path) catch |err| {
+        publishManifestArtifactToCache(alloc, config, link_path, cached_path) catch |err| {
             std.debug.print("Error: could not publish manifest artifact cache entry: {s}\n", .{@errorName(err)});
+            endFailedPublication(staging_dir);
+        };
+        installCachedManifestArtifact(alloc, cached_path, output_path, needsDarwinDebugSymbols(config)) catch |err| {
+            std.debug.print("Error: could not install {s}: {s}\n", .{ output_path, @errorName(err) });
+            endFailedPublication(staging_dir);
+        };
+        run_path = cached_path;
+        if (staging_dir) |dir| try cleanupRequiredPublishedArtifactStaging("manifest", dir);
+        publish_node.succeed();
+
+        var snapshot_node = ScopedProgressNode.start(progress, compile_parent_node, "Snapshot write");
+        defer snapshot_node.deinit();
+        snapshot_node.updateCurrentItem(manifest_cache.snapshot_path, "Cache: refreshing manifest snapshot", .{});
+        refreshManifestSnapshot(alloc, inputs, config, output_path, cached_path, cache_key_hex) catch |err| {
+            std.debug.print("Error: could not write manifest cache metadata: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
-        publish_node.succeed();
+        snapshot_node.succeed();
     }
-
-    // Save the manifest artifact snapshot atomically for manifest
-    // builds. Script builds pass no `manifest_cache`, so this shared
-    // helper writes no cwd metadata for script mode.
-    var snapshot_node = if (inputs.manifest_cache != null)
-        ScopedProgressNode.start(progress, compile_parent_node, "Snapshot write")
-    else
-        ScopedProgressNode{ .progress = progress, .node = null };
-    defer snapshot_node.deinit();
-    if (inputs.manifest_cache) |manifest_cache| {
-        snapshot_node.updateCurrentItem(manifest_cache.snapshot_path, "Cache: refreshing manifest snapshot", .{});
-    }
-    writeManifestCacheMetadata(alloc, inputs, config, output_path, cached_manifest_artifact_path orelse output_path, cache_key_hex, resolved_manager.active_manager_source_path) catch |err| {
-        std.debug.print("Error: could not write manifest cache metadata: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    snapshot_node.succeed();
 
     // Return a durable copy of the output path
-    const artifact = try makeBuildArtifact(allocator, output_path, config.kind, compile_target, config.pipeline);
+    const artifact = try makeBuildArtifact(allocator, output_path, run_path, config.kind, compile_target, config.pipeline);
     compile_parent_succeeded = true;
     return artifact;
 }
@@ -8780,6 +8708,7 @@ fn compileAndLink(
 /// wholesale when `buildTarget` returns.
 const SpawnManagerAccumulator = struct {
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: []const zap.discovery.SourceRoot,
     source_units: []const compiler.SourceUnit,
     target_name: []const u8,
@@ -8848,6 +8777,7 @@ const SpawnManagerAccumulator = struct {
         // is the SAME resolver the manifest default uses, so nothing is hardcoded.
         const adapter_eval = zap.builder.evaluateMemoryManagerAdapterFromSources(
             self.alloc,
+            self.reader,
             self.source_roots,
             self.source_units,
             .{ .type_name = manager_type_name, .adapter_source_path = null },
@@ -8887,6 +8817,9 @@ const SpawnManagerAccumulator = struct {
             }
             const new_index: u32 = @intCast(self.registrations.items.len + 1);
             const backend_path_copy = self.alloc.dupe(u8, resolved_manager.active_manager_source_path) catch return error.OutOfMemory;
+            _ = self.reader.readFileForZig(backend_path_copy) catch |err| {
+                return self.refuse(failure, "could not read per-spawn memory manager '{s}' in {s}: {s}", .{ manager_type_name, backend_path_copy, @errorName(err) });
+            };
             self.registrations.append(self.alloc, .{
                 .index = new_index,
                 .backend_source_path = backend_path_copy,
@@ -9072,6 +9005,9 @@ fn sourceRootsForMemoryDriver(
     return out;
 }
 
+/// Writes the snapshot of the program that this build has made or found in the
+/// cache. It vouches for that program as long as all that the build has read is
+/// as it was then.
 fn refreshManifestSnapshot(
     alloc: std.mem.Allocator,
     inputs: CompileAndLinkInputs,
@@ -9079,89 +9015,10 @@ fn refreshManifestSnapshot(
     output_path: []const u8,
     cached_artifact_path: []const u8,
     cache_key_hex: []const u8,
-    active_manager_source_path: []const u8,
 ) !void {
     const manifest_cache = inputs.manifest_cache orelse return;
-
-    var files: std.ArrayListUnmanaged(build_cache.FileFingerprint) = .empty;
-    var directories: std.ArrayListUnmanaged(build_cache.DirectoryFingerprint) = .empty;
-    var env_vars: std.ArrayListUnmanaged(build_cache.EnvFingerprint) = .empty;
-    var globs: std.ArrayListUnmanaged(build_cache.GlobFingerprint) = .empty;
-
-    try appendFileFingerprint(alloc, &files, manifest_cache.build_file_path);
-    for (inputs.source_units) |source_unit| {
-        try appendFileFingerprint(alloc, &files, source_unit.file_path);
-    }
-    try appendFileFingerprint(alloc, &files, active_manager_source_path);
-    // P2-J1: a gated-on artifact links the concurrency kernel object, so
-    // the snapshot fast path must MISS when any kernel source changes —
-    // fingerprint every `.zig` file of the kernel unit, exactly as the
-    // manager backend source is fingerprinted above. Gate OFF adds
-    // nothing (the artifact contains no kernel code).
-    if (config.runtime_concurrency) {
-        const zap_source_tree_root: []const u8 = if (inputs.zap_lib_dir) |lib_dir|
-            (std.fs.path.dirname(lib_dir) orelse inputs.project_root)
-        else
-            inputs.project_root;
-        const kernel_source_dir = try std.fs.path.join(
-            alloc,
-            &.{ zap_source_tree_root, zap.concurrency_driver.KERNEL_UNIT_RELATIVE_DIR },
-        );
-        try appendKernelSourceFingerprints(alloc, &files, kernel_source_dir);
-    }
-
-    try appendDirectoryFingerprint(alloc, &directories, inputs.project_root, false);
-    for ([_][]const u8{ "lib", "test", "tools" }) |relative_root| {
-        const path = try std.fs.path.join(alloc, &.{ inputs.project_root, relative_root });
-        try appendDirectoryFingerprint(alloc, &directories, path, true);
-    }
-    for (inputs.source_roots) |source_root| {
-        const recursive = !std.mem.eql(u8, source_root.path, inputs.project_root);
-        try appendDirectoryFingerprint(alloc, &directories, source_root.path, recursive);
-    }
-    for (config.paths) |pattern| {
-        const base = try globBaseDirectory(alloc, inputs.project_root, pattern);
-        try appendDirectoryFingerprint(alloc, &directories, base, true);
-    }
-
-    for (manifest_cache.dependencies) |dependency| {
-        switch (dependency) {
-            .file => |file| {
-                if (file.content_hash == 0) {
-                    try appendAbsentFileFingerprint(alloc, &files, file.path);
-                } else {
-                    try appendFileFingerprint(alloc, &files, file.path);
-                }
-            },
-            .env_var => |env_var| {
-                try appendManifestEnvFingerprint(
-                    alloc,
-                    &env_vars,
-                    env_var.name,
-                    env_var.present,
-                    env_var.value_hash,
-                );
-            },
-            .glob => |glob_dep| {
-                try appendManifestGlobFingerprint(
-                    alloc,
-                    &globs,
-                    glob_dep.pattern,
-                    glob_dep.result_hash,
-                );
-            },
-            .reflected_struct, .reflected_source => {
-                // Build-manifest reflection is conservatively covered
-                // by the explicit source file fingerprints and the
-                // source-root directory fingerprints above. If any file
-                // or relevant listing that can change the reflected
-                // graph changes, validation misses before CTFE is
-                // skipped.
-            },
-        }
-    }
-
-    const snapshot: build_cache.Snapshot = .{
+    if (inputs.progress) |reporter| reporter.stage("Cache: refreshing manifest snapshot", .{});
+    try build_cache.writeSnapshotAtomic(alloc, manifest_cache.snapshot_path, .{
         .invocation_identity = manifest_cache.invocation_identity,
         .cache_key_hex = cache_key_hex,
         .cached_artifact_path = cached_artifact_path,
@@ -9170,177 +9027,33 @@ fn refreshManifestSnapshot(
         .target = config.target,
         .debug_symbols_required = needsDarwinDebugSymbols(config),
         .pipeline = try buildCachePipelineFromConfig(alloc, config.pipeline),
-        .files = files.items,
-        .directories = directories.items,
-        .env_vars = env_vars.items,
-        .globs = globs.items,
-    };
-    try build_cache.writeSnapshotAtomic(alloc, manifest_cache.snapshot_path, snapshot);
-}
-
-fn appendFileFingerprint(
-    alloc: std.mem.Allocator,
-    files: *std.ArrayListUnmanaged(build_cache.FileFingerprint),
-    path: []const u8,
-) !void {
-    for (files.items) |existing| {
-        if (std.mem.eql(u8, existing.path, path)) return;
-    }
-    const fingerprint = try build_cache.fileFingerprint(alloc, path);
-    errdefer alloc.free(fingerprint.path);
-    try files.append(alloc, fingerprint);
-}
-
-/// P2-J1: fingerprint every `.zig` source of the concurrency kernel
-/// unit (recursively, deterministic order) into a gated-on manifest
-/// snapshot. A missing/unreadable kernel unit is a hard error here —
-/// the build that just linked its object proved the unit readable, so
-/// failure means the tree mutated mid-build.
-fn appendKernelSourceFingerprints(
-    alloc: std.mem.Allocator,
-    files: *std.ArrayListUnmanaged(build_cache.FileFingerprint),
-    kernel_source_dir: []const u8,
-) !void {
-    var relative_paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    var dir = try std.Io.Dir.cwd().openDir(global_io, kernel_source_dir, .{ .iterate = true });
-    defer dir.close(global_io);
-    var walker = try dir.walk(alloc);
-    defer walker.deinit();
-    while (try walker.next(global_io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        try relative_paths.append(alloc, try alloc.dupe(u8, entry.path));
-    }
-    std.mem.sort([]const u8, relative_paths.items, {}, struct {
-        fn lessThan(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.lessThan(u8, left, right);
-        }
-    }.lessThan);
-    for (relative_paths.items) |relative_path| {
-        const full_path = try std.fs.path.join(alloc, &.{ kernel_source_dir, relative_path });
-        try appendFileFingerprint(alloc, files, full_path);
-    }
-}
-
-fn appendAbsentFileFingerprint(
-    alloc: std.mem.Allocator,
-    files: *std.ArrayListUnmanaged(build_cache.FileFingerprint),
-    path: []const u8,
-) !void {
-    for (files.items) |existing| {
-        if (std.mem.eql(u8, existing.path, path)) return;
-    }
-    const fingerprint: build_cache.FileFingerprint = .{
-        .path = try alloc.dupe(u8, path),
-        .present = false,
-        .content_digest = [_]u8{0} ** @sizeOf(build_cache.FileDigest),
-        .size = 0,
-        .inode = 0,
-        .mtime_nanos = 0,
-        .ctime_nanos = 0,
-    };
-    errdefer alloc.free(fingerprint.path);
-    try files.append(alloc, fingerprint);
-}
-
-fn appendDirectoryFingerprint(
-    alloc: std.mem.Allocator,
-    directories: *std.ArrayListUnmanaged(build_cache.DirectoryFingerprint),
-    path: []const u8,
-    recursive: bool,
-) !void {
-    for (directories.items) |existing| {
-        if (existing.recursive == recursive and std.mem.eql(u8, existing.path, path)) return;
-    }
-    const fingerprint = try build_cache.directoryFingerprint(alloc, path, recursive);
-    errdefer alloc.free(fingerprint.path);
-    try directories.append(alloc, fingerprint);
-}
-
-fn appendManifestEnvFingerprint(
-    alloc: std.mem.Allocator,
-    env_vars: *std.ArrayListUnmanaged(build_cache.EnvFingerprint),
-    name: []const u8,
-    present: bool,
-    value_hash: u64,
-) !void {
-    const owned_name = try alloc.dupe(u8, name);
-    errdefer alloc.free(owned_name);
-    try env_vars.append(alloc, .{
-        .name = owned_name,
-        .present = present,
-        .value_hash = value_hash,
+        .dependencies = inputs.reader.dependencies.items,
     });
 }
 
-fn appendManifestGlobFingerprint(
-    alloc: std.mem.Allocator,
-    globs: *std.ArrayListUnmanaged(build_cache.GlobFingerprint),
-    pattern: []const u8,
-    result_hash: u64,
-) !void {
-    const owned_pattern = try alloc.dupe(u8, pattern);
-    errdefer alloc.free(owned_pattern);
-    try globs.append(alloc, .{
-        .pattern = owned_pattern,
-        .result_hash = result_hash,
-    });
-}
-
-fn globBaseDirectory(
-    alloc: std.mem.Allocator,
-    project_root: []const u8,
-    pattern: []const u8,
-) ![]const u8 {
-    var base_end: usize = 0;
-    for (pattern, 0..) |c, index| {
-        if (c == '*' or c == '?') break;
-        if (c == '/') base_end = index + 1;
-    }
-    const base_rel = if (base_end > 0) pattern[0..base_end] else ".";
-    if (std.fs.path.isAbsolute(base_rel)) return alloc.dupe(u8, base_rel);
-    if (std.mem.eql(u8, base_rel, ".")) return alloc.dupe(u8, project_root);
-    return std.fs.path.join(alloc, &.{ project_root, base_rel });
-}
-
+/// The sources of every root, whether or not the program needs them. The caller
+/// frees the slice and the paths in it; the texts belong to the reader.
 fn collectMemoryAdapterSourceUnits(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: []const zap.discovery.SourceRoot,
 ) ![]const compiler.SourceUnit {
     var source_files: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer source_files.deinit(alloc);
-    var transferred_source_file_count: usize = 0;
-    errdefer {
-        for (source_files.items[transferred_source_file_count..]) |file_path| {
-            alloc.free(file_path);
-        }
-    }
-
+    errdefer deinitOwnedPathList(alloc, &source_files);
     var discovered = std.StringHashMap(void).init(alloc);
     defer deinitOwnedPathSet(alloc, &discovered);
     for (source_roots) |root| {
-        if (!sourceRootShouldScanRecursively(root)) continue;
-        try scanZapFilesRecursive(alloc, root.path, &source_files, &discovered);
+        if (root.extent == .tree) try appendSourceFilesInRoot(alloc, reader, root, &source_files, &discovered);
     }
 
-    var units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    errdefer {
-        for (units.items) |unit| {
-            alloc.free(unit.file_path);
-            alloc.free(unit.source);
-        }
-        units.deinit(alloc);
-    }
-    for (source_files.items, 0..) |file_path, index| {
-        const source = try std.Io.Dir.cwd().readFileAlloc(global_io, file_path, alloc, .limited(10 * 1024 * 1024));
-        errdefer alloc.free(source);
-        try units.append(alloc, .{
-            .file_path = file_path,
-            .source = source,
-        });
-        transferred_source_file_count = index + 1;
-    }
-    return try units.toOwnedSlice(alloc);
+    const units = try alloc.alloc(compiler.SourceUnit, source_files.items.len);
+    errdefer alloc.free(units);
+    for (units, source_files.items) |*unit, source_file| unit.* = .{
+        .file_path = source_file,
+        .source = try reader.readFile(source_file, build_inputs.source_file_limit),
+    };
+    source_files.deinit(alloc);
+    return units;
 }
 
 const BUILD_CACHE_DIGEST_LEN: usize = @sizeOf(build_cache.CacheDigest);
@@ -9444,8 +9157,10 @@ const BuildCacheOptions = struct {
     /// otherwise satisfy a cache hit with a fresh request that now
     /// expects the new shape. Version 8 (P2-J1) folds the
     /// `runtime_concurrency` gate and the concurrency kernel object
-    /// key into artifact identity.
-    const CONTROL_VERSION: u16 = 8;
+    /// key into artifact identity. Version 9 leaves what the compile-time
+    /// code of the program reads to the key of the program
+    /// (`build_cache.recordProgramKeyHex`).
+    const CONTROL_VERSION: u16 = 9;
 
     fn runtimeFlags(self: BuildCacheOptions) u16 {
         var flags: u16 = 0;
@@ -9504,9 +9219,10 @@ const BuildCacheOptions = struct {
     }
 };
 
-fn hashActiveManagerSource(alloc: std.mem.Allocator, source_path: []const u8) !BuildCacheDigest {
-    const source = try std.Io.Dir.cwd().readFileAlloc(global_io, source_path, alloc, .limited(10 * 1024 * 1024));
-    defer alloc.free(source);
+/// The identity of the active manager's backend, which the Zig compiler
+/// compiles where it lies.
+fn hashActiveManagerSource(reader: *build_inputs.Reader, source_path: []const u8) !BuildCacheDigest {
+    const source = try reader.readFileForZig(source_path);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hashUpdateLenPrefixed(&hasher, source_path);
     hashUpdateLenPrefixed(&hasher, source);
@@ -9587,7 +9303,9 @@ const SCRIPT_CONTENT_KEY_MAGIC: u32 = 0x5a_53_43_31; // "ZSC1"
 // v5 (P0-08): the synthetic-source boundary was removed; script
 // artifacts produced through the removed `zap_structs` reparsed-source
 // path must never be reused.
-const SCRIPT_CONTENT_KEY_VERSION: u16 = 5;
+// v6: this key is only the known part of a program's key
+// (`build_cache.recordProgramKeyHex`).
+const SCRIPT_CONTENT_KEY_VERSION: u16 = 6;
 
 fn hashUpdateLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     const len: u64 = bytes.len;
@@ -9611,7 +9329,7 @@ fn stdlibIdentityError(err: anyerror) error{ OutOfMemory, StdlibUnreadable } {
 /// stdlib. Returns a hard error on any IO failure (a silent 0 would
 /// collapse distinct stdlibs into one key — a correctness hole, never
 /// acceptable here).
-fn hashStdlibIdentity(alloc: std.mem.Allocator, stdlib_dir: []const u8) !BuildCacheDigest {
+fn hashStdlibIdentity(alloc: std.mem.Allocator, reader: *build_inputs.Reader, stdlib_dir: []const u8) !BuildCacheDigest {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     const magic = SCRIPT_CONTENT_KEY_MAGIC;
     const version = SCRIPT_CONTENT_KEY_VERSION;
@@ -9625,42 +9343,14 @@ fn hashStdlibIdentity(alloc: std.mem.Allocator, stdlib_dir: []const u8) !BuildCa
     defer alloc.free(abs_dir);
     hashUpdateLenPrefixed(&hasher, abs_dir);
 
-    // Collect every `.zap` path beneath the stdlib root, sort for a
-    // filesystem-order-independent digest, then fold path+contents.
-    var dir = std.Io.Dir.cwd().openDir(global_io, stdlib_dir, .{ .iterate = true }) catch |err|
-        return stdlibIdentityError(err);
-    defer dir.close(global_io);
-
-    var rel_paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer {
-        for (rel_paths.items) |p| alloc.free(p);
-        rel_paths.deinit(alloc);
-    }
-    {
-        var walker = try std.Io.Dir.walk(dir, alloc);
-        defer walker.deinit();
-        while (walker.next(global_io) catch |err| return stdlibIdentityError(err)) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.basename, ".zap")) continue;
-            const rel_path = try alloc.dupe(u8, entry.path);
-            errdefer alloc.free(rel_path);
-            try rel_paths.append(alloc, rel_path);
-        }
-    }
-    std.mem.sort([]const u8, rel_paths.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
-
-    var file_count: u64 = rel_paths.items.len;
+    // The order of the names does not depend on the file system.
+    const source_files = reader.sourceFiles(stdlib_dir, .tree) catch |err| return stdlibIdentityError(err);
+    const file_count: u64 = source_files.len;
     hasher.update(std.mem.asBytes(&file_count));
-    for (rel_paths.items) |rel| {
-        hashUpdateLenPrefixed(&hasher, rel);
-        const contents = dir.readFileAlloc(global_io, rel, alloc, .limited(16 * 1024 * 1024)) catch |err|
-            return stdlibIdentityError(err);
-        defer alloc.free(contents);
-        hashUpdateLenPrefixed(&hasher, contents);
+    for (source_files) |source_file| {
+        hashUpdateLenPrefixed(&hasher, source_file[stdlib_dir.len..]);
+        hashUpdateLenPrefixed(&hasher, reader.readFile(source_file, build_inputs.source_file_limit) catch |err|
+            return stdlibIdentityError(err));
     }
 
     return hasher.finalResult();
@@ -9771,6 +9461,7 @@ fn validateRuntimeTracingGate(config: zap.builder.BuildConfig) void {
 /// unit cannot be read cannot build either). Allocated in `alloc`.
 fn scriptConcurrencyKernelKey(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     config: zap.builder.BuildConfig,
     zap_lib: []const u8,
     zig_lib_dir: []const u8,
@@ -9786,6 +9477,10 @@ fn scriptConcurrencyKernelKey(
         &.{ zap_source_root, zap.concurrency_driver.KERNEL_UNIT_RELATIVE_DIR },
     ) catch {
         std.debug.print("Error: out of memory resolving the concurrency kernel source directory\n", .{});
+        std.process.exit(1);
+    };
+    reader.readTreeForZig(kernel_source_dir, ".zig") catch |err| {
+        std.debug.print("Error: could not read the concurrency kernel in {s}: {s}\n", .{ kernel_source_dir, @errorName(err) });
         std.process.exit(1);
     };
     var kernel_diag_buf: [4096]u8 = undefined;
@@ -9873,331 +9568,11 @@ fn deinitDiscoveredWatchPaths(allocator: std.mem.Allocator, discovered: *std.Str
     discovered.deinit();
 }
 
-fn appendWatchPathWithOwnedKey(
-    allocator: std.mem.Allocator,
-    paths: *std.ArrayListUnmanaged([]const u8),
-    discovered: *std.StringHashMap(void),
-    path: []const u8,
-    key: []const u8,
-) !void {
-    if (discovered.contains(key)) {
-        allocator.free(key);
-        return;
-    }
-    var key_inserted = false;
-    errdefer if (!key_inserted) allocator.free(key);
-    const path_copy = try allocator.dupe(u8, path);
-    errdefer allocator.free(path_copy);
-    discovered.put(key, {}) catch |err| {
-        return err;
-    };
-    key_inserted = true;
-    errdefer {
-        _ = discovered.remove(key);
-        allocator.free(key);
-    }
-    try paths.append(allocator, path_copy);
-}
-
-fn appendWatchPath(
-    allocator: std.mem.Allocator,
-    paths: *std.ArrayListUnmanaged([]const u8),
-    discovered: *std.StringHashMap(void),
-    path: []const u8,
-) !void {
-    const key = try canonicalPathAlloc(allocator, path);
-    try appendWatchPathWithOwnedKey(allocator, paths, discovered, path, key);
-}
-
-fn appendWatchPathAllowMissingFile(
-    allocator: std.mem.Allocator,
-    paths: *std.ArrayListUnmanaged([]const u8),
-    discovered: *std.StringHashMap(void),
-    path: []const u8,
-) !void {
-    const key = canonicalPathAlloc(allocator, path) catch |err| switch (err) {
-        error.FileNotFound => try allocator.dupe(u8, path),
-        else => return err,
-    };
-    try appendWatchPathWithOwnedKey(allocator, paths, discovered, path, key);
-}
-
-fn collectWatchEntriesRecursive(
-    allocator: std.mem.Allocator,
-    dir_path: []const u8,
-    paths: *std.ArrayListUnmanaged([]const u8),
-    discovered: *std.StringHashMap(void),
-) !void {
-    var dir = try std.Io.Dir.cwd().openDir(global_io, dir_path, .{ .iterate = true });
-    defer dir.close(global_io);
-    try collectWatchEntriesFromOpenDir(allocator, dir_path, dir, paths, discovered);
-}
-
-fn collectOptionalProjectWatchEntriesRecursive(
-    allocator: std.mem.Allocator,
-    dir_path: []const u8,
-    paths: *std.ArrayListUnmanaged([]const u8),
-    discovered: *std.StringHashMap(void),
-) !void {
-    var dir = std.Io.Dir.cwd().openDir(global_io, dir_path, .{ .iterate = true }) catch |err| {
-        if (optionalSourceRootSkipReason(err) != null) return;
-        return err;
-    };
-    defer dir.close(global_io);
-    try collectWatchEntriesFromOpenDir(allocator, dir_path, dir, paths, discovered);
-}
-
-fn collectWatchEntriesFromOpenDir(
-    allocator: std.mem.Allocator,
-    dir_path: []const u8,
-    dir: std.Io.Dir,
-    paths: *std.ArrayListUnmanaged([]const u8),
-    discovered: *std.StringHashMap(void),
-) !void {
-    try appendWatchPath(allocator, paths, discovered, dir_path);
-
-    var walker = try std.Io.Dir.walk(dir, allocator);
-    defer walker.deinit();
-
-    while (try walker.next(global_io)) |entry| {
-        if (entry.basename.len > 0 and entry.basename[0] == '.') {
-            if (entry.kind == .directory) walker.leave(global_io);
-            continue;
-        }
-
-        switch (entry.kind) {
-            .directory => {
-                const full_path = try std.fs.path.join(allocator, &.{ dir_path, entry.path });
-                defer allocator.free(full_path);
-                try appendWatchPath(allocator, paths, discovered, full_path);
-            },
-            .file => {
-                if (!std.mem.endsWith(u8, entry.basename, ".zap")) continue;
-                const full_path = try std.fs.path.join(allocator, &.{ dir_path, entry.path });
-                defer allocator.free(full_path);
-                try appendWatchPath(allocator, paths, discovered, full_path);
-            },
-            else => {},
-        }
-    }
-}
-
-const WatchSnapshotSetupError = InteractiveWatchSetupError;
-
-const WatchSnapshotInitError = WatchSnapshotSetupError || error{
-    WatchManifestMissing,
-};
-
-const WatchSnapshotFallbackReason = enum {
-    missing_manifest,
-};
-
-const WatchSnapshotInitFailureAction = union(enum) {
-    use_project_only: WatchSnapshotFallbackReason,
-    propagate_setup_error: WatchSnapshotSetupError,
-};
-
-fn watchSnapshotSetupErrorOrStatus(err: anyerror, status: WatchSnapshotSetupError) WatchSnapshotSetupError {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => status,
-    };
-}
-
-fn watchSnapshotBuildManifestReadError(err: anyerror) WatchSnapshotInitError {
-    return switch (err) {
-        error.FileNotFound => error.WatchManifestMissing,
-        else => watchSnapshotSetupErrorOrStatus(err, error.ReadError),
-    };
-}
-
-fn classifyWatchSnapshotInitFailure(err: WatchSnapshotInitError) WatchSnapshotInitFailureAction {
-    return switch (err) {
-        error.WatchManifestMissing => .{ .use_project_only = .missing_manifest },
-        else => |setup_err| .{ .propagate_setup_error = setup_err },
-    };
-}
-
-fn refreshWatchSnapshotInitError(err: WatchSnapshotInitError) WatchSnapshotSetupError {
-    return switch (classifyWatchSnapshotInitFailure(err)) {
-        .use_project_only => error.ReadError,
-        .propagate_setup_error => |setup_err| setup_err,
-    };
-}
-
-fn collectProjectWatchPathsWithoutManifest(
-    allocator: std.mem.Allocator,
-    project_root: []const u8,
-) WatchSnapshotSetupError![]const []const u8 {
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer {
-        for (paths.items) |path| allocator.free(path);
-        paths.deinit(allocator);
-    }
-    var discovered = std.StringHashMap(void).init(allocator);
-    defer deinitDiscoveredWatchPaths(allocator, &discovered);
-
-    const build_zap_path = try std.fs.path.join(allocator, &.{ project_root, "build.zap" });
-    defer allocator.free(build_zap_path);
-    appendWatchPathAllowMissingFile(allocator, &paths, &discovered, build_zap_path) catch |err|
-        return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-
-    for ([_][]const u8{ "lib", "test", "tools" }) |dir_name| {
-        const dir_path = try std.fs.path.join(allocator, &.{ project_root, dir_name });
-        defer allocator.free(dir_path);
-        collectOptionalProjectWatchEntriesRecursive(allocator, dir_path, &paths, &discovered) catch |err|
-            return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-    }
-
-    return try paths.toOwnedSlice(allocator);
-}
-
-/// Collect watch inputs from the same manifest source roots used by the
-/// build itself. Directories are included alongside `.zap` files so
-/// additions and deletions in nested source roots are observed by the
-/// polling watcher.
-fn collectWatchPaths(
-    allocator: std.mem.Allocator,
-    project_root: []const u8,
-    target_name: []const u8,
-    build_opts: std.StringHashMapUnmanaged([]const u8),
-    build_overrides: BuildOverrides,
-    zap_lib_dir_override: ?[]const u8,
-    extra_watch_path: ?[]const u8,
-) WatchSnapshotInitError![]const []const u8 {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const build_zap_path = try std.fs.path.join(alloc, &.{ project_root, "build.zap" });
-    const build_source = std.Io.Dir.cwd().readFileAlloc(global_io, build_zap_path, alloc, .limited(10 * 1024 * 1024)) catch |err|
-        return watchSnapshotBuildManifestReadError(err);
-    const zap_lib_dir = resolveZapLibDir(alloc, zap_lib_dir_override, project_root) catch |err|
-        return watchSnapshotSetupErrorOrStatus(err, error.ToolchainError);
-    const manifest_eval = zap.builder.ctfeManifestDetailed(alloc, build_source, target_name, build_overrides.target, build_opts, zap_lib_dir) catch |err|
-        return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-    var config = manifest_eval.config;
-    applyBuildOverrides(&config, build_overrides);
-    const source_roots = resolveManifestSourceRoots(alloc, project_root, config, zap_lib_dir, .{
-        .write_lockfile = true,
-        .print_local_overrides = false,
-    }) catch |err| return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer {
-        for (paths.items) |path| allocator.free(path);
-        paths.deinit(allocator);
-    }
-    var discovered = std.StringHashMap(void).init(allocator);
-    defer deinitDiscoveredWatchPaths(allocator, &discovered);
-    appendWatchPath(allocator, &paths, &discovered, build_zap_path) catch |err|
-        return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-    for (source_roots) |root| {
-        collectWatchEntriesRecursive(allocator, root.path, &paths, &discovered) catch |err|
-            return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-    }
-    if (extra_watch_path) |path| {
-        appendWatchPath(allocator, &paths, &discovered, path) catch |err|
-            return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-    }
-    return try paths.toOwnedSlice(allocator);
-}
-
-fn collectWatchPathsFromSourceRoots(
-    allocator: std.mem.Allocator,
-    project_root: []const u8,
-    source_roots: []const zap.discovery.SourceRoot,
-    extra_watch_path: ?[]const u8,
-) WatchSnapshotSetupError![]const []const u8 {
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer {
-        for (paths.items) |path| allocator.free(path);
-        paths.deinit(allocator);
-    }
-    var discovered = std.StringHashMap(void).init(allocator);
-    defer deinitDiscoveredWatchPaths(allocator, &discovered);
-
-    const build_zap_path = try std.fs.path.join(allocator, &.{ project_root, "build.zap" });
-    defer allocator.free(build_zap_path);
-    appendWatchPath(allocator, &paths, &discovered, build_zap_path) catch |err|
-        return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-    for (source_roots) |root| {
-        collectWatchEntriesRecursive(allocator, root.path, &paths, &discovered) catch |err|
-            return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-    }
-    if (extra_watch_path) |path| {
-        appendWatchPath(allocator, &paths, &discovered, path) catch |err|
-            return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-    }
-    return try paths.toOwnedSlice(allocator);
-}
-
-test "collectWatchEntriesRecursive propagates missing required root" {
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    var discovered = std.StringHashMap(void).init(std.testing.allocator);
-    defer deinitDiscoveredWatchPaths(std.testing.allocator, &discovered);
-
-    try std.testing.expectError(
-        error.FileNotFound,
-        collectWatchEntriesRecursive(
-            std.testing.allocator,
-            "missing-required-watch-root",
-            &paths,
-            &discovered,
-        ),
-    );
-}
-
-/// Append every `.zap` file under `dir_path` (except `build.zap`) that isn't
-/// already in `discovered`, each directory's entries in name order, without
-/// entering hidden directories (starting with '.'). Used to surface
-/// stdlib files in nested directories — including protocol/impl files
-/// that have no struct declaration and therefore aren't reachable
-/// through the import-driven file graph.
-fn scanZapFilesRecursive(
-    allocator: std.mem.Allocator,
-    dir_path: []const u8,
-    results: *std.ArrayListUnmanaged([]const u8),
-    discovered: *std.StringHashMap(void),
-) !void {
-    var dir = try std.Io.Dir.cwd().openDir(global_io, dir_path, .{ .iterate = true });
-    defer dir.close(global_io);
-    const listing = try zap.directory_listing.sorted(allocator, global_io, dir);
-    defer listing.deinit();
-
-    for (listing.entries) |entry| {
-        if (entry.name[0] == '.') continue;
-        if (entry.kind == .directory) {
-            const subdir_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
-            defer allocator.free(subdir_path);
-            try scanZapFilesRecursive(allocator, subdir_path, results, discovered);
-            continue;
-        }
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
-        if (std.mem.eql(u8, entry.name, "build.zap")) continue;
-
-        const full_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
-        _ = try appendUniqueOwnedSourcePath(allocator, results, discovered, full_path);
-    }
-}
-
-/// Get the mtime of a file as an Io.Timestamp, or null if the file cannot be stat'd.
-/// Uses Zig 0.16's std.Io.Timestamp for portable, resolution-aware time comparison.
-fn getFileMtime(path: []const u8) ?std.Io.Timestamp {
-    const file_stat = std.Io.Dir.cwd().statFile(global_io, path, .{}) catch return null;
-    return file_stat.mtime;
-}
-
 const WatchRunMode = enum {
     none,
     program,
     tests,
 };
-
-fn cloneOptionalString(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
-    return if (value) |some| try allocator.dupe(u8, some) else null;
-}
 
 fn cloneStringSlice(allocator: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
     const cloned = try allocator.alloc([]const u8, values.len);
@@ -10209,58 +9584,6 @@ fn cloneStringSlice(allocator: std.mem.Allocator, values: []const []const u8) ![
     for (values, 0..) |value, index| {
         cloned[index] = try allocator.dupe(u8, value);
         cloned_count += 1;
-    }
-    return cloned;
-}
-
-fn cloneBuildConfigDeps(
-    allocator: std.mem.Allocator,
-    deps: []const zap.builder.BuildConfig.Dep,
-) ![]const zap.builder.BuildConfig.Dep {
-    const cloned = try allocator.alloc(zap.builder.BuildConfig.Dep, deps.len);
-    for (deps, 0..) |dep, index| {
-        cloned[index] = .{
-            .name = try allocator.dupe(u8, dep.name),
-            .source = switch (dep.source) {
-                .path => |path| .{ .path = try allocator.dupe(u8, path) },
-                .git => |git| .{ .git = .{
-                    .url = try allocator.dupe(u8, git.url),
-                    .tag = try cloneOptionalString(allocator, git.tag),
-                    .branch = try cloneOptionalString(allocator, git.branch),
-                    .rev = try cloneOptionalString(allocator, git.rev),
-                } },
-            },
-            .local_override = try cloneOptionalString(allocator, dep.local_override),
-        };
-    }
-    return cloned;
-}
-
-fn cloneBuildConfigBuildOpts(
-    allocator: std.mem.Allocator,
-    build_opts: std.StringHashMapUnmanaged([]const u8),
-) !std.StringHashMapUnmanaged([]const u8) {
-    var cloned: std.StringHashMapUnmanaged([]const u8) = .empty;
-    try cloned.ensureUnusedCapacity(allocator, @intCast(build_opts.count()));
-    var iter = build_opts.iterator();
-    while (iter.next()) |entry| {
-        const key = try allocator.dupe(u8, entry.key_ptr.*);
-        const value = try allocator.dupe(u8, entry.value_ptr.*);
-        cloned.putAssumeCapacity(key, value);
-    }
-    return cloned;
-}
-
-fn cloneBuildConfigDocGroups(
-    allocator: std.mem.Allocator,
-    doc_groups: []const zap.builder.BuildConfig.DocGroup,
-) ![]const zap.builder.BuildConfig.DocGroup {
-    const cloned = try allocator.alloc(zap.builder.BuildConfig.DocGroup, doc_groups.len);
-    for (doc_groups, 0..) |group, index| {
-        cloned[index] = .{
-            .name = try allocator.dupe(u8, group.name),
-            .pages = try cloneStringSlice(allocator, group.pages),
-        };
     }
     return cloned;
 }
@@ -10320,91 +9643,11 @@ fn freeBuildPipeline(
     allocator.free(pipeline.steps);
 }
 
-fn cloneBuildConfig(
-    allocator: std.mem.Allocator,
-    config: zap.builder.BuildConfig,
-) !zap.builder.BuildConfig {
-    return .{
-        .name = try allocator.dupe(u8, config.name),
-        .version = try allocator.dupe(u8, config.version),
-        .kind = config.kind,
-        .root = try cloneOptionalString(allocator, config.root),
-        .asset_name = try cloneOptionalString(allocator, config.asset_name),
-        .optimize = config.optimize,
-        .debug_info = config.debug_info,
-        .frame_pointers = config.frame_pointers,
-        .target = try cloneOptionalString(allocator, config.target),
-        .cpu = try cloneOptionalString(allocator, config.cpu),
-        .paths = try cloneStringSlice(allocator, config.paths),
-        .deps = try cloneBuildConfigDeps(allocator, config.deps),
-        .build_opts = try cloneBuildConfigBuildOpts(allocator, config.build_opts),
-        .memory_manager = if (config.memory_manager) |manager| .{
-            .type_name = try allocator.dupe(u8, manager.type_name),
-            .adapter_source_path = try cloneOptionalString(allocator, manager.adapter_source_path),
-        } else null,
-        .runtime_concurrency = config.runtime_concurrency,
-        .test_timeout = config.test_timeout,
-        .error_style = try cloneOptionalString(allocator, config.error_style),
-        .multiline_errors = config.multiline_errors,
-        .source_url = try cloneOptionalString(allocator, config.source_url),
-        .landing_page = try cloneOptionalString(allocator, config.landing_page),
-        .doc_groups = try cloneBuildConfigDocGroups(allocator, config.doc_groups),
-        .pipeline = try cloneOptionalBuildPipeline(allocator, config.pipeline),
-    };
-}
-
-fn cloneSourceRoots(
-    allocator: std.mem.Allocator,
-    roots: []const zap.discovery.SourceRoot,
-) ![]const zap.discovery.SourceRoot {
-    const cloned = try allocator.alloc(zap.discovery.SourceRoot, roots.len);
-    for (roots, 0..) |root, index| {
-        cloned[index] = .{
-            .name = try allocator.dupe(u8, root.name),
-            .path = try allocator.dupe(u8, root.path),
-        };
-    }
-    return cloned;
-}
-
-fn cloneCtDependencies(
-    allocator: std.mem.Allocator,
-    dependencies: []const zap.ctfe.CtDependency,
-) ![]const zap.ctfe.CtDependency {
-    const cloned = try allocator.alloc(zap.ctfe.CtDependency, dependencies.len);
-    for (dependencies, 0..) |dependency, index| {
-        cloned[index] = switch (dependency) {
-            .file => |file| .{ .file = .{
-                .path = try allocator.dupe(u8, file.path),
-                .content_hash = file.content_hash,
-            } },
-            .env_var => |env_var| .{ .env_var = .{
-                .name = try allocator.dupe(u8, env_var.name),
-                .value_hash = env_var.value_hash,
-                .present = env_var.present,
-            } },
-            .glob => |glob| .{ .glob = .{
-                .pattern = try allocator.dupe(u8, glob.pattern),
-                .result_hash = glob.result_hash,
-            } },
-            .reflected_struct => |reflected_struct| .{ .reflected_struct = .{
-                .struct_name = try allocator.dupe(u8, reflected_struct.struct_name),
-                .interface_hash = reflected_struct.interface_hash,
-            } },
-            .reflected_source => |reflected_source| .{ .reflected_source = .{
-                .paths = try cloneStringSlice(allocator, reflected_source.paths),
-                .graph_hash = reflected_source.graph_hash,
-            } },
-        };
-    }
-    return cloned;
-}
-
 const PinnedManifestState = struct {
     arena: std.heap.ArenaAllocator,
     config: zap.builder.BuildConfig,
     build_source: []const u8,
-    dependencies: []const zap.ctfe.CtDependency,
+    dependencies: []const build_inputs.Dependency,
     result_hash: u64,
     source_roots: []const zap.discovery.SourceRoot,
     zap_lib_dir: ?[]const u8,
@@ -10414,7 +9657,7 @@ fn clonePinnedManifestState(
     allocator: std.mem.Allocator,
     config: zap.builder.BuildConfig,
     build_source: []const u8,
-    dependencies: []const zap.ctfe.CtDependency,
+    dependencies: []const build_inputs.Dependency,
     result_hash: u64,
     source_roots: []const zap.discovery.SourceRoot,
     zap_lib_dir: ?[]const u8,
@@ -10424,13 +9667,14 @@ fn clonePinnedManifestState(
     const arena_allocator = arena.allocator();
 
     return .{
-        .arena = arena,
-        .config = try cloneBuildConfig(arena_allocator, config),
+        .config = try plain_value.clone(arena_allocator, config),
         .build_source = try arena_allocator.dupe(u8, build_source),
-        .dependencies = try cloneCtDependencies(arena_allocator, dependencies),
+        .dependencies = try build_inputs.cloneDependencies(arena_allocator, dependencies),
         .result_hash = result_hash,
-        .source_roots = try cloneSourceRoots(arena_allocator, source_roots),
-        .zap_lib_dir = try cloneOptionalString(arena_allocator, zap_lib_dir),
+        .source_roots = try plain_value.clone(arena_allocator, source_roots),
+        .zap_lib_dir = try plain_value.clone(arena_allocator, zap_lib_dir),
+        // The last one, because the arena grows with each of the others.
+        .arena = arena,
     };
 }
 
@@ -10526,7 +9770,6 @@ fn classifyInteractiveWatchSetupFailure(
         error.ZigLibFileOpenFailed,
         error.ZigLibFileHashUnavailable,
         error.CompilerExecutablePathUnavailable,
-        error.CompilerExecutableCanonicalizationFailed,
         error.CompilerIdentityManifestReadFailed,
         error.CompilerIdentityManifestStatUnavailable,
         error.CompilerIdentityManifestWriteFailed,
@@ -10644,7 +9887,6 @@ test "interactive watch setup classification fails severe infrastructure errors"
         error.ZigLibFileOpenFailed,
         error.ZigLibFileHashUnavailable,
         error.CompilerExecutablePathUnavailable,
-        error.CompilerExecutableCanonicalizationFailed,
         error.CompilerIdentityManifestReadFailed,
         error.CompilerIdentityManifestStatUnavailable,
         error.CompilerIdentityManifestWriteFailed,
@@ -10725,11 +9967,14 @@ test "interactive watch rebuild classification preserves retry actions" {
 
 test "incremental watch init propagates allocator OOM" {
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, global_io);
+    defer reader.deinit();
 
     try std.testing.expectError(
         error.OutOfMemory,
         IncrementalWatchState.init(
             failing_allocator.allocator(),
+            &reader,
             ".",
             "default",
             .empty,
@@ -10808,13 +10053,18 @@ const IncrementalWatchState = struct {
     manifest_arena: std.heap.ArenaAllocator,
     manifest_config: zap.builder.BuildConfig,
     manifest_build_source: []const u8,
-    manifest_dependencies: []const zap.ctfe.CtDependency,
+    /// What the pinned data depends on besides build.zap: the lock file, the
+    /// directories that make up the source roots, and the kernel's sources.
+    pinned_dependencies: []const build_inputs.Dependency,
     manifest_result_hash: u64,
     manifest_source_roots: []const zap.discovery.SourceRoot,
     manifest_zap_lib_dir: ?[]const u8,
-    /// Whether a rebuild has succeeded, so the stored hashes and source
-    /// topology describe the program it built.
+    /// Whether the session holds a program (`holdProgram`), so the stored
+    /// hashes and source topology describe it.
     baseline_established: bool = false,
+    /// What the compile-time code of the program that the session holds has
+    /// read. `frontend_state` keeps the results. Owned by `allocator`.
+    compile_time_dependencies: []const build_inputs.Dependency = &.{},
     /// Persistent Zap frontend cache. Owns parsed AST and final
     /// expanded/desugared per-struct AST across daemon rebuilds.
     frontend_state: compiler.FrontendIncrementalState,
@@ -10902,6 +10152,7 @@ const IncrementalWatchState = struct {
         if (self.concurrency_kernel_object_path) |kernel_object_path| self.allocator.free(kernel_object_path);
         freeSpawnManagerRegistrations(self.allocator, self.spawn_managers);
         freeSpawnManagerRegistrations(self.allocator, self.discovered_spawn_managers);
+        build_inputs.deinitDependencies(self.allocator, self.compile_time_dependencies);
         self.manifest_arena.deinit();
     }
 
@@ -10915,8 +10166,12 @@ const IncrementalWatchState = struct {
     /// same path; the cached metadata drives codegen elision and the
     /// runtime-source rewrite so every rebuild produces a binary against
     /// the manager the manifest resolved at `init` time.
+    ///
+    /// The first `rebuild` takes the same `reader`, so nothing that was saved
+    /// in between can come between them.
     fn init(
         allocator: std.mem.Allocator,
+        reader: *build_inputs.Reader,
         project_root: []const u8,
         target_name: []const u8,
         build_opts: std.StringHashMapUnmanaged([]const u8),
@@ -10943,23 +10198,13 @@ const IncrementalWatchState = struct {
         if (progress) |reporter| reporter.stage("Planning target :{s}", .{target_name});
         if (progress) |reporter| reporter.stage("Manifest: reading build.zap", .{});
         const build_file_path = std.fs.path.join(alloc, &.{ project_root, "build.zap" }) catch return error.OutOfMemory;
-        const build_source = std.Io.Dir.cwd().readFileAlloc(global_io, build_file_path, alloc, .limited(10 * 1024 * 1024)) catch |err| {
+        const build_source = reader.readFile(build_file_path, build_inputs.source_file_limit) catch |err| {
             std.debug.print("Error: watch-mode build.zap read failed: {s}\n", .{@errorName(err)});
             return incrementalInitErrorOrStatus(err, error.ReadError);
         };
         if (progress) |reporter| reporter.stage("Toolchain: resolving Zap stdlib", .{});
         const zap_lib_dir = resolveZapLibDir(alloc, zap_lib_dir_override, project_root) catch |err|
             return incrementalInitErrorOrStatus(err, error.ToolchainError);
-        const manifest_eval = zap.builder.ctfeManifestDetailedWithProgress(alloc, build_source, target_name, build_overrides.target, build_opts, zap_lib_dir, progress) catch |err| {
-            std.debug.print("Error: watch-mode manifest evaluation failed: {s}\n", .{@errorName(err)});
-            return incrementalInitErrorOrStatus(err, error.ManifestError);
-        };
-        var config = manifest_eval.config;
-        applyBuildOverrides(&config, build_overrides);
-        const compile_target: ?[]const u8 = config.target;
-        const compile_cpu: ?[]const u8 = config.cpu;
-        const optimize_policy = optimizePolicyForBuildConfig(config.optimize);
-
         if (progress) |reporter| reporter.stage("Toolchain: resolving Zig stdlib", .{});
         // Trusted detection → embedded fork stdlib → system Zig last resort.
         const zig_lib_dir = try resolveIncrementalZigLibDir(alloc);
@@ -10970,8 +10215,44 @@ const IncrementalWatchState = struct {
         const zig_lib_identity_digest = hashZigLibIdentity(alloc, toolchain_cache_dir, zig_lib_dir) catch |err|
             return incrementalToolchainIdentityError(err);
 
+        const manifest_eval = storedOrNewManifestEval(
+            alloc,
+            reader,
+            manifestEvalCachePath(alloc, ".zap-cache", target_name) catch return error.OutOfMemory,
+            computeManifestInvocationIdentity(
+                alloc,
+                build_source,
+                project_root,
+                target_name,
+                build_opts,
+                build_overrides,
+                collect_arc_stats,
+                zap_lib_dir,
+                zig_lib_dir,
+                compiler_identity_digest,
+                zig_lib_identity_digest,
+            ) catch return error.OutOfMemory,
+            build_source,
+            target_name,
+            build_opts,
+            build_overrides,
+            zap_lib_dir,
+            progress,
+        ) catch |err| {
+            std.debug.print("Error: watch-mode manifest evaluation failed: {s}\n", .{@errorName(err)});
+            return incrementalInitErrorOrStatus(err, error.ManifestError);
+        };
+        var config = manifest_eval.config;
+        applyBuildOverrides(&config, build_overrides);
+        const compile_target: ?[]const u8 = config.target;
+        const compile_cpu: ?[]const u8 = config.cpu;
+        const optimize_policy = optimizePolicyForBuildConfig(config.optimize);
+
+        var pinned_dependencies: std.ArrayListUnmanaged(build_inputs.Dependency) = .empty;
+        reader.witness = &pinned_dependencies;
+        defer reader.witness = null;
         if (progress) |reporter| reporter.stage("Sources: resolving roots", .{});
-        const watch_source_roots = resolveManifestSourceRoots(alloc, project_root, config, zap_lib_dir, .{
+        const watch_source_roots = resolveManifestSourceRoots(alloc, reader, project_root, config, zap_lib_dir, .{
             .write_lockfile = true,
             .print_local_overrides = false,
         }) catch |err| {
@@ -10980,12 +10261,14 @@ const IncrementalWatchState = struct {
         };
 
         if (progress) |reporter| reporter.stage("Memory: resolving manifest adapter", .{});
-        const memory_source_units = collectMemoryAdapterSourceUnits(alloc, watch_source_roots) catch |err| {
+        reader.witness = null;
+        const memory_source_units = collectMemoryAdapterSourceUnits(alloc, reader, watch_source_roots) catch |err| {
             std.debug.print("Error: watch-mode memory adapter source discovery failed: {s}\n", .{@errorName(err)});
             return incrementalInitErrorOrStatus(err, error.ManifestError);
         };
         const memory_adapter_eval = zap.builder.evaluateMemoryManagerAdapterFromSources(
             alloc,
+            reader,
             watch_source_roots,
             memory_source_units,
             config.memory_manager,
@@ -11042,7 +10325,7 @@ const IncrementalWatchState = struct {
             return incrementalInitErrorOrStatus(err, error.MemoryManagerError);
         };
         defer zap.memory_driver.freeResolved(alloc, &resolved_manager);
-        const active_manager_source_digest = hashActiveManagerSource(alloc, resolved_manager.active_manager_source_path) catch |err|
+        const active_manager_source_digest = hashActiveManagerSource(reader, resolved_manager.active_manager_source_path) catch |err|
             return incrementalInitErrorOrStatus(err, error.MemoryManagerError);
 
         // Watch mode supports every manager that produces a valid
@@ -11075,6 +10358,12 @@ const IncrementalWatchState = struct {
                 alloc,
                 &.{ zap_source_tree_root, zap.concurrency_driver.KERNEL_UNIT_RELATIVE_DIR },
             ) catch return error.OutOfMemory;
+            reader.witness = &pinned_dependencies;
+            reader.readTreeForZig(concurrency_kernel_source_dir, ".zig") catch |err| {
+                std.debug.print("Error: could not read the concurrency kernel in {s}: {s}\n", .{ concurrency_kernel_source_dir, @errorName(err) });
+                return incrementalInitErrorOrStatus(err, error.BackendError);
+            };
+            reader.witness = null;
             var kernel_diag_buf: [4096]u8 = undefined;
             var kernel_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &kernel_diag_buf };
             resolved_concurrency_kernel = zap.concurrency_driver.resolveKernelObject(
@@ -11160,7 +10449,7 @@ const IncrementalWatchState = struct {
             allocator,
             config,
             build_source,
-            manifest_eval.dependencies,
+            pinned_dependencies.items,
             manifest_eval.result_hash,
             watch_source_roots,
             zap_lib_dir,
@@ -11186,7 +10475,7 @@ const IncrementalWatchState = struct {
             .manifest_arena = pinned_manifest.arena,
             .manifest_config = pinned_manifest.config,
             .manifest_build_source = pinned_manifest.build_source,
-            .manifest_dependencies = pinned_manifest.dependencies,
+            .pinned_dependencies = pinned_manifest.dependencies,
             .manifest_result_hash = pinned_manifest.result_hash,
             .manifest_source_roots = pinned_manifest.source_roots,
             .manifest_zap_lib_dir = pinned_manifest.zap_lib_dir,
@@ -11205,6 +10494,26 @@ const IncrementalWatchState = struct {
             // context. Deep-copied into the persistent allocator.
             .spawn_managers = dupeSpawnManagerRegistrations(allocator, spawn_managers) catch return error.OutOfMemory,
         };
+    }
+
+    /// Makes the program that the backend has just taken in the one that this
+    /// session holds: what the frontend keeps of it, its hashes, and what its
+    /// compile-time code has read. All of that changes here, whether or not the
+    /// program can be stored afterwards.
+    fn holdProgram(
+        self: *IncrementalWatchState,
+        frontend_prepared: *compiler.FrontendIncrementalPrepared,
+        hashes: *const ComputedIncrementalHashes,
+        source_topology_hash: u64,
+        compile_time_inputs: []const build_inputs.Dependency,
+    ) !void {
+        const compile_time_dependencies = try build_inputs.cloneDependencies(self.allocator, compile_time_inputs);
+        errdefer build_inputs.deinitDependencies(self.allocator, compile_time_dependencies);
+        try self.replaceStoredIncrementalHashes(hashes, source_topology_hash);
+        try frontend_prepared.commit();
+        build_inputs.deinitDependencies(self.allocator, self.compile_time_dependencies);
+        self.compile_time_dependencies = compile_time_dependencies;
+        self.baseline_established = true;
     }
 
     fn replaceStoredIncrementalHashes(
@@ -11357,40 +10666,70 @@ const IncrementalWatchState = struct {
     /// the changed modules are prepared and re-emitted (Zig's compare-hash
     /// invalidation re-analyzes what changed); otherwise the whole program is
     /// emitted into a fresh context (`IncrementalBackendPlan`).
+    ///
+    /// `reader` has read nothing yet, unless this is the first rebuild, which
+    /// takes that of `init`. When something that the session pins or keeps does
+    /// not hold any more, this returns `error.ContextInvalidated`.
     fn rebuild(
         self: *IncrementalWatchState,
         allocator: std.mem.Allocator,
+        reader: *build_inputs.Reader,
         project_root: []const u8,
         target_name: []const u8,
         build_opts: std.StringHashMapUnmanaged([]const u8),
         build_overrides: BuildOverrides,
-        changed_paths: []const []const u8,
-        zap_lib_dir_override: ?[]const u8,
         progress: ?*zap.progress.Reporter,
     ) IncrementalError!void {
-        _ = zap_lib_dir_override;
         var profile_timer: ?ProfileTimer = if (profileEnabled()) ProfileTimer.start() else null;
 
         var build_arena = std.heap.ArenaAllocator.init(allocator);
         defer build_arena.deinit();
         const alloc = build_arena.allocator();
-        for (changed_paths) |changed_path| {
-            incrementalTrace("watch-changed-path path={s}", .{changed_path});
-        }
-
-        // Re-read build config and sources (same as buildTarget),
-        // INCLUDING the single shared `applyBuildOverrides` step so an
-        // incremental rebuild keeps the CLI `-D` overrides in effect.
         if (progress) |reporter| reporter.stage("Planning target :{s}", .{target_name});
-        if (progress) |reporter| reporter.stage("Manifest: using pinned build.zap evaluation", .{});
+        if (progress) |reporter| reporter.stage("Manifest: checking the pinned evaluation", .{});
         const build_file_path = try std.fs.path.join(alloc, &.{ project_root, "build.zap" });
-        const build_source = self.manifest_build_source;
+        const build_source = reader.readFile(build_file_path, build_inputs.source_file_limit) catch |err|
+            return incrementalErrorOrStatus(err, error.ReadError);
+        if (!std.mem.eql(u8, build_source, self.manifest_build_source)) return error.ContextInvalidated;
         const zap_lib_dir = self.manifest_zap_lib_dir;
+        // The pinned config includes the CLI `-D` overrides.
         const config = self.manifest_config;
         const source_roots = self.manifest_source_roots;
+        const manifest_invocation_identity = computeManifestInvocationIdentity(
+            alloc,
+            build_source,
+            project_root,
+            target_name,
+            build_opts,
+            build_overrides,
+            self.collect_arc_stats,
+            zap_lib_dir,
+            self.zig_lib_dir,
+            self.compiler_identity_digest,
+            self.zig_lib_identity_digest,
+        ) catch |err| return incrementalErrorOrStatus(err, error.ManifestError);
+        const manifest_eval = storedOrNewManifestEval(
+            alloc,
+            reader,
+            manifestEvalCachePath(alloc, ".zap-cache", target_name) catch return error.OutOfMemory,
+            manifest_invocation_identity,
+            build_source,
+            target_name,
+            build_opts,
+            build_overrides,
+            zap_lib_dir,
+            progress,
+        ) catch |err| return incrementalErrorOrStatus(err, error.ManifestError);
+        if (manifest_eval.result_hash != self.manifest_result_hash) return error.ContextInvalidated;
+        // The frontend keeps what the compile-time code has made of what it read.
+        const session_holds = holds: {
+            if (!(reader.takeOver(self.pinned_dependencies) catch |err| return incrementalErrorOrStatus(err, error.ReadError))) break :holds false;
+            break :holds reader.takeOverAtCompileTime(self.compile_time_dependencies) catch |err| return incrementalErrorOrStatus(err, error.ReadError);
+        };
+        if (!session_holds) return error.ContextInvalidated;
 
         if (progress) |reporter| reporter.stage("Sources: resolving roots", .{});
-        var manifest_sources = discoverManifestSources(alloc, project_root, config, source_roots, progress) catch |err|
+        var manifest_sources = discoverManifestSources(alloc, reader, project_root, config, source_roots, progress) catch |err|
             return incrementalErrorOrStatus(err, error.DiscoveryError);
         defer manifest_sources.deinit();
         profileLap(&profile_timer, "planning", .{});
@@ -11401,10 +10740,11 @@ const IncrementalWatchState = struct {
         }
 
         if (progress) |reporter| reporter.stage("Memory: validating pinned manager", .{});
-        const memory_source_units = collectMemoryAdapterSourceUnits(alloc, source_roots) catch |err|
+        const memory_source_units = collectMemoryAdapterSourceUnits(alloc, reader, source_roots) catch |err|
             return incrementalErrorOrStatus(err, error.ManifestError);
         const memory_adapter_eval = zap.builder.evaluateMemoryManagerAdapterFromSources(
             alloc,
+            reader,
             source_roots,
             memory_source_units,
             config.memory_manager,
@@ -11415,7 +10755,7 @@ const IncrementalWatchState = struct {
         if (memory_adapter_eval.result_hash != self.memory_adapter_result_hash) {
             return error.ContextInvalidated;
         }
-        const current_active_manager_source_digest = hashActiveManagerSource(alloc, self.active_manager_source_path) catch |err|
+        const current_active_manager_source_digest = hashActiveManagerSource(reader, self.active_manager_source_path) catch |err|
             return incrementalErrorOrStatus(err, error.ContextInvalidated);
         if (!std.mem.eql(u8, current_active_manager_source_digest[0..], self.active_manager_source_digest[0..])) {
             return error.ContextInvalidated;
@@ -11442,6 +10782,7 @@ const IncrementalWatchState = struct {
         const rebuild_memory_driver_source_roots = sourceRootsForMemoryDriver(alloc, self.manifest_source_roots) catch return error.OutOfMemory;
         var spawn_manager_accumulator = SpawnManagerAccumulator{
             .alloc = alloc,
+            .reader = reader,
             .source_roots = self.manifest_source_roots,
             .source_units = manifest_sources.source_units,
             .target_name = target_name,
@@ -11491,6 +10832,7 @@ const IncrementalWatchState = struct {
             // REFCOUNT_V1 manager and silently leak every Arc cell.
             .declared_caps = self.declared_caps,
             .spawn_manager_resolver = spawn_manager_accumulator.resolver(),
+            .build_reader = reader,
         }) catch |err| return incrementalErrorOrStatus(err, error.FrontendError);
         defer frontend_prepared.deinit();
         var result = frontend_prepared.result;
@@ -11527,12 +10869,6 @@ const IncrementalWatchState = struct {
         defer current_hashes.deinit();
         profileLap(&profile_timer, "incremental hashes", .{});
 
-        for (changed_paths) |changed_path| {
-            if (std.mem.eql(u8, changed_path, self.active_manager_source_path)) {
-                return error.ContextInvalidated;
-            }
-        }
-
         // The persistent context takes the program in place only while it
         // holds the previous successful program and the new one emits into the
         // same modules with the same type definitions. Otherwise (no context
@@ -11564,9 +10900,8 @@ const IncrementalWatchState = struct {
             );
             traceIncrementalModuleSelection("selected", selected_modules);
             incrementalTrace(
-                "rebuild-summary changed_paths={d} frontend_changed_structs={d} frontend_invalidated_structs={d} changed_roots={d} affected_functions={d} force_full={} plan={s} selected_modules={d} include_root={} backend_update={}",
+                "rebuild-summary frontend_changed_structs={d} frontend_invalidated_structs={d} changed_roots={d} affected_functions={d} force_full={} plan={s} selected_modules={d} include_root={} backend_update={}",
                 .{
-                    changed_paths.len,
                     frontend_prepared.changed_struct_names.len,
                     frontend_prepared.invalidated_struct_names.len,
                     frontend_prepared.changed_graph_roots.len,
@@ -11644,32 +10979,24 @@ const IncrementalWatchState = struct {
                 profileLap(&profile_timer, "backend full update", .{});
             },
         }
+        const change_under_zig = reader.changeUnderZig() catch |err| return incrementalErrorOrStatus(err, error.ReadError);
+        if (change_under_zig) |changed| {
+            std.debug.print("[{s} was changed during the build, so zap builds again]\n", .{changed.subject()});
+            return error.ContextInvalidated;
+        }
 
-        try frontend_prepared.commit();
-        try self.replaceStoredIncrementalHashes(&current_hashes, current_source_topology_hash);
+        try self.holdProgram(&frontend_prepared, &current_hashes, current_source_topology_hash, reader.compile_time.items);
         profileLap(&profile_timer, "commit hashes", .{});
 
         if (backend_updated) {
-            generateDarwinDebugSymbolsOrExit(alloc, config, self.link_output_path, progress);
+            generateRequiredDarwinDebugSymbols(alloc, config, self.link_output_path, progress) catch std.process.exit(1);
         }
         profileLap(&profile_timer, "debug symbols", .{});
 
-        const manifest_invocation_identity = computeManifestInvocationIdentity(
-            alloc,
-            build_source,
-            project_root,
-            target_name,
-            build_opts,
-            build_overrides,
-            self.collect_arc_stats,
-            zap_lib_dir,
-            self.zig_lib_dir,
-            self.compiler_identity_digest,
-            self.zig_lib_identity_digest,
-        ) catch |err| return incrementalErrorOrStatus(err, error.CacheMetadataError);
         const manifest_snapshot_path = build_cache.snapshotPath(alloc, ".zap-cache", target_name) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         const metadata_inputs = CompileAndLinkInputs{
+            .reader = reader,
             .config = config,
             .source_roots = manifest_sources.source_roots,
             .source_units = manifest_sources.source_units,
@@ -11693,11 +11020,12 @@ const IncrementalWatchState = struct {
             .manifest_cache = .{
                 .invocation_identity = manifest_invocation_identity,
                 .snapshot_path = manifest_snapshot_path,
-                .build_file_path = build_file_path,
-                .dependencies = self.manifest_dependencies,
             },
         };
-        const cache_key_hex = computeManifestCacheKeyHex(alloc, metadata_inputs, config, self.active_manager_source_path, self.concurrency_kernel_key, null) catch |err|
+        const known_key_hex = computeManifestCacheKeyHex(alloc, metadata_inputs, config, self.active_manager_source_path, self.concurrency_kernel_key, null) catch |err|
+            return incrementalErrorOrStatus(err, error.CacheMetadataError);
+        const artifacts_dir = try build_cache.artifactsDirectory(alloc, ".zap-cache");
+        const cache_key_hex = build_cache.recordProgramKeyHex(alloc, reader, artifacts_dir, known_key_hex) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         const output_filename = buildArtifactFilename(alloc, config) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
@@ -11705,22 +11033,20 @@ const IncrementalWatchState = struct {
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         publishManifestArtifactToCache(alloc, config, self.link_output_path, cached_artifact_path) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
-        writeManifestCacheMetadata(alloc, metadata_inputs, config, self.output_path, cached_artifact_path, cache_key_hex, self.active_manager_source_path) catch |err|
+        refreshManifestSnapshot(alloc, metadata_inputs, config, self.output_path, cached_artifact_path, cache_key_hex) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         profileLap(&profile_timer, "manifest metadata", .{});
 
         const published_artifact_path = self.allocator.dupe(u8, cached_artifact_path) catch return error.OutOfMemory;
         if (self.published_artifact_path) |previous_artifact_path| self.allocator.free(previous_artifact_path);
         self.published_artifact_path = published_artifact_path;
-        self.baseline_established = true;
     }
 
     /// Install the artifact the last successful `rebuild` published into
     /// the identity-keyed artifact cache at the installed path
     /// `output_path`, exactly as a foreground build installs a cache hit.
-    /// The interactive watch session runs that installed copy. A manifest
-    /// daemon never installs: its client does, after validating the
-    /// snapshot against its own build identity.
+    /// A manifest daemon never installs: its client does, after validating
+    /// the snapshot against its own build identity.
     fn installPublishedArtifact(self: *const IncrementalWatchState) !void {
         const published_artifact_path = self.published_artifact_path orelse return error.ArtifactNotPublished;
         try installCachedManifestArtifact(
@@ -11732,12 +11058,12 @@ const IncrementalWatchState = struct {
     }
 };
 
+/// Runs the program that `state` has published, from its cache entry: another
+/// build may have replaced the installed one.
 fn runWatchBuiltArtifact(
     allocator: std.mem.Allocator,
     target_name: []const u8,
-    artifact_path: []const u8,
-    artifact_kind: zap.builder.BuildConfig.Kind,
-    artifact_target: ?[]const u8,
+    state: *const IncrementalWatchState,
     run_mode: WatchRunMode,
     run_args: []const []const u8,
 ) void {
@@ -11746,25 +11072,25 @@ fn runWatchBuiltArtifact(
         .program, .tests => {},
     }
 
-    if (artifact_kind != .bin) {
-        std.debug.print("Error: target :{s} is {s}, not runnable\n", .{ target_name, @tagName(artifact_kind) });
+    if (state.kind != .bin) {
+        std.debug.print("Error: target :{s} is {s}, not runnable\n", .{ target_name, @tagName(state.kind) });
         return;
     }
 
-    if (!targetIsHostRunnable(artifact_target)) {
-        if (artifact_target) |target| {
+    if (!targetIsHostRunnable(state.target)) {
+        if (state.target) |target| {
             switch (run_mode) {
                 .tests => std.debug.print(
                     "Error: cannot run tests — they were cross-compiled for '{s}', " ++
                         "a foreign architecture/OS this host cannot execute.\n" ++
                         "  The test binary was written to {s}; run it on a matching target " ++
                         "(or drop -Dtarget= to test natively).\n",
-                    .{ target, artifact_path },
+                    .{ target, state.output_path },
                 ),
                 .program => std.debug.print(
                     "Cross-compiled for '{s}': binary written to {s}\n" ++
                         "  (not executed - it targets a foreign architecture/OS this host cannot run)\n",
-                    .{ target, artifact_path },
+                    .{ target, state.output_path },
                 ),
                 .none => unreachable,
             }
@@ -11776,7 +11102,7 @@ fn runWatchBuiltArtifact(
         std.debug.print("Running tests\n", .{});
     }
 
-    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact_path, run_args, global_env_map) catch |err| {
+    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, state.published_artifact_path.?, run_args, global_env_map) catch |err| {
         switch (run_mode) {
             .tests => std.debug.print("Error running tests: {}\n", .{err}),
             .program => std.debug.print("Error running program: {}\n", .{err}),
@@ -11816,15 +11142,7 @@ fn runWatchPipelineArtifact(
                     return;
                 };
                 defer allocator.free(run_args);
-                runWatchBuiltArtifact(
-                    allocator,
-                    target_name,
-                    state.output_path,
-                    state.kind,
-                    state.target,
-                    run_mode,
-                    run_args,
-                );
+                runWatchBuiltArtifact(allocator, target_name, state, run_mode, run_args);
                 ran = true;
             },
         }
@@ -11851,15 +11169,7 @@ fn runWatchArtifact(
         return;
     }
 
-    runWatchBuiltArtifact(
-        allocator,
-        target_name,
-        state.output_path,
-        state.kind,
-        state.target,
-        run_mode,
-        run_args,
-    );
+    runWatchBuiltArtifact(allocator, target_name, state, run_mode, run_args);
 }
 
 const WatchPathKind = enum {
@@ -11961,266 +11271,46 @@ fn watchPathFingerprintContentEqual(
     };
 }
 
-const WatchSnapshot = struct {
-    paths: []const []const u8,
-    fingerprints: []WatchPathFingerprint,
-
-    fn init(
-        allocator: std.mem.Allocator,
-        project_root: []const u8,
-        target_name: []const u8,
-        build_opts: std.StringHashMapUnmanaged([]const u8),
-        build_overrides: BuildOverrides,
-        zap_lib_dir_override: ?[]const u8,
-        extra_watch_path: ?[]const u8,
-    ) WatchSnapshotInitError!WatchSnapshot {
-        const paths = try collectWatchPaths(allocator, project_root, target_name, build_opts, build_overrides, zap_lib_dir_override, extra_watch_path);
-        errdefer freeOwnedPathSlice(allocator, paths);
-
-        const fingerprints = try allocator.alloc(WatchPathFingerprint, paths.len);
-        errdefer allocator.free(fingerprints);
-        for (paths, 0..) |path, index| {
-            fingerprints[index] = watchPathFingerprint(allocator, path, null) catch |err|
-                return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-        }
-        return .{ .paths = paths, .fingerprints = fingerprints };
-    }
-
-    fn initProjectOnly(
-        allocator: std.mem.Allocator,
-        project_root: []const u8,
-    ) WatchSnapshotSetupError!WatchSnapshot {
-        const paths = try collectProjectWatchPathsWithoutManifest(allocator, project_root);
-        errdefer freeOwnedPathSlice(allocator, paths);
-
-        const fingerprints = try allocator.alloc(WatchPathFingerprint, paths.len);
-        errdefer allocator.free(fingerprints);
-        for (paths, 0..) |path, index| {
-            fingerprints[index] = watchPathFingerprint(allocator, path, null) catch |err|
-                return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-        }
-        return .{ .paths = paths, .fingerprints = fingerprints };
-    }
-
-    fn initFromSourceRoots(
-        allocator: std.mem.Allocator,
-        project_root: []const u8,
-        source_roots: []const zap.discovery.SourceRoot,
-        extra_watch_path: ?[]const u8,
-    ) WatchSnapshotSetupError!WatchSnapshot {
-        const paths = try collectWatchPathsFromSourceRoots(allocator, project_root, source_roots, extra_watch_path);
-        errdefer freeOwnedPathSlice(allocator, paths);
-
-        const fingerprints = try allocator.alloc(WatchPathFingerprint, paths.len);
-        errdefer allocator.free(fingerprints);
-        for (paths, 0..) |path, index| {
-            fingerprints[index] = watchPathFingerprint(allocator, path, null) catch |err|
-                return watchSnapshotSetupErrorOrStatus(err, error.ManifestError);
-        }
-        return .{ .paths = paths, .fingerprints = fingerprints };
-    }
-
-    fn deinit(self: *WatchSnapshot, allocator: std.mem.Allocator) void {
-        freeOwnedPathSlice(allocator, self.paths);
-        allocator.free(self.fingerprints);
-        self.* = .{ .paths = &.{}, .fingerprints = &.{} };
-    }
-
-    fn changedPaths(self: *WatchSnapshot, allocator: std.mem.Allocator) ![]const []const u8 {
-        var changed_paths: std.ArrayListUnmanaged([]const u8) = .empty;
-        errdefer changed_paths.deinit(allocator);
-        for (self.paths, 0..) |path, index| {
-            const current_fingerprint = try watchPathFingerprint(allocator, path, self.fingerprints[index]);
-            if (!watchPathFingerprintContentEqual(self.fingerprints[index], current_fingerprint)) {
-                try changed_paths.append(allocator, path);
-                self.fingerprints[index] = current_fingerprint;
-            } else if (!watchPathFingerprintsEqual(self.fingerprints[index], current_fingerprint)) {
-                self.fingerprints[index] = current_fingerprint;
-            }
-        }
-        return try changed_paths.toOwnedSlice(allocator);
-    }
-};
-
-test "watch snapshot detects same-size file content edits" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "bool.zap", .data = "aaaa" });
-
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const file_path = try std.fs.path.join(allocator, &.{ tmp_path, "bool.zap" });
-    defer allocator.free(file_path);
-
-    const paths = try allocator.alloc([]const u8, 1);
-    paths[0] = try allocator.dupe(u8, file_path);
-    errdefer freeOwnedPathSlice(allocator, paths);
-
-    const fingerprints = try allocator.alloc(WatchPathFingerprint, 1);
-    errdefer allocator.free(fingerprints);
-    fingerprints[0] = try watchPathFingerprint(allocator, file_path, null);
-
-    var snapshot: WatchSnapshot = .{
-        .paths = paths,
-        .fingerprints = fingerprints,
-    };
-    defer snapshot.deinit(allocator);
-
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "bool.zap", .data = "bbbb" });
-
-    const changed_paths = try snapshot.changedPaths(allocator);
-    defer allocator.free(changed_paths);
-
-    try std.testing.expectEqual(@as(usize, 1), changed_paths.len);
-    try std.testing.expectEqualStrings(file_path, changed_paths[0]);
-}
-
-test "watch snapshot changedPaths preserves OutOfMemory" {
-    const allocator = std.testing.allocator;
-    const paths = try allocator.alloc([]const u8, 1);
-    paths[0] = try allocator.dupe(u8, "missing-watch-input.zap");
-    errdefer freeOwnedPathSlice(allocator, paths);
-
-    const fingerprints = try allocator.alloc(WatchPathFingerprint, 1);
-    errdefer allocator.free(fingerprints);
-    fingerprints[0] = .{ .kind = .file };
-
-    var snapshot: WatchSnapshot = .{
-        .paths = paths,
-        .fingerprints = fingerprints,
-    };
-    defer snapshot.deinit(allocator);
-
-    var failing_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, snapshot.changedPaths(failing_allocator.allocator()));
-    try std.testing.expect(failing_allocator.has_induced_failure);
-    try std.testing.expectEqual(WatchPathKind.file, snapshot.fingerprints[0].kind);
-}
-
-test "watch snapshot init failure falls back only for missing manifest sentinel" {
-    switch (classifyWatchSnapshotInitFailure(error.WatchManifestMissing)) {
-        .use_project_only => |reason| try std.testing.expectEqual(WatchSnapshotFallbackReason.missing_manifest, reason),
-        .propagate_setup_error => return error.TestExpectedEqual,
-    }
-
-    const propagated_errors = [_]WatchSnapshotInitError{
-        error.ReadError,
-        error.ManifestError,
-        error.ToolchainError,
-        error.CacheMetadataError,
-        error.OutOfMemory,
-    };
-
-    for (propagated_errors) |expected_err| {
-        switch (classifyWatchSnapshotInitFailure(expected_err)) {
-            .use_project_only => return error.TestExpectedEqual,
-            .propagate_setup_error => |actual_err| try std.testing.expectEqual(expected_err, actual_err),
-        }
-    }
-}
-
-test "watch snapshot project-only fallback records absent build manifest" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(project_root);
-
-    const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    try std.testing.expectError(
-        error.WatchManifestMissing,
-        WatchSnapshot.init(allocator, project_root, "default", build_opts, .{}, null, null),
-    );
-
-    var snapshot = try WatchSnapshot.initProjectOnly(allocator, project_root);
-    defer snapshot.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 1), snapshot.paths.len);
-    try std.testing.expectEqualStrings("build.zap", std.fs.path.basename(snapshot.paths[0]));
-    try std.testing.expectEqual(WatchPathKind.missing, snapshot.fingerprints[0].kind);
-}
-
-test "watch snapshot source-root canonicalization failure propagates setup error" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "build.zap", .data = "" });
-    tmp_dir.dir.symLink(global_io, "loop", "loop", .{}) catch return error.SkipZigTest;
-
-    const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(project_root);
-    const loop_path = try std.fs.path.join(allocator, &.{ project_root, "loop" });
-    defer allocator.free(loop_path);
-    const source_roots = [_]zap.discovery.SourceRoot{.{
-        .name = "project",
-        .path = loop_path,
-    }};
-
-    try std.testing.expectError(
-        error.ManifestError,
-        WatchSnapshot.initFromSourceRoots(allocator, project_root, &source_roots, null),
-    );
-}
-
-fn refreshWatchSnapshot(
-    snapshot: *WatchSnapshot,
-    allocator: std.mem.Allocator,
-    project_root: []const u8,
-    target_name: []const u8,
-    build_opts: std.StringHashMapUnmanaged([]const u8),
-    build_overrides: BuildOverrides,
-    zap_lib_dir_override: ?[]const u8,
-    extra_watch_path: ?[]const u8,
-) !void {
-    const new_snapshot = WatchSnapshot.init(allocator, project_root, target_name, build_opts, build_overrides, zap_lib_dir_override, extra_watch_path) catch |err|
-        return refreshWatchSnapshotInitError(err);
-    snapshot.deinit(allocator);
-    snapshot.* = new_snapshot;
-}
-
-fn refreshWatchSnapshotFromSourceRoots(
-    snapshot: *WatchSnapshot,
-    allocator: std.mem.Allocator,
-    project_root: []const u8,
-    source_roots: []const zap.discovery.SourceRoot,
-    extra_watch_path: ?[]const u8,
-) !void {
-    const new_snapshot = try WatchSnapshot.initFromSourceRoots(allocator, project_root, source_roots, extra_watch_path);
-    snapshot.deinit(allocator);
-    snapshot.* = new_snapshot;
-}
-
 const MANIFEST_DAEMON_DIR = ".zap-cache/daemon";
 const MANIFEST_DAEMON_REQUEST_MAGIC: u32 = 0x5a_44_52_31; // "ZDR1"
 const MANIFEST_DAEMON_RESPONSE_MAGIC: u32 = 0x5a_44_53_31; // "ZDS1"
-const MANIFEST_DAEMON_PROTOCOL_VERSION: u16 = 5;
-const MANIFEST_DAEMON_IDLE_TIMEOUT_MS: i32 = 5 * 60 * 1000;
-const MANIFEST_DAEMON_REQUEST_DISPATCH_TIMEOUT_MS: i64 = 2 * 1000;
+const MANIFEST_DAEMON_PROTOCOL_VERSION: u16 = 6;
 const MANIFEST_DAEMON_REQUEST_HEADER_LEN: usize = 7;
+const manifest_daemon_endpoint_suffix = ".fifo";
+const manifest_daemon_start_lock_suffix = ".start-lock";
+/// The start lock and pid files are for this user alone. Whoever can open a
+/// file can lock it, and so could hold up this user's builds, or pass the
+/// leftover of a daemon off as a running one.
+const manifest_daemon_lock_file_permissions: std.Io.File.Permissions = .fromMode(0o600);
+
+const MANIFEST_DAEMON_IDLE_TIMEOUT_MS: i32 = 5 * 60 * 1000;
+/// How long the daemon sleeps between two looks at its endpoint and the clock.
+const MANIFEST_DAEMON_ENDPOINT_POLL_MS: i32 = 250;
+/// How often a client looks again at what it waits for.
+const manifest_daemon_poll_interval: std.Io.Duration = .fromMilliseconds(25);
+/// How long a client waits for the start lock before it says so.
+const MANIFEST_DAEMON_LOCK_NOTICE_DELAY_MS: i64 = 2 * 1000;
+/// How long a client that shows no progress waits for its build before it says
+/// which daemon it waits for. Most builds are done by then.
+const MANIFEST_DAEMON_BUILD_NOTICE_DELAY_MS: i64 = 60 * 1000;
+/// How long a client waits for a daemon that does nothing which anybody waits
+/// for: until a new one is ready, until another client is done with starting or
+/// stopping it, and until it takes a request up. Then the client builds by
+/// itself, and links apart from everybody else who does the same. So a machine
+/// on which this is too short loses time and not the build. An overloaded
+/// machine needs seconds to load a new daemon.
+const MANIFEST_DAEMON_PATIENCE_MS: i64 = 30 * 1000;
+/// How long a client waits for the end of a daemon that it has told to end.
+/// Only one that the system does not let run needs longer.
+const MANIFEST_DAEMON_END_LIMIT_MS: i64 = 5 * 1000;
+/// When a new daemon that is still not ready ends itself. Until then it can
+/// get ready for the next build.
+const MANIFEST_DAEMON_START_LIMIT_MS: i64 = 5 * 60 * 1000;
 
 const ManifestDaemonRequestMode = enum(u8) {
     warm = 1,
     build = 2,
-    shutdown = 3,
 };
-
-fn manifestDaemonRequestRequiresSourceRecheck(
-    mode: ManifestDaemonRequestMode,
-    had_incremental_state: bool,
-    changed_path_count: usize,
-) bool {
-    // A freshly-created daemon state only owns a Zig compilation context.
-    // It has not injected Zap ZIR, linked an artifact, or published metadata
-    // yet. The first request must therefore run the normal rebuild path so the
-    // daemon's backend state and manifest snapshot are tied to the same source
-    // bytes before either warm or build requests can reuse it.
-    if (!had_incremental_state) return true;
-    return mode == .build or changed_path_count > 0;
-}
 
 const ManifestDaemonRequest = struct {
     mode: ManifestDaemonRequestMode,
@@ -12294,18 +11384,30 @@ const ManifestDaemonBuildResult = union(enum) {
 
 const ManifestDaemonWarmResult = enum {
     sent,
-    pending_request,
+    /// The daemon has other work, or zap does without it.
+    not_needed,
 };
 
 const ManifestDaemonState = struct {
     invocation_identity: ?build_cache.InvocationIdentity = null,
     incremental_state: ?IncrementalWatchState = null,
-    watch_snapshot: ?WatchSnapshot = null,
+    /// What the last build has read, also when it failed.
+    reader: ?build_inputs.Reader = null,
 
-    fn deinit(self: *ManifestDaemonState, allocator: std.mem.Allocator) void {
-        if (self.watch_snapshot) |*snapshot| snapshot.deinit(allocator);
+    fn deinit(self: *ManifestDaemonState) void {
         if (self.incremental_state) |*state| state.deinit();
+        if (self.reader) |*reader| reader.deinit();
         self.* = .{};
+    }
+
+    /// The reader for the next build, which has read nothing yet.
+    fn restartReader(self: *ManifestDaemonState, allocator: std.mem.Allocator) !*build_inputs.Reader {
+        if (self.reader) |*reader| {
+            try reader.restart(".zap-cache");
+        } else {
+            self.reader = try .init(allocator, global_io, ".zap-cache");
+        }
+        return &self.reader.?;
     }
 };
 
@@ -12316,7 +11418,7 @@ fn manifestDaemonIdentityHexAlloc(alloc: std.mem.Allocator, invocation_identity:
 fn manifestDaemonEndpointPath(alloc: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) ![]const u8 {
     const identity_hex = try manifestDaemonIdentityHexAlloc(alloc, invocation_identity);
     defer alloc.free(identity_hex);
-    return std.fmt.allocPrint(alloc, "{s}/{s}.fifo", .{ MANIFEST_DAEMON_DIR, identity_hex });
+    return std.fmt.allocPrint(alloc, "{s}/{s}" ++ manifest_daemon_endpoint_suffix, .{ MANIFEST_DAEMON_DIR, identity_hex });
 }
 
 fn manifestDaemonLogPath(alloc: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) ![]const u8 {
@@ -12331,13 +11433,6 @@ fn manifestDaemonPidPath(alloc: std.mem.Allocator, invocation_identity: build_ca
     return std.fmt.allocPrint(alloc, "{s}/{s}.pid", .{ MANIFEST_DAEMON_DIR, identity_hex });
 }
 
-fn manifestDaemonPidPathFromEndpointPath(alloc: std.mem.Allocator, endpoint_path: []const u8) ![]const u8 {
-    if (std.mem.endsWith(u8, endpoint_path, ".fifo")) {
-        return std.fmt.allocPrint(alloc, "{s}.pid", .{endpoint_path[0 .. endpoint_path.len - ".fifo".len]});
-    }
-    return std.fmt.allocPrint(alloc, "{s}.pid", .{endpoint_path});
-}
-
 /// The directory a manifest daemon's persistent Zig context links into,
 /// private to the daemon's build identity (one daemon per identity). It is
 /// never the installed `zap-out/` path: see `IncrementalWatchState.link_output_path`.
@@ -12347,8 +11442,8 @@ fn manifestDaemonLinkDirectoryPath(alloc: std.mem.Allocator, invocation_identity
     return std.fmt.allocPrint(alloc, "{s}/{s}.link", .{ MANIFEST_DAEMON_DIR, identity_hex });
 }
 
-/// Remove a manifest daemon's private link directory. Only called when the
-/// daemon for `invocation_identity` is gone or tearing itself down.
+/// Remove a manifest daemon's private link directory. Only called through
+/// `removeManifestDaemonFiles`.
 fn deleteManifestDaemonLinkDirectory(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) !void {
     const link_directory = try manifestDaemonLinkDirectoryPath(allocator, invocation_identity);
     defer allocator.free(link_directory);
@@ -12358,7 +11453,7 @@ fn deleteManifestDaemonLinkDirectory(allocator: std.mem.Allocator, invocation_id
 fn manifestDaemonStartLockPath(alloc: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) ![]const u8 {
     const identity_hex = try manifestDaemonIdentityHexAlloc(alloc, invocation_identity);
     defer alloc.free(identity_hex);
-    return std.fmt.allocPrint(alloc, "{s}/{s}.start-lock", .{ MANIFEST_DAEMON_DIR, identity_hex });
+    return std.fmt.allocPrint(alloc, "{s}/{s}" ++ manifest_daemon_start_lock_suffix, .{ MANIFEST_DAEMON_DIR, identity_hex });
 }
 
 fn manifestDaemonRequestPath(alloc: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity, request_id: u64) ![]const u8 {
@@ -13116,9 +12211,9 @@ test "P4J2: manifest daemon request reports requested progress setup failure" {
     );
 
     var daemon_state: ManifestDaemonState = .{};
-    defer daemon_state.deinit(allocator);
+    defer daemon_state.deinit();
 
-    try std.testing.expect(!try handleManifestDaemonRequestFile(allocator, request_path, &daemon_state));
+    try handleManifestDaemonRequestFile(allocator, request_path, &daemon_state);
 
     const response = try readManifestDaemonResponseFile(allocator, allocator, response_path);
     defer deinitManifestDaemonResponse(allocator, response);
@@ -13191,8 +12286,6 @@ test "manifest daemon request names are tied to full invocation identities" {
     const matching_name = try std.fmt.allocPrint(std.testing.allocator, "{s}.1234567890abcdef.req", .{identity_hex});
     defer std.testing.allocator.free(matching_name);
     try std.testing.expect(manifestDaemonRequestNameMatchesIdentity(matching_name, identity));
-    const request_identity = parseManifestDaemonInvocationIdentityFromRequestName(matching_name).?;
-    try std.testing.expectEqualSlices(u8, &identity, &request_identity);
 
     const endpoint_name = try std.fmt.allocPrint(std.testing.allocator, "{s}.fifo", .{identity_hex});
     defer std.testing.allocator.free(endpoint_name);
@@ -13205,11 +12298,10 @@ test "manifest daemon request names are tied to full invocation identities" {
     try std.testing.expect(!manifestDaemonRequestNameMatchesIdentity(matching_name, other_identity));
 }
 
-test "manifest daemon request header parser identifies warm build and shutdown modes" {
+test "manifest daemon request header parser identifies warm and build modes" {
     inline for (.{
         .{ @as(u8, 1), ManifestDaemonRequestMode.warm },
         .{ @as(u8, 2), ManifestDaemonRequestMode.build },
-        .{ @as(u8, 3), ManifestDaemonRequestMode.shutdown },
     }) |case| {
         var bytes: [MANIFEST_DAEMON_REQUEST_HEADER_LEN]u8 = undefined;
         std.mem.writeInt(u32, bytes[0..4], MANIFEST_DAEMON_REQUEST_MAGIC, .little);
@@ -13236,6 +12328,7 @@ test "manifest daemon response reader rejects trailing bytes" {
     try serialized.writer.writeByte(0);
     try writeDaemonOptionalString(&serialized.writer, "native-target");
     try writeDaemonString(&serialized.writer, "zig-out/bin/app");
+    try writeDaemonString(&serialized.writer, ".zap-cache/artifacts/abcd/app");
     try writeDaemonPipeline(&serialized.writer, @as(?zap.builder.BuildConfig.Pipeline, pipeline));
     try serialized.writer.writeAll("trailing");
 
@@ -13373,121 +12466,41 @@ test "P4J2: manifest eval cache required write maps install failures to cache me
     try std.testing.expect(file_writer.bytes_len > 0);
 }
 
-test "manifest eval cache round trips full manifest config" {
-    const allocator = std.testing.allocator;
+test "a stored manifest has every setting of the evaluated one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
     const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
+    const identity = testBuildCacheDigest(0x42);
 
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-
-    var build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer build_opts.deinit(allocator);
-    try build_opts.put(allocator, "feature", "enabled");
-    try build_opts.put(allocator, "profile", "ci");
-
-    const paths = [_][]const u8{ "lib/**/*.zap", "test/**/*.zap" };
-    const deps = [_]zap.builder.BuildConfig.Dep{
-        .{
-            .name = "local_dep",
-            .source = .{ .path = "../dep" },
-            .local_override = "../dep-dev",
-        },
-        .{
-            .name = "git_dep",
-            .source = .{ .git = .{
-                .url = "https://example.invalid/zap.git",
-                .tag = "v1.2.3",
-                .branch = null,
-                .rev = "abcdef",
-            } },
-            .local_override = null,
-        },
-    };
-    const doc_pages = [_][]const u8{ "README.md", "docs/guide.md" };
-    const doc_groups = [_]zap.builder.BuildConfig.DocGroup{
-        .{ .name = "Guide", .pages = &doc_pages },
-    };
-    const run_args = [_][]const u8{ "--list", "--color" };
-    const steps = [_]zap.builder.BuildConfig.Step{
-        .{ .compile = .{} },
-        .{ .run = .{ .args = &run_args, .forward_args = false } },
-    };
-
-    const config: zap.builder.BuildConfig = .{
-        .name = "zap_test",
-        .version = "1.2.3",
-        .kind = .bin,
-        .root = "Main.main/0",
-        .asset_name = "zap-custom-test",
-        .optimize = .release_safe,
-        .debug_info = .split,
-        .frame_pointers = false,
-        .target = "aarch64-macos",
-        .cpu = "apple_m1",
-        .paths = &paths,
-        .deps = &deps,
-        .build_opts = build_opts,
-        .memory_manager = .{
-            .type_name = "Memory.ARC",
-            .adapter_source_path = "lib/memory/arc.zap",
-        },
-        .test_timeout = 1234,
-        .error_style = "long",
-        .multiline_errors = true,
-        .source_url = "https://example.invalid/repo",
-        .landing_page = "README.md",
-        .doc_groups = &doc_groups,
-        .pipeline = .{ .steps = &steps },
-    };
+    const evaluated = try plain_value.sampleForTest(zap.builder.BuildConfig, allocator);
     try writeManifestEvalCache(allocator, cache_path, identity, .{
-        .config = config,
+        .config = evaluated,
         .dependencies = &.{},
         .result_hash = 0xfeed_beef,
     });
+    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer build_reader.deinit();
+    var stored = try readManifestEvalCache(allocator, &build_reader, cache_path, identity);
+    defer stored.deinit();
+    try plain_value.expectEqual(evaluated, stored.eval.config);
+    try testing.expectEqual(@as(u64, 0xfeed_beef), stored.eval.result_hash);
+}
 
-    var cached = try readManifestEvalCache(allocator, allocator, cache_path, identity);
-    defer cached.deinit();
+test "a session has every setting of the evaluated manifest" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
 
-    try std.testing.expectEqualStrings("zap_test", cached.eval.config.name);
-    try std.testing.expectEqualStrings("1.2.3", cached.eval.config.version);
-    try std.testing.expectEqual(zap.builder.BuildConfig.Kind.bin, cached.eval.config.kind);
-    try std.testing.expectEqualStrings("Main.main/0", cached.eval.config.root.?);
-    try std.testing.expectEqualStrings("zap-custom-test", cached.eval.config.asset_name.?);
-    try std.testing.expectEqual(zap.builder.BuildConfig.Optimize.release_safe, cached.eval.config.optimize);
-    try std.testing.expectEqual(zap.builder.BuildConfig.DebugInfo.split, cached.eval.config.debug_info.?);
-    try std.testing.expectEqual(false, cached.eval.config.frame_pointers.?);
-    try std.testing.expectEqualStrings("aarch64-macos", cached.eval.config.target.?);
-    try std.testing.expectEqualStrings("apple_m1", cached.eval.config.cpu.?);
-    try std.testing.expectEqualStrings("lib/**/*.zap", cached.eval.config.paths[0]);
-    try std.testing.expectEqualStrings("test/**/*.zap", cached.eval.config.paths[1]);
-    try std.testing.expectEqualStrings("local_dep", cached.eval.config.deps[0].name);
-    try std.testing.expectEqualStrings("../dep", cached.eval.config.deps[0].source.path);
-    try std.testing.expectEqualStrings("../dep-dev", cached.eval.config.deps[0].local_override.?);
-    try std.testing.expectEqualStrings("git_dep", cached.eval.config.deps[1].name);
-    try std.testing.expectEqualStrings("https://example.invalid/zap.git", cached.eval.config.deps[1].source.git.url);
-    try std.testing.expectEqualStrings("v1.2.3", cached.eval.config.deps[1].source.git.tag.?);
-    try std.testing.expectEqualStrings("abcdef", cached.eval.config.deps[1].source.git.rev.?);
-    try std.testing.expectEqualStrings("enabled", cached.eval.config.build_opts.get("feature").?);
-    try std.testing.expectEqualStrings("ci", cached.eval.config.build_opts.get("profile").?);
-    try std.testing.expectEqualStrings("Memory.ARC", cached.eval.config.memory_manager.?.type_name);
-    try std.testing.expectEqualStrings("lib/memory/arc.zap", cached.eval.config.memory_manager.?.adapter_source_path.?);
-    try std.testing.expectEqual(@as(i64, 1234), cached.eval.config.test_timeout);
-    try std.testing.expectEqualStrings("long", cached.eval.config.error_style.?);
-    try std.testing.expect(cached.eval.config.multiline_errors);
-    try std.testing.expectEqualStrings("https://example.invalid/repo", cached.eval.config.source_url.?);
-    try std.testing.expectEqualStrings("README.md", cached.eval.config.landing_page.?);
-    try std.testing.expectEqualStrings("Guide", cached.eval.config.doc_groups[0].name);
-    try std.testing.expectEqualStrings("docs/guide.md", cached.eval.config.doc_groups[0].pages[1]);
-    try std.testing.expectEqual(@as(usize, 2), cached.eval.config.pipeline.?.steps.len);
-    try std.testing.expectEqualStrings("--list", cached.eval.config.pipeline.?.steps[1].run.args[0]);
-    try std.testing.expect(!cached.eval.config.pipeline.?.steps[1].run.forward_args);
-    try std.testing.expectEqual(@as(u64, 0xfeed_beef), cached.eval.result_hash);
+    const evaluated = try plain_value.sampleForTest(zap.builder.BuildConfig, allocator);
+    const source_roots = try plain_value.sampleForTest([]const zap.discovery.SourceRoot, allocator);
+    const pinned = try clonePinnedManifestState(testing.allocator, evaluated, "source", &.{}, 0xfeed_beef, source_roots, "lib");
+    defer pinned.arena.deinit();
+    try plain_value.expectEqual(evaluated, pinned.config);
+    try testing.expectEqualDeep(source_roots, pinned.source_roots);
 }
 
 test "manifest eval cache rejects mismatched invocation identity" {
@@ -13515,9 +12528,11 @@ test "manifest eval cache rejects mismatched invocation identity" {
         .result_hash = 0,
     });
 
+    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer build_reader.deinit();
     try std.testing.expectError(
         error.StaleManifestEvalCache,
-        readManifestEvalCache(allocator, allocator, cache_path, other_identity),
+        readManifestEvalCache(allocator, &build_reader, cache_path, other_identity),
     );
 }
 
@@ -13534,71 +12549,57 @@ test "manifest eval cache lookup returns null for missing entry" {
     var identity: build_cache.InvocationIdentity = undefined;
     @memset(&identity, 0x42);
 
-    try std.testing.expect((try tryReadManifestEvalCache(allocator, allocator, cache_path, identity)) == null);
+    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer build_reader.deinit();
+    try std.testing.expect((try tryReadManifestEvalCache(allocator, &build_reader, cache_path, identity)) == null);
 }
 
-test "manifest eval cache lookup propagates malformed entry errors" {
+test "a cache file that is cut off or damaged is as good as none" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "default.manifest-eval", .data = "not a manifest eval cache" });
-
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     defer allocator.free(tmp_path);
-    const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
+    const eval_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.manifest-eval" });
+    defer allocator.free(eval_path);
+    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.build-plan" });
+    defer allocator.free(snapshot_path);
 
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-
-    try std.testing.expectError(
-        error.InvalidManifestEvalCache,
-        tryReadManifestEvalCache(allocator, allocator, cache_path, identity),
-    );
-}
-
-test "manifest eval cache rejects trailing garbage" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
-    const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
-
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-
-    try writeManifestEvalCache(allocator, cache_path, identity, .{
-        .config = .{
-            .name = "zap_test",
-            .version = "1.2.3",
-            .kind = .bin,
-        },
-        .dependencies = &.{},
+    const identity = testBuildCacheDigest(0x42);
+    const dependencies = [_]build_inputs.Dependency{.{ .env_var = .{ .name = "PATH", .value_hash = 1, .present = true } }};
+    try writeManifestEvalCache(allocator, eval_path, identity, .{
+        .config = .{ .name = "app", .version = "1.2.3", .kind = .bin },
+        .dependencies = &dependencies,
         .result_hash = 0x1234_5678,
     });
-
-    const cache_bytes = try std.Io.Dir.cwd().readFileAlloc(global_io, cache_path, allocator, .limited(MAX_MANIFEST_EVAL_CACHE_BYTES));
-    defer allocator.free(cache_bytes);
-    const corrupt_bytes = try allocator.alloc(u8, cache_bytes.len + 4);
-    defer allocator.free(corrupt_bytes);
-    @memcpy(corrupt_bytes[0..cache_bytes.len], cache_bytes);
-    @memcpy(corrupt_bytes[cache_bytes.len..], "junk");
-
-    try std.Io.Dir.cwd().writeFile(global_io, .{
-        .sub_path = cache_path,
-        .data = corrupt_bytes,
+    try build_cache.writeSnapshotAtomic(allocator, snapshot_path, .{
+        .invocation_identity = identity,
+        .cache_key_hex = "abcd",
+        .cached_artifact_path = ".zap-cache/o/abcd/app",
+        .output_path = "zap-out/bin/app",
+        .kind = .bin,
+        .debug_symbols_required = false,
+        .dependencies = &dependencies,
     });
 
-    var cached = readManifestEvalCache(allocator, allocator, cache_path, identity) catch |err| {
-        try std.testing.expectEqual(error.InvalidManifestEvalCache, err);
-        return;
-    };
-    cached.deinit();
-    try std.testing.expect(false);
+    for ([_][]const u8{ eval_path, snapshot_path }) |path| {
+        const whole = try std.Io.Dir.cwd().readFileAlloc(global_io, path, allocator, .unlimited);
+        defer allocator.free(whole);
+        const with_more = try std.mem.concat(allocator, u8, &.{ whole, "junk" });
+        defer allocator.free(with_more);
+        const garbage = "not a cache file, however long somebody looks at it";
+        for (0..whole.len + 2) |index| {
+            const damaged = if (index < whole.len) whole[0..index] else if (index == whole.len) with_more else garbage;
+            try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = path, .data = damaged });
+            var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+            defer build_reader.deinit();
+            const is_usable = if (path.ptr == eval_path.ptr)
+                try tryReadManifestEvalCache(allocator, &build_reader, path, identity) != null
+            else
+                try tryManifestSnapshotHit(allocator, allocator, path, identity, null, null) != null;
+            try std.testing.expect(!is_usable);
+        }
+    }
 }
 
 test "manifest eval cache invalidates when CTFE file dependency changes" {
@@ -13617,11 +12618,8 @@ test "manifest eval cache invalidates when CTFE file dependency changes" {
 
     var identity: build_cache.InvocationIdentity = undefined;
     @memset(&identity, 0x42);
-    const dependencies = [_]zap.ctfe.CtDependency{
-        .{ .file = .{
-            .path = dep_path,
-            .content_hash = std.hash.Wyhash.hash(0, "one"),
-        } },
+    const dependencies = [_]build_inputs.Dependency{
+        .{ .file = .{ .path = dep_path, .content_digest = build_inputs.contentDigest("one") } },
     };
 
     try writeManifestEvalCache(allocator, cache_path, identity, .{
@@ -13634,13 +12632,21 @@ test "manifest eval cache invalidates when CTFE file dependency changes" {
         .result_hash = 0,
     });
 
-    var cached = try readManifestEvalCache(allocator, allocator, cache_path, identity);
-    cached.deinit();
+    {
+        var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+        defer build_reader.deinit();
+        var cached = try readManifestEvalCache(allocator, &build_reader, cache_path, identity);
+        cached.deinit();
+        // The build that uses the entry depends on what the entry depends on.
+        try std.testing.expect(try build_reader.fileDependency(dep_path) != null);
+    }
 
     try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "manifest-input.txt", .data = "two" });
+    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer build_reader.deinit();
     try std.testing.expectError(
         error.StaleManifestEvalCache,
-        readManifestEvalCache(allocator, allocator, cache_path, identity),
+        readManifestEvalCache(allocator, &build_reader, cache_path, identity),
     );
 }
 
@@ -13648,47 +12654,28 @@ test "manifest eval cache lookup propagates CTFE dependency validation OOM" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
-    const dependency_content = try allocator.alloc(u8, 4096);
-    defer allocator.free(dependency_content);
-    @memset(dependency_content, 'x');
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "manifest-input.txt", .data = dependency_content });
-
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     defer allocator.free(tmp_path);
     const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
     defer allocator.free(cache_path);
-    const dep_path = try std.fs.path.join(allocator, &.{ tmp_path, "manifest-input.txt" });
-    defer allocator.free(dep_path);
 
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-    const dependencies = [_]zap.ctfe.CtDependency{
-        .{ .file = .{
-            .path = dep_path,
-            .content_hash = std.hash.Wyhash.hash(0, dependency_content),
-        } },
-    };
-
+    const identity = testBuildCacheDigest(0x42);
     try writeManifestEvalCache(allocator, cache_path, identity, .{
         .config = .{
             .name = "zap_test",
             .version = "1.2.3",
             .kind = .bin,
         },
-        .dependencies = &dependencies,
+        .dependencies = &.{.{ .file = .{ .path = cache_path, .content_digest = null } }},
         .result_hash = 0,
     });
 
-    const cache_bytes = try std.Io.Dir.cwd().readFileAlloc(global_io, cache_path, allocator, .limited(MAX_MANIFEST_EVAL_CACHE_BYTES));
-    defer allocator.free(cache_bytes);
-    const scratch_bytes = try allocator.alloc(u8, cache_bytes.len + 1024);
-    defer allocator.free(scratch_bytes);
-    var scratch_allocator = std.heap.FixedBufferAllocator.init(scratch_bytes);
-
+    var failing_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var build_reader: build_inputs.Reader = .initUnkept(failing_allocator.allocator(), global_io);
+    defer build_reader.deinit();
     try std.testing.expectError(
         error.OutOfMemory,
-        tryReadManifestEvalCache(allocator, scratch_allocator.allocator(), cache_path, identity),
+        tryReadManifestEvalCache(allocator, &build_reader, cache_path, identity),
     );
 }
 
@@ -13937,7 +12924,6 @@ fn readManifestDaemonRequestPayload(allocator: std.mem.Allocator, reader: *std.I
     const mode: ManifestDaemonRequestMode = switch (mode_tag) {
         1 => .warm,
         2 => .build,
-        3 => .shutdown,
         else => return error.InvalidDaemonProtocol,
     };
     var invocation_identity: build_cache.InvocationIdentity = undefined;
@@ -14013,6 +12999,7 @@ fn writeManifestDaemonOkResponse(writer: *std.Io.Writer, state: *const Increment
     });
     try writeDaemonOptionalString(writer, state.target);
     try writeDaemonString(writer, state.output_path);
+    try writeDaemonString(writer, state.published_artifact_path orelse return error.ArtifactNotPublished);
     try writeDaemonPipeline(writer, state.manifest_config.pipeline);
 }
 
@@ -14050,11 +13037,15 @@ fn readManifestDaemonResponsePayload(
             const path = try readDaemonString(allocator, reader);
             errdefer allocator.free(path);
 
+            const run_path = try readDaemonString(allocator, reader);
+            errdefer allocator.free(run_path);
+
             const pipeline = try readDaemonPipeline(allocator, reader);
             errdefer if (pipeline) |pipeline_value| freeBuildPipeline(allocator, pipeline_value);
 
             break :blk .{ .ok = .{
                 .path = path,
+                .run_path = run_path,
                 .kind = kind,
                 .target = target,
                 .pipeline = pipeline,
@@ -14078,29 +13069,109 @@ fn readManifestDaemonResponse(
     return response;
 }
 
+// ---------------------------------------------------------------------------
+// The manifest daemon's files, and who may touch them
+//
+// One daemon serves one build identity. Its files in `.zap-cache/daemon` are
+//
+//   <identity>.start-lock     the start lock: held by whoever starts or stops
+//                             the daemon, cleans up after it, or hands it a
+//                             request; the file stays for good
+//   <identity>.pid            the daemon creates this file and keeps it locked
+//                             while it lives; its number stands in it, for
+//                             people
+//   <identity>.fifo           the endpoint, on which the daemon reads the
+//                             paths of request files
+//   <identity>.<request>.req  a request, locked by its client for as long as
+//                             that waits for the response; `.ack`, `.resp`
+//                             and `.progress` beside it hold the answers
+//   <identity>.link/          what the daemon links
+//   <identity>.log            the daemon's standard error, which it signs
+//
+// The locks are leases (`file_lease`): the kernel drops them with the process
+// that holds them, however it ends. So nobody has to judge a daemon by a
+// number in a file or by how long something takes:
+//
+//   * A daemon lives exactly as long as its pid file is locked. An unlocked
+//     pid file is a leftover.
+//   * A new daemon shares the start lock with the client that starts it until
+//     it is ready, so the lock stays taken when that client ends in between.
+//     Whoever gets the start lock therefore finds a ready daemon, or none; and
+//     if there is none, every file of the identity is a leftover.
+//   * An idle daemon takes the start lock before it decides to stop, so no
+//     client hands a request to a daemon that has stopped reading.
+//   * Only a client that has something to build waits for any of this. One
+//     whose build is done, as every cached one is, starts the daemon for the
+//     next build, leaves it its request, and goes.
+//
+// Nobody signals a daemon. No check makes sure that a number still is the
+// daemon's when the signal arrives, and a copy of another project's cache can
+// have put a stranger's number into the pid file. Every daemon ends itself
+// instead. It has a thread for that (`ManifestDaemonGuard`), so it does not
+// matter what else it is doing, or whether it hangs:
+//
+//   * Whoever holds the start lock ends the daemon by deleting its endpoint.
+//     The daemon also ends when the cache directory is deleted, or when
+//     another project is copied over this one.
+//   * A new daemon ends when it does not get ready.
+//
+// A daemon that is stopped, or stuck in the kernel, does neither before it
+// runs again. A client waits for it for a while, builds by itself then, and
+// names the process, which the kernel tells by the signature of the log.
+// ---------------------------------------------------------------------------
+
+/// Where the daemon reads its requests, as the daemon holds it open.
 const ManifestDaemonEndpoint = struct {
     read_fd: std.posix.fd_t,
+    /// Keeps the FIFO from reporting its end whenever a client has left.
     keepalive_write_fd: std.posix.fd_t,
+
+    /// Creates the FIFO at `endpoint_path` and opens it. There must be none:
+    /// a daemon never takes over the endpoint of another one.
+    fn create(allocator: std.mem.Allocator, endpoint_path: []const u8) !ManifestDaemonEndpoint {
+        const endpoint_path_z = try allocator.dupeZ(u8, endpoint_path);
+        defer allocator.free(endpoint_path_z);
+        switch (std.posix.errno(mkfifo(endpoint_path_z.ptr, 0o600))) {
+            .SUCCESS => {},
+            .EXIST => return error.PathAlreadyExists,
+            .ACCES, .PERM => return error.AccessDenied,
+            .NOENT, .NOTDIR => return error.FileNotFound,
+            .NOSPC, .DQUOT => return error.NoSpaceLeft,
+            .ROFS => return error.ReadOnlyFileSystem,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+
+        const read_fd = try std.posix.openat(std.posix.AT.FDCWD, endpoint_path, .{
+            .ACCMODE = .RDONLY,
+            .NONBLOCK = true,
+            .CLOEXEC = true,
+        }, 0);
+        errdefer closeFd(read_fd, true);
+        return .{
+            .read_fd = read_fd,
+            .keepalive_write_fd = try openManifestDaemonEndpointForWrite(endpoint_path),
+        };
+    }
+
+    /// What tells this endpoint from any other that is at its path later.
+    fn inode(self: ManifestDaemonEndpoint) !std.Io.File.INode {
+        const file: std.Io.File = .{ .handle = self.read_fd, .flags = .{ .nonblocking = true } };
+        return (try file.stat(global_io)).inode;
+    }
 
     fn deinit(self: ManifestDaemonEndpoint) void {
         closeFd(self.read_fd, true);
         closeFd(self.keepalive_write_fd, true);
     }
 
-    /// Whether `endpoint_path` still names this endpoint's FIFO. It stops
-    /// doing so once a successor daemon of the same build identity has
-    /// replaced the FIFO (`spawnManifestDaemon` deletes the endpoint before
-    /// it starts one), or once the cache directory was removed under this
-    /// daemon. The FIFO stays open as long as the endpoint is, so no other
-    /// file can take over its inode in the meantime.
-    fn isNamedBy(self: ManifestDaemonEndpoint, endpoint_path: []const u8) !bool {
-        const fifo: std.Io.File = .{ .handle = self.read_fd, .flags = .{ .nonblocking = true } };
-        const fifo_stat = try fifo.stat(global_io);
-        const path_stat = std.Io.Dir.cwd().statFile(global_io, endpoint_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return false,
-            else => |stat_err| return stat_err,
-        };
-        return path_stat.kind == .named_pipe and path_stat.inode == fifo_stat.inode;
+    /// Waits up to `timeout_ms` for a request, and says whether there is one.
+    fn waitForRequest(self: ManifestDaemonEndpoint, timeout_ms: i32) !bool {
+        var poll_fds = [_]std.posix.pollfd{.{
+            .fd = self.read_fd,
+            .events = std.c.POLL.IN,
+            .revents = 0,
+        }};
+        return try std.posix.poll(&poll_fds, timeout_ms) > 0;
     }
 };
 
@@ -14193,93 +13264,172 @@ fn openManifestDaemonEndpointForWrite(endpoint_path: []const u8) !std.posix.fd_t
     }, 0);
 }
 
-fn createManifestDaemonFifo(allocator: std.mem.Allocator, endpoint_path: []const u8) !void {
-    const endpoint_path_z = try allocator.dupeZ(u8, endpoint_path);
-    defer allocator.free(endpoint_path_z);
-
-    const rc = mkfifo(endpoint_path_z.ptr, 0o600);
-    switch (std.posix.errno(rc)) {
-        .SUCCESS => return,
-        .EXIST => {
-            const stat = std.Io.Dir.cwd().statFile(global_io, endpoint_path, .{}) catch return error.DaemonEndpointUnavailable;
-            if (stat.kind == .named_pipe) return;
-            std.Io.Dir.cwd().deleteFile(global_io, endpoint_path) catch return error.DaemonEndpointUnavailable;
-            const retry_rc = mkfifo(endpoint_path_z.ptr, 0o600);
-            switch (std.posix.errno(retry_rc)) {
-                .SUCCESS => return,
-                else => return error.DaemonEndpointUnavailable,
-            }
-        },
-        else => return error.DaemonEndpointUnavailable,
-    }
-}
-
-fn openManifestDaemonEndpointForRead(allocator: std.mem.Allocator, endpoint_path: []const u8) !ManifestDaemonEndpoint {
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-    return openManifestDaemonEndpointFifoForRead(allocator, endpoint_path);
-}
-
-/// Create (or reuse) the FIFO at `endpoint_path`, whose directory exists,
-/// and open it as a daemon endpoint.
-fn openManifestDaemonEndpointFifoForRead(allocator: std.mem.Allocator, endpoint_path: []const u8) !ManifestDaemonEndpoint {
-    try createManifestDaemonFifo(allocator, endpoint_path);
-
-    const read_fd = try std.posix.openat(std.posix.AT.FDCWD, endpoint_path, .{
-        .ACCMODE = .RDONLY,
-        .NONBLOCK = true,
-        .CLOEXEC = true,
-    }, 0);
-    errdefer closeFd(read_fd, true);
-
-    const keepalive_write_fd = try openManifestDaemonEndpointForWrite(endpoint_path);
-    errdefer closeFd(keepalive_write_fd, true);
-
-    return .{
-        .read_fd = read_fd,
-        .keepalive_write_fd = keepalive_write_fd,
+/// Whether the endpoint at `endpoint_path` is the one that has `inode`. If not,
+/// that one is gone, and another daemon's may have taken its place.
+fn manifestDaemonEndpointHasInode(endpoint_path: []const u8, inode: std.Io.File.INode) !bool {
+    const linked = std.Io.Dir.cwd().statFile(global_io, endpoint_path, .{ .follow_symlinks = false }) catch |err| {
+        if (isMissingPathAccessError(err)) return false;
+        return err;
     };
+    return linked.inode == inode;
 }
 
-fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) !void {
-    var index: usize = 0;
-    while (index < bytes.len) {
-        const rc = std.posix.system.write(fd, bytes[index..].ptr, bytes.len - index);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                const written: usize = @intCast(rc);
-                if (written == 0) return error.DaemonEndpointUnavailable;
-                index += written;
-            },
-            .INTR => {},
-            .AGAIN => global_io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
-            else => return error.DaemonEndpointUnavailable,
-        }
-    }
+/// Whether some process reads the endpoint at `endpoint_path`.
+fn manifestDaemonEndpointIsRead(endpoint_path: []const u8) !bool {
+    const write_fd = openManifestDaemonEndpointForWrite(endpoint_path) catch |err| {
+        if (isBenignManifestDaemonEndpointOpenError(err)) return false;
+        return err;
+    };
+    closeFd(write_fd, true);
+    return true;
 }
 
 fn notifyManifestDaemon(endpoint_path: []const u8, request_path: []const u8) !void {
-    const write_fd = try openManifestDaemonEndpointForWrite(endpoint_path);
+    const write_fd = openManifestDaemonEndpointForWrite(endpoint_path) catch |err| {
+        // The daemon has ended in this very moment.
+        if (isBenignManifestDaemonEndpointOpenError(err)) return error.DaemonEndpointUnavailable;
+        return err;
+    };
     defer closeFd(write_fd, true);
-    try writeAllFd(write_fd, request_path);
-    try writeAllFd(write_fd, "\n");
+    var line_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const line = try std.fmt.bufPrint(&line_buffer, "{s}\n", .{request_path});
+    // A FIFO takes a short line as a whole or not at all. Not at all, because
+    // it is full, means that the daemon has read nothing for a long time.
+    while (true) switch (std.posix.errno(std.posix.system.write(write_fd, line.ptr, line.len))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.DaemonEndpointUnavailable,
+    };
 }
 
-fn waitForManifestDaemon(allocator: std.mem.Allocator, endpoint_path: []const u8) !bool {
-    var attempts: usize = 0;
-    while (attempts < 80) : (attempts += 1) {
-        if (try manifestDaemonEndpointIsLive(allocator, endpoint_path)) return true;
-        global_io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
-    }
-    return false;
-}
+/// The start lock of one build identity, held. Its holder is the only one who
+/// starts or stops the identity's daemon, removes its files or hands it a
+/// request. The functions that do so take the held lock as their argument.
+const ManifestDaemonStartLock = struct {
+    invocation_identity: build_cache.InvocationIdentity,
+    lease: file_lease.Lease,
 
-fn waitForManifestDaemonEndpointRemoval(endpoint_path: []const u8) !bool {
-    var attempts: usize = 0;
-    while (attempts < 80) : (attempts += 1) {
-        if (!try manifestDaemonPathExists(endpoint_path)) return true;
-        global_io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+    /// Waits until nobody else holds the lock. A holder that ends drops it in
+    /// the same moment, and one that lives only starts or stops a daemon. Null
+    /// when that takes longer than a client waits. Tells the user before that.
+    fn acquire(
+        allocator: std.mem.Allocator,
+        invocation_identity: build_cache.InvocationIdentity,
+        progress_node: ?zap.progress.Node,
+    ) !?ManifestDaemonStartLock {
+        const notice = "waiting for another zap that starts or stops the incremental daemon";
+        const started_ms = manifestDaemonNowMs();
+        var user_was_told = false;
+        while (true) {
+            if (try tryAcquire(allocator, invocation_identity)) |start_lock| return start_lock;
+            const waited_ms = manifestDaemonNowMs() - started_ms;
+            if (waited_ms >= MANIFEST_DAEMON_PATIENCE_MS) return null;
+            if (!user_was_told) {
+                if (progress_node) |node| {
+                    node.updateCurrentItem(notice);
+                    user_was_told = true;
+                } else if (waited_ms >= MANIFEST_DAEMON_LOCK_NOTICE_DELAY_MS) {
+                    zap.diagnostics.emitStderrFmt("[{s}]\n", .{notice});
+                    user_was_told = true;
+                }
+            }
+            try global_io.sleep(manifest_daemon_poll_interval, .awake);
+        }
     }
-    return !(try manifestDaemonPathExists(endpoint_path));
+
+    /// Takes the lock unless somebody holds it.
+    fn tryAcquire(
+        allocator: std.mem.Allocator,
+        invocation_identity: build_cache.InvocationIdentity,
+    ) !?ManifestDaemonStartLock {
+        try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
+        const lock_path = try manifestDaemonStartLockPath(allocator, invocation_identity);
+        defer allocator.free(lock_path);
+        const lease = try file_lease.acquire(global_io, std.Io.Dir.cwd(), lock_path, .{
+            .lock = .exclusive,
+            .wait = false,
+            .permissions = manifest_daemon_lock_file_permissions,
+        }) orelse return null;
+        return .{ .invocation_identity = invocation_identity, .lease = lease };
+    }
+
+    fn release(self: ManifestDaemonStartLock) void {
+        self.lease.release(global_io);
+    }
+};
+
+/// A daemon as its clients know it: by the open pid file that it keeps locked
+/// while it lives. A client that holds on to this stays with the daemon it
+/// means, also when another one has taken over the names of its files.
+const RunningManifestDaemon = struct {
+    pid_file: std.Io.File,
+
+    /// The daemon that runs for the identity of `start_lock`, or null.
+    fn find(allocator: std.mem.Allocator, start_lock: ManifestDaemonStartLock) !?RunningManifestDaemon {
+        const pid_path = try manifestDaemonPidPath(allocator, start_lock.invocation_identity);
+        defer allocator.free(pid_path);
+        const pid_file = std.Io.Dir.cwd().openFile(global_io, pid_path, .{}) catch |err| {
+            if (isMissingPathAccessError(err)) return null;
+            return err;
+        };
+        errdefer pid_file.close(global_io);
+        if (!try isLocked(pid_file)) {
+            pid_file.close(global_io);
+            return null;
+        }
+        return .{ .pid_file = pid_file };
+    }
+
+    fn close(self: RunningManifestDaemon) void {
+        self.pid_file.close(global_io);
+    }
+
+    fn isRunning(self: RunningManifestDaemon) !bool {
+        return isLocked(self.pid_file);
+    }
+
+    /// Whether the daemon ends within `limit_ms`.
+    fn endsWithin(self: RunningManifestDaemon, limit_ms: i64) !bool {
+        const started_ms = manifestDaemonNowMs();
+        while (try self.isRunning()) {
+            if (manifestDaemonNowMs() - started_ms >= limit_ms) return false;
+            try global_io.sleep(manifest_daemon_poll_interval, .awake);
+        }
+        return true;
+    }
+
+    /// Only a daemon locks its pid file for itself alone.
+    fn isLocked(pid_file: std.Io.File) !bool {
+        if (!try pid_file.tryLock(global_io, .shared)) return true;
+        pid_file.unlock(global_io);
+        return false;
+    }
+};
+
+/// Creates the pid file of this process, the daemon of `invocation_identity`,
+/// and locks it. The daemon never gives the lease up: the kernel drops it when
+/// the process has ended, and that is how everybody else learns of the end.
+fn createManifestDaemonPidFile(
+    allocator: std.mem.Allocator,
+    invocation_identity: build_cache.InvocationIdentity,
+) !file_lease.Lease {
+    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
+    defer allocator.free(pid_path);
+    const lease = switch (try file_lease.create(global_io, std.Io.Dir.cwd(), pid_path, .{
+        .lock = .exclusive,
+        .wait = false,
+        .permissions = manifest_daemon_lock_file_permissions,
+    })) {
+        .held => |lease| lease,
+        // Whoever starts a daemon holds the start lock and has removed the
+        // files of the one before.
+        .taken, .contended, .retired => return error.PathAlreadyExists,
+    };
+    errdefer lease.release(global_io);
+    var pid_buffer: [32]u8 = undefined;
+    const pid_text = std.fmt.bufPrint(&pid_buffer, "{d}\n", .{std.c.getpid()}) catch unreachable;
+    try lease.file.writePositionalAll(global_io, pid_text, 0);
+    return lease;
 }
 
 fn hexValue(byte: u8) ?u8 {
@@ -14303,22 +13453,17 @@ fn parseManifestDaemonInvocationIdentityHex(hex: []const u8) ?build_cache.Invoca
     return identity;
 }
 
-fn parseManifestDaemonInvocationIdentityFromEndpointName(name: []const u8) ?build_cache.InvocationIdentity {
-    const suffix = ".fifo";
+fn parseManifestDaemonInvocationIdentityFromName(name: []const u8, suffix: []const u8) ?build_cache.InvocationIdentity {
     if (!std.mem.endsWith(u8, name, suffix)) return null;
     return parseManifestDaemonInvocationIdentityHex(name[0 .. name.len - suffix.len]);
 }
 
-fn parseManifestDaemonInvocationIdentityFromRequestName(name: []const u8) ?build_cache.InvocationIdentity {
-    if (!std.mem.endsWith(u8, name, ".req")) return null;
-    const dot_index = std.mem.indexOfScalar(u8, name, '.') orelse return null;
-    return parseManifestDaemonInvocationIdentityHex(name[0..dot_index]);
+fn parseManifestDaemonInvocationIdentityFromEndpointName(name: []const u8) ?build_cache.InvocationIdentity {
+    return parseManifestDaemonInvocationIdentityFromName(name, manifest_daemon_endpoint_suffix);
 }
 
-fn parseManifestDaemonInvocationIdentityFromAckName(name: []const u8) ?build_cache.InvocationIdentity {
-    if (!std.mem.endsWith(u8, name, ".ack")) return null;
-    const dot_index = std.mem.indexOfScalar(u8, name, '.') orelse return null;
-    return parseManifestDaemonInvocationIdentityHex(name[0..dot_index]);
+fn parseManifestDaemonInvocationIdentityFromStartLockName(name: []const u8) ?build_cache.InvocationIdentity {
+    return parseManifestDaemonInvocationIdentityFromName(name, manifest_daemon_start_lock_suffix);
 }
 
 fn manifestDaemonRequestArtifactNameMatchesIdentity(name: []const u8, invocation_identity: build_cache.InvocationIdentity, suffix: []const u8) bool {
@@ -14351,74 +13496,88 @@ fn readManifestDaemonRequestModeHeader(bytes: []const u8) !ManifestDaemonRequest
     return switch (try reader.takeInt(u8, .little)) {
         1 => .warm,
         2 => .build,
-        3 => .shutdown,
         else => error.InvalidDaemonProtocol,
     };
 }
 
-fn readManifestDaemonRequestModeFromFile(path: []const u8) !ManifestDaemonRequestMode {
-    const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{
-        .ACCMODE = .RDONLY,
-        .CLOEXEC = true,
-    }, 0);
-    defer closeFd(fd, false);
-
+fn readManifestDaemonRequestMode(request_file: std.Io.File) !ManifestDaemonRequestMode {
     var header: [MANIFEST_DAEMON_REQUEST_HEADER_LEN]u8 = undefined;
-    var offset: usize = 0;
-    while (offset < header.len) {
-        const bytes_read = try std.posix.read(fd, header[offset..]);
-        if (bytes_read == 0) return error.InvalidDaemonProtocol;
-        offset += bytes_read;
-    }
-    return readManifestDaemonRequestModeHeader(&header);
+    const header_length = try request_file.readPositionalAll(global_io, &header, 0);
+    return readManifestDaemonRequestModeHeader(header[0..header_length]);
 }
 
-const ManifestDaemonPendingRequestStatus = enum {
-    none,
-    unacknowledged,
-    acknowledged,
+/// A request that the daemon has not finished.
+const PendingManifestDaemonRequest = struct {
+    mode: ManifestDaemonRequestMode,
+    /// The daemon has taken it up.
+    acknowledged: bool,
+    /// Its client still waits for the response.
+    awaited: bool,
 };
 
-fn manifestDaemonPendingRequestStatus(
+/// The requests of `invocation_identity` that its daemon has not finished,
+/// owned by the caller.
+fn pendingManifestDaemonRequests(
     allocator: std.mem.Allocator,
     invocation_identity: build_cache.InvocationIdentity,
-    mode_filter: ?ManifestDaemonRequestMode,
-) !ManifestDaemonPendingRequestStatus {
+) ![]const PendingManifestDaemonRequest {
+    var pending_requests: std.ArrayListUnmanaged(PendingManifestDaemonRequest) = .empty;
+    errdefer pending_requests.deinit(allocator);
+
     var dir = std.Io.Dir.cwd().openDir(global_io, MANIFEST_DAEMON_DIR, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return .none,
+        error.FileNotFound, error.NotDir => return &.{},
         else => |open_err| return open_err,
     };
     defer dir.close(global_io);
 
-    var saw_unacknowledged = false;
     var iterator = dir.iterate();
     while (try iterator.next(global_io)) |entry| {
         if (!manifestDaemonRequestNameMatchesIdentity(entry.name, invocation_identity)) continue;
+        const request_file = dir.openFile(global_io, entry.name, .{}) catch |err| switch (err) {
+            // The daemon has finished it since the directory was read.
+            error.FileNotFound => continue,
+            else => |open_err| return open_err,
+        };
+        defer request_file.close(global_io);
 
-        const request_path = try std.fs.path.join(allocator, &.{ MANIFEST_DAEMON_DIR, entry.name });
-        defer allocator.free(request_path);
-
-        if (mode_filter) |expected_mode| {
-            const request_mode = try readManifestDaemonRequestModeFromFile(request_path);
-            if (request_mode != expected_mode) continue;
-        }
-
-        const ack_path = try manifestDaemonRequestAckPath(allocator, request_path);
-        defer allocator.free(ack_path);
-        if (try manifestDaemonPathExists(ack_path)) return .acknowledged;
-        saw_unacknowledged = true;
+        const ack_name = try manifestDaemonRequestAckPath(allocator, entry.name);
+        defer allocator.free(ack_name);
+        const acknowledged = if (dir.access(global_io, ack_name, .{})) true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => |access_err| return access_err,
+        };
+        try pending_requests.append(allocator, .{
+            .mode = try readManifestDaemonRequestMode(request_file),
+            .acknowledged = acknowledged,
+            // The client keeps it locked for as long as it waits.
+            .awaited = !try request_file.tryLock(global_io, .shared),
+        });
     }
-
-    return if (saw_unacknowledged) .unacknowledged else .none;
+    return pending_requests.toOwnedSlice(allocator);
 }
 
-fn manifestDaemonHasPendingRequest(
-    allocator: std.mem.Allocator,
-    invocation_identity: build_cache.InvocationIdentity,
-    mode_filter: ?ManifestDaemonRequestMode,
-) !bool {
-    const status = try manifestDaemonPendingRequestStatus(allocator, invocation_identity, mode_filter);
-    return status != .none;
+fn hasPendingWarmManifestDaemonRequest(pending_requests: []const PendingManifestDaemonRequest) bool {
+    for (pending_requests) |request| {
+        if (request.mode == .warm) return true;
+    }
+    return false;
+}
+
+fn anotherClientAwaitsManifestDaemon(pending_requests: []const PendingManifestDaemonRequest) bool {
+    for (pending_requests) |request| {
+        if (request.awaited) return true;
+    }
+    return false;
+}
+
+/// Whether the daemon works on something that is worth waiting for: a build
+/// that another client waits for, or a warm build, which the next build uses.
+/// A build whose client has gone is neither, and the daemon may hang in it.
+fn manifestDaemonDoesWantedWork(pending_requests: []const PendingManifestDaemonRequest) bool {
+    for (pending_requests) |request| {
+        if (request.acknowledged and (request.mode == .warm or request.awaited)) return true;
+    }
+    return false;
 }
 
 fn deleteManifestDaemonPendingRequestEntryIfMatched(
@@ -14467,52 +13626,19 @@ fn deleteManifestDaemonPendingRequests(
     try deleteManifestDaemonPendingRequestsInDir(allocator, MANIFEST_DAEMON_DIR, invocation_identity);
 }
 
-fn cleanupManifestDaemonOrphanRequestArtifact(
-    allocator: std.mem.Allocator,
-    artifact_name: []const u8,
-) !void {
-    const invocation_identity =
-        parseManifestDaemonInvocationIdentityFromRequestName(artifact_name) orelse
-        parseManifestDaemonInvocationIdentityFromAckName(artifact_name) orelse
-        return;
+/// Removes the files that the daemon of `start_lock`'s identity leaves. Only
+/// called once that daemon has ended, or by itself when it stops.
+fn removeManifestDaemonFiles(allocator: std.mem.Allocator, start_lock: ManifestDaemonStartLock) !void {
+    const invocation_identity = start_lock.invocation_identity;
+    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
+    defer allocator.free(pid_path);
     const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
     defer allocator.free(endpoint_path);
-    if (try manifestDaemonPathExists(endpoint_path)) return;
-
-    const daemon_artifact_path = try std.fs.path.join(allocator, &.{ MANIFEST_DAEMON_DIR, artifact_name });
-    defer allocator.free(daemon_artifact_path);
-    try deleteManifestDaemonFileIfPresent(daemon_artifact_path);
-}
-
-fn cleanupManifestDaemonOrphanRequests(allocator: std.mem.Allocator) !void {
-    var dir = std.Io.Dir.cwd().openDir(global_io, MANIFEST_DAEMON_DIR, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return,
-        else => |open_err| return open_err,
-    };
-    defer dir.close(global_io);
-
-    var iterator = dir.iterate();
-    while (try iterator.next(global_io)) |entry| {
-        try cleanupManifestDaemonOrphanRequestArtifact(allocator, entry.name);
-    }
-}
-
-fn writeManifestDaemonPidFile(
-    allocator: std.mem.Allocator,
-    pid_path: []const u8,
-    pid: std.posix.pid_t,
-) !void {
-    const pid_text = try std.fmt.allocPrint(allocator, "{d}\n", .{pid});
-    defer allocator.free(pid_text);
-    try build_cache.writeFileAtomic(allocator, pid_path, pid_text);
-}
-
-fn readManifestDaemonPid(allocator: std.mem.Allocator, pid_path: []const u8) !std.posix.pid_t {
-    const pid_text = try std.Io.Dir.cwd().readFileAlloc(global_io, pid_path, allocator, .limited(128));
-    defer allocator.free(pid_text);
-    const trimmed = std.mem.trim(u8, pid_text, " \t\r\n");
-    if (trimmed.len == 0) return error.InvalidDaemonPid;
-    return std.fmt.parseInt(std.posix.pid_t, trimmed, 10) catch error.InvalidDaemonPid;
+    try deleteManifestDaemonPendingRequests(allocator, invocation_identity);
+    try deleteManifestDaemonLinkDirectory(allocator, invocation_identity);
+    try deleteManifestDaemonFileIfPresent(pid_path);
+    // Last, because it ends the daemon when that cleans up by itself.
+    try deleteManifestDaemonFileIfPresent(endpoint_path);
 }
 
 /// Whether a process with id `pid` exists (a manifest daemon, or the owner
@@ -14528,139 +13654,34 @@ fn processIsAlive(pid: std.posix.pid_t) !bool {
     return true;
 }
 
-fn manifestDaemonEndpointIsLive(allocator: std.mem.Allocator, endpoint_path: []const u8) !bool {
-    const pid_path = try manifestDaemonPidPathFromEndpointPath(allocator, endpoint_path);
+/// Ends the running daemon of `start_lock`'s identity: deletes its endpoint,
+/// which its guard notices. Returns whether it has ended. If not, the system
+/// does not let it run at the moment, and it ends as soon as it can.
+fn endManifestDaemon(
+    allocator: std.mem.Allocator,
+    start_lock: ManifestDaemonStartLock,
+    daemon: RunningManifestDaemon,
+) !bool {
+    const pid_path = try manifestDaemonPidPath(allocator, start_lock.invocation_identity);
     defer allocator.free(pid_path);
-
-    const pid = readManifestDaemonPid(allocator, pid_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.InvalidDaemonPid => return false,
-        else => |read_pid_err| return read_pid_err,
-    };
-    if (!try processIsAlive(pid)) return false;
-
-    const write_fd = openManifestDaemonEndpointForWrite(endpoint_path) catch |err| {
-        if (isBenignManifestDaemonEndpointOpenError(err)) return false;
-        return err;
-    };
-    closeFd(write_fd, true);
-    return true;
+    const endpoint_path = try manifestDaemonEndpointPath(allocator, start_lock.invocation_identity);
+    defer allocator.free(endpoint_path);
+    // Otherwise the endpoint there is that of its successor.
+    const lease: file_lease.Lease = .{ .file = daemon.pid_file };
+    if (try lease.isLinked(global_io, std.Io.Dir.cwd(), pid_path)) try deleteManifestDaemonFileIfPresent(endpoint_path);
+    return daemon.endsWithin(MANIFEST_DAEMON_END_LIMIT_MS);
 }
 
-fn cleanupManifestDaemonEndpointFiles(
-    allocator: std.mem.Allocator,
-    invocation_identity: build_cache.InvocationIdentity,
-    endpoint_path: []const u8,
-) !void {
-    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
-    defer allocator.free(pid_path);
-    try deleteManifestDaemonPendingRequests(allocator, invocation_identity);
-    try deleteManifestDaemonLinkDirectory(allocator, invocation_identity);
-    try deleteManifestDaemonFileIfPresent(pid_path);
-    try deleteManifestDaemonFileIfPresent(endpoint_path);
-}
-
-fn signalManifestDaemonProcess(pid: std.posix.pid_t, signal: std.posix.SIG) !void {
-    std.posix.kill(pid, signal) catch |err| switch (err) {
-        error.ProcessNotFound => return,
-        else => |kill_err| return kill_err,
-    };
-}
-
-const ManifestDaemonSignalFn = *const fn (std.posix.pid_t, std.posix.SIG) anyerror!void;
-
-fn waitForManifestDaemonProcessExit(pid: std.posix.pid_t) !bool {
-    var attempts: usize = 0;
-    while (attempts < 80) : (attempts += 1) {
-        if (!try processIsAlive(pid)) return true;
-        try global_io.sleep(std.Io.Duration.fromMilliseconds(25), .awake);
-    }
-    return !(try processIsAlive(pid));
-}
-
-fn terminateManifestDaemonEndpoint(
-    allocator: std.mem.Allocator,
-    invocation_identity: build_cache.InvocationIdentity,
-    endpoint_path: []const u8,
-) !void {
-    try terminateManifestDaemonEndpointWithSignal(allocator, invocation_identity, endpoint_path, signalManifestDaemonProcess);
-}
-
-fn terminateManifestDaemonEndpointWithSignal(
-    allocator: std.mem.Allocator,
-    invocation_identity: build_cache.InvocationIdentity,
-    endpoint_path: []const u8,
-    signal_process: ManifestDaemonSignalFn,
-) !void {
-    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
-    defer allocator.free(pid_path);
-    const pid = readManifestDaemonPid(allocator, pid_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.InvalidDaemonPid => {
-            try cleanupManifestDaemonEndpointFiles(allocator, invocation_identity, endpoint_path);
-            return;
-        },
-        else => |read_pid_err| return read_pid_err,
-    };
-
-    if (try processIsAlive(pid)) {
-        try signal_process(pid, .TERM);
-        if (!try waitForManifestDaemonProcessExit(pid)) {
-            try signal_process(pid, .KILL);
-            if (!try waitForManifestDaemonProcessExit(pid)) return error.DaemonTerminationFailed;
-        }
-    }
-
-    try cleanupManifestDaemonEndpointFiles(allocator, invocation_identity, endpoint_path);
-}
-
-fn shutdownManifestDaemonEndpoint(
-    allocator: std.mem.Allocator,
-    invocation_identity: build_cache.InvocationIdentity,
-    endpoint_path: []const u8,
-) !void {
-    if (!try manifestDaemonEndpointIsLive(allocator, endpoint_path)) {
-        try cleanupManifestDaemonEndpointFiles(allocator, invocation_identity, endpoint_path);
-        return;
-    }
-
-    const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    const request_path = try sendManifestDaemonRequest(
-        allocator,
-        endpoint_path,
-        .shutdown,
-        invocation_identity,
-        null,
-        null,
-        ".",
-        "",
-        build_opts,
-        .{},
-        false,
-        false,
-        null,
-    );
-    defer allocator.free(request_path);
-
-    if (!try waitForManifestDaemonEndpointRemoval(endpoint_path)) {
-        try terminateManifestDaemonEndpoint(allocator, invocation_identity, endpoint_path);
-    }
-}
-
-fn shutdownManifestDaemonsInCwd(allocator: std.mem.Allocator) !void {
-    var dir = std.Io.Dir.cwd().openDir(global_io, MANIFEST_DAEMON_DIR, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return,
-        else => return err,
-    };
-    defer dir.close(global_io);
-
-    var iterator = dir.iterate();
-    while (try iterator.next(global_io)) |entry| {
-        const invocation_identity = parseManifestDaemonInvocationIdentityFromEndpointName(entry.name) orelse continue;
-        const endpoint_path = try std.fs.path.join(allocator, &.{ MANIFEST_DAEMON_DIR, entry.name });
-        defer allocator.free(endpoint_path);
-        try shutdownManifestDaemonEndpoint(allocator, invocation_identity, endpoint_path);
-    }
-
-    try cleanupManifestDaemonOrphanRequests(allocator);
+/// Opens the log for a new daemon, empty. The daemon appends to it, so it
+/// stays a plain text when a client clears it between two requests.
+fn openManifestDaemonLog(log_path: []const u8) !std.posix.fd_t {
+    return std.posix.openat(std.posix.AT.FDCWD, log_path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    }, 0o666);
 }
 
 fn truncateManifestDaemonLog(log_path: []const u8) !void {
@@ -14675,17 +13696,38 @@ fn truncateManifestDaemonProgress(progress_path: []const u8) !void {
     progress_file.close(global_io);
 }
 
+/// How much of a daemon's log a client shows at most.
+const max_shown_manifest_daemon_log_bytes = 2 * 1024 * 1024;
+
+/// What a client shows of the daemon's log: all of it, or its end when it is
+/// very long. Null when it cannot be read.
+fn readManifestDaemonLog(allocator: std.mem.Allocator, log_path: []const u8) ?[]const u8 {
+    return readEndOfManifestDaemonLog(allocator, log_path) catch null;
+}
+
+fn readEndOfManifestDaemonLog(allocator: std.mem.Allocator, log_path: []const u8) ![]const u8 {
+    const log = try std.Io.Dir.cwd().openFile(global_io, log_path, .{});
+    defer log.close(global_io);
+    const log_bytes = (try log.stat(global_io)).size;
+    const skipped_bytes = log_bytes -| max_shown_manifest_daemon_log_bytes;
+    const buffer = try allocator.alloc(u8, @intCast(log_bytes - skipped_bytes));
+    defer allocator.free(buffer);
+    const end = buffer[0..try log.readPositionalAll(global_io, buffer, skipped_bytes)];
+    if (skipped_bytes == 0) return allocator.dupe(u8, end);
+
+    // From the start of a line, unless the last line alone is too long.
+    const first_line_end = std.mem.indexOfScalar(u8, end, '\n') orelse end.len;
+    const shown = if (first_line_end + 1 < end.len) end[first_line_end + 1 ..] else end;
+    return std.fmt.allocPrint(allocator, "[this is only the end of {s}]\n{s}", .{ log_path, shown });
+}
+
 fn printManifestDaemonLog(allocator: std.mem.Allocator, log_path: []const u8) void {
-    const log_bytes = std.Io.Dir.cwd().readFileAlloc(global_io, log_path, allocator, .limited(2 * 1024 * 1024)) catch return;
+    const log_bytes = readManifestDaemonLog(allocator, log_path) orelse return;
     defer allocator.free(log_bytes);
     if (log_bytes.len > 0) {
         std.debug.print("{s}", .{log_bytes});
         if (log_bytes[log_bytes.len - 1] != '\n') std.debug.print("\n", .{});
     }
-}
-
-fn childCloseFd(fd: std.posix.fd_t) void {
-    _ = std.posix.system.close(fd);
 }
 
 fn childDup2(old_fd: std.posix.fd_t, new_fd: std.posix.fd_t) bool {
@@ -14698,12 +13740,28 @@ fn childDup2(old_fd: std.posix.fd_t, new_fd: std.posix.fd_t) bool {
     }
 }
 
-fn spawnDetachedManifestDaemon(
+/// What a daemon process is started with.
+const ManifestDaemonLaunch = struct {
+    /// What is executed.
     exe_path: [:0]const u8,
+    /// Where this zap was started from, which the daemon cannot find out for
+    /// itself once the file has been replaced.
+    zap_path: [:0]const u8,
     endpoint_path: [:0]const u8,
-    stderr_fd: std.posix.fd_t,
+    /// The start lock's open file. The daemon shares it until it is ready.
+    start_lock_fd: std.posix.fd_t,
+    /// A request that the daemon takes up as soon as it is ready.
+    first_request_path: ?[:0]const u8,
+    /// Becomes the daemon's standard error.
+    log_fd: std.posix.fd_t,
+    /// Becomes the daemon's standard input and output.
     dev_null_fd: std.posix.fd_t,
-) !std.posix.pid_t {
+};
+
+/// Starts a daemon process, a child of this one, and returns its number.
+const ManifestDaemonLaunchFn = *const fn (ManifestDaemonLaunch) anyerror!std.posix.pid_t;
+
+fn launchManifestDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
     const pid_result = std.posix.system.fork();
     switch (std.posix.errno(pid_result)) {
         .SUCCESS => {},
@@ -14717,107 +13775,223 @@ fn spawnDetachedManifestDaemon(
 
     defer comptime unreachable;
 
-    if (std.posix.errno(std.posix.system.setsid()) != .SUCCESS) std.c._exit(127);
-    if (!childDup2(dev_null_fd, std.posix.STDIN_FILENO)) std.c._exit(127);
-    if (!childDup2(dev_null_fd, std.posix.STDOUT_FILENO)) std.c._exit(127);
-    if (!childDup2(stderr_fd, std.posix.STDERR_FILENO)) std.c._exit(127);
+    // A copy of the lock's descriptor that stays open in the daemon, and that
+    // is none of the standard three, which are replaced next.
+    const start_lock_fd = std.c.fcntl(launch.start_lock_fd, std.c.F.DUPFD, @as(c_int, std.posix.STDERR_FILENO + 1));
+    if (start_lock_fd < 0) endFailedManifestDaemonLaunch("hand the start lock to");
+    if (!childDup2(launch.log_fd, std.posix.STDERR_FILENO)) endFailedManifestDaemonLaunch("open the log of");
+    if (std.posix.errno(std.posix.system.setsid()) != .SUCCESS) endFailedManifestDaemonLaunch("start a session for");
+    if (!childDup2(launch.dev_null_fd, std.posix.STDIN_FILENO)) endFailedManifestDaemonLaunch("close the input of");
+    if (!childDup2(launch.dev_null_fd, std.posix.STDOUT_FILENO)) endFailedManifestDaemonLaunch("close the output of");
 
-    if (dev_null_fd > std.posix.STDERR_FILENO) childCloseFd(dev_null_fd);
-    if (stderr_fd > std.posix.STDERR_FILENO and stderr_fd != dev_null_fd) childCloseFd(stderr_fd);
-
-    const daemon_arg: [*:0]const u8 = "__manifest-incremental-daemon";
+    var start_lock_text: [16]u8 = undefined;
+    const start_lock_argument = std.fmt.bufPrintSentinel(&start_lock_text, "{d}", .{start_lock_fd}, 0) catch unreachable;
     var argv = [_:null]?[*:0]const u8{
-        exe_path.ptr,
-        daemon_arg,
-        endpoint_path.ptr,
+        launch.zap_path.ptr,
+        "__manifest-incremental-daemon",
+        launch.endpoint_path.ptr,
+        start_lock_argument.ptr,
+        if (launch.first_request_path) |request_path| request_path.ptr else null,
     };
     const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
-    _ = std.posix.system.execve(exe_path.ptr, &argv, envp);
+    _ = std.posix.system.execve(launch.exe_path.ptr, &argv, envp);
+    endFailedManifestDaemonLaunch("execute");
+}
+
+/// Ends the forked process that could not become a daemon, after a line in
+/// the daemon's log. Between fork and exec only simple calls are safe.
+fn endFailedManifestDaemonLaunch(comptime failed_step: []const u8) noreturn {
+    const failure = std.posix.errno(@as(c_int, -1));
+    var message_buffer: [256]u8 = undefined;
+    const message = std.fmt.bufPrint(
+        &message_buffer,
+        "Error: could not " ++ failed_step ++ " the incremental daemon: {s}\n",
+        .{std.enums.tagName(std.posix.E, failure) orelse "unknown error"},
+    ) catch unreachable;
+    _ = std.posix.system.write(std.posix.STDERR_FILENO, message.ptr, message.len);
     std.c._exit(127);
 }
 
-fn spawnManifestDaemon(
+const ManifestDaemonStart = union(enum) {
+    ready: RunningManifestDaemon,
+    /// The process of the new daemon has ended before it was ready.
+    ended: std.process.Child.Term,
+    /// The new daemon takes too long, or an old one does not end.
+    stuck,
+};
+
+/// The running daemon of `start_lock`'s identity, or else a new one.
+fn findOrStartManifestDaemon(
     allocator: std.mem.Allocator,
+    start_lock: ManifestDaemonStartLock,
+    launch: ManifestDaemonLaunchFn,
+) !ManifestDaemonStart {
+    const endpoint_path = try manifestDaemonEndpointPath(allocator, start_lock.invocation_identity);
+    defer allocator.free(endpoint_path);
+
+    const endpoint_is_read = try manifestDaemonEndpointIsRead(endpoint_path);
+    if (try RunningManifestDaemon.find(allocator, start_lock)) |daemon| {
+        if (endpoint_is_read) return .{ .ready = daemon };
+        // Its endpoint is gone, so nothing reaches it any more.
+        defer daemon.close();
+        if (!try endManifestDaemon(allocator, start_lock, daemon)) return .stuck;
+    }
+    try removeManifestDaemonFiles(allocator, start_lock);
+    return startAndAwaitManifestDaemon(allocator, start_lock, endpoint_path, launch);
+}
+
+/// Starts the daemon of `start_lock`'s identity, of which there is none, and
+/// returns the number of its process. It keeps the start lock until it is ready
+/// or has ended, and begins with the request at `first_request_path`.
+fn startManifestDaemon(
+    allocator: std.mem.Allocator,
+    start_lock: ManifestDaemonStartLock,
     endpoint_path: []const u8,
-    log_path: []const u8,
-) !void {
-    std.Io.Dir.cwd().deleteFile(global_io, endpoint_path) catch |err| {
-        if (!isMissingPathAccessError(err)) return err;
-    };
-
-    const exe_path = try std.process.executablePathAlloc(global_io, allocator);
-    defer allocator.free(exe_path);
-
+    first_request_path: ?[]const u8,
+    launch: ManifestDaemonLaunchFn,
+) !std.posix.pid_t {
+    const executable = try running_executable.get(global_io);
     const endpoint_path_z = try allocator.dupeZ(u8, endpoint_path);
     defer allocator.free(endpoint_path_z);
-
-    var log_file = try std.Io.Dir.cwd().createFile(global_io, log_path, .{ .truncate = false });
-    defer log_file.close(global_io);
-
+    const first_request_path_z = if (first_request_path) |request_path| try allocator.dupeZ(u8, request_path) else null;
+    defer if (first_request_path_z) |request_path| allocator.free(request_path);
+    const log_path = try manifestDaemonLogPath(allocator, start_lock.invocation_identity);
+    defer allocator.free(log_path);
+    const log_fd = try openManifestDaemonLog(log_path);
+    defer closeFd(log_fd, false);
     const dev_null_fd = try std.posix.openat(std.posix.AT.FDCWD, "/dev/null", .{
         .ACCMODE = .RDWR,
         .CLOEXEC = true,
     }, 0);
     defer closeFd(dev_null_fd, false);
+    return launch(.{
+        .exe_path = executable.pathToStartAgain(),
+        .zap_path = executable.path,
+        .endpoint_path = endpoint_path_z,
+        .start_lock_fd = start_lock.lease.file.handle,
+        .first_request_path = first_request_path_z,
+        .log_fd = log_fd,
+        .dev_null_fd = dev_null_fd,
+    });
+}
 
-    const child_pid = try spawnDetachedManifestDaemon(exe_path, endpoint_path_z, log_file.handle, dev_null_fd);
-
-    const pid_path = manifestDaemonPidPathFromEndpointPath(allocator, endpoint_path) catch |err| {
-        std.posix.kill(child_pid, .TERM) catch {};
-        return err;
-    };
-    defer allocator.free(pid_path);
-    writeManifestDaemonPidFile(allocator, pid_path, child_pid) catch |err| {
-        std.posix.kill(child_pid, .TERM) catch {};
-        return err;
-    };
-
-    if (!try waitForManifestDaemon(allocator, endpoint_path)) {
-        std.posix.kill(child_pid, .TERM) catch {};
-        return error.DaemonStartUnavailable;
+/// Starts the daemon of `start_lock`'s identity, of which there is none, and
+/// waits until it is ready. When that takes too long, the daemon goes on by
+/// itself.
+fn startAndAwaitManifestDaemon(
+    allocator: std.mem.Allocator,
+    start_lock: ManifestDaemonStartLock,
+    endpoint_path: []const u8,
+    launch: ManifestDaemonLaunchFn,
+) !ManifestDaemonStart {
+    const daemon_pid = try startManifestDaemon(allocator, start_lock, endpoint_path, null, launch);
+    const launched_ms = manifestDaemonNowMs();
+    while (true) {
+        if (try manifestDaemonEndpointIsRead(endpoint_path)) {
+            if (try RunningManifestDaemon.find(allocator, start_lock)) |daemon| return .{ .ready = daemon };
+        }
+        if (try endedChildTerm(daemon_pid)) |term| return .{ .ended = term };
+        if (manifestDaemonNowMs() - launched_ms >= MANIFEST_DAEMON_PATIENCE_MS) return .stuck;
+        try global_io.sleep(manifest_daemon_poll_interval, .awake);
     }
 }
 
-fn startManifestDaemon(
+/// How this process's child `pid` has ended, or null while it runs. Once this
+/// has said so, the number is free for another process.
+fn endedChildTerm(pid: std.posix.pid_t) !?std.process.Child.Term {
+    while (true) {
+        var wait_status: c_int = 0;
+        const waited_pid = std.posix.system.waitpid(pid, &wait_status, std.posix.W.NOHANG);
+        switch (std.posix.errno(waited_pid)) {
+            .SUCCESS => if (waited_pid == 0) return null,
+            .INTR => continue,
+            // This process ignores SIGCHLD, so the kernel keeps no status.
+            .CHILD => return .{ .unknown = 0 },
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+        const status: u32 = @bitCast(wait_status);
+        if (std.posix.W.IFEXITED(status)) return .{ .exited = std.posix.W.EXITSTATUS(status) };
+        if (std.posix.W.IFSIGNALED(status)) return .{ .signal = std.posix.W.TERMSIG(status) };
+        return .{ .unknown = status };
+    }
+}
+
+/// What a user reads about a daemon that has ended before it was ready.
+const ManifestDaemonStartFailureReport = struct {
+    term: std.process.Child.Term,
+    log_path: []const u8,
+    log: []const u8,
+
+    pub fn format(report: ManifestDaemonStartFailureReport, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("Error: the incremental daemon ");
+        switch (report.term) {
+            .exited => |exit_code| try writer.print("ended with exit code {d} before it was ready.", .{exit_code}),
+            .signal => |signal| try writer.print("was ended by signal {d} before it was ready.", .{@intFromEnum(signal)}),
+            .stopped, .unknown => try writer.writeAll("ended before it was ready."),
+        }
+        const log = std.mem.trimEnd(u8, report.log, "\n");
+        if (log.len == 0) {
+            try writer.print("\nIts log {s} is empty.\n", .{report.log_path});
+        } else {
+            try writer.print("\nIts log {s} says:\n{s}\n", .{ report.log_path, log });
+        }
+        try writer.writeAll("ZAP_NO_MANIFEST_DAEMON=1 builds without it.\n");
+    }
+};
+
+/// The process of the daemon that writes the log at `log_path`, as the system
+/// knows it. Null when there is none, or when it could not sign the log.
+fn manifestDaemonProcess(log_path: []const u8) ?std.posix.pid_t {
+    const log = std.Io.Dir.cwd().openFile(global_io, log_path, .{}) catch return null;
+    defer log.close(global_io);
+    return file_lease.signer(log);
+}
+
+/// What a user reads when zap does without a daemon that does not react, or
+/// that another zap keeps to itself.
+const StuckManifestDaemonReport = struct {
+    /// The daemon, when it is the one that is stuck and the system knows it.
+    daemon: ?std.posix.pid_t,
+    log_path: []const u8,
+
+    /// Asks the system. Whoever serves the endpoint is not stuck.
+    fn of(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity, log_path: []const u8) !StuckManifestDaemonReport {
+        const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
+        defer allocator.free(endpoint_path);
+        const daemon = if (try manifestDaemonEndpointIsRead(endpoint_path)) null else manifestDaemonProcess(log_path);
+        return .{ .daemon = daemon, .log_path = log_path };
+    }
+
+    pub fn format(report: StuckManifestDaemonReport, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (report.daemon) |pid| return writer.print(
+            "[zap does without the incremental daemon, because it does not react: it is process {d}, and its log is {s}]\n",
+            .{ pid, report.log_path },
+        );
+        try writer.writeAll("[zap does without the incremental daemon, because another zap still starts or stops it]\n");
+    }
+};
+
+fn reportStuckManifestDaemon(
     allocator: std.mem.Allocator,
     invocation_identity: build_cache.InvocationIdentity,
-    endpoint_path: []const u8,
-    log_path: []const u8,
+    progress_node: ?zap.progress.Node,
 ) !void {
-    if (try manifestDaemonEndpointIsLive(allocator, endpoint_path)) {
-        return;
+    const log_path = try manifestDaemonLogPath(allocator, invocation_identity);
+    defer allocator.free(log_path);
+    const report: StuckManifestDaemonReport = try .of(allocator, invocation_identity, log_path);
+    if (progress_node) |node| node.handoffExternalOutput(.clear);
+    zap.diagnostics.emitStderrFmt("{f}", .{report});
+}
+
+/// Tells the user which daemon this client waits for, so that somebody can look
+/// at one that hangs. Nobody else can tell that from a long build.
+fn reportLongManifestDaemonBuild(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) !void {
+    const log_path = try manifestDaemonLogPath(allocator, invocation_identity);
+    defer allocator.free(log_path);
+    if (manifestDaemonProcess(log_path)) |pid| {
+        zap.diagnostics.emitStderrFmt("[zap still waits for the incremental daemon: it is process {d}, and its log is {s}]\n", .{ pid, log_path });
     } else {
-        try cleanupManifestDaemonEndpointFiles(allocator, invocation_identity, endpoint_path);
-    }
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-
-    const lock_path = try manifestDaemonStartLockPath(allocator, invocation_identity);
-    defer allocator.free(lock_path);
-
-    if (std.Io.Dir.cwd().createDir(global_io, lock_path, .default_dir)) |_| {
-        defer std.Io.Dir.cwd().deleteTree(global_io, lock_path) catch {};
-        try spawnManifestDaemon(allocator, endpoint_path, log_path);
-        return;
-    } else |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => |create_lock_err| return create_lock_err,
-    }
-
-    if (try waitForManifestDaemon(allocator, endpoint_path)) return;
-    std.Io.Dir.cwd().deleteTree(global_io, lock_path) catch |err| {
-        if (!isMissingPathAccessError(err)) return err;
-    };
-    if (std.Io.Dir.cwd().createDir(global_io, lock_path, .default_dir)) |_| {
-        defer std.Io.Dir.cwd().deleteTree(global_io, lock_path) catch {};
-        try spawnManifestDaemon(allocator, endpoint_path, log_path);
-        return;
-    } else |err| switch (err) {
-        error.PathAlreadyExists => {
-            if (try waitForManifestDaemon(allocator, endpoint_path)) return;
-            return error.DaemonStartUnavailable;
-        },
-        else => |create_lock_err| return create_lock_err,
+        zap.diagnostics.emitStderrFmt("[zap still waits for the incremental daemon, whose log is {s}]\n", .{log_path});
     }
 }
 
@@ -14835,36 +14009,6 @@ fn manifestDaemonBuildFallbackFromWaitError(err: anyerror) ?ManifestDaemonFallba
         => .daemon_unavailable,
         else => null,
     };
-}
-
-fn cleanupManifestDaemonBuildFallbackWithSignal(
-    allocator: std.mem.Allocator,
-    invocation_identity: build_cache.InvocationIdentity,
-    endpoint_path: []const u8,
-    wait_error: anyerror,
-    signal_process: ManifestDaemonSignalFn,
-) !void {
-    if (wait_error == error.DaemonEndpointUnavailable and !try manifestDaemonEndpointIsLive(allocator, endpoint_path)) {
-        try cleanupManifestDaemonEndpointFiles(allocator, invocation_identity, endpoint_path);
-        return;
-    }
-
-    try terminateManifestDaemonEndpointWithSignal(allocator, invocation_identity, endpoint_path, signal_process);
-}
-
-fn cleanupManifestDaemonBuildFallback(
-    allocator: std.mem.Allocator,
-    invocation_identity: build_cache.InvocationIdentity,
-    endpoint_path: []const u8,
-    wait_error: anyerror,
-) !void {
-    try cleanupManifestDaemonBuildFallbackWithSignal(
-        allocator,
-        invocation_identity,
-        endpoint_path,
-        wait_error,
-        signalManifestDaemonProcess,
-    );
 }
 
 fn writeManifestDaemonRequestFile(
@@ -14901,11 +14045,31 @@ fn writeManifestDaemonRequestFile(
     try build_cache.writeFileAtomic(allocator, request_path, serialized.written());
 }
 
-fn sendManifestDaemonRequest(
+/// A request that a client has for the daemon.
+const OwnManifestDaemonRequest = struct {
+    path: []const u8,
+    /// Open and locked for as long as the client waits for the response, so
+    /// other clients see that somebody does.
+    file: std.Io.File,
+
+    fn deinit(self: OwnManifestDaemonRequest, allocator: std.mem.Allocator) void {
+        self.file.close(global_io);
+        allocator.free(self.path);
+    }
+
+    /// Takes back what the daemon has not got.
+    fn withdraw(self: OwnManifestDaemonRequest) void {
+        std.Io.Dir.cwd().deleteFile(global_io, self.path) catch {};
+    }
+};
+
+/// Writes a request for the daemon of `start_lock`'s identity. The caller tells
+/// the daemon of it, and keeps the result for as long as it waits for the
+/// response.
+fn createManifestDaemonRequest(
     allocator: std.mem.Allocator,
-    endpoint_path: []const u8,
+    start_lock: ManifestDaemonStartLock,
     mode: ManifestDaemonRequestMode,
-    invocation_identity: build_cache.InvocationIdentity,
     response_path: ?[]const u8,
     progress_path: ?[]const u8,
     project_root: []const u8,
@@ -14915,11 +14079,11 @@ fn sendManifestDaemonRequest(
     collect_arc_stats: bool,
     trace_enabled: bool,
     zap_lib_dir_override: ?[]const u8,
-) ![]const u8 {
+) !OwnManifestDaemonRequest {
+    const invocation_identity = start_lock.invocation_identity;
     const request_id = nextManifestDaemonRequestId(invocation_identity);
     const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, request_id);
     errdefer allocator.free(request_path);
-    errdefer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
 
     try writeManifestDaemonRequestFile(
         allocator,
@@ -14936,8 +14100,11 @@ fn sendManifestDaemonRequest(
         trace_enabled,
         zap_lib_dir_override,
     );
-    try notifyManifestDaemon(endpoint_path, request_path);
-    return request_path;
+    errdefer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
+    return .{
+        .path = request_path,
+        .file = try std.Io.Dir.cwd().openFile(global_io, request_path, .{ .mode = .read_write, .lock = .exclusive }),
+    };
 }
 
 fn readManifestDaemonResponseFile(
@@ -14951,11 +14118,18 @@ fn readManifestDaemonResponseFile(
     return readManifestDaemonResponse(allocator, &reader);
 }
 
+/// Waits for `daemon`'s response to the request at `request_path`. That takes
+/// as long as the build takes, and longer when the daemon has other work
+/// first. After a while, a user who sees no progress is told what this waits
+/// for. The wait ends without a response in two cases: no response can come
+/// any more (`error.DaemonEndpointUnavailable`), or the daemon has left the
+/// request alone for longer than an idle daemon ever needs
+/// (`error.DaemonRequestNotAcknowledged`).
 fn waitForManifestDaemonResponse(
     artifact_allocator: std.mem.Allocator,
     scratch_allocator: std.mem.Allocator,
     invocation_identity: build_cache.InvocationIdentity,
-    endpoint_path: []const u8,
+    daemon: RunningManifestDaemon,
     request_path: []const u8,
     response_path: []const u8,
     progress_poller: ?*ManifestDaemonProgressPoller,
@@ -14963,44 +14137,177 @@ fn waitForManifestDaemonResponse(
     const ack_path = try manifestDaemonRequestAckPath(scratch_allocator, request_path);
     defer scratch_allocator.free(ack_path);
 
+    const started_ms = manifestDaemonNowMs();
+    var user_was_told = progress_poller != null;
     var request_acknowledged = false;
-    var dispatch_wait_started_ms: ?i64 = null;
+    var idle_since_ms: ?i64 = null;
 
     while (true) {
         if (progress_poller) |poller| try poller.poll();
+        if (!user_was_told and manifestDaemonNowMs() - started_ms >= MANIFEST_DAEMON_BUILD_NOTICE_DELAY_MS) {
+            try reportLongManifestDaemonBuild(scratch_allocator, invocation_identity);
+            user_was_told = true;
+        }
 
+        // Looked up before the response: a daemon that has ended, or that is
+        // done with the request and has deleted it, writes no response any
+        // more. One that it has written is there by now.
+        const response_can_come = try daemon.isRunning() and try manifestDaemonPathExists(request_path);
         if (try manifestDaemonPathExists(response_path)) {
             if (progress_poller) |poller| try poller.poll();
             return readManifestDaemonResponseFile(artifact_allocator, scratch_allocator, response_path);
         }
+        if (!response_can_come) return error.DaemonEndpointUnavailable;
 
+        if (!request_acknowledged) request_acknowledged = try manifestDaemonPathExists(ack_path);
         if (!request_acknowledged) {
-            if (try manifestDaemonPathExists(ack_path)) {
-                request_acknowledged = true;
-            }
-        }
-
-        if (!request_acknowledged) {
-            const pending_warm_status = try manifestDaemonPendingRequestStatus(scratch_allocator, invocation_identity, .warm);
-            if (pending_warm_status == .acknowledged) {
-                dispatch_wait_started_ms = null;
+            const pending_requests = try pendingManifestDaemonRequests(scratch_allocator, invocation_identity);
+            defer scratch_allocator.free(pending_requests);
+            if (manifestDaemonDoesWantedWork(pending_requests)) {
+                idle_since_ms = null;
             } else {
                 const now_ms = manifestDaemonNowMs();
-                if (dispatch_wait_started_ms == null) dispatch_wait_started_ms = now_ms;
-                if (now_ms - dispatch_wait_started_ms.? >= MANIFEST_DAEMON_REQUEST_DISPATCH_TIMEOUT_MS) {
+                if (idle_since_ms == null) idle_since_ms = now_ms;
+                if (now_ms - idle_since_ms.? >= MANIFEST_DAEMON_PATIENCE_MS) {
                     return error.DaemonRequestNotAcknowledged;
                 }
             }
         }
 
-        if (!try manifestDaemonEndpointIsLive(scratch_allocator, endpoint_path)) {
-            return error.DaemonEndpointUnavailable;
-        }
-
-        global_io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+        try global_io.sleep(manifest_daemon_poll_interval, .awake);
     }
 }
 
+/// Ends a daemon that has left the request at `request_path` alone for too
+/// long, and tells the user when that does not work. Returns false, and leaves
+/// it alone, when it has taken the request up while this client waited for the
+/// start lock.
+fn giveUpOnManifestDaemon(
+    allocator: std.mem.Allocator,
+    invocation_identity: build_cache.InvocationIdentity,
+    daemon: RunningManifestDaemon,
+    request_path: []const u8,
+    response_path: []const u8,
+    progress_node: ?zap.progress.Node,
+) !bool {
+    if (try ManifestDaemonStartLock.acquire(allocator, invocation_identity, progress_node)) |start_lock| {
+        defer start_lock.release();
+        const ack_path = try manifestDaemonRequestAckPath(allocator, request_path);
+        defer allocator.free(ack_path);
+        if (try manifestDaemonPathExists(ack_path) or try manifestDaemonPathExists(response_path)) return false;
+        if (try endManifestDaemon(allocator, start_lock, daemon)) return true;
+    }
+    try reportStuckManifestDaemon(allocator, invocation_identity, progress_node);
+    return true;
+}
+
+/// Ends the daemon of `invocation_identity`, if one runs or is starting, and
+/// removes what it leaves. Returns whether it has ended.
+fn shutdownManifestDaemon(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) !bool {
+    const start_lock = try ManifestDaemonStartLock.acquire(allocator, invocation_identity, null) orelse return false;
+    defer start_lock.release();
+    if (try RunningManifestDaemon.find(allocator, start_lock)) |daemon| {
+        defer daemon.close();
+        if (!try endManifestDaemon(allocator, start_lock, daemon)) return false;
+    }
+    try removeManifestDaemonFiles(allocator, start_lock);
+    return true;
+}
+
+/// Shuts down every daemon of the project in the working directory. Each one
+/// that was ever started here has a start lock file, also while it is still
+/// starting.
+fn shutdownManifestDaemonsInCwd(allocator: std.mem.Allocator) !void {
+    var every_daemon_has_ended = true;
+    var invocation_identities: std.ArrayListUnmanaged(build_cache.InvocationIdentity) = .empty;
+    defer invocation_identities.deinit(allocator);
+    try collectManifestDaemonIdentities(allocator, MANIFEST_DAEMON_DIR, &invocation_identities);
+    for (invocation_identities.items) |invocation_identity| {
+        if (try shutdownManifestDaemon(allocator, invocation_identity)) continue;
+        try reportStuckManifestDaemon(allocator, invocation_identity, null);
+        every_daemon_has_ended = false;
+    }
+    if (!every_daemon_has_ended) return error.DaemonStuck;
+}
+
+/// Appends the identity of every start lock file in `daemon_dir`.
+fn collectManifestDaemonIdentities(
+    allocator: std.mem.Allocator,
+    daemon_dir: []const u8,
+    invocation_identities: *std.ArrayListUnmanaged(build_cache.InvocationIdentity),
+) !void {
+    var dir = std.Io.Dir.cwd().openDir(global_io, daemon_dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return,
+        else => |open_err| return open_err,
+    };
+    defer dir.close(global_io);
+
+    var iterator = dir.iterate();
+    while (try iterator.next(global_io)) |entry| {
+        const invocation_identity = parseManifestDaemonInvocationIdentityFromStartLockName(entry.name) orelse continue;
+        try invocation_identities.append(allocator, invocation_identity);
+    }
+}
+
+/// What a user reads about `err` from the work with a daemon.
+fn manifestDaemonErrorText(err: anyerror) []const u8 {
+    return switch (err) {
+        error.DaemonStuck => "it does not react",
+        error.FileLocksUnsupported => "the file system that " ++ MANIFEST_DAEMON_DIR ++ " is on has no file locks",
+        error.DaemonForkUnavailable => "the system has no room for another process",
+        else => @errorName(err),
+    };
+}
+
+/// Ends this command because the daemon cannot be used.
+fn exitForManifestDaemonError(
+    allocator: std.mem.Allocator,
+    invocation_identity: build_cache.InvocationIdentity,
+    err: anyerror,
+    progress_node: ?zap.progress.Node,
+) noreturn {
+    const log_path = manifestDaemonLogPath(allocator, invocation_identity) catch "in " ++ MANIFEST_DAEMON_DIR;
+    if (progress_node) |node| node.handoffExternalOutput(.clear);
+    std.debug.print("Error: the incremental daemon cannot be used: {s}.\n", .{manifestDaemonErrorText(err)});
+    if (err == error.FileLocksUnsupported) {
+        std.debug.print("The compiler needs them too, so zap cannot build there without the daemon either.\n", .{});
+    } else {
+        std.debug.print("Its log is {s}. ZAP_NO_MANIFEST_DAEMON=1 builds without it.\n", .{log_path});
+    }
+    std.process.exit(1);
+}
+
+/// The daemon of `start_lock`'s identity, started if need be. Null, after a
+/// word to the user, when zap has to do without it. When a new daemon ends
+/// before it is ready, this ends the command with a report.
+fn usableManifestDaemon(
+    allocator: std.mem.Allocator,
+    start_lock: ManifestDaemonStartLock,
+    progress_node: ?zap.progress.Node,
+) !?RunningManifestDaemon {
+    if (progress_node) |node| node.updateCurrentItem("starting incremental daemon");
+    const term = switch (try findOrStartManifestDaemon(allocator, start_lock, launchManifestDaemon)) {
+        .ready => |daemon| return daemon,
+        .stuck => {
+            try reportStuckManifestDaemon(allocator, start_lock.invocation_identity, progress_node);
+            return null;
+        },
+        .ended => |term| term,
+    };
+    const log_path = try manifestDaemonLogPath(allocator, start_lock.invocation_identity);
+    defer allocator.free(log_path);
+    if (progress_node) |node| node.handoffExternalOutput(.clear);
+    std.debug.print("{f}", .{ManifestDaemonStartFailureReport{
+        .term = term,
+        .log_path = log_path,
+        .log = readManifestDaemonLog(allocator, log_path) orelse "",
+    }});
+    std.process.exit(1);
+}
+
+/// Has the daemon get ready for the next build. The client's own build is done
+/// and needs no daemon, so this waits for nothing, and says nothing about a
+/// daemon that cannot be used. `launch` starts one if there is none.
 fn warmManifestDaemon(
     allocator: std.mem.Allocator,
     invocation_identity: build_cache.InvocationIdentity,
@@ -15010,19 +14317,29 @@ fn warmManifestDaemon(
     build_overrides: BuildOverrides,
     collect_arc_stats: bool,
     zap_lib_dir_override: ?[]const u8,
+    launch: ManifestDaemonLaunchFn,
 ) !ManifestDaemonWarmResult {
+    // Whoever has the lock has work for the daemon, or ends it.
+    const start_lock = try ManifestDaemonStartLock.tryAcquire(allocator, invocation_identity) orelse return .not_needed;
+    defer start_lock.release();
     const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
     defer allocator.free(endpoint_path);
-    const log_path = try manifestDaemonLogPath(allocator, invocation_identity);
-    defer allocator.free(log_path);
+    const running_daemon = try RunningManifestDaemon.find(allocator, start_lock);
+    defer if (running_daemon) |daemon| daemon.close();
+    if (running_daemon != null) {
+        // One that nothing reaches any more ends by itself.
+        if (!try manifestDaemonEndpointIsRead(endpoint_path)) return .not_needed;
+        const pending_requests = try pendingManifestDaemonRequests(allocator, invocation_identity);
+        defer allocator.free(pending_requests);
+        if (pending_requests.len > 0) return .not_needed;
+    } else {
+        try removeManifestDaemonFiles(allocator, start_lock);
+    }
 
-    try startManifestDaemon(allocator, invocation_identity, endpoint_path, log_path);
-    if (try manifestDaemonHasPendingRequest(allocator, invocation_identity, null)) return .pending_request;
-    const request_path = try sendManifestDaemonRequest(
+    const request = try createManifestDaemonRequest(
         allocator,
-        endpoint_path,
+        start_lock,
         .warm,
-        invocation_identity,
         null,
         null,
         project_root,
@@ -15033,9 +14350,31 @@ fn warmManifestDaemon(
         false,
         zap_lib_dir_override,
     );
-    defer allocator.free(request_path);
+    defer request.deinit(allocator);
+    if (running_daemon == null) {
+        errdefer request.withdraw();
+        _ = try startManifestDaemon(allocator, start_lock, endpoint_path, request.path, launch);
+        return .sent;
+    }
+    notifyManifestDaemon(endpoint_path, request.path) catch |err| {
+        request.withdraw();
+        // The next build finds out about a daemon that has just ended.
+        if (err == error.DaemonEndpointUnavailable) return .not_needed;
+        return err;
+    };
     return .sent;
 }
+
+/// A build request and the daemon that it went to.
+const RequestedManifestDaemonBuild = struct {
+    daemon: RunningManifestDaemon,
+    request: OwnManifestDaemonRequest,
+
+    fn deinit(self: RequestedManifestDaemonBuild, allocator: std.mem.Allocator) void {
+        self.request.deinit(allocator);
+        self.daemon.close();
+    }
+};
 
 fn tryManifestDaemonBuild(
     artifact_allocator: std.mem.Allocator,
@@ -15049,33 +14388,24 @@ fn tryManifestDaemonBuild(
     zap_lib_dir_override: ?[]const u8,
     progress_node: ?zap.progress.Node,
 ) !ManifestDaemonBuildResult {
-    const endpoint_path = try manifestDaemonEndpointPath(scratch_allocator, invocation_identity);
-    defer scratch_allocator.free(endpoint_path);
     const log_path = try manifestDaemonLogPath(scratch_allocator, invocation_identity);
     defer scratch_allocator.free(log_path);
-    const request_id = nextManifestDaemonRequestId(invocation_identity);
-    const response_path = try manifestDaemonResponsePath(scratch_allocator, invocation_identity, request_id);
+    const endpoint_path = try manifestDaemonEndpointPath(scratch_allocator, invocation_identity);
+    defer scratch_allocator.free(endpoint_path);
+    const answer_id = nextManifestDaemonRequestId(invocation_identity);
+    const response_path = try manifestDaemonResponsePath(scratch_allocator, invocation_identity, answer_id);
     defer {
         std.Io.Dir.cwd().deleteFile(global_io, response_path) catch {};
         scratch_allocator.free(response_path);
     }
     const progress_path: ?[]const u8 = if (progress_node != null)
-        try manifestDaemonProgressPath(scratch_allocator, invocation_identity, request_id)
+        try manifestDaemonProgressPath(scratch_allocator, invocation_identity, answer_id)
     else
         null;
     defer if (progress_path) |path| {
         std.Io.Dir.cwd().deleteFile(global_io, path) catch {};
         scratch_allocator.free(path);
     };
-
-    try truncateManifestDaemonLog(log_path);
-    switch (manifestDaemonBuildQueuePolicy(try manifestDaemonHasPendingRequest(scratch_allocator, invocation_identity, .warm))) {
-        .send_immediately => {},
-        .queue_after_pending_warm => {
-            if (progress_node) |node| node.updateCurrentItem("waiting for background warm daemon");
-        },
-    }
-    try startManifestDaemon(scratch_allocator, invocation_identity, endpoint_path, log_path);
     if (progress_path) |path| {
         try truncateManifestDaemonProgress(path);
     }
@@ -15086,39 +14416,74 @@ fn tryManifestDaemonBuild(
         null;
     defer if (progress_poller) |*poller| poller.deinit();
 
-    if (progress_node) |node| node.updateCurrentItem("querying incremental daemon");
-    const request_path = try sendManifestDaemonRequest(
-        scratch_allocator,
-        endpoint_path,
-        .build,
-        invocation_identity,
-        response_path,
-        progress_path,
-        project_root,
-        target_name,
-        build_opts,
-        build_overrides,
-        collect_arc_stats,
-        incrementalTraceEnabled(),
-        zap_lib_dir_override,
-    );
-    defer scratch_allocator.free(request_path);
+    const requested_build: RequestedManifestDaemonBuild = requested: {
+        const start_lock = try ManifestDaemonStartLock.acquire(scratch_allocator, invocation_identity, progress_node) orelse {
+            try reportStuckManifestDaemon(scratch_allocator, invocation_identity, progress_node);
+            return .{ .fallback = .daemon_unavailable };
+        };
+        defer start_lock.release();
+        const daemon = try usableManifestDaemon(scratch_allocator, start_lock, progress_node) orelse
+            return .{ .fallback = .daemon_unavailable };
+        errdefer daemon.close();
 
-    if (progress_node) |node| node.updateCurrentItem("waiting for daemon build");
-    const response = waitForManifestDaemonResponse(
-        artifact_allocator,
-        scratch_allocator,
-        invocation_identity,
-        endpoint_path,
-        request_path,
-        response_path,
-        if (progress_poller) |*poller| poller else null,
-    ) catch |err| {
-        if (manifestDaemonBuildFallbackFromWaitError(err)) |fallback_reason| {
-            try cleanupManifestDaemonBuildFallback(scratch_allocator, invocation_identity, endpoint_path, err);
+        const pending_requests = try pendingManifestDaemonRequests(scratch_allocator, invocation_identity);
+        defer scratch_allocator.free(pending_requests);
+        // The log is about earlier requests. A client that still waits for
+        // one of them prints it when its build fails.
+        if (!anotherClientAwaitsManifestDaemon(pending_requests)) try truncateManifestDaemonLog(log_path);
+        if (progress_node) |node| node.updateCurrentItem("querying incremental daemon");
+        const request = try createManifestDaemonRequest(
+            scratch_allocator,
+            start_lock,
+            .build,
+            response_path,
+            progress_path,
+            project_root,
+            target_name,
+            build_opts,
+            build_overrides,
+            collect_arc_stats,
+            incrementalTraceEnabled(),
+            zap_lib_dir_override,
+        );
+        notifyManifestDaemon(endpoint_path, request.path) catch |err| {
+            request.withdraw();
+            request.deinit(scratch_allocator);
+            const fallback_reason = manifestDaemonBuildFallbackFromWaitError(err) orelse return err;
+            daemon.close();
             return .{ .fallback = fallback_reason };
-        }
-        return err;
+        };
+        if (progress_node) |node| node.updateCurrentItem(
+            switch (manifestDaemonBuildQueuePolicy(hasPendingWarmManifestDaemonRequest(pending_requests))) {
+                .send_immediately => "waiting for daemon build",
+                .queue_after_pending_warm => "waiting for background warm daemon",
+            },
+        );
+        break :requested .{ .daemon = daemon, .request = request };
+    };
+    defer requested_build.deinit(scratch_allocator);
+
+    const response = while (true) {
+        break waitForManifestDaemonResponse(
+            artifact_allocator,
+            scratch_allocator,
+            invocation_identity,
+            requested_build.daemon,
+            requested_build.request.path,
+            response_path,
+            if (progress_poller) |*poller| poller else null,
+        ) catch |err| {
+            const fallback_reason = manifestDaemonBuildFallbackFromWaitError(err) orelse return err;
+            if (err == error.DaemonRequestNotAcknowledged and !try giveUpOnManifestDaemon(
+                scratch_allocator,
+                invocation_identity,
+                requested_build.daemon,
+                requested_build.request.path,
+                response_path,
+                progress_node,
+            )) continue;
+            return .{ .fallback = fallback_reason };
+        };
     };
     switch (response) {
         .ok => |artifact| {
@@ -15139,7 +14504,33 @@ fn tryManifestDaemonBuild(
     }
 }
 
-fn ensureManifestDaemonState(
+/// Sets the daemon's session up, which builds the program as well.
+fn establishManifestDaemonState(
+    daemon_state: *ManifestDaemonState,
+    allocator: std.mem.Allocator,
+    request: ManifestDaemonRequest,
+    progress_reporter: ?*zap.progress.Reporter,
+) !*IncrementalWatchState {
+    const link_directory = try manifestDaemonLinkDirectoryPath(allocator, request.invocation_identity);
+    defer allocator.free(link_directory);
+    daemon_state.incremental_state = try establishIncrementalWatchState(
+        allocator,
+        try daemon_state.restartReader(allocator),
+        request.project_root,
+        request.target_name,
+        request.build_opts,
+        request.build_overrides,
+        request.collect_arc_stats,
+        request.zap_lib_dir_override,
+        link_directory,
+        progress_reporter,
+    );
+    return &daemon_state.incremental_state.?;
+}
+
+/// Builds what `request` asks for, with the daemon's session as far as that
+/// holds, and otherwise with a new one.
+fn rebuildManifestDaemonState(
     daemon_state: *ManifestDaemonState,
     allocator: std.mem.Allocator,
     request: ManifestDaemonRequest,
@@ -15150,106 +14541,37 @@ fn ensureManifestDaemonState(
     } else {
         daemon_state.invocation_identity = request.invocation_identity;
     }
+    if (daemon_state.incremental_state == null) return establishManifestDaemonState(daemon_state, allocator, request, progress_reporter);
 
-    if (daemon_state.incremental_state == null) {
-        const link_directory = try manifestDaemonLinkDirectoryPath(allocator, request.invocation_identity);
-        defer allocator.free(link_directory);
-        daemon_state.incremental_state = try establishIncrementalWatchState(
-            allocator,
-            request.project_root,
-            request.target_name,
-            request.build_opts,
-            request.build_overrides,
-            request.collect_arc_stats,
-            request.zap_lib_dir_override,
-            link_directory,
-            progress_reporter,
-        );
-        const extra_watch_path = daemon_state.incremental_state.?.active_manager_source_path;
-        daemon_state.watch_snapshot = WatchSnapshot.initFromSourceRoots(
-            allocator,
-            request.project_root,
-            daemon_state.incremental_state.?.manifest_source_roots,
-            extra_watch_path,
-        ) catch |err| {
-            daemon_state.incremental_state.?.deinit();
+    const state = &daemon_state.incremental_state.?;
+    {
+        const touched_subjects = try daemon_state.reader.?.touchedSubjects(allocator);
+        defer allocator.free(touched_subjects);
+        if (request.mode == .warm and touched_subjects.len == 0) return state;
+        for (touched_subjects) |touched_subject| incrementalTrace("watch-changed-path path={s}", .{touched_subject});
+    }
+    state.rebuild(
+        allocator,
+        try daemon_state.restartReader(allocator),
+        request.project_root,
+        request.target_name,
+        request.build_opts,
+        request.build_overrides,
+        progress_reporter,
+    ) catch |err| switch (err) {
+        error.ContextInvalidated,
+        error.BackendContextInvalidated,
+        // P3-J3: an edit changed the per-spawn manager set; the persistent
+        // context is pinned to its manager family. The new session discovers
+        // the set again and binds its context to it.
+        error.SpawnManagerSetChanged,
+        => {
+            state.deinit();
             daemon_state.incremental_state = null;
-            return err;
-        };
-    }
-
-    return &daemon_state.incremental_state.?;
-}
-
-fn rebuildManifestDaemonState(
-    daemon_state: *ManifestDaemonState,
-    allocator: std.mem.Allocator,
-    request: ManifestDaemonRequest,
-    progress_reporter: ?*zap.progress.Reporter,
-) !*IncrementalWatchState {
-    const had_incremental_state = daemon_state.incremental_state != null;
-    var state = try ensureManifestDaemonState(daemon_state, allocator, request, progress_reporter);
-
-    var changed_paths: []const []const u8 = &.{};
-    if (daemon_state.watch_snapshot) |*snapshot| {
-        changed_paths = try snapshot.changedPaths(allocator);
-    }
-    defer allocator.free(changed_paths);
-
-    var build_zap_changed = false;
-    for (changed_paths) |changed_path| {
-        if (std.mem.eql(u8, std.fs.path.basename(changed_path), "build.zap")) {
-            build_zap_changed = true;
-            break;
-        }
-    }
-
-    if (build_zap_changed) {
-        if (daemon_state.watch_snapshot) |*snapshot| snapshot.deinit(allocator);
-        daemon_state.watch_snapshot = null;
-        state.deinit();
-        daemon_state.incremental_state = null;
-        state = try ensureManifestDaemonState(daemon_state, allocator, request, progress_reporter);
-    } else if (manifestDaemonRequestRequiresSourceRecheck(request.mode, had_incremental_state, changed_paths.len)) {
-        state.rebuild(
-            allocator,
-            request.project_root,
-            request.target_name,
-            request.build_opts,
-            request.build_overrides,
-            changed_paths,
-            request.zap_lib_dir_override,
-            progress_reporter,
-        ) catch |err| switch (err) {
-            error.ContextInvalidated,
-            error.BackendContextInvalidated,
-            // P3-J3: an edit changed the per-spawn manager set; the persistent
-            // context is pinned to its manager family, so tear it down and
-            // recreate. `ensureManifestDaemonState` → `establishIncrementalWatchState`
-            // rediscovers the set and binds the fresh context to it (its retry
-            // loop handles the empty→discovered transition).
-            error.SpawnManagerSetChanged,
-            => {
-                if (daemon_state.watch_snapshot) |*snapshot| snapshot.deinit(allocator);
-                daemon_state.watch_snapshot = null;
-                state.deinit();
-                daemon_state.incremental_state = null;
-                state = try ensureManifestDaemonState(daemon_state, allocator, request, progress_reporter);
-            },
-            else => return err,
-        };
-    }
-
-    if (daemon_state.watch_snapshot) |*snapshot| {
-        try refreshWatchSnapshotFromSourceRoots(
-            snapshot,
-            allocator,
-            request.project_root,
-            state.manifest_source_roots,
-            state.active_manager_source_path,
-        );
-    }
-
+            return establishManifestDaemonState(daemon_state, allocator, request, progress_reporter);
+        },
+        else => return err,
+    };
     return state;
 }
 
@@ -15300,7 +14622,7 @@ fn handleManifestDaemonRequestFile(
     allocator: std.mem.Allocator,
     request_path: []const u8,
     daemon_state: *ManifestDaemonState,
-) !bool {
+) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const request_allocator = arena.allocator();
@@ -15315,7 +14637,6 @@ fn handleManifestDaemonRequestFile(
         std.Io.Dir.cwd().deleteFile(global_io, ack_path) catch {};
         allocator.free(ack_path);
     }
-    if (request.mode == .shutdown) return true;
 
     setIncrementalTraceEnabledOverride(request.trace_enabled);
     compiler.setIncrementalTraceEnabledOverride(request.trace_enabled);
@@ -15328,7 +14649,7 @@ fn handleManifestDaemonRequestFile(
     if (request.progress_path) |progress_path| {
         progress_writer = ManifestDaemonProgressWriter.init(allocator, progress_path) catch |err| {
             try reportManifestDaemonRequestError(allocator, request_allocator, request, err);
-            return false;
+            return;
         };
     }
     defer if (progress_writer) |*writer| writer.deinit();
@@ -15345,13 +14666,13 @@ fn handleManifestDaemonRequestFile(
         if (progress_reporter) |*reporter| reporter else null,
     ) catch |err| {
         try reportManifestDaemonRequestError(allocator, request_allocator, request, err);
-        return false;
+        return;
     };
 
     if (progress_writer) |*writer| {
         writer.check() catch |err| {
             try reportManifestDaemonRequestError(allocator, request_allocator, request, err);
-            return false;
+            return;
         };
     }
 
@@ -15359,14 +14680,7 @@ fn handleManifestDaemonRequestFile(
         const response_path = request.response_path orelse return error.InvalidDaemonProtocol;
         try writeManifestDaemonResponseFile(allocator, response_path, state);
     }
-
-    return false;
 }
-
-const ManifestDaemonEndpointProcessResult = struct {
-    read_any: bool,
-    shutdown_requested: bool,
-};
 
 const ManifestDaemonBuildQueuePolicy = enum {
     send_immediately,
@@ -15378,12 +14692,26 @@ fn manifestDaemonBuildQueuePolicy(has_pending_warm_request: bool) ManifestDaemon
     return .send_immediately;
 }
 
+/// Does what the request at `request_path` asks for. A client that waits for it
+/// sees when it is done; everybody else reads the log.
+fn serveManifestDaemonRequest(
+    allocator: std.mem.Allocator,
+    request_path: []const u8,
+    daemon_state: *ManifestDaemonState,
+) void {
+    handleManifestDaemonRequestFile(allocator, request_path, daemon_state) catch |err| {
+        std.debug.print("Error: manifest incremental daemon request failed: {s}\n", .{@errorName(err)});
+    };
+}
+
+/// Handles the requests that wait at the endpoint. Returns whether there was
+/// one.
 fn processManifestDaemonEndpoint(
     allocator: std.mem.Allocator,
     endpoint: ManifestDaemonEndpoint,
     daemon_state: *ManifestDaemonState,
     pending_line: *std.ArrayListUnmanaged(u8),
-) !ManifestDaemonEndpointProcessResult {
+) !bool {
     var read_buffer: [4096]u8 = undefined;
     var read_any = false;
 
@@ -15401,14 +14729,7 @@ fn processManifestDaemonEndpoint(
                     const request_path = try allocator.dupe(u8, pending_line.items);
                     defer allocator.free(request_path);
                     pending_line.clearRetainingCapacity();
-                    const shutdown_requested = handleManifestDaemonRequestFile(allocator, request_path, daemon_state) catch |err| blk: {
-                        std.debug.print("Error: manifest incremental daemon request failed: {s}\n", .{@errorName(err)});
-                        break :blk false;
-                    };
-                    if (shutdown_requested) return .{
-                        .read_any = true,
-                        .shutdown_requested = true,
-                    };
+                    serveManifestDaemonRequest(allocator, request_path, daemon_state);
                 }
             } else {
                 try pending_line.append(allocator, byte);
@@ -15417,90 +14738,126 @@ fn processManifestDaemonEndpoint(
         }
     }
 
-    return .{
-        .read_any = read_any,
-        .shutdown_requested = false,
-    };
+    return read_any;
 }
 
-fn runManifestIncrementalDaemon(allocator: std.mem.Allocator, endpoint_path: []const u8) !void {
-    const endpoint = try openManifestDaemonEndpointForRead(allocator, endpoint_path);
-    defer endpoint.deinit();
-    const pid_path = try manifestDaemonPidPathFromEndpointPath(allocator, endpoint_path);
+/// The start lock for a daemon that nobody has used for a while and that wants
+/// to stop. Null while a client may want it after all: one that holds the lock
+/// can be about to send a request, and one that held it can have sent one. Null
+/// too when another daemon has taken its place: the files are that one's then,
+/// and the guard ends this one.
+fn startLockToStopIdleManifestDaemon(
+    allocator: std.mem.Allocator,
+    invocation_identity: build_cache.InvocationIdentity,
+    endpoint: ManifestDaemonEndpoint,
+) !?ManifestDaemonStartLock {
+    const start_lock = try ManifestDaemonStartLock.tryAcquire(allocator, invocation_identity) orelse return null;
+    errdefer start_lock.release();
+    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
+    defer allocator.free(endpoint_path);
+    if (!try endpoint.waitForRequest(0) and try manifestDaemonEndpointHasInode(endpoint_path, try endpoint.inode())) return start_lock;
+    start_lock.release();
+    return null;
+}
+
+/// Ends this daemon when it is no use to clients: when it does not get ready,
+/// and when its endpoint is gone. The guard has a thread of its own, takes no
+/// lock that another thread can hold, and ends the process as abruptly as a
+/// signal would. So it also ends a daemon that builds or hangs.
+const ManifestDaemonGuard = struct {
+    /// The file that this daemon reads at its endpoint's path. Zero until it is
+    /// ready.
+    var endpoint_inode: std.atomic.Value(std.Io.File.INode) = .init(0);
+
+    fn watch(endpoint_path: []const u8) void {
+        const started_ms = manifestDaemonNowMs();
+        while (true) {
+            global_io.sleep(.fromMilliseconds(MANIFEST_DAEMON_ENDPOINT_POLL_MS), .awake) catch {};
+            const own_inode = endpoint_inode.load(.acquire);
+            if (own_inode == 0) {
+                if (manifestDaemonNowMs() - started_ms >= MANIFEST_DAEMON_START_LIMIT_MS) endStuckStart();
+                continue;
+            }
+            // An error says nothing about the endpoint, and may pass.
+            if (!(manifestDaemonEndpointHasInode(endpoint_path, own_inode) catch continue)) std.c._exit(0);
+        }
+    }
+
+    fn endStuckStart() noreturn {
+        const complaint = std.fmt.comptimePrint("Error: the incremental daemon was not ready after {d} minutes\n", .{
+            @divExact(MANIFEST_DAEMON_START_LIMIT_MS, std.time.ms_per_min),
+        });
+        _ = std.posix.system.write(std.posix.STDERR_FILENO, complaint.ptr, complaint.len);
+        std.c._exit(2);
+    }
+};
+
+/// Serves the build identity that `endpoint_path` names, until nobody has used
+/// this daemon for a while. Before that, only its guard ends it.
+/// `start_lock_fd` is the start lock's open file, shared with the client that
+/// started this process, and `first_request_path` what that wants done first.
+fn runManifestIncrementalDaemon(
+    allocator: std.mem.Allocator,
+    endpoint_path: []const u8,
+    start_lock_fd: std.posix.fd_t,
+    first_request_path: ?[]const u8,
+) !void {
+    const invocation_identity = parseManifestDaemonInvocationIdentityFromEndpointName(std.fs.path.basename(endpoint_path)) orelse
+        return error.InvalidDaemonEndpoint;
+    // Nothing that this daemon starts may keep the start lock.
+    if (std.c.fcntl(start_lock_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.InvalidDaemonStartLock;
+    const shared_start_lock: file_lease.Lease = .{ .file = .{ .handle = start_lock_fd, .flags = .{ .nonblocking = false } } };
+    // Without the signature, a client that does without this daemon cannot
+    // name it. The daemon works all the same.
+    file_lease.sign(.stderr()) catch {};
+    (try std.Thread.spawn(.{}, ManifestDaemonGuard.watch, .{endpoint_path})).detach();
+
+    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
     defer allocator.free(pid_path);
+    // The lease lasts as long as this process.
+    _ = createManifestDaemonPidFile(allocator, invocation_identity) catch |err| {
+        std.debug.print("Error: the incremental daemon could not create {s}: {t}\n", .{ pid_path, err });
+        return err;
+    };
+    const endpoint = ManifestDaemonEndpoint.create(allocator, endpoint_path) catch |err| {
+        std.debug.print("Error: the incremental daemon could not create {s}: {t}\n", .{ endpoint_path, err });
+        return err;
+    };
+    defer endpoint.deinit();
+    ManifestDaemonGuard.endpoint_inode.store(try endpoint.inode(), .release);
+    // This daemon is ready: from now on, whoever has the start lock finds it.
+    shared_start_lock.release(global_io);
 
     var daemon_state: ManifestDaemonState = .{};
-    defer daemon_state.deinit(allocator);
+    defer daemon_state.deinit();
+    if (first_request_path) |request_path| serveManifestDaemonRequest(allocator, request_path, &daemon_state);
     var pending_line: std.ArrayListUnmanaged(u8) = .empty;
     defer pending_line.deinit(allocator);
     var last_activity_ms = manifestDaemonNowMs();
 
-    var loop_error: ?anyerror = null;
-    while (true) {
-        var poll_fds = [_]std.posix.pollfd{.{
-            .fd = endpoint.read_fd,
-            .events = std.c.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&poll_fds, 250) catch |err| {
-            loop_error = err;
-            break;
-        };
-        if (ready > 0) {
-            const result = processManifestDaemonEndpoint(allocator, endpoint, &daemon_state, &pending_line) catch |err| {
-                loop_error = err;
-                break;
-            };
-            if (result.read_any) {
-                last_activity_ms = manifestDaemonNowMs();
-            }
-            if (result.shutdown_requested) break;
+    const stop_lock: ManifestDaemonStartLock = while (true) {
+        if (try endpoint.waitForRequest(MANIFEST_DAEMON_ENDPOINT_POLL_MS) and
+            try processManifestDaemonEndpoint(allocator, endpoint, &daemon_state, &pending_line))
+        {
+            last_activity_ms = manifestDaemonNowMs();
+            continue;
         }
-
-        const idle_ms = manifestDaemonNowMs() - last_activity_ms;
-        if (idle_ms >= MANIFEST_DAEMON_IDLE_TIMEOUT_MS) {
-            break;
-        }
-    }
+        if (manifestDaemonNowMs() - last_activity_ms < MANIFEST_DAEMON_IDLE_TIMEOUT_MS) continue;
+        if (try startLockToStopIdleManifestDaemon(allocator, invocation_identity, endpoint)) |start_lock| break start_lock;
+    };
 
     // The session links into its private directory until its Zig context
     // is destroyed: tear the session down before removing the directory.
-    const session_identity = daemon_state.invocation_identity;
-    daemon_state.deinit(allocator);
-    const link_directory: ?[]const u8 = if (session_identity) |identity|
-        try manifestDaemonLinkDirectoryPath(allocator, identity)
-    else
-        null;
-    defer if (link_directory) |directory| allocator.free(directory);
-    try deleteStoppingManifestDaemonFiles(endpoint, endpoint_path, pid_path, link_directory);
-    if (loop_error) |err| return err;
+    daemon_state.deinit();
+    // The start lock stays taken until this process has ended.
+    try removeManifestDaemonFiles(allocator, stop_lock);
 }
 
-/// Remove a stopping daemon's endpoint, pid file and, when it served a
-/// session, link directory. All three are named by build identity alone,
-/// so they are the stopping daemon's only while its own FIFO (`endpoint`)
-/// still holds the endpoint name. Once a successor daemon of the same
-/// identity has replaced the endpoint, they are the successor's, and the
-/// stopping daemon leaves them.
-///
-/// The ownership check and the deletions are separate steps. A successor
-/// can only appear between them if a client starts one in that instant,
-/// which needs this daemon to look dead or unresponsive to that client
-/// while it is still running its own exit.
-fn deleteStoppingManifestDaemonFiles(
-    endpoint: ManifestDaemonEndpoint,
-    endpoint_path: []const u8,
-    pid_path: []const u8,
-    link_directory: ?[]const u8,
-) !void {
-    if (!try endpoint.isNamedBy(endpoint_path)) return;
-    if (link_directory) |directory| try std.Io.Dir.cwd().deleteTree(global_io, directory);
-    try deleteManifestDaemonFileIfPresent(endpoint_path);
-    try deleteManifestDaemonFileIfPresent(pid_path);
-}
-
+/// Sets a session up and builds with it. `reader` has read what the state
+/// depends on afterwards, or what has made this fail.
 fn establishIncrementalWatchState(
     allocator: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     project_root: []const u8,
     target_name: []const u8,
     build_opts: std.StringHashMapUnmanaged([]const u8),
@@ -15523,21 +14880,27 @@ fn establishIncrementalWatchState(
     // context bound to the discovered set and retry. The resolver assigns
     // registry indices deterministically, so this converges in ONE retry — a
     // second change would be a bug and propagates as a hard failure.
-    var attempt: usize = 0;
-    while (true) : (attempt += 1) {
-        var state = try IncrementalWatchState.init(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, progress_reporter, attempt_spawn_managers);
-        state.rebuild(allocator, project_root, target_name, build_opts, build_overrides, &.{}, zap_lib_dir_override, progress_reporter) catch |err| {
-            if (err == error.SpawnManagerSetChanged and attempt == 0) {
-                const discovered = dupeSpawnManagerRegistrations(allocator, state.discovered_spawn_managers) catch {
-                    state.deinit();
-                    return error.OutOfMemory;
-                };
-                state.deinit();
+    //
+    // A file that the Zig compiler reads itself may have been saved meanwhile
+    // (`ContextInvalidated`). Then the retry reads everything anew.
+    var set_changes: usize = 0;
+    var builds: usize = 1;
+    while (true) {
+        var state = try IncrementalWatchState.init(allocator, reader, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, progress_reporter, attempt_spawn_managers);
+        state.rebuild(allocator, reader, project_root, target_name, build_opts, build_overrides, progress_reporter) catch |err| {
+            defer state.deinit();
+            if (err == error.SpawnManagerSetChanged and set_changes == 0) {
+                set_changes += 1;
+                const discovered = dupeSpawnManagerRegistrations(allocator, state.discovered_spawn_managers) catch return error.OutOfMemory;
                 freeSpawnManagerRegistrations(allocator, attempt_spawn_managers);
                 attempt_spawn_managers = discovered;
                 continue;
             }
-            state.deinit();
+            if (err == error.ContextInvalidated and builds < max_builds_of_changing_inputs) {
+                builds += 1;
+                reader.restart(".zap-cache") catch |restart_err| return incrementalErrorOrStatus(restart_err, error.CacheMetadataError);
+                continue;
+            }
             std.debug.print("Initial incremental build failed ({s})\n", .{@errorName(err)});
             return err;
         };
@@ -15687,10 +15050,10 @@ fn installAndRunWatchArtifact(
 /// change until a stop signal (`watch_session_stop_signals`) arrives.
 ///
 /// The session links into its own directory (`watchSessionLinkDirectoryPath`),
-/// publishes every build into the identity-keyed artifact cache, and installs
-/// `zap-out/` from there before running it, like a foreground build. On a
-/// stop signal it destroys its Zig context, removes the directory, and then
-/// ends the process by that signal, so the parent sees how it ended.
+/// publishes every build into the identity-keyed artifact cache, installs
+/// `zap-out/` from there and runs what it has published, like a foreground
+/// build. On a stop signal it destroys its Zig context, removes the directory,
+/// and then ends the process by that signal, so the parent sees how it ended.
 fn watchAndRebuild(
     allocator: std.mem.Allocator,
     project_root: []const u8,
@@ -15769,132 +15132,89 @@ fn watchAndRebuildUntilStopped(
 ) !void {
     const poll_duration = std.Io.Duration.fromMilliseconds(500);
 
-    var watch_snapshot = WatchSnapshot.init(allocator, project_root, target_name, build_opts, build_overrides, zap_lib_dir_override, null) catch |err| blk: {
-        switch (classifyWatchSnapshotInitFailure(err)) {
-            .use_project_only => |reason| {
-                std.debug.print("Error: manifest-based watch input collection unavailable ({s}); watching project files until the manifest is restored\n", .{@tagName(reason)});
-                break :blk WatchSnapshot.initProjectOnly(allocator, project_root) catch |project_only_err| {
-                    try failInteractiveWatchSetupOnSevereError(project_only_err);
-                    return project_only_err;
-                };
-            },
-            .propagate_setup_error => |setup_err| {
-                try failInteractiveWatchSetupOnSevereError(setup_err);
-                return setup_err;
-            },
-        }
-    };
-    defer watch_snapshot.deinit(allocator);
+    // It holds what the last build has read, also when that has failed: only a
+    // change of that can make a difference.
+    var reader = try build_inputs.Reader.init(allocator, global_io, ".zap-cache");
+    defer reader.deinit();
 
     var incr_state: ?IncrementalWatchState = null;
+    defer if (incr_state) |*s| s.deinit();
     {
         var initial_progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
         defer initial_progress.finish();
         const initial_progress_reporter: ?*zap.progress.Reporter = if (initial_progress.enabled) &initial_progress else null;
-        incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, initial_progress_reporter) catch |err| blk: {
+        incr_state = establishIncrementalWatchState(allocator, &reader, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, initial_progress_reporter) catch |err| blk: {
             std.debug.print("Initial incremental setup failed ({s})\n", .{@errorName(err)});
             try failInteractiveWatchSetupOnSevereError(err);
             break :blk null;
         };
     }
-    defer if (incr_state) |*s| s.deinit();
     if (receivedWatchSessionStopSignal() != null) return;
 
-    if (incr_state) |*state| {
-        installAndRunWatchArtifact(allocator, target_name, state, run_mode, run_args);
-        try refreshWatchSnapshot(&watch_snapshot, allocator, project_root, target_name, build_opts, build_overrides, zap_lib_dir_override, state.active_manager_source_path);
-    }
+    if (incr_state) |*state| installAndRunWatchArtifact(allocator, target_name, state, run_mode, run_args);
     std.debug.print("\n[watching for changes...]\n", .{});
 
     while (receivedWatchSessionStopSignal() == null) {
         global_io.sleep(poll_duration, .awake) catch {};
         if (receivedWatchSessionStopSignal() != null) return;
 
-        const changed_paths = watch_snapshot.changedPaths(allocator) catch |err| {
-            std.debug.print("Error: watch change detection failed: {s}\n", .{@errorName(err)});
-            return err;
-        };
-        defer allocator.free(changed_paths);
-
-        if (changed_paths.len > 0) {
-            // Clear terminal screen
-            const stdout = std.Io.File.stdout();
-            stdout.writeStreamingAll(global_io, "\x1b[2J\x1b[H") catch {};
-
-            // Check if build.zap itself changed — if so, tear down incremental
-            // state since the manifest may have changed
-            var build_zap_changed = false;
-            for (changed_paths) |cp| {
-                if (std.mem.eql(u8, std.fs.path.basename(cp), "build.zap")) {
-                    build_zap_changed = true;
-                    break;
-                }
-            }
-            if (build_zap_changed) {
-                if (incr_state) |*s| {
-                    s.deinit();
-                    incr_state = null;
-                }
-            }
-
-            // Try incremental rebuild if state exists
-            var rebuild_succeeded = false;
-            var should_establish_state = incr_state == null;
-            if (incr_state) |*state| {
-                var progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
-                const progress_reporter: ?*zap.progress.Reporter = if (progress.enabled) &progress else null;
-                defer progress.finish();
-
-                rebuild_succeeded = blk: {
-                    state.rebuild(allocator, project_root, target_name, build_opts, build_overrides, changed_paths, zap_lib_dir_override, progress_reporter) catch |err| {
-                        if (err == error.ContextInvalidated or err == error.BackendContextInvalidated) {
-                            std.debug.print("Incremental context invalidated; rebuilding from a fresh context\n", .{});
-                        } else {
-                            std.debug.print("Incremental build failed ({s})\n", .{@errorName(err)});
-                        }
-                        const action = classifyInteractiveWatchRebuildFailure(err) catch |severe_err| {
-                            return severe_err;
-                        };
-                        switch (action) {
-                            .wait_for_next_change => {},
-                            .rebuild_fresh_context => {
-                                state.deinit();
-                                incr_state = null;
-                                should_establish_state = true;
-                            },
-                        }
-                        break :blk false;
-                    };
-                    break :blk true;
-                };
-            }
-
-            if (incr_state == null and should_establish_state) {
-                {
-                    var progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
-                    defer progress.finish();
-                    const progress_reporter: ?*zap.progress.Reporter = if (progress.enabled) &progress else null;
-                    incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, progress_reporter) catch |err| blk: {
-                        std.debug.print("Incremental setup failed ({s})\n", .{@errorName(err)});
-                        try failInteractiveWatchSetupOnSevereError(err);
-                        break :blk null;
-                    };
-                }
-                rebuild_succeeded = incr_state != null;
-            }
-            if (receivedWatchSessionStopSignal() != null) return;
-
-            if (rebuild_succeeded) {
-                if (incr_state) |*state| {
-                    installAndRunWatchArtifact(allocator, target_name, state, run_mode, run_args);
-                }
-            }
-            if (rebuild_succeeded or incr_state != null) {
-                const extra_watch_path = if (incr_state) |*state| state.active_manager_source_path else null;
-                try refreshWatchSnapshot(&watch_snapshot, allocator, project_root, target_name, build_opts, build_overrides, zap_lib_dir_override, extra_watch_path);
-            }
-            std.debug.print("\n[watching for changes...]\n", .{});
+        {
+            const touched_subjects = try reader.touchedSubjects(allocator);
+            defer allocator.free(touched_subjects);
+            if (touched_subjects.len == 0) continue;
+            for (touched_subjects) |touched_subject| incrementalTrace("watch-changed-path path={s}", .{touched_subject});
         }
+
+        // Clear terminal screen
+        const stdout = std.Io.File.stdout();
+        stdout.writeStreamingAll(global_io, "\x1b[2J\x1b[H") catch {};
+
+        // Try incremental rebuild if state exists
+        var rebuild_succeeded = false;
+        var should_establish_state = incr_state == null;
+        if (incr_state) |*state| {
+            var progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
+            const progress_reporter: ?*zap.progress.Reporter = if (progress.enabled) &progress else null;
+            defer progress.finish();
+
+            try reader.restart(".zap-cache");
+            rebuild_succeeded = blk: {
+                state.rebuild(allocator, &reader, project_root, target_name, build_opts, build_overrides, progress_reporter) catch |err| {
+                    if (err == error.ContextInvalidated or err == error.BackendContextInvalidated) {
+                        std.debug.print("Incremental context invalidated; rebuilding from a fresh context\n", .{});
+                    } else {
+                        std.debug.print("Incremental build failed ({s})\n", .{@errorName(err)});
+                    }
+                    switch (try classifyInteractiveWatchRebuildFailure(err)) {
+                        .wait_for_next_change => {},
+                        .rebuild_fresh_context => {
+                            state.deinit();
+                            incr_state = null;
+                            should_establish_state = true;
+                        },
+                    }
+                    break :blk false;
+                };
+                break :blk true;
+            };
+        }
+
+        if (should_establish_state) {
+            var progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
+            defer progress.finish();
+            const progress_reporter: ?*zap.progress.Reporter = if (progress.enabled) &progress else null;
+            try reader.restart(".zap-cache");
+            incr_state = establishIncrementalWatchState(allocator, &reader, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, progress_reporter) catch |err| blk: {
+                std.debug.print("Incremental setup failed ({s})\n", .{@errorName(err)});
+                try failInteractiveWatchSetupOnSevereError(err);
+                break :blk null;
+            };
+            rebuild_succeeded = incr_state != null;
+        }
+        if (receivedWatchSessionStopSignal() != null) return;
+
+        if (rebuild_succeeded) installAndRunWatchArtifact(allocator, target_name, &incr_state.?, run_mode, run_args);
+        std.debug.print("\n[watching for changes...]\n", .{});
     }
 }
 
@@ -15920,8 +15240,8 @@ fn watchBuildTask(
         return .{ .failed = true };
     };
     // `path` ownership transfers into `WatchBuildResult.output_path`;
-    // free just the `target` dup so it isn't leaked per rebuild.
-    artifact.freeTargetOnly(allocator);
+    // free the other dups so they aren't leaked per rebuild.
+    artifact.freeAllButPath(allocator);
     return .{ .output_path = artifact.path };
 }
 
@@ -16829,55 +16149,6 @@ test "CD-07: a read-only lease file serves shared leases and is skipped by exclu
     try expectNoEmbeddedZigLibPrivateTrees(store_dir);
 }
 
-// Linux emulates flock() with POSIX record locks on NFS and CIFS, and those
-// need a descriptor open for reading to take a shared lock and one open for
-// writing to take an exclusive lock; otherwise the lock fails with EBADF.
-
-test "CD-07: an exclusive lease on an existing lease file holds it open for writing" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "" });
-
-    const lease = switch (try openEmbeddedZigLibLease(testing.io, tmp_dir.dir, "probe.lease", .{ .lock = .exclusive, .wait = false })) {
-        .held => |held| held,
-        else => return error.TestUnexpectedResult,
-    };
-    defer lease.release(global_io);
-    try lease.file.writePositionalAll(global_io, "x", 0);
-}
-
-test "CD-07: a lease on an existing lease file holds it open for reading" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "x" });
-
-    for ([_]std.Io.File.Lock{ .shared, .exclusive }) |lock| {
-        const lease = switch (try openEmbeddedZigLibLease(testing.io, tmp_dir.dir, "probe.lease", .{ .lock = lock, .wait = false })) {
-            .held => |held| held,
-            else => return error.TestUnexpectedResult,
-        };
-        defer lease.release(global_io);
-        var byte: [1]u8 = undefined;
-        try testing.expectEqual(@as(usize, 1), try lease.file.readPositionalAll(global_io, &byte, 0));
-    }
-}
-
-test "CD-07: a created lease file is held open for reading and writing" {
-    for ([_]std.Io.File.Lock{ .shared, .exclusive }) |lock| {
-        var tmp_dir = std.testing.tmpDir(.{});
-        defer tmp_dir.cleanup();
-
-        const lease = switch (try createEmbeddedZigLibLease(testing.io, tmp_dir.dir, "probe.lease", .{ .lock = lock, .wait = false })) {
-            .held => |held| held,
-            else => return error.TestUnexpectedResult,
-        };
-        defer lease.release(global_io);
-        try lease.file.writePositionalAll(global_io, "x", 0);
-        var byte: [1]u8 = undefined;
-        try testing.expectEqual(@as(usize, 1), try lease.file.readPositionalAll(global_io, &byte, 0));
-    }
-}
-
 test "CD-07: tree entries listed without a type are typed without following links, then flushed and descended" {
     var tmp_dir = std.testing.tmpDir(.{ .iterate = true });
     defer tmp_dir.cleanup();
@@ -17107,148 +16378,6 @@ test "CD-07: the generation is resolved and leased once per process" {
     try testing.expectEqualStrings(first_path, second_path);
     try testing.expectEqual(first_lease_handle, resolver.held.?.lease.file.handle);
     try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, ".cache", .{}));
-}
-
-/// Waits on a lease another holder has locked exclusively, as a process
-/// starting up does while a reclaimer holds the lease it needs.
-const EmbeddedZigLibLeaseWaiter = struct {
-    dir: std.Io.Dir,
-    /// Set before `started`, on the waiter's own thread.
-    lock_wait_probe: EmbeddedZigLibLockWaitProbe = undefined,
-    started: std.atomic.Value(bool) = .init(false),
-    outcome: ?(EmbeddedZigLibError!?EmbeddedZigLibLease) = null,
-
-    fn run(waiter: *EmbeddedZigLibLeaseWaiter) void {
-        waiter.lock_wait_probe = .ofCurrentThread();
-        waiter.started.store(true, .release);
-        waiter.outcome = acquireEmbeddedZigLibLease(testing.io, waiter.dir, "probe.lease", .{ .lock = .shared, .wait = true });
-    }
-};
-
-/// Tells when a test thread is blocked in the kernel waiting for a file lock,
-/// so a test can act at that moment instead of after a guessed delay. Linux
-/// names the system call a blocked thread is in. Darwin takes the lock inside
-/// open() and reports only that the thread is waiting, which on the probed
-/// thread's path, once it has started, can only be that lock.
-const EmbeddedZigLibLockWaitProbe = struct {
-    thread: Thread,
-
-    const Thread = switch (builtin.os.tag) {
-        .linux => std.os.linux.pid_t,
-        else => if (builtin.os.tag.isDarwin()) std.c.thread_act_t else void,
-    };
-    const supported = Thread != void;
-
-    /// Darwin's `TH_STATE_WAITING` run state (`mach/thread_info.h`).
-    const darwin_waiting_run_state = 3;
-
-    extern "c" fn pthread_mach_thread_np(thread: std.c.pthread_t) std.c.mach_port_t;
-
-    /// The probe for the calling thread. Only called where `supported`.
-    fn ofCurrentThread() EmbeddedZigLibLockWaitProbe {
-        return .{ .thread = switch (builtin.os.tag) {
-            .linux => std.os.linux.gettid(),
-            else => if (comptime supported) pthread_mach_thread_np(std.c.pthread_self()) else {},
-        } };
-    }
-
-    fn isBlockedOnLock(probe: EmbeddedZigLibLockWaitProbe, io: Io) !bool {
-        return switch (builtin.os.tag) {
-            .linux => probe.isBlockedInFlock(io),
-            else => if (comptime supported) probe.isWaiting() else error.SkipZigTest,
-        };
-    }
-
-    /// Linux: the thread is in the `flock` system call.
-    fn isBlockedInFlock(probe: EmbeddedZigLibLockWaitProbe, io: Io) !bool {
-        var path_buffer: [64]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, "/proc/self/task/{d}/syscall", .{probe.thread});
-        var syscall_buffer: [256]u8 = undefined;
-        // "<number> <arguments...>" while in a system call, "running"
-        // otherwise.
-        const syscall_text = try std.Io.Dir.cwd().readFile(io, path, &syscall_buffer);
-        const number_text = syscall_text[0 .. std.mem.indexOfAny(u8, syscall_text, " \n") orelse syscall_text.len];
-        const number = std.fmt.parseInt(usize, number_text, 10) catch return false;
-        return number == @intFromEnum(std.os.linux.SYS.flock);
-    }
-
-    /// Darwin: the thread is waiting in the kernel.
-    fn isWaiting(probe: EmbeddedZigLibLockWaitProbe) !bool {
-        var info: std.c.thread_basic_info = undefined;
-        var count: std.c.mach_msg_type_number_t = std.c.THREAD.BASIC.INFO_COUNT;
-        if (std.c.thread_info(probe.thread, std.c.THREAD.BASIC.INFO, @ptrCast(&info), &count) != 0) return error.Unexpected;
-        return info.run_state == darwin_waiting_run_state;
-    }
-};
-
-/// How often, and for at most how many polls (ten seconds), a test checks
-/// whether a thread has blocked on a lock.
-const embedded_zig_lib_lock_wait_poll_interval: std.Io.Duration = .fromMilliseconds(1);
-const embedded_zig_lib_lock_wait_max_polls = 10_000;
-
-test "CD-07: a lease retired while a holder waits on it is re-locked on the file now linked" {
-    if (comptime !EmbeddedZigLibLockWaitProbe.supported) return error.SkipZigTest;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "" });
-    const reclaimer = try tmp_dir.dir.openFile(global_io, "probe.lease", .{ .lock = .exclusive });
-    var reclaimer_open = true;
-    defer if (reclaimer_open) reclaimer.close(global_io);
-
-    var waiter: EmbeddedZigLibLeaseWaiter = .{ .dir = tmp_dir.dir };
-    const waiter_thread = try std.Thread.spawn(.{}, EmbeddedZigLibLeaseWaiter.run, .{&waiter});
-    var waiter_joined = false;
-    // A failed wait below must not leave the waiter blocked on the lock.
-    defer if (!waiter_joined) {
-        if (reclaimer_open) reclaimer.close(global_io);
-        reclaimer_open = false;
-        waiter_thread.join();
-        const outcome = waiter.outcome orelse unreachable;
-        if (outcome) |acquired| {
-            if (acquired) |lease| lease.release(global_io);
-        } else |_| {}
-    };
-    while (!waiter.started.load(.acquire)) std.atomic.spinLoopHint();
-    // Wait until the waiter is blocked on the reclaimer's lock, so the file
-    // it ends up locking is the one about to be retired.
-    const waiter_blocked = for (0..embedded_zig_lib_lock_wait_max_polls) |_| {
-        if (try waiter.lock_wait_probe.isBlockedOnLock(global_io)) break true;
-        try testing.io.sleep(embedded_zig_lib_lock_wait_poll_interval, .awake);
-    } else false;
-    try testing.expect(waiter_blocked);
-
-    // Retire: unlink under the lock, then drop the lock.
-    try tmp_dir.dir.deleteFile(global_io, "probe.lease");
-    reclaimer.close(global_io);
-    reclaimer_open = false;
-    waiter_thread.join();
-    waiter_joined = true;
-
-    const lease = (try waiter.outcome.?).?;
-    defer lease.release(global_io);
-    try testing.expect(try embeddedZigLibLeaseIsLinked(global_io, tmp_dir.dir, "probe.lease", lease.file));
-    // The held lock guards the linked file: a reclaimer cannot take it.
-    try testing.expect(try acquireEmbeddedZigLibLease(testing.io, tmp_dir.dir, "probe.lease", .{ .lock = .exclusive, .wait = false }) == null);
-}
-
-test "CD-07: a lease is trusted only while its file is still linked under its name" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "" });
-    const held = try tmp_dir.dir.openFile(global_io, "probe.lease", .{});
-    defer held.close(global_io);
-    try testing.expect(try embeddedZigLibLeaseIsLinked(global_io, tmp_dir.dir, "probe.lease", held));
-
-    // Retired by a reclaimer: the name is gone.
-    try tmp_dir.dir.deleteFile(global_io, "probe.lease");
-    try testing.expect(!try embeddedZigLibLeaseIsLinked(global_io, tmp_dir.dir, "probe.lease", held));
-
-    // Retired and recreated by a later holder: the name is another file.
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "" });
-    try testing.expect(!try embeddedZigLibLeaseIsLinked(global_io, tmp_dir.dir, "probe.lease", held));
 }
 
 // ---------------------------------------------------------------------------
@@ -17699,10 +16828,13 @@ test "discoverManifestSources preserves discovery OutOfMemory" {
         .root = "App.main/0",
     };
 
+    var reader: build_inputs.Reader = .initUnkept(testing.allocator, global_io);
+    defer reader.deinit();
     try testing.expectError(
         error.OutOfMemory,
         discoverManifestSources(
             failing_allocator.allocator(),
+            &reader,
             ".",
             config,
             &.{},
@@ -17748,8 +16880,11 @@ test "discoverManifestSources owns graph-derived paths and metadata" {
         .{ .name = "project", .path = lib_dir },
     };
 
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
     var manifest_sources = try discoverManifestSources(
         allocator,
+        &reader,
         project_root,
         config,
         &source_roots,
@@ -18325,75 +17460,12 @@ test "prepared incremental backend direct root hash changes select the root" {
     try expectIncrementalModulesExactly(selection.struct_names, &.{});
 }
 
-test "manifest daemon build requests recheck sources even without watcher hits" {
-    try testing.expect(manifestDaemonRequestRequiresSourceRecheck(.build, false, 0));
-    try testing.expect(manifestDaemonRequestRequiresSourceRecheck(.warm, false, 0));
-    try testing.expect(manifestDaemonRequestRequiresSourceRecheck(.build, true, 0));
-    try testing.expect(manifestDaemonRequestRequiresSourceRecheck(.warm, true, 1));
-    try testing.expect(!manifestDaemonRequestRequiresSourceRecheck(.warm, true, 0));
-}
-
 test "manifest daemon build requests queue behind pending warm baselines" {
     try testing.expectEqual(ManifestDaemonBuildQueuePolicy.send_immediately, manifestDaemonBuildQueuePolicy(false));
     try testing.expectEqual(ManifestDaemonBuildQueuePolicy.queue_after_pending_warm, manifestDaemonBuildQueuePolicy(true));
 }
 
-test "manifest daemon pending request status reflects dispatch acknowledgements" {
-    const allocator = testing.allocator;
-
-    var invocation_identity: build_cache.InvocationIdentity = undefined;
-    @memset(&invocation_identity, 0x9a);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-
-    const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, 0x1234);
-    defer allocator.free(request_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
-
-    const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    try writeManifestDaemonRequestFile(
-        allocator,
-        request_path,
-        .warm,
-        invocation_identity,
-        null,
-        null,
-        ".",
-        "",
-        build_opts,
-        .{},
-        false,
-        false,
-        null,
-    );
-
-    try testing.expectEqual(
-        ManifestDaemonPendingRequestStatus.unacknowledged,
-        try manifestDaemonPendingRequestStatus(allocator, invocation_identity, .warm),
-    );
-
-    const ack_path = try writeManifestDaemonRequestAckFile(allocator, request_path);
-    defer allocator.free(ack_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, ack_path) catch {};
-
-    try testing.expectEqual(
-        ManifestDaemonPendingRequestStatus.acknowledged,
-        try manifestDaemonPendingRequestStatus(allocator, invocation_identity, .warm),
-    );
-}
-
 test "P4J2: manifest daemon absence remains a typed benign fallback" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xd1);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-    try deleteManifestDaemonPendingRequests(allocator, invocation_identity);
-
-    try testing.expectEqual(
-        ManifestDaemonPendingRequestStatus.none,
-        try manifestDaemonPendingRequestStatus(allocator, invocation_identity, .warm),
-    );
-    try testing.expect(!(try manifestDaemonHasPendingRequest(allocator, invocation_identity, .warm)));
     try testing.expectEqual(
         @as(?ManifestDaemonFallbackReason, ManifestDaemonFallbackReason.daemon_unavailable),
         manifestDaemonBuildFallbackFromWaitError(error.DaemonEndpointUnavailable),
@@ -18521,356 +17593,11 @@ test "P4J2: manifest daemon pending request cleanup deletes matching request and
     try testing.expect(!(try manifestDaemonPathExists(tmp_ack_path)));
 }
 
-test "P4J2: manifest daemon endpoint cleanup propagates path allocation failure" {
-    const allocator = testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
-    const endpoint_path = try std.fs.path.join(allocator, &.{ tmp_path, "missing-endpoint.fifo" });
-    defer allocator.free(endpoint_path);
-
-    var fixed_buffer: [0]u8 = .{};
-    var fixed_allocator = std.heap.FixedBufferAllocator.init(&fixed_buffer);
-
-    try testing.expectError(
-        error.OutOfMemory,
-        cleanupManifestDaemonEndpointFiles(fixed_allocator.allocator(), testBuildCacheDigest(0xdb), endpoint_path),
-    );
-}
-
-test "P4J2: manifest daemon endpoint cleanup propagates endpoint delete failure" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xdc);
-
-    const too_long_prefix = try allocator.alloc(u8, std.fs.max_path_bytes + 1);
-    defer allocator.free(too_long_prefix);
-    @memset(too_long_prefix, 'a');
-    const endpoint_path = try std.fmt.allocPrint(allocator, "{s}/daemon.fifo", .{too_long_prefix});
-    defer allocator.free(endpoint_path);
-
-    try testing.expectError(
-        error.NameTooLong,
-        cleanupManifestDaemonEndpointFiles(allocator, invocation_identity, endpoint_path),
-    );
-}
-
-test "P4J2: manifest daemon termination cleans stale endpoint when pid metadata is missing" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xdd);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
-    defer allocator.free(endpoint_path);
-    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
-    defer allocator.free(pid_path);
-    defer deleteManifestDaemonFileIfPresent(endpoint_path) catch {};
-    defer deleteManifestDaemonFileIfPresent(pid_path) catch {};
-    try deleteManifestDaemonFileIfPresent(endpoint_path);
-    try deleteManifestDaemonFileIfPresent(pid_path);
-
-    try writeFile(endpoint_path, "stale endpoint\n");
-
-    try terminateManifestDaemonEndpoint(allocator, invocation_identity, endpoint_path);
-
-    try testing.expect(!(try manifestDaemonPathExists(endpoint_path)));
-    try testing.expect(!(try manifestDaemonPathExists(pid_path)));
-}
-
-fn denyManifestDaemonSignalForTest(pid: std.posix.pid_t, signal: std.posix.SIG) anyerror!void {
-    _ = pid;
-    _ = signal;
-    return error.PermissionDenied;
-}
-
-var manifest_daemon_signal_called_for_test = false;
-
-fn failIfManifestDaemonSignalCalledForTest(pid: std.posix.pid_t, signal: std.posix.SIG) anyerror!void {
-    _ = pid;
-    _ = signal;
-    manifest_daemon_signal_called_for_test = true;
-    return error.UnexpectedSignal;
-}
-
-test "P4J2: manifest daemon termination preserves endpoint metadata on kill failure" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xde);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
-    defer allocator.free(endpoint_path);
-    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
-    defer allocator.free(pid_path);
-    defer deleteManifestDaemonFileIfPresent(endpoint_path) catch {};
-    defer deleteManifestDaemonFileIfPresent(pid_path) catch {};
-    try deleteManifestDaemonFileIfPresent(endpoint_path);
-    try deleteManifestDaemonFileIfPresent(pid_path);
-
-    try writeFile(endpoint_path, "live endpoint\n");
-    try writeManifestDaemonPidFile(allocator, pid_path, std.posix.system.getpid());
-
-    try testing.expectError(
-        error.PermissionDenied,
-        terminateManifestDaemonEndpointWithSignal(allocator, invocation_identity, endpoint_path, denyManifestDaemonSignalForTest),
-    );
-    try testing.expect(try manifestDaemonPathExists(endpoint_path));
-    try testing.expect(try manifestDaemonPathExists(pid_path));
-}
-
-test "P4J2: manifest daemon fallback cleanup treats unavailable endpoint as stale metadata" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xdf);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
-    defer allocator.free(endpoint_path);
-    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
-    defer allocator.free(pid_path);
-    defer deleteManifestDaemonFileIfPresent(endpoint_path) catch {};
-    defer deleteManifestDaemonFileIfPresent(pid_path) catch {};
-    try deleteManifestDaemonFileIfPresent(endpoint_path);
-    try deleteManifestDaemonFileIfPresent(pid_path);
-
-    try writeManifestDaemonPidFile(allocator, pid_path, std.posix.system.getpid());
-
-    manifest_daemon_signal_called_for_test = false;
-    try cleanupManifestDaemonBuildFallbackWithSignal(
-        allocator,
-        invocation_identity,
-        endpoint_path,
-        error.DaemonEndpointUnavailable,
-        failIfManifestDaemonSignalCalledForTest,
-    );
-
-    try testing.expect(!manifest_daemon_signal_called_for_test);
-    try testing.expect(!(try manifestDaemonPathExists(endpoint_path)));
-    try testing.expect(!(try manifestDaemonPathExists(pid_path)));
-}
-
-test "P4J2: manifest daemon fallback cleanup propagates live endpoint termination failure" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xe0);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
-    defer allocator.free(endpoint_path);
-    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
-    defer allocator.free(pid_path);
-    defer deleteManifestDaemonFileIfPresent(endpoint_path) catch {};
-    defer deleteManifestDaemonFileIfPresent(pid_path) catch {};
-    try deleteManifestDaemonFileIfPresent(endpoint_path);
-    try deleteManifestDaemonFileIfPresent(pid_path);
-
-    try writeFile(endpoint_path, "live endpoint\n");
-    try writeManifestDaemonPidFile(allocator, pid_path, std.posix.system.getpid());
-
-    try testing.expectError(
-        error.PermissionDenied,
-        cleanupManifestDaemonBuildFallbackWithSignal(
-            allocator,
-            invocation_identity,
-            endpoint_path,
-            error.DaemonEndpointUnavailable,
-            denyManifestDaemonSignalForTest,
-        ),
-    );
-    try testing.expect(try manifestDaemonPathExists(endpoint_path));
-    try testing.expect(try manifestDaemonPathExists(pid_path));
-}
-
 fn reapedChildPidForManifestDaemonTest() !std.posix.pid_t {
-    const pid_result = std.posix.system.fork();
-    switch (std.posix.errno(pid_result)) {
-        .SUCCESS => {},
-        .AGAIN, .NOMEM => return error.SkipZigTest,
-        else => return error.SkipZigTest,
-    }
-
-    const pid: std.posix.pid_t = @intCast(pid_result);
-    if (pid == 0) {
-        std.c._exit(0);
-    }
-
-    var status: c_int = 0;
-    while (true) {
-        const wait_result = std.c.waitpid(pid, &status, 0);
-        switch (std.posix.errno(wait_result)) {
-            .SUCCESS => return pid,
-            .INTR => continue,
-            else => return error.SkipZigTest,
-        }
-    }
-}
-
-test "P4J2: manifest daemon signal treats ESRCH as an exited-process race" {
-    const pid = try reapedChildPidForManifestDaemonTest();
-
-    try signalManifestDaemonProcess(pid, .TERM);
-    try testing.expect(!(try processIsAlive(pid)));
-}
-
-test "P4J2: manifest daemon endpoint removal wait treats true absence as removed" {
-    const allocator = testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
-
-    const endpoint_path = try std.fs.path.join(allocator, &.{ tmp_path, "missing-daemon.fifo" });
-    defer allocator.free(endpoint_path);
-
-    try testing.expect(try waitForManifestDaemonEndpointRemoval(endpoint_path));
-}
-
-test "P4J2: manifest daemon endpoint removal wait propagates access failures" {
-    const allocator = testing.allocator;
-
-    const too_long_prefix = try allocator.alloc(u8, std.fs.max_path_bytes + 1);
-    defer allocator.free(too_long_prefix);
-    @memset(too_long_prefix, 'a');
-    const endpoint_path = try std.fmt.allocPrint(allocator, "{s}/daemon.fifo", .{too_long_prefix});
-    defer allocator.free(endpoint_path);
-
-    try testing.expectError(error.NameTooLong, waitForManifestDaemonEndpointRemoval(endpoint_path));
-}
-
-test "P4J2: manifest daemon orphan cleanup deletes request after confirmed endpoint absence" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xe1);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-
-    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
-    defer allocator.free(endpoint_path);
-    std.Io.Dir.cwd().deleteFile(global_io, endpoint_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {},
-        else => |delete_err| return delete_err,
-    };
-
-    const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, 0xe100);
-    defer allocator.free(request_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, request_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {},
-        else => |delete_err| return delete_err,
-    };
-    try writeFile(request_path, "orphan\n");
-
-    try cleanupManifestDaemonOrphanRequestArtifact(allocator, std.fs.path.basename(request_path));
-
-    try testing.expect(!(try manifestDaemonPathExists(request_path)));
-}
-
-test "P4J2: manifest daemon orphan cleanup preserves request when endpoint exists" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xe2);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-
-    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
-    defer allocator.free(endpoint_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, endpoint_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, endpoint_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {},
-        else => |delete_err| return delete_err,
-    };
-    try writeFile(endpoint_path, "");
-
-    const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, 0xe200);
-    defer allocator.free(request_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, request_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {},
-        else => |delete_err| return delete_err,
-    };
-    try writeFile(request_path, "pending\n");
-
-    try cleanupManifestDaemonOrphanRequestArtifact(allocator, std.fs.path.basename(request_path));
-
-    try testing.expect(try manifestDaemonPathExists(request_path));
-}
-
-test "P4J2: manifest daemon orphan cleanup preserves request on endpoint access failure" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xe3);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-
-    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
-    defer allocator.free(endpoint_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, endpoint_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, endpoint_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {},
-        else => |delete_err| return delete_err,
-    };
-    try std.Io.Dir.cwd().symLink(global_io, std.fs.path.basename(endpoint_path), endpoint_path, .{});
-
-    const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, 0xe300);
-    defer allocator.free(request_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, request_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {},
-        else => |delete_err| return delete_err,
-    };
-    try writeFile(request_path, "pending\n");
-
-    try testing.expectError(
-        error.SymLinkLoop,
-        cleanupManifestDaemonOrphanRequestArtifact(allocator, std.fs.path.basename(request_path)),
-    );
-    try testing.expect(try manifestDaemonPathExists(request_path));
-}
-
-test "P4J2: manifest daemon pending request scan propagates allocation failure" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xd2);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-    const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, 0x1235);
-    defer allocator.free(request_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
-
-    const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    try writeManifestDaemonRequestFile(
-        allocator,
-        request_path,
-        .warm,
-        invocation_identity,
-        null,
-        null,
-        ".",
-        "",
-        build_opts,
-        .{},
-        false,
-        false,
-        null,
-    );
-
-    var fixed_buffer: [0]u8 = .{};
-    var fixed_allocator = std.heap.FixedBufferAllocator.init(&fixed_buffer);
-    try testing.expectError(
-        error.OutOfMemory,
-        manifestDaemonPendingRequestStatus(fixed_allocator.allocator(), invocation_identity, null),
-    );
-}
-
-test "P4J2: manifest daemon pending request scan propagates protocol failure" {
-    const allocator = testing.allocator;
-    const invocation_identity = testBuildCacheDigest(0xd3);
-
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
-    const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, 0x1236);
-    defer allocator.free(request_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
-    try writeFile(request_path, "not a daemon request");
-
-    try testing.expectError(
-        error.InvalidDaemonProtocol,
-        manifestDaemonPendingRequestStatus(allocator, invocation_identity, .warm),
-    );
+    const pid = try forkForTest();
+    if (pid == 0) std.c._exit(0);
+    _ = try waitStatusForTest(pid);
+    return pid;
 }
 
 test "P4J2: manifest daemon build propagates path allocation failure" {
@@ -18914,49 +17641,1801 @@ test "manifest daemon links into an identity-keyed private directory" {
     defer allocator.free(debug_identity_hex);
     try testing.expect(std.mem.indexOf(u8, debug_link_directory, debug_identity_hex) != null);
 
-    // The daemon directory scans (shutdown-all, orphan-request cleanup) never
-    // mistake a link directory for an endpoint, request or acknowledgement.
+    // The scans of the daemon directory never mistake a link directory for
+    // a start lock, a request or an acknowledgement.
     const link_directory_name = std.fs.path.basename(debug_link_directory);
-    try testing.expect(parseManifestDaemonInvocationIdentityFromEndpointName(link_directory_name) == null);
-    try testing.expect(parseManifestDaemonInvocationIdentityFromRequestName(link_directory_name) == null);
-    try testing.expect(parseManifestDaemonInvocationIdentityFromAckName(link_directory_name) == null);
+    try testing.expect(parseManifestDaemonInvocationIdentityFromStartLockName(link_directory_name) == null);
+    try testing.expect(!manifestDaemonRequestNameMatchesIdentity(link_directory_name, debug_identity));
+    try testing.expect(!manifestDaemonRequestAckNameMatchesIdentity(link_directory_name, debug_identity));
 }
 
-test "a stopping manifest daemon removes its endpoint, pid file and link directory only while its FIFO holds the endpoint name" {
-    const allocator = testing.allocator;
+// ---------------------------------------------------------------------------
+// A manifest daemon's start and end, as its clients see them
+//
+// The daemons and the other clients in these tests are forks of the test
+// process, or threads of it. Time is virtual: a sleep only moves the clock,
+// and a hook that runs in it does what the others do in the meantime. So no
+// test waits for time to pass, and what happens in which order does not
+// depend on how busy the machine is.
+// ---------------------------------------------------------------------------
+
+/// The test Io with a clock that only sleeps move, in place of `global_io`.
+const VirtualTimeForTest = struct {
+    var vtable: Io.VTable = undefined;
+    var previous_io: Io = undefined;
+    var during_sleep: *const fn () void = undefined;
+    /// How long everybody together has slept.
+    var slept_ms: std.atomic.Value(i64) = .init(0);
+
+    fn begin(hook: *const fn () void) void {
+        vtable = testing.io.vtable.*;
+        vtable.now = now;
+        vtable.sleep = sleep;
+        during_sleep = hook;
+        slept_ms.store(0, .seq_cst);
+        previous_io = global_io;
+        global_io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn end() void {
+        global_io = previous_io;
+    }
+
+    fn sleptMs() i64 {
+        return slept_ms.load(.seq_cst);
+    }
+
+    /// The tests of a limit give plain numbers, so that they notice when it is
+    /// changed.
+    fn expectSlept(at_least_ms: i64, less_than_ms: i64) !void {
+        errdefer std.debug.print("everybody together has slept {d} ms\n", .{sleptMs()});
+        try testing.expect(sleptMs() >= at_least_ms);
+        try testing.expect(sleptMs() < less_than_ms);
+    }
+
+    fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        if (clock != .awake) return testing.io.vtable.now(userdata, clock);
+        return .fromNanoseconds(@as(i96, sleptMs()) * std.time.ns_per_ms);
+    }
+
+    fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+        _ = userdata;
+        _ = slept_ms.fetchAdd(timeout.duration.raw.toMilliseconds(), .seq_cst);
+        during_sleep();
+    }
+
+    /// The hook of a test in which nothing happens in the meantime.
+    fn nothing() void {}
+
+    /// Real time, for a hook that waits for another process or thread.
+    fn yield() void {
+        testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+};
+
+/// Forks the test process. The child must end in `std.c._exit`.
+fn forkForTest() !std.posix.pid_t {
+    const pid_result = std.posix.system.fork();
+    if (std.posix.errno(pid_result) != .SUCCESS) return error.SkipZigTest;
+    return @intCast(pid_result);
+}
+
+/// Waits for a child of the test process to end and returns its wait status.
+fn waitStatusForTest(pid: std.posix.pid_t) !u32 {
+    var status: c_int = 0;
+    while (true) {
+        switch (std.posix.errno(std.c.waitpid(pid, &status, 0))) {
+            .SUCCESS => return @bitCast(status),
+            .INTR => continue,
+            else => return error.SkipZigTest,
+        }
+    }
+}
+
+extern "c" fn waitid(id_type: c_int, id: c_uint, info: *std.c.siginfo_t, options: c_int) c_int;
+
+/// Waits in real time for a child of the test process to end, and leaves its
+/// status to the code under test. After 30 seconds the code under test goes on
+/// with a process that still runs.
+fn awaitChildEndForTest(pid: std.posix.pid_t) void {
+    for (0..30_000) |_| {
+        if (!(childRunsForTest(pid) catch return)) return;
+        VirtualTimeForTest.yield();
+    }
+}
+
+/// Blocks a forked child until somebody kills it.
+fn pauseForTest() noreturn {
+    while (true) _ = std.c.poll(undefined, 0, -1);
+}
+
+/// Whether a child of the test process still runs. Its status stays there.
+fn childRunsForTest(pid: std.posix.pid_t) !bool {
+    const process_id_type = 1; // P_PID
+    const ended = 4; // WEXITED
+    const leave_status = if (builtin.os.tag == .linux) 0x01000000 else 0x20; // WNOWAIT
+    const do_not_wait = 1; // WNOHANG
+    var info = std.mem.zeroes(std.c.siginfo_t);
+    if (std.posix.errno(waitid(process_id_type, @intCast(pid), &info, ended | leave_status | do_not_wait)) != .SUCCESS) return error.TestUnexpectedResult;
+    // The kernel fills it in only when the child has ended.
+    return std.mem.allEqual(u8, std.mem.asBytes(&info), 0);
+}
+
+/// Waits in real time for a child of the test process that has to end by
+/// itself, and returns its wait status.
+fn ownEndStatusForTest(pid: std.posix.pid_t) !u32 {
+    awaitChildEndForTest(pid);
+    if (!try childRunsForTest(pid)) return waitStatusForTest(pid);
+    std.debug.print("the process still runs after 30 seconds\n", .{});
+    return error.TestUnexpectedResult;
+}
+
+/// One build identity, the files of its daemon, and the processes a test has
+/// started. Hooks and launch functions are plain functions, so this is global
+/// state; the tests run one after another.
+const ManifestDaemonSceneForTest = struct {
+    var test_pid: std.posix.pid_t = undefined;
+    var identity: build_cache.InvocationIdentity = undefined;
+    var endpoint_path: []const u8 = undefined;
+    var pid_path: []const u8 = undefined;
+    var log_path: []const u8 = undefined;
+    /// Each byte in this pipe lets one launched daemon get ready.
+    var gate: [2]std.posix.fd_t = undefined;
+    var gate_is_open: bool = undefined;
+    /// What another process has to say to the test.
+    var news: [2]std.posix.fd_t = undefined;
+    var launch_count: std.atomic.Value(u32) = undefined;
+    /// Zero when there is none.
+    var last_launched_pid: std.atomic.Value(std.posix.pid_t) = undefined;
+    var launched_process_is_stuck: bool = undefined;
+    var processes: [8]std.posix.pid_t = undefined;
+    var process_count: std.atomic.Value(usize) = undefined;
+    /// How the last daemon ended that did not get ready.
+    var last_term: std.process.Child.Term = undefined;
+    /// What the clients have told their user.
+    var notices: std.ArrayListUnmanaged(u8) = undefined;
+    var previous_capture: ?zap.diagnostics.StderrCapture = undefined;
+
+    fn begin(during_sleep: *const fn () void) !void {
+        test_pid = std.c.getpid();
+        testing.io.random(&identity);
+        endpoint_path = try manifestDaemonEndpointPath(testing.allocator, identity);
+        pid_path = try manifestDaemonPidPath(testing.allocator, identity);
+        log_path = try manifestDaemonLogPath(testing.allocator, identity);
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&gate));
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&news));
+        gate_is_open = false;
+        launch_count = .init(0);
+        last_launched_pid = .init(0);
+        launched_process_is_stuck = false;
+        process_count = .init(0);
+        try std.Io.Dir.cwd().createDirPath(testing.io, MANIFEST_DAEMON_DIR);
+        notices = .empty;
+        previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &notices, .allocator = testing.allocator });
+        VirtualTimeForTest.begin(during_sleep);
+    }
+
+    /// Ends every process of the test and deletes the identity's files.
+    fn end() void {
+        VirtualTimeForTest.end();
+        for (processes[0..process_count.load(.seq_cst)]) |pid| {
+            std.posix.kill(pid, .KILL) catch {};
+            _ = waitStatusForTest(pid) catch {};
+        }
+        for (gate ++ news) |fd| _ = std.c.close(fd);
+        _ = zap.diagnostics.installStderrCapture(previous_capture);
+        notices.deinit(testing.allocator);
+        deleteFiles() catch |err| std.debug.print("could not delete the files of a test's daemon: {t}\n", .{err});
+        testing.allocator.free(endpoint_path);
+        testing.allocator.free(pid_path);
+        testing.allocator.free(log_path);
+    }
+
+    fn deleteFiles() !void {
+        const identity_hex = std.fmt.bytesToHex(identity, .lower);
+        var directory = try std.Io.Dir.cwd().openDir(testing.io, MANIFEST_DAEMON_DIR, .{ .iterate = true });
+        defer directory.close(testing.io);
+        var entries = directory.iterate();
+        while (try entries.next(testing.io)) |entry| {
+            if (std.mem.startsWith(u8, entry.name, &identity_hex)) try directory.deleteTree(testing.io, entry.name);
+        }
+    }
+
+    /// Has `end` end the process, unless a test does it before.
+    fn endLater(pid: std.posix.pid_t) void {
+        // To `kill`, zero and the negative numbers are groups of processes.
+        if (pid <= 0) @panic("this is not the number of a process that the test has started");
+        processes[process_count.fetchAdd(1, .seq_cst)] = pid;
+    }
+
+    fn takeStartLock() !ManifestDaemonStartLock {
+        return (try ManifestDaemonStartLock.acquire(testing.allocator, identity, null)).?;
+    }
+
+    /// Whether somebody reads the endpoint.
+    fn endpointIsRead() bool {
+        return manifestDaemonEndpointIsRead(endpoint_path) catch false;
+    }
+
+    /// Lets the launched daemon get ready, and waits until it is.
+    fn letDaemonGetReady() void {
+        if (gate_is_open) return;
+        gate_is_open = true;
+        _ = std.c.write(gate[1], "x", 1);
+        awaitDaemon();
+    }
+
+    /// Waits until somebody reads the endpoint. A daemon that this process has
+    /// launched, and that has ended, does not get there: the code under test
+    /// says so.
+    fn awaitDaemon() void {
+        while (!endpointIsRead()) {
+            const pid = last_launched_pid.load(.seq_cst);
+            if (pid != 0 and !(childRunsForTest(pid) catch true)) return;
+            VirtualTimeForTest.yield();
+        }
+    }
+
+    /// For the hook of a client that waits for the end of a daemon whose
+    /// endpoint is gone. The daemon notices that in real time.
+    fn giveDaemonTimeToEnd() void {
+        if (manifestDaemonPathExists(endpoint_path) catch true) return VirtualTimeForTest.yield();
+        testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    }
+
+    /// Waits until the launched process has ended. Once that has taken too
+    /// long, the code under test has to do without.
+    fn awaitLaunchedProcessEnd() void {
+        const pid = last_launched_pid.load(.seq_cst);
+        if (launched_process_is_stuck) return;
+        awaitChildEndForTest(pid);
+        launched_process_is_stuck = childRunsForTest(pid) catch false;
+    }
+
+    fn noteLaunch(pid: std.posix.pid_t) void {
+        last_launched_pid.store(pid, .seq_cst);
+        endLater(pid);
+    }
+
+    /// Kills the daemon that was launched last, unless it has been killed.
+    fn killLaunchedDaemon() void {
+        const pid = last_launched_pid.swap(0, .seq_cst);
+        if (pid == 0) return;
+        std.posix.kill(pid, .KILL) catch {};
+        awaitChildEndForTest(pid);
+    }
+
+    /// Starts a real daemon loop that waits at the gate before it gets ready.
+    fn launchGatedDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        _ = launch_count.fetchAdd(1, .seq_cst);
+        const pid = try forkForTest();
+        if (pid != 0) {
+            noteLaunch(pid);
+            return pid;
+        }
+        global_io = testing.io; // A daemon lives in real time.
+        _ = std.c.dup2(launch.log_fd, std.posix.STDERR_FILENO);
+        var pass: [1]u8 = undefined;
+        if (std.c.read(gate[0], &pass, 1) != 1) std.c._exit(100);
+        serveAsDaemonForTest(launch) catch std.c._exit(101);
+        std.c._exit(0);
+    }
+
+    /// Starts a daemon that gets ready and then does nothing at all, as one
+    /// that is stopped.
+    fn launchHangingDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        const pid = try forkForTest();
+        if (pid != 0) {
+            noteLaunch(pid);
+            awaitDaemon();
+            return pid;
+        }
+        _ = std.c.dup2(launch.log_fd, std.posix.STDERR_FILENO);
+        file_lease.sign(.stderr()) catch std.c._exit(100);
+        _ = IdleManifestDaemonForTest.begin() catch std.c._exit(101);
+        _ = std.c.close(launch.start_lock_fd);
+        pauseForTest();
+    }
+
+    /// Starts a real daemon loop that never gets ready: it is stuck when it
+    /// creates its pid file. Time is virtual for it too, and passes quickly.
+    fn launchStuckDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        _ = launch_count.fetchAdd(1, .seq_cst);
+        const pid = try forkForTest();
+        if (pid != 0) {
+            noteLaunch(pid);
+            return pid;
+        }
+        _ = std.c.dup2(launch.log_fd, std.posix.STDERR_FILENO);
+        VirtualTimeForTest.begin(VirtualTimeForTest.yield);
+        VirtualTimeForTest.vtable.dirCreateFile = struct {
+            fn createFile(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+                pauseForTest();
+            }
+        }.createFile;
+        serveAsDaemonForTest(launch) catch std.c._exit(101);
+        std.c._exit(0);
+    }
+
+    /// Starts a real daemon loop that nobody uses. Its time passes quickly, but
+    /// only once its pid file is gone.
+    fn launchForgottenDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        const pid = try forkForTest();
+        if (pid != 0) {
+            noteLaunch(pid);
+            awaitDaemon();
+            return pid;
+        }
+        _ = std.c.dup2(launch.log_fd, std.posix.STDERR_FILENO);
+        VirtualTimeForTest.begin(struct {
+            fn hook() void {
+                VirtualTimeForTest.yield();
+                if (manifestDaemonPathExists(pid_path) catch true) VirtualTimeForTest.slept_ms.store(0, .seq_cst);
+            }
+        }.hook);
+        serveAsDaemonForTest(launch) catch std.c._exit(101);
+        std.c._exit(0);
+    }
+
+    /// Starts a daemon that reports a problem and ends.
+    fn launchBrokenDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        const pid = try forkForTest();
+        if (pid != 0) {
+            noteLaunch(pid);
+            return pid;
+        }
+        const complaint = "the daemon found no room for its files\n";
+        _ = std.c.write(launch.log_fd, complaint, complaint.len);
+        std.c._exit(3);
+    }
+
+    /// A client that gets stuck when it wants to launch its daemon.
+    fn launchNothing(_: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        _ = std.c.write(news[1], "x", 1);
+        pauseForTest();
+    }
+
+    /// Starts another client, which runs `body`, as a process.
+    fn startClientProcess(comptime body: fn () anyerror!void) !std.posix.pid_t {
+        const pid = try forkForTest();
+        if (pid != 0) return pid;
+        body() catch std.c._exit(100);
+        std.c._exit(0);
+    }
+
+    fn killClientProcess(pid: std.posix.pid_t) !void {
+        try std.posix.kill(pid, .KILL);
+        _ = try waitStatusForTest(pid);
+    }
+
+    /// Another client in a thread of the test process.
+    const ClientThread = struct {
+        var body: *const fn () anyerror!void = undefined;
+        var thread: ?std.Thread = undefined;
+        var id: std.atomic.Value(std.Thread.Id) = undefined;
+        /// It waits for something, or has nothing left to do.
+        var waits_or_is_done: std.atomic.Value(bool) = undefined;
+        var outcome: anyerror!void = undefined;
+
+        fn prepare(client_body: *const fn () anyerror!void) void {
+            body = client_body;
+            thread = null;
+            id = .init(0);
+            waits_or_is_done = .init(false);
+        }
+
+        fn run() void {
+            id.store(std.Thread.getCurrentId(), .seq_cst);
+            outcome = body();
+            waits_or_is_done.store(true, .seq_cst);
+        }
+
+        /// The first client sleeps while its daemon starts: the other client
+        /// comes, and only when it can do no more the daemon gets ready.
+        fn comeDuringStart() void {
+            if (std.Thread.getCurrentId() == id.load(.seq_cst)) {
+                waits_or_is_done.store(true, .seq_cst);
+                return giveDaemonTimeToEnd();
+            }
+            if (thread == null) thread = std.Thread.spawn(.{}, run, .{}) catch @panic("no thread for another client");
+            while (!waits_or_is_done.load(.seq_cst)) VirtualTimeForTest.yield();
+            letDaemonGetReady();
+        }
+
+        fn join() !void {
+            thread.?.join();
+            return outcome;
+        }
+    };
+};
+
+/// Runs the daemon's own loop in place of the zap that `launch` names.
+fn serveAsDaemonForTest(launch: ManifestDaemonLaunch) !void {
+    try runManifestIncrementalDaemon(std.heap.smp_allocator, launch.endpoint_path, launch.start_lock_fd, launch.first_request_path);
+}
+
+/// Has a client start the scene's daemon, or find it.
+fn startManifestDaemonForTest(launch: ManifestDaemonLaunchFn) !void {
+    const Scene = ManifestDaemonSceneForTest;
+    const start_lock = try Scene.takeStartLock();
+    defer start_lock.release();
+    switch (try findOrStartManifestDaemon(testing.allocator, start_lock, launch)) {
+        .ready => |daemon| daemon.close(),
+        .ended => |term| {
+            Scene.last_term = term;
+            return error.ManifestDaemonNotReady;
+        },
+        .stuck => return error.ManifestDaemonStuck,
+    }
+}
+
+/// What a user reads when `launch` starts a daemon that never gets ready.
+fn failedManifestDaemonStartForTest(launch: ManifestDaemonLaunchFn) ![]const u8 {
+    const Scene = ManifestDaemonSceneForTest;
+    try testing.expectError(error.ManifestDaemonNotReady, startManifestDaemonForTest(launch));
+    const log = readManifestDaemonLog(testing.allocator, Scene.log_path).?;
+    defer testing.allocator.free(log);
+    return std.fmt.allocPrint(testing.allocator, "{f}", .{ManifestDaemonStartFailureReport{
+        .term = Scene.last_term,
+        .log_path = Scene.log_path,
+        .log = log,
+    }});
+}
+
+/// Has a client build with the scene's daemon.
+fn buildWithManifestDaemonForTest() !ManifestDaemonBuildResult {
+    return tryManifestDaemonBuild(testing.allocator, testing.allocator, ManifestDaemonSceneForTest.identity, ".", "default", .empty, .{}, false, null, null);
+}
+
+/// Has a client whose build is done leave the next one to the scene's daemon.
+/// The project does not exist, so the daemon says in its log what it was asked.
+fn warmManifestDaemonForTest(launch: ManifestDaemonLaunchFn) !ManifestDaemonWarmResult {
+    return warmManifestDaemon(testing.allocator, ManifestDaemonSceneForTest.identity, "no such project", "default", .empty, .{}, false, null, launch);
+}
+
+/// Whether the user has read once, and nothing else, that the daemon which was
+/// launched last does not react.
+fn expectStuckManifestDaemonNoticeForTest() !void {
+    const Scene = ManifestDaemonSceneForTest;
+    var notice_buffer: [512]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(
+        &notice_buffer,
+        "[zap does without the incremental daemon, because it does not react: it is process {d}, and its log is {s}]\n",
+        .{ Scene.last_launched_pid.load(.seq_cst), Scene.log_path },
+    ), Scene.notices.items);
+}
+
+/// Has a client end the scene's daemon.
+fn shutdownManifestDaemonForTest() anyerror!void {
+    try testing.expect(try shutdownManifestDaemon(testing.allocator, ManifestDaemonSceneForTest.identity));
+}
+
+/// The test process in the role of a ready daemon that does nothing by itself.
+const IdleManifestDaemonForTest = struct {
+    pid_lease: file_lease.Lease,
+    endpoint: ManifestDaemonEndpoint,
+
+    fn begin() !IdleManifestDaemonForTest {
+        const Scene = ManifestDaemonSceneForTest;
+        const pid_lease = try createManifestDaemonPidFile(testing.allocator, Scene.identity);
+        errdefer pid_lease.release(global_io);
+        return .{
+            .pid_lease = pid_lease,
+            .endpoint = try .create(testing.allocator, Scene.endpoint_path),
+        };
+    }
+
+    /// What the kernel does when the daemon's process ends.
+    fn end(daemon: IdleManifestDaemonForTest) void {
+        daemon.endpoint.deinit();
+        daemon.pid_lease.release(global_io);
+    }
+};
+
+/// A client's request to the scene's daemon. Its client waits for it.
+const ManifestDaemonRequestForTest = struct {
+    daemon: RunningManifestDaemon,
+    request_path: []const u8,
+    response_path: []const u8,
+    request_file: ?std.Io.File,
+
+    fn write(mode: ManifestDaemonRequestMode, request_id: u64) !ManifestDaemonRequestForTest {
+        const start_lock = try ManifestDaemonSceneForTest.takeStartLock();
+        defer start_lock.release();
+        const daemon = (try RunningManifestDaemon.find(testing.allocator, start_lock)).?;
+        errdefer daemon.close();
+        const identity = ManifestDaemonSceneForTest.identity;
+        const request_path = try manifestDaemonRequestPath(testing.allocator, identity, request_id);
+        errdefer testing.allocator.free(request_path);
+        const response_path = try manifestDaemonResponsePath(testing.allocator, identity, request_id);
+        errdefer testing.allocator.free(response_path);
+        try writeManifestDaemonRequestFile(testing.allocator, request_path, mode, identity, response_path, null, ".", "", .empty, .{}, false, false, null);
+        return .{
+            .daemon = daemon,
+            .request_path = request_path,
+            .response_path = response_path,
+            .request_file = try std.Io.Dir.cwd().openFile(global_io, request_path, .{ .mode = .read_write, .lock = .exclusive }),
+        };
+    }
+
+    fn deinit(request: ManifestDaemonRequestForTest) void {
+        if (request.request_file) |request_file| request_file.close(global_io);
+        request.daemon.close();
+        testing.allocator.free(request.request_path);
+        testing.allocator.free(request.response_path);
+    }
+
+    /// The client has gone.
+    fn abandon(request: *ManifestDaemonRequestForTest) void {
+        request.request_file.?.close(global_io);
+        request.request_file = null;
+    }
+
+    fn acknowledge(request: ManifestDaemonRequestForTest) !void {
+        const ack_path = try writeManifestDaemonRequestAckFile(testing.allocator, request.request_path);
+        testing.allocator.free(ack_path);
+    }
+
+    /// What the daemon does at the end of a request.
+    fn finish(request: ManifestDaemonRequestForTest) !void {
+        try writeManifestDaemonErrorFile(testing.allocator, request.response_path, "said the daemon");
+        const ack_path = try manifestDaemonRequestAckPath(testing.allocator, request.request_path);
+        defer testing.allocator.free(ack_path);
+        try deleteManifestDaemonFileIfPresent(ack_path);
+        try deleteManifestDaemonFileIfPresent(request.request_path);
+    }
+
+    fn waitForResponse(request: ManifestDaemonRequestForTest) !ManifestDaemonResponse {
+        const Scene = ManifestDaemonSceneForTest;
+        return waitForManifestDaemonResponse(testing.allocator, testing.allocator, Scene.identity, request.daemon, request.request_path, request.response_path, null);
+    }
+
+    fn giveUp(request: ManifestDaemonRequestForTest) !bool {
+        const Scene = ManifestDaemonSceneForTest;
+        return giveUpOnManifestDaemon(testing.allocator, Scene.identity, request.daemon, request.request_path, request.response_path, null);
+    }
+};
+
+test "a manifest daemon that needs ten seconds to start is waited for" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn getReadyAfterTenSeconds() void {
+            if (VirtualTimeForTest.sleptMs() >= 10_000) Scene.letDaemonGetReady();
+        }
+    }.getReadyAfterTenSeconds);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expect(VirtualTimeForTest.sleptMs() >= 10_000);
+    try testing.expectEqual(@as(u32, 1), Scene.launch_count.load(.seq_cst));
+}
+
+test "a manifest daemon that ends before it is ready is reported at once, with its log" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.awaitLaunchedProcessEnd);
+    defer Scene.end();
+
+    const report = try failedManifestDaemonStartForTest(Scene.launchBrokenDaemon);
+    defer testing.allocator.free(report);
+    for ([_][]const u8{ "exit code 3", Scene.log_path, "the daemon found no room for its files" }) |expected| {
+        if (std.mem.indexOf(u8, report, expected) != null) continue;
+        std.debug.print("expected the report to contain \"{s}\", but it is: {s}\n", .{ expected, report });
+        return error.TestExpectedReport;
+    }
+    try testing.expect(VirtualTimeForTest.sleptMs() < 1_000);
+}
+
+test "a client killed while it holds a manifest daemon's start lock does not hold up the next one" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            if (Scene.launch_count.load(.seq_cst) > 0) Scene.letDaemonGetReady();
+        }
+    }.hook);
+    defer Scene.end();
+
+    const killed_client = try Scene.startClientProcess(struct {
+        fn getStuck() anyerror!void {
+            try startManifestDaemonForTest(Scene.launchNothing);
+        }
+    }.getStuck);
+    var arrival: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), std.c.read(Scene.news[0], &arrival, 1));
+    try Scene.killClientProcess(killed_client);
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expect(VirtualTimeForTest.sleptMs() < 1_000);
+}
+
+test "a manifest daemon whose client is killed during the start serves the next client" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            if (std.c.getpid() == Scene.test_pid) return Scene.letDaemonGetReady();
+            // The client that launched the daemon waits for it when it is killed.
+            const daemon_pid = Scene.last_launched_pid.load(.seq_cst);
+            _ = std.c.write(Scene.news[1], std.mem.asBytes(&daemon_pid), @sizeOf(std.posix.pid_t));
+            pauseForTest();
+        }
+    }.hook);
+    defer Scene.end();
+
+    const killed_client = try Scene.startClientProcess(struct {
+        fn startDaemon() anyerror!void {
+            try startManifestDaemonForTest(Scene.launchGatedDaemon);
+        }
+    }.startDaemon);
+    var daemon_pid: std.posix.pid_t = undefined;
+    try testing.expectEqual(@as(isize, @sizeOf(std.posix.pid_t)), std.c.read(Scene.news[0], std.mem.asBytes(&daemon_pid), @sizeOf(std.posix.pid_t)));
+    Scene.endLater(daemon_pid);
+    try Scene.killClientProcess(killed_client);
+
+    const next_client = startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expectEqual(@as(u32, 0), Scene.launch_count.load(.seq_cst));
+    try next_client;
+}
+
+test "two clients at once start one manifest daemon" {
+    const Scene = ManifestDaemonSceneForTest;
+    Scene.ClientThread.prepare(struct {
+        fn startDaemon() anyerror!void {
+            try startManifestDaemonForTest(Scene.launchGatedDaemon);
+        }
+    }.startDaemon);
+    try Scene.begin(Scene.ClientThread.comeDuringStart);
+    defer Scene.end();
+
+    const first_client = startManifestDaemonForTest(Scene.launchGatedDaemon);
+    const second_client = Scene.ClientThread.join();
+    try testing.expectEqual(@as(u32, 1), Scene.launch_count.load(.seq_cst));
+    try first_client;
+    try second_client;
+}
+
+test "a shutdown beside a start waits for the new manifest daemon and ends it" {
+    const Scene = ManifestDaemonSceneForTest;
+    Scene.ClientThread.prepare(shutdownManifestDaemonForTest);
+    try Scene.begin(Scene.ClientThread.comeDuringStart);
+    defer Scene.end();
+
+    const start = startManifestDaemonForTest(Scene.launchGatedDaemon);
+    const shutdown = Scene.ClientThread.join();
+    try start;
+    try shutdown;
+    try testing.expect(!Scene.endpointIsRead());
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
+    try testing.expect(!try manifestDaemonPathExists(Scene.pid_path));
+}
+
+test "a process that has the number of an ended manifest daemon is left alone" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    const other_process = try forkForTest();
+    if (other_process == 0) pauseForTest();
+    Scene.endLater(other_process);
+    // The daemon was killed, so its files are still there, and its number
+    // has been given to another process since.
+    const daemon = try IdleManifestDaemonForTest.begin();
+    daemon.end();
+    try writeFile(Scene.pid_path, try std.fmt.bufPrint(&struct {
+        var text: [32]u8 = undefined;
+    }.text, "{d}\n", .{other_process}));
+
+    try shutdownManifestDaemonForTest();
+    try testing.expect(try childRunsForTest(other_process));
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
+    try testing.expect(!try manifestDaemonPathExists(Scene.pid_path));
+}
+
+test "a client sees the end of a manifest daemon that it started itself" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            if (!Scene.gate_is_open) return Scene.letDaemonGetReady();
+            // Ended, but not reaped: only its parent can do that, and that
+            // is the client which waits for the end.
+            Scene.awaitLaunchedProcessEnd();
+        }
+    }.hook);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try shutdownManifestDaemonForTest();
+}
+
+test "a client waits while the manifest daemon builds for another client" {
+    const Scene = ManifestDaemonSceneForTest;
+    const requests = struct {
+        var other: ManifestDaemonRequestForTest = undefined;
+        var own: ManifestDaemonRequestForTest = undefined;
+        var answered = false;
+
+        fn finishBothAfterTenSeconds() void {
+            if (answered or VirtualTimeForTest.sleptMs() < 10_000) return;
+            answered = true;
+            other.finish() catch @panic("the other request could not be finished");
+            own.finish() catch @panic("the request could not be finished");
+        }
+    };
+    requests.answered = false;
+    try Scene.begin(requests.finishBothAfterTenSeconds);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    requests.other = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer requests.other.deinit();
+    try requests.other.acknowledge();
+    requests.own = try ManifestDaemonRequestForTest.write(.build, 2);
+    defer requests.own.deinit();
+
+    const response = try requests.own.waitForResponse();
+    defer deinitManifestDaemonResponse(testing.allocator, response);
+    try testing.expectEqualStrings("said the daemon", response.failed);
+}
+
+test "a client sees the end of its manifest daemon although another one has taken its place" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    const first_daemon = try IdleManifestDaemonForTest.begin();
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+    first_daemon.end();
+    try deleteManifestDaemonFileIfPresent(Scene.pid_path);
+    try deleteManifestDaemonFileIfPresent(Scene.endpoint_path);
+    const second_daemon = try IdleManifestDaemonForTest.begin();
+    defer second_daemon.end();
+
+    try testing.expectError(error.DaemonEndpointUnavailable, request.waitForResponse());
+}
+
+test "a request that the manifest daemon finishes during a client's scan is skipped" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    // Listed in the directory, but gone when it is opened.
+    const request_path = try manifestDaemonRequestPath(testing.allocator, Scene.identity, 1);
+    defer testing.allocator.free(request_path);
+    try std.Io.Dir.cwd().symLink(testing.io, "gone", request_path, .{});
+
+    const pending_requests = try pendingManifestDaemonRequests(testing.allocator, Scene.identity);
+    defer testing.allocator.free(pending_requests);
+    try testing.expectEqual(@as(usize, 0), pending_requests.len);
+}
+
+test "a manifest daemon's log has no hole after a client has cleared it" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.awaitLaunchedProcessEnd);
+    defer Scene.end();
+
+    const report = try failedManifestDaemonStartForTest(struct {
+        fn launch(daemon: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+            for ([_][]const u8{ "the first request\n", "the second request\n" }) |request_output| {
+                try truncateManifestDaemonLog(Scene.log_path);
+                _ = std.c.write(daemon.log_fd, request_output.ptr, request_output.len);
+            }
+            const pid = try forkForTest();
+            if (pid == 0) std.c._exit(0);
+            Scene.noteLaunch(pid);
+            return pid;
+        }
+    }.launch);
+    testing.allocator.free(report);
+    const log = try std.Io.Dir.cwd().readFileAlloc(testing.io, Scene.log_path, testing.allocator, .limited(1024));
+    defer testing.allocator.free(log);
+    try testing.expectEqualStrings("the second request\n", log);
+}
+
+test "a client shows the end of a manifest daemon's log that is very long" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const line = "one more line\n";
+    const message = "the daemon found no room for its files\n";
+    const many_lines = try testing.allocator.alloc(u8, 200_000 * line.len);
+    defer testing.allocator.free(many_lines);
+    for (0..200_000) |index| @memcpy(many_lines[index * line.len ..][0..line.len], line);
+    const long_line = try testing.allocator.alloc(u8, 3 * 1024 * 1024);
+    defer testing.allocator.free(long_line);
+    @memset(long_line, 'x');
+
+    for ([_][]const u8{ line, many_lines, long_line }, [_][]const u8{ line ++ message, line ++ message, "xxx" ++ message }) |before, expected_end| {
+        const text = try std.mem.concat(testing.allocator, u8, &.{ before, message });
+        defer testing.allocator.free(text);
+        try writeFile(Scene.log_path, text);
+        const log = readManifestDaemonLog(testing.allocator, Scene.log_path) orelse return error.TestExpectedLog;
+        defer testing.allocator.free(log);
+        try testing.expect(std.mem.endsWith(u8, log, expected_end));
+        // It says that there is more, and where.
+        const names_the_file = std.mem.indexOf(u8, log, Scene.log_path) != null;
+        try testing.expectEqual(before.len > line.len, names_the_file);
+        if (!names_the_file) try testing.expectEqualStrings(text, log);
+    }
+}
+
+test "a manifest daemon signs its log" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expectEqual(Scene.last_launched_pid.load(.seq_cst), manifestDaemonProcess(Scene.log_path));
+}
+
+test "a manifest daemon whose files are gone ends" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try Scene.deleteFiles();
+    _ = try ownEndStatusForTest(Scene.last_launched_pid.load(.seq_cst));
+}
+
+test "a manifest daemon ends when another endpoint takes the place of its own" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+
+    // In one step, so there is an endpoint all the time.
+    const other_endpoint_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}.other", .{Scene.endpoint_path}, 0);
+    defer testing.allocator.free(other_endpoint_path);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(other_endpoint_path.ptr, 0o600));
+    try std.Io.Dir.cwd().rename(other_endpoint_path, std.Io.Dir.cwd(), Scene.endpoint_path, testing.io);
+    _ = try ownEndStatusForTest(Scene.last_launched_pid.load(.seq_cst));
+    try testing.expect(try manifestDaemonPathExists(Scene.endpoint_path));
+}
+
+test "a manifest daemon that hangs ends when its endpoint is gone" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+
+    // A request whose file is a pipe into which nobody writes. The daemon can
+    // open it only once somebody holds the other end, and then waits for more.
+    const request_path = try manifestDaemonRequestPath(testing.allocator, Scene.identity, 1);
+    defer testing.allocator.free(request_path);
+    const request_path_z = try testing.allocator.dupeZ(u8, request_path);
+    defer testing.allocator.free(request_path_z);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(request_path_z.ptr, 0o600));
+    try notifyManifestDaemon(Scene.endpoint_path, request_path);
+    const write_fd = while (true) : (VirtualTimeForTest.yield()) {
+        break openManifestDaemonEndpointForWrite(request_path) catch |err| {
+            if (!isBenignManifestDaemonEndpointOpenError(err)) return err;
+            continue;
+        };
+    };
+    defer closeFd(write_fd, true);
+
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+    _ = try ownEndStatusForTest(Scene.last_launched_pid.load(.seq_cst));
+}
+
+test "a manifest daemon that does not get ready ends by itself, and with it the start lock" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    // Its client is ended meanwhile.
+    const client = try Scene.startClientProcess(struct {
+        fn startDaemon() anyerror!void {
+            VirtualTimeForTest.during_sleep = struct {
+                fn hook() void {
+                    const daemon_pid = Scene.last_launched_pid.load(.seq_cst);
+                    _ = std.c.write(Scene.news[1], std.mem.asBytes(&daemon_pid), @sizeOf(std.posix.pid_t));
+                    pauseForTest();
+                }
+            }.hook;
+            try startManifestDaemonForTest(Scene.launchStuckDaemon);
+        }
+    }.startDaemon);
+    var daemon_pid: std.posix.pid_t = undefined;
+    try testing.expectEqual(@as(isize, @sizeOf(std.posix.pid_t)), std.c.read(Scene.news[0], std.mem.asBytes(&daemon_pid), @sizeOf(std.posix.pid_t)));
+    Scene.endLater(daemon_pid);
+    try Scene.killClientProcess(client);
+
+    for (0..30_000) |_| {
+        if (try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity)) |start_lock| {
+            defer start_lock.release();
+            const log = readManifestDaemonLog(testing.allocator, Scene.log_path) orelse return error.TestExpectedLog;
+            defer testing.allocator.free(log);
+            return testing.expectEqualStrings("Error: the incremental daemon was not ready after 5 minutes\n", log);
+        }
+        VirtualTimeForTest.yield();
+    }
+    std.debug.print("the daemon still holds the start lock after 30 seconds\n", .{});
+    return error.TestUnexpectedResult;
+}
+
+test "a client does not wait for a manifest daemon's start lock for ever" {
+    const Scene = ManifestDaemonSceneForTest;
+    const holder = struct {
+        var start_lock: ?ManifestDaemonStartLock = null;
+        var told_after_ms: i64 = 0;
+
+        /// So that a client which waits for ever ends as well.
+        fn releaseAfterTenMinutes() void {
+            if (told_after_ms == 0 and Scene.notices.items.len > 0) told_after_ms = VirtualTimeForTest.sleptMs();
+            if (VirtualTimeForTest.sleptMs() < 10 * std.time.ms_per_min) return;
+            if (start_lock) |held| held.release();
+            start_lock = null;
+        }
+    };
+    holder.told_after_ms = 0;
+    try Scene.begin(holder.releaseAfterTenMinutes);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    holder.start_lock = try Scene.takeStartLock();
+    defer if (holder.start_lock) |held| held.release();
+
+    const result = buildWithManifestDaemonForTest();
+    try testing.expect(holder.start_lock != null);
+    try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, (try result).fallback);
+    try VirtualTimeForTest.expectSlept(30_000, 31_000);
+    try testing.expect(holder.told_after_ms >= 2_000);
+    try testing.expect(holder.told_after_ms < 3_000);
+    try testing.expectEqualStrings(
+        \\[waiting for another zap that starts or stops the incremental daemon]
+        \\[zap does without the incremental daemon, because another zap still starts or stops it]
+        \\
+    , Scene.notices.items);
+}
+
+test "a manifest daemon serves whatever its pid file says" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+
+    for ([_][]const u8{ "", "no number\n", "0\n", "-1\n" }) |damaged_text| {
+        errdefer std.debug.print("the pid file says \"{s}\"\n", .{damaged_text});
+        try writeFile(Scene.pid_path, damaged_text);
+        try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    }
+    try testing.expectEqual(@as(u32, 1), Scene.launch_count.load(.seq_cst));
+}
+
+test "a client that gives a manifest daemon up leaves the process alone that the pid file names" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            // Only what happens to other processes takes effect in real time.
+            if (VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS) VirtualTimeForTest.yield();
+        }
+    }.hook);
+    defer Scene.end();
+    const other_process = try forkForTest();
+    if (other_process == 0) pauseForTest();
+    Scene.endLater(other_process);
+
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    var number_buffer: [32]u8 = undefined;
+    try writeFile(Scene.pid_path, try std.fmt.bufPrint(&number_buffer, "{d}\n", .{other_process}));
+
+    const result = buildWithManifestDaemonForTest();
+    try testing.expect(try childRunsForTest(other_process));
+    try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, (try result).fallback);
+}
+
+test "a project that is copied over another one gets a manifest daemon of its own" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            if (Scene.launch_count.load(.seq_cst) != 1 or !Scene.gate_is_open) return Scene.letDaemonGetReady();
+            Scene.giveDaemonTimeToEnd();
+        }
+    }.hook);
+    defer Scene.end();
+    const daemon_of_the_other = try forkForTest();
+    if (daemon_of_the_other == 0) pauseForTest();
+    Scene.endLater(daemon_of_the_other);
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    const first_daemon = Scene.last_launched_pid.load(.seq_cst);
+
+    // `cp -a` writes the text into the locked pid file, and makes the
+    // endpoint anew. The project's own daemon still runs then.
+    var number_buffer: [32]u8 = undefined;
+    try writeFile(Scene.pid_path, try std.fmt.bufPrint(&number_buffer, "{d}\n", .{daemon_of_the_other}));
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+    const endpoint_path_z = try testing.allocator.dupeZ(u8, Scene.endpoint_path);
+    defer testing.allocator.free(endpoint_path_z);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(endpoint_path_z.ptr, 0o600));
+
+    const start = startManifestDaemonForTest(struct {
+        fn launch(daemon: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+            Scene.gate_is_open = false;
+            return Scene.launchGatedDaemon(daemon);
+        }
+    }.launch);
+    try testing.expect(try childRunsForTest(daemon_of_the_other));
+    try start;
+    try testing.expectEqual(@as(u32, 2), Scene.launch_count.load(.seq_cst));
+    _ = try ownEndStatusForTest(first_daemon);
+}
+
+test "a client does without a manifest daemon that is not ready in time, and the next one uses it" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    try testing.expectError(error.ManifestDaemonStuck, startManifestDaemonForTest(Scene.launchGatedDaemon));
+    try VirtualTimeForTest.expectSlept(30_000, 31_000);
+    try testing.expect(try childRunsForTest(Scene.last_launched_pid.load(.seq_cst)));
+
+    Scene.letDaemonGetReady();
+    VirtualTimeForTest.during_sleep = VirtualTimeForTest.yield;
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expectEqual(@as(u32, 1), Scene.launch_count.load(.seq_cst));
+}
+
+test "a manifest daemon that cannot be executed says why in its log" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.awaitLaunchedProcessEnd);
+    defer Scene.end();
+
+    const report = try failedManifestDaemonStartForTest(struct {
+        fn launch(daemon: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+            var missing = daemon;
+            missing.exe_path = "/nonexistent/zap";
+            const pid = try launchManifestDaemon(missing);
+            Scene.noteLaunch(pid);
+            return pid;
+        }
+    }.launch);
+    defer testing.allocator.free(report);
+    try testing.expect(std.mem.indexOf(u8, report, "ended with exit code 127 before it was ready.") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "Error: could not execute the incremental daemon: NOENT") != null);
+}
+
+test "the report about a manifest daemon that did not get ready names its log" {
+    var report_buffer: [512]u8 = undefined;
+    try testing.expectEqualStrings(
+        \\Error: the incremental daemon was ended by signal 9 before it was ready.
+        \\Its log daemon.log is empty.
+        \\ZAP_NO_MANIFEST_DAEMON=1 builds without it.
+        \\
+    , try std.fmt.bufPrint(&report_buffer, "{f}", .{ManifestDaemonStartFailureReport{
+        .term = .{ .signal = .KILL },
+        .log_path = "daemon.log",
+        .log = "",
+    }}));
+    try testing.expectEqualStrings(
+        \\Error: the incremental daemon ended with exit code 2 before it was ready.
+        \\Its log daemon.log says:
+        \\no room
+        \\ZAP_NO_MANIFEST_DAEMON=1 builds without it.
+        \\
+    , try std.fmt.bufPrint(&report_buffer, "{f}", .{ManifestDaemonStartFailureReport{
+        .term = .{ .exited = 2 },
+        .log_path = "daemon.log",
+        .log = "no room\n",
+    }}));
+}
+
+test "whoever gets the start lock never finds a manifest daemon that is only half started" {
+    const Scene = ManifestDaemonSceneForTest;
+    // Stops the daemon wherever it allocates something.
+    const step = struct {
+        fn allocator() std.mem.Allocator {
+            return .{ .ptr = undefined, .vtable = &.{
+                .alloc = alloc,
+                .resize = std.mem.Allocator.noResize,
+                .remap = std.mem.Allocator.noRemap,
+                .free = free,
+            } };
+        }
+
+        fn alloc(_: *anyopaque, length: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+            var pass: [1]u8 = undefined;
+            _ = std.c.write(Scene.news[1], "x", 1);
+            if (std.c.read(Scene.gate[0], &pass, 1) != 1) std.c._exit(100);
+            return std.heap.smp_allocator.rawAlloc(length, alignment, return_address);
+        }
+
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+            std.heap.smp_allocator.rawFree(memory, alignment, return_address);
+        }
+
+        /// Whether the daemon has stopped once more. It has not when it is ready.
+        fn isNext() !bool {
+            var poll_fds = [_]std.posix.pollfd{.{ .fd = Scene.news[0], .events = std.c.POLL.IN, .revents = 0 }};
+            while (try std.posix.poll(&poll_fds, 1) == 0) {
+                if (Scene.endpointIsRead()) return false;
+            }
+            var arrival: [1]u8 = undefined;
+            return std.c.read(Scene.news[0], &arrival, 1) == 1;
+        }
+    };
+    try Scene.begin(VirtualTimeForTest.yield);
+    defer Scene.end();
+
+    {
+        const start_lock = try Scene.takeStartLock();
+        defer start_lock.release();
+        const daemon_pid = try forkForTest();
+        if (daemon_pid == 0) {
+            global_io = testing.io;
+            runManifestIncrementalDaemon(step.allocator(), Scene.endpoint_path, start_lock.lease.file.handle, null) catch std.c._exit(101);
+            std.c._exit(0);
+        }
+        Scene.noteLaunch(daemon_pid);
+    }
+    var step_count: usize = 0;
+    while (try step.isNext()) : (step_count += 1) {
+        try testing.expectEqual(null, try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity));
+        _ = std.c.write(Scene.gate[1], "x", 1);
+    }
+    try testing.expect(step_count > 2);
+
+    const start_lock = try Scene.takeStartLock();
+    defer start_lock.release();
+    const daemon = (try RunningManifestDaemon.find(testing.allocator, start_lock)).?;
+    daemon.close();
+}
+
+test "a manifest daemon gets the start lock and its first request from its client" {
+    const Scene = ManifestDaemonSceneForTest;
+    std.Io.Dir.accessAbsolute(testing.io, "/bin/bash", .{}) catch return error.SkipZigTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    // In place of zap: it closes the descriptor that it was told, and waits
+    // before and after that. It reports with the request that it was told, "x".
+    // The pipes are open in it as well.
+    const executable_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}.sh", .{Scene.endpoint_path}, 0);
+    defer testing.allocator.free(executable_path);
+    {
+        const executable = try std.Io.Dir.cwd().createFile(testing.io, executable_path, .{ .permissions = .fromMode(0o700) });
+        defer executable.close(testing.io);
+        var script_buffer: [256]u8 = undefined;
+        try executable.writeStreamingAll(testing.io, try std.fmt.bufPrint(&script_buffer,
+            \\#!/bin/bash
+            \\printf "$4" >&{[news]d}; read -r -u {[gate]d}
+            \\eval "exec $3>&-"
+            \\printf "$4" >&{[news]d}; read -r -u {[gate]d}
+            \\
+        , .{ .news = Scene.news[1], .gate = Scene.gate[0] }));
+    }
+    {
+        const endpoint_path = try testing.allocator.dupeZ(u8, Scene.endpoint_path);
+        defer testing.allocator.free(endpoint_path);
+        const start_lock = try Scene.takeStartLock();
+        defer start_lock.release();
+        const log_fd = try openManifestDaemonLog(Scene.log_path);
+        defer closeFd(log_fd, false);
+        Scene.noteLaunch(try launchManifestDaemon(.{
+            .exe_path = executable_path,
+            .zap_path = "zap",
+            .endpoint_path = endpoint_path,
+            .start_lock_fd = start_lock.lease.file.handle,
+            .first_request_path = "x",
+            .log_fd = log_fd,
+            .dev_null_fd = log_fd,
+        }));
+    }
+    for ([_]bool{ true, false }) |holds_start_lock| {
+        var poll_fds = [_]std.posix.pollfd{.{ .fd = Scene.news[0], .events = std.c.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&poll_fds, 30_000) == 0) return error.TestExpectedNews;
+        var arrival: [1]u8 = undefined;
+        try testing.expectEqual(@as(isize, 1), std.c.read(Scene.news[0], &arrival, 1));
+
+        const start_lock = try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity);
+        defer if (start_lock) |held| held.release();
+        try testing.expectEqual(holds_start_lock, start_lock == null);
+        _ = std.c.write(Scene.gate[1], "\n", 1);
+    }
+    try testing.expectEqual(@as(u32, 0), try waitStatusForTest(Scene.last_launched_pid.load(.seq_cst)));
+}
+
+test "a manifest daemon never takes over an endpoint that is there" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    try testing.expectError(error.PathAlreadyExists, ManifestDaemonEndpoint.create(testing.allocator, Scene.endpoint_path));
+    try testing.expectError(error.PathAlreadyExists, createManifestDaemonPidFile(testing.allocator, Scene.identity));
+}
+
+test "only its user can lock the files of a manifest daemon" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    const start_lock = try Scene.takeStartLock();
+    defer start_lock.release();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    for ([_]std.Io.File{ start_lock.lease.file, daemon.pid_lease.file }) |file| {
+        const permissions = (try file.stat(testing.io)).permissions;
+        try testing.expectEqual(@as(std.posix.mode_t, 0o600), permissions.toMode() & 0o777);
+    }
+}
+
+test "a manifest daemon without an endpoint is ended before the next one starts" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    const first_daemon = Scene.last_launched_pid.load(.seq_cst);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+    Scene.gate_is_open = false;
+    VirtualTimeForTest.during_sleep = struct {
+        fn hook() void {
+            // First the first daemon ends, then the second one starts.
+            if (Scene.launch_count.load(.seq_cst) < 2) return Scene.awaitLaunchedProcessEnd();
+            Scene.letDaemonGetReady();
+        }
+    }.hook;
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expectEqual(@as(u32, 2), Scene.launch_count.load(.seq_cst));
+    _ = try waitStatusForTest(first_daemon);
+}
+
+test "no manifest daemon starts beside one that does not end" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+
+    try testing.expectError(error.ManifestDaemonStuck, startManifestDaemonForTest(Scene.launchGatedDaemon));
+    try testing.expectEqual(@as(u32, 0), Scene.launch_count.load(.seq_cst));
+    // So that the next client knows of it, too.
+    try testing.expect(try manifestDaemonPathExists(Scene.pid_path));
+}
+
+test "a start leaves a running manifest daemon and its requests alone" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    const request = try ManifestDaemonRequestForTest.write(.warm, 1);
+    defer request.deinit();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expectEqual(@as(u32, 0), Scene.launch_count.load(.seq_cst));
+    try testing.expect(try manifestDaemonPathExists(request.request_path));
+    try testing.expect(Scene.endpointIsRead());
+}
+
+test "a cached build leaves the next one to the manifest daemon, and asks it once" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+
+    try testing.expectEqual(ManifestDaemonWarmResult.sent, try warmManifestDaemonForTest(Scene.launchGatedDaemon));
+    try testing.expectEqual(ManifestDaemonWarmResult.not_needed, try warmManifestDaemonForTest(Scene.launchGatedDaemon));
+    var line_buffer: [512]u8 = undefined;
+    const line = line_buffer[0..try std.posix.read(daemon.endpoint.read_fd, &line_buffer)];
+    try testing.expectEqual(line.len - 1, std.mem.indexOfScalar(u8, line, '\n'));
+    const request = try std.Io.Dir.cwd().openFile(testing.io, line[0 .. line.len - 1], .{});
+    defer request.close(testing.io);
+    try testing.expectEqual(ManifestDaemonRequestMode.warm, try readManifestDaemonRequestMode(request));
+    try testing.expectEqual(@as(u32, 0), Scene.launch_count.load(.seq_cst));
+}
+
+test "a cached build does not wait for a manifest daemon's start lock" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const start_lock = try Scene.takeStartLock();
+    defer start_lock.release();
+
+    try testing.expectEqual(ManifestDaemonWarmResult.not_needed, try warmManifestDaemonForTest(Scene.launchGatedDaemon));
+    try VirtualTimeForTest.expectSlept(0, 1);
+    try testing.expectEqual(@as(u32, 0), Scene.launch_count.load(.seq_cst));
+}
+
+test "a cached build does not wait for the end of a manifest daemon that nothing reaches" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+
+    try testing.expectEqual(ManifestDaemonWarmResult.not_needed, try warmManifestDaemonForTest(Scene.launchGatedDaemon));
+    try VirtualTimeForTest.expectSlept(0, 1);
+    try testing.expectEqual(@as(u32, 0), Scene.launch_count.load(.seq_cst));
+    try testing.expectEqualStrings("", Scene.notices.items);
+}
+
+test "a cached build starts a manifest daemon, and does not wait until it is ready" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    try testing.expectEqual(ManifestDaemonWarmResult.sent, try warmManifestDaemonForTest(Scene.launchGatedDaemon));
+    try VirtualTimeForTest.expectSlept(0, 1);
+    try testing.expectEqual(@as(u32, 1), Scene.launch_count.load(.seq_cst));
+    try testing.expect(!Scene.endpointIsRead());
+
+    // Once it is ready, it does what the client has left to it.
+    Scene.letDaemonGetReady();
+    for (0..30_000) |_| {
+        const pending_requests = try pendingManifestDaemonRequests(testing.allocator, Scene.identity);
+        defer testing.allocator.free(pending_requests);
+        if (pending_requests.len == 0) break;
+        VirtualTimeForTest.yield();
+    } else return error.TestExpectedNoRequest;
+    const log = readManifestDaemonLog(testing.allocator, Scene.log_path) orelse return error.TestExpectedLog;
+    defer testing.allocator.free(log);
+    try testing.expect(std.mem.indexOf(u8, log, "Error: manifest incremental daemon warm failed: ") != null);
+    try testing.expect(Scene.endpointIsRead());
+}
+
+test "a client gives up on a manifest daemon that hangs in a build nobody waits for" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    var abandoned = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer abandoned.deinit();
+    try abandoned.acknowledge();
+    abandoned.abandon();
+    const request = try ManifestDaemonRequestForTest.write(.build, 2);
+    defer request.deinit();
+
+    try testing.expectError(error.DaemonRequestNotAcknowledged, request.waitForResponse());
+    try VirtualTimeForTest.expectSlept(30_000, 31_000);
+
+    // It tells the daemon to end, does not wait for that for ever, and leaves
+    // the other files to whoever starts the next one.
+    try testing.expect(try request.giveUp());
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
+    try testing.expect(try manifestDaemonPathExists(Scene.pid_path));
+}
+
+test "a client does not give up on a manifest daemon that takes the request up at the last moment" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+
+    try request.acknowledge();
+    try testing.expect(!try request.giveUp());
+    try request.finish();
+    try testing.expect(!try request.giveUp());
+    try testing.expect(Scene.endpointIsRead());
+}
+
+test "a client that gives an old manifest daemon up leaves the one alone that has taken its place" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const first_daemon = try IdleManifestDaemonForTest.begin();
+    defer first_daemon.end();
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+    try Scene.deleteFiles();
+    const second_daemon = try IdleManifestDaemonForTest.begin();
+    defer second_daemon.end();
+
+    try testing.expect(try request.giveUp());
+    try testing.expect(Scene.endpointIsRead());
+}
+
+test "a client waits for a warm manifest daemon build, and for as long as it takes" {
+    const Scene = ManifestDaemonSceneForTest;
+    const requests = struct {
+        var warm: ManifestDaemonRequestForTest = undefined;
+        var own: ManifestDaemonRequestForTest = undefined;
+        var answered = false;
+
+        fn finishAfterAnHour() void {
+            // Each look at the daemon takes a minute.
+            const slept_ms = VirtualTimeForTest.slept_ms.fetchAdd(60 * 1000, .seq_cst);
+            if (answered or slept_ms < 60 * 60 * 1000) return;
+            answered = true;
+            warm.finish() catch @panic("the warm request could not be finished");
+            own.finish() catch @panic("the request could not be finished");
+        }
+    };
+    requests.answered = false;
+    try Scene.begin(requests.finishAfterAnHour);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    requests.warm = try ManifestDaemonRequestForTest.write(.warm, 1);
+    defer requests.warm.deinit();
+    try requests.warm.acknowledge();
+    requests.warm.abandon();
+    requests.own = try ManifestDaemonRequestForTest.write(.build, 2);
+    defer requests.own.deinit();
+
+    const response = try requests.own.waitForResponse();
+    defer deinitManifestDaemonResponse(testing.allocator, response);
+    try testing.expectEqualStrings("said the daemon", response.failed);
+}
+
+test "a client does not wait for a response that the manifest daemon could not write" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+
+    // The daemon deletes a request when it is done with it, also when it had
+    // no room for the response.
+    try std.Io.Dir.cwd().deleteFile(testing.io, request.request_path);
+    try testing.expectError(error.DaemonEndpointUnavailable, request.waitForResponse());
+}
+
+test "the last response of a manifest daemon that has ended counts" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+    try request.finish();
+    daemon.end();
+
+    const response = try request.waitForResponse();
+    defer deinitManifestDaemonResponse(testing.allocator, response);
+    try testing.expectEqualStrings("said the daemon", response.failed);
+}
+
+test "a build does without a manifest daemon that hangs" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(struct {
+        fn hook() void {
+            // Only what happens to other processes takes effect in real time.
+            if (VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS) VirtualTimeForTest.yield();
+        }
+    }.hook);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+
+    const result = try buildWithManifestDaemonForTest();
+    try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, result.fallback);
+    try VirtualTimeForTest.expectSlept(35_000, 37_000);
+    try expectStuckManifestDaemonNoticeForTest();
+    try testing.expect(!Scene.endpointIsRead());
+    // Nobody but the user ends it.
+    try testing.expect(try childRunsForTest(Scene.last_launched_pid.load(.seq_cst)));
+}
+
+test "a client names a stuck manifest daemon by what the system says, not by its pid file" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    try writeFile(Scene.pid_path, "1\n");
+
+    // It still reads its endpoint, so nothing shows that it is stuck.
+    try testing.expectEqual(null, (try StuckManifestDaemonReport.of(testing.allocator, Scene.identity, Scene.log_path)).daemon);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+    const report = try StuckManifestDaemonReport.of(testing.allocator, Scene.identity, Scene.log_path);
+    try testing.expectEqual(Scene.last_launched_pid.load(.seq_cst), report.daemon);
+
+    var report_buffer: [512]u8 = undefined;
+    try testing.expectEqualStrings(
+        "[zap does without the incremental daemon, because it does not react: it is process 42, and its log is daemon.log]\n",
+        try std.fmt.bufPrint(&report_buffer, "{f}", .{StuckManifestDaemonReport{ .daemon = 42, .log_path = "daemon.log" }}),
+    );
+    try testing.expectEqualStrings(
+        "[zap does without the incremental daemon, because another zap still starts or stops it]\n",
+        try std.fmt.bufPrint(&report_buffer, "{f}", .{StuckManifestDaemonReport{ .daemon = null, .log_path = "daemon.log" }}),
+    );
+}
+
+test "a user reads once per build that a manifest daemon does not end" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+
+    // The program has changed. So the client builds it by itself, and leaves
+    // the next build to the daemon then.
+    const result = try buildWithManifestDaemonForTest();
+    try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, result.fallback);
+    _ = try warmManifestDaemonForTest(Scene.launchGatedDaemon);
+    try expectStuckManifestDaemonNoticeForTest();
+    try VirtualTimeForTest.expectSlept(5_000, 6_000);
+}
+
+test "a client whose build takes long says once which manifest daemon it waits for" {
+    const Scene = ManifestDaemonSceneForTest;
+    const long_build = struct {
+        var request: ManifestDaemonRequestForTest = undefined;
+        var answered = false;
+        var told_after_ms: i64 = 0;
+
+        fn finishAfterAnHour() void {
+            if (told_after_ms == 0 and Scene.notices.items.len > 0) told_after_ms = VirtualTimeForTest.sleptMs();
+            // Each look at the daemon takes ten seconds.
+            const slept_ms = VirtualTimeForTest.slept_ms.fetchAdd(10 * 1000, .seq_cst);
+            if (answered or slept_ms < 60 * 60 * 1000) return;
+            answered = true;
+            request.finish() catch @panic("the request could not be finished");
+        }
+    };
+    long_build.answered = false;
+    long_build.told_after_ms = 0;
+    try Scene.begin(long_build.finishAfterAnHour);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    long_build.request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer long_build.request.deinit();
+    try long_build.request.acknowledge();
+
+    const response = try long_build.request.waitForResponse();
+    defer deinitManifestDaemonResponse(testing.allocator, response);
+    try testing.expectEqualStrings("said the daemon", response.failed);
+    var expected_buffer: [512]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(
+        &expected_buffer,
+        "[zap still waits for the incremental daemon: it is process {d}, and its log is {s}]\n",
+        .{ Scene.last_launched_pid.load(.seq_cst), Scene.log_path },
+    ), Scene.notices.items);
+    try testing.expect(long_build.told_after_ms >= 60_000);
+    try testing.expect(long_build.told_after_ms < 80_000);
+}
+
+test "a build does without a manifest daemon that ends in the middle of it" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.killLaunchedDaemon);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+
+    const result = try buildWithManifestDaemonForTest();
+    try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, result.fallback);
+    try testing.expect(VirtualTimeForTest.sleptMs() < 1_000);
+}
+
+test "a request that the manifest daemon does not get is taken back" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    // It has read nothing for so long that its endpoint is full.
+    const lines: [4096]u8 = @splat('\n');
+    while (std.c.write(daemon.endpoint.keepalive_write_fd, &lines, lines.len) > 0) {}
+
+    const result = try buildWithManifestDaemonForTest();
+    try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, result.fallback);
+    try testing.expectEqual(ManifestDaemonWarmResult.not_needed, try warmManifestDaemonForTest(Scene.launchGatedDaemon));
+    const pending_requests = try pendingManifestDaemonRequests(testing.allocator, Scene.identity);
+    defer testing.allocator.free(pending_requests);
+    try testing.expectEqual(@as(usize, 0), pending_requests.len);
+}
+
+test "a build clears the manifest daemon's log unless another client may still read it" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.killLaunchedDaemon);
+    defer Scene.end();
+
+    for ([_]bool{ true, false }) |another_client_waits| {
+        try startManifestDaemonForTest(Scene.launchHangingDaemon);
+        var other = try ManifestDaemonRequestForTest.write(.build, 1);
+        defer other.deinit();
+        if (!another_client_waits) other.abandon();
+        try writeFile(Scene.log_path, "about the other build");
+        _ = try buildWithManifestDaemonForTest();
+        const log = readManifestDaemonLog(testing.allocator, Scene.log_path).?;
+        defer testing.allocator.free(log);
+        try testing.expectEqualStrings(if (another_client_waits) "about the other build" else "", log);
+    }
+}
+
+test "pending manifest daemon requests say what is taken up and what is awaited" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    var request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+
+    const steps = [_]struct { acknowledged: bool, awaited: bool, wanted_work: bool }{
+        .{ .acknowledged = false, .awaited = true, .wanted_work = false },
+        .{ .acknowledged = true, .awaited = true, .wanted_work = true },
+        .{ .acknowledged = true, .awaited = false, .wanted_work = false },
+    };
+    for (steps, 0..) |expected, step| {
+        if (step == 1) try request.acknowledge();
+        if (step == 2) request.abandon();
+        const pending_requests = try pendingManifestDaemonRequests(testing.allocator, Scene.identity);
+        defer testing.allocator.free(pending_requests);
+        try testing.expectEqual(@as(usize, 1), pending_requests.len);
+        try testing.expectEqual(ManifestDaemonRequestMode.build, pending_requests[0].mode);
+        try testing.expectEqual(expected.acknowledged, pending_requests[0].acknowledged);
+        try testing.expectEqual(expected.awaited, pending_requests[0].awaited);
+        try testing.expectEqual(expected.wanted_work, manifestDaemonDoesWantedWork(pending_requests));
+        try testing.expect(!hasPendingWarmManifestDaemonRequest(pending_requests));
+    }
+}
+
+test "a shutdown keeps the files of a manifest daemon that it cannot end" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+
+    try testing.expect(!try shutdownManifestDaemon(testing.allocator, Scene.identity));
+    try VirtualTimeForTest.expectSlept(5_000, 6_000);
+    try testing.expect(try manifestDaemonPathExists(Scene.pid_path));
+    try testing.expect(try manifestDaemonPathExists(request.request_path));
+}
+
+test "a shutdown removes what an ended manifest daemon has left" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+    try request.acknowledge();
+    daemon.end();
+    const link_directory = try manifestDaemonLinkDirectoryPath(testing.allocator, Scene.identity);
+    defer testing.allocator.free(link_directory);
+    try std.Io.Dir.cwd().createDirPath(testing.io, link_directory);
+
+    // A pid file that cannot be read may be a running daemon's.
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.pid_path);
+    try std.Io.Dir.cwd().symLink(testing.io, std.fs.path.basename(Scene.pid_path), Scene.pid_path, .{});
+    try testing.expectError(error.SymLinkLoop, shutdownManifestDaemonForTest());
+    try testing.expect(try manifestDaemonPathExists(request.request_path));
+    try testing.expect(try manifestDaemonPathExists(Scene.endpoint_path));
+
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.pid_path);
+    try shutdownManifestDaemonForTest();
+    const ack_path = try manifestDaemonRequestAckPath(testing.allocator, request.request_path);
+    defer testing.allocator.free(ack_path);
+    for ([_][]const u8{ request.request_path, ack_path, Scene.endpoint_path, Scene.pid_path, link_directory }) |path| {
+        try testing.expect(!try manifestDaemonPathExists(path));
+    }
+}
+
+test "removing a manifest daemon's files propagates failures" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const start_lock = try Scene.takeStartLock();
+    defer start_lock.release();
+
+    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, removeManifestDaemonFiles(failing_allocator.allocator(), start_lock));
+    try std.Io.Dir.cwd().createDirPath(testing.io, Scene.endpoint_path);
+    try testing.expectError(error.IsDir, removeManifestDaemonFiles(testing.allocator, start_lock));
+}
+
+test "the endpoint is the last of a manifest daemon's files that is removed" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    const start_lock = try Scene.takeStartLock();
+    defer start_lock.release();
+
+    // Without its endpoint, the daemon ends in the middle of the removal. So
+    // the endpoint is there for as long as any other file still is.
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.pid_path);
+    try std.Io.Dir.cwd().createDirPath(testing.io, Scene.pid_path);
+    try testing.expectError(error.IsDir, removeManifestDaemonFiles(testing.allocator, start_lock));
+    try testing.expect(try manifestDaemonPathExists(Scene.endpoint_path));
+}
+
+test "a scan of manifest daemon requests propagates failures" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const request_path = try manifestDaemonRequestPath(testing.allocator, Scene.identity, 1);
+    defer testing.allocator.free(request_path);
+    try writeFile(request_path, "not a daemon request");
+
+    try testing.expectError(error.InvalidDaemonProtocol, pendingManifestDaemonRequests(testing.allocator, Scene.identity));
+    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, pendingManifestDaemonRequests(failing_allocator.allocator(), Scene.identity));
+}
+
+test "every manifest daemon that was started in a project is found by its start lock" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-    const daemon_directory = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(daemon_directory);
-    const endpoint_path = try std.fs.path.join(allocator, &.{ daemon_directory, "identity.fifo" });
-    defer allocator.free(endpoint_path);
-    const pid_path = try std.fs.path.join(allocator, &.{ daemon_directory, "identity.pid" });
-    defer allocator.free(pid_path);
-    const link_directory = try std.fs.path.join(allocator, &.{ daemon_directory, "identity.link" });
-    defer allocator.free(link_directory);
+    const daemon_dir = try tmp_dir.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(daemon_dir);
+    const identity = testBuildCacheDigest(0xe4);
+    const identity_hex = std.fmt.bytesToHex(identity, .lower);
+    for ([_][]const u8{ ".start-lock", ".log", ".0123456789abcdef.req" }) |suffix| {
+        var name_buffer: [128]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "{s}{s}", .{ identity_hex, suffix });
+        try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
+    }
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "notes.start-lock", .data = "" });
 
-    const stopping_endpoint = try openManifestDaemonEndpointFifoForRead(allocator, endpoint_path);
-    defer stopping_endpoint.deinit();
-    // A successor daemon of the same build identity replaced the endpoint
-    // (the cache directory was removed under the stopping daemon, or a
-    // client restarted the daemon), wrote its pid file and linked into the
-    // identity's link directory: all three names are now the successor's.
-    try tmp_dir.dir.deleteFile(global_io, "identity.fifo");
-    const successor_endpoint = try openManifestDaemonEndpointFifoForRead(allocator, endpoint_path);
-    defer successor_endpoint.deinit();
-    try writeManifestDaemonPidFile(allocator, pid_path, std.c.getpid());
-    try tmp_dir.dir.createDirPath(global_io, "identity.link");
+    var identities: std.ArrayListUnmanaged(build_cache.InvocationIdentity) = .empty;
+    defer identities.deinit(testing.allocator);
+    try collectManifestDaemonIdentities(testing.allocator, daemon_dir, &identities);
+    try testing.expectEqual(@as(usize, 1), identities.items.len);
+    try testing.expectEqual(identity, identities.items[0]);
 
-    try deleteStoppingManifestDaemonFiles(stopping_endpoint, endpoint_path, pid_path, link_directory);
-    try tmp_dir.dir.access(global_io, "identity.fifo", .{});
-    try tmp_dir.dir.access(global_io, "identity.pid", .{});
-    try tmp_dir.dir.access(global_io, "identity.link", .{});
+    const missing_dir = try std.fs.path.join(testing.allocator, &.{ daemon_dir, "missing" });
+    defer testing.allocator.free(missing_dir);
+    try collectManifestDaemonIdentities(testing.allocator, missing_dir, &identities);
+    try testing.expectEqual(@as(usize, 1), identities.items.len);
+}
 
-    // The successor still holds the name, so it removes all three when it stops.
-    try deleteStoppingManifestDaemonFiles(successor_endpoint, endpoint_path, pid_path, link_directory);
-    try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, "identity.fifo", .{}));
-    try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, "identity.pid", .{}));
-    try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, "identity.link", .{}));
+test "an idle manifest daemon stops only when no client is about to use it" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+
+    // A client is at work.
+    const client_lock = try Scene.takeStartLock();
+    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint) == null);
+
+    // It has sent a request before it let go of the lock.
+    try notifyManifestDaemon(Scene.endpoint_path, "a request");
+    client_lock.release();
+    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint) == null);
+
+    // Nobody wants anything: the daemon keeps the lock while it stops.
+    var request_buffer: [64]u8 = undefined;
+    try testing.expectEqual(@as(usize, "a request\n".len), try std.posix.read(daemon.endpoint.read_fd, &request_buffer));
+    const stop_lock = (try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint)).?;
+    try testing.expect(try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity) == null);
+    try removeManifestDaemonFiles(testing.allocator, stop_lock);
+    stop_lock.release();
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
+    try testing.expect(!try manifestDaemonPathExists(Scene.pid_path));
+}
+
+test "an idle manifest daemon leaves the files of its successor alone" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    // The cache directory was deleted under the first daemon, and another
+    // one has been started since.
+    const orphan = try IdleManifestDaemonForTest.begin();
+    defer orphan.end();
+    try Scene.deleteFiles();
+    const successor = try IdleManifestDaemonForTest.begin();
+    defer successor.end();
+    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, orphan.endpoint) == null);
+
+    const successor_lock = (try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, successor.endpoint)).?;
+    successor_lock.release();
+}
+
+test "an idle manifest daemon stops by itself, also when its pid file is gone" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchForgottenDaemon);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.pid_path);
+    const status = try ownEndStatusForTest(Scene.last_launched_pid.load(.seq_cst));
+    try testing.expectEqual(@as(u32, 0), status);
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
 }
 
 test "watch session links into a directory private to its process, apart from the daemons" {
@@ -19039,26 +19518,12 @@ fn forkedWatchSessionChildStatus(comptime child_body: fn () u8) !u32 {
         _ = std.c.close(fd);
     };
 
-    const pid_result = std.posix.system.fork();
-    switch (std.posix.errno(pid_result)) {
-        .SUCCESS => {},
-        else => return error.SkipZigTest,
-    }
-    const pid: std.posix.pid_t = @intCast(pid_result);
+    const pid = try forkForTest();
     if (pid == 0) {
         if (std.c.dup2(stderr_pipe[1], std.posix.STDERR_FILENO) < 0) std.c._exit(100);
         std.c._exit(child_body());
     }
-
-    var status: c_int = 0;
-    while (true) {
-        const wait_result = std.c.waitpid(pid, &status, 0);
-        switch (std.posix.errno(wait_result)) {
-            .SUCCESS => return @bitCast(status),
-            .INTR => continue,
-            else => return error.SkipZigTest,
-        }
-    }
+    return waitStatusForTest(pid);
 }
 
 test "the watch session stop-signal handler keeps the interrupted code's errno" {
@@ -19844,7 +20309,10 @@ test "P4J2: manifest cache key records active manager source hash failures" {
         .version = "0.0.0",
         .kind = .bin,
     };
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
     const inputs: CompileAndLinkInputs = .{
+        .reader = &reader,
         .config = config,
         .source_roots = &.{},
         .source_units = &.{},
@@ -20318,14 +20786,16 @@ test "Phase5 stdlib identity: content AND path sensitive, deterministic (no fals
     const path_b = tmp.dir.realPathFileAlloc(global_io, "libB", a) catch return error.Unexpected;
     defer a.free(path_b);
 
-    const h_a = try hashStdlibIdentity(a, path_a);
-    const h_b = try hashStdlibIdentity(a, path_b);
+    var reader: build_inputs.Reader = .initUnkept(a, global_io);
+    defer reader.deinit();
+    const h_a = try hashStdlibIdentity(a, &reader, path_a);
+    const h_b = try hashStdlibIdentity(a, &reader, path_b);
     // Different contents ⇒ different identity (no false hit across
     // distinct stdlibs).
     try testing.expect(!std.mem.eql(u8, h_a[0..], h_b[0..]));
     // Deterministic: same dir hashed twice ⇒ identical (so an
     // unchanged stdlib keeps the same key ⇒ cache HIT possible).
-    try testing.expectEqual(h_a, try hashStdlibIdentity(a, path_a));
+    try testing.expectEqual(h_a, try hashStdlibIdentity(a, &reader, path_a));
 
     // Byte-identical contents at a DIFFERENT path ⇒ still a DIFFERENT
     // identity (path is part of identity on purpose: a copied stdlib
@@ -20334,7 +20804,7 @@ test "Phase5 stdlib identity: content AND path sensitive, deterministic (no fals
     tmp.dir.writeFile(global_io, .{ .sub_path = "libC/kernel.zap", .data = "pub struct Kernel { fn a() {} }" }) catch return error.Unexpected;
     const path_c = tmp.dir.realPathFileAlloc(global_io, "libC", a) catch return error.Unexpected;
     defer a.free(path_c);
-    const h_c = try hashStdlibIdentity(a, path_c);
+    const h_c = try hashStdlibIdentity(a, &reader, path_c);
     try testing.expect(!std.mem.eql(u8, h_a[0..], h_c[0..]));
 }
 
@@ -20347,16 +20817,20 @@ test "P4J2: stdlib identity propagates resolve OutOfMemory" {
     const stdlib_path = tmp.dir.realPathFileAlloc(global_io, "stdlib", a) catch return error.Unexpected;
     defer a.free(stdlib_path);
 
+    var reader: build_inputs.Reader = .initUnkept(a, global_io);
+    defer reader.deinit();
     var failing_allocator = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try testing.expectError(
         error.OutOfMemory,
-        hashStdlibIdentity(failing_allocator.allocator(), stdlib_path),
+        hashStdlibIdentity(failing_allocator.allocator(), &reader, stdlib_path),
     );
     try testing.expect(failing_allocator.has_induced_failure);
 }
 
 fn expectTinyStdlibIdentityHash(allocator: std.mem.Allocator, stdlib_path: []const u8) !void {
-    _ = try hashStdlibIdentity(allocator, stdlib_path);
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    _ = try hashStdlibIdentity(allocator, &reader, stdlib_path);
 }
 
 test "P4J2: stdlib identity preserves OutOfMemory during walk and reads" {
@@ -20654,15 +21128,18 @@ test "manifest source roots include project lib test tools and immediate subdire
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.createDirPath(global_io, "lib/list");
-    try tmp_dir.dir.createDirPath(global_io, "test/support");
-    try tmp_dir.dir.createDirPath(global_io, "tools/zap");
+    for ([_][]const u8{ "lib/list/first.zap", "lib/templates/page.html", "test/support/first.zap", "tools/zap/first.zap" }) |sub_path| {
+        try tmp_dir.dir.createDirPath(global_io, std.fs.path.dirname(sub_path).?);
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = sub_path, .data = "" });
+    }
 
     const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     defer allocator.free(project_root);
 
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
     var roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
-    try appendProjectSourceRoots(allocator, &roots, project_root);
+    try appendProjectSourceRoots(allocator, &reader, &roots, project_root);
 
     const lib_dir = try std.fs.path.join(allocator, &.{ project_root, "lib" });
     defer allocator.free(lib_dir);
@@ -20684,6 +21161,55 @@ test "manifest source roots include project lib test tools and immediate subdire
     try expectSourceRoot(roots.items, "project", tools_dir);
     try expectSourceRoot(roots.items, "project", tools_subdir);
     try expectSourceRoot(roots.items, "project", project_root);
+    // A directory without sources may go away, and nobody has to notice.
+    const templates_dir = try std.fs.path.join(allocator, &.{ project_root, "lib", "templates" });
+    try testing.expectError(error.ExpectedSourceRootMissing, expectSourceRoot(roots.items, "project", templates_dir));
+
+    // The scan for protocols and impls enters what holds sources only. In the
+    // project's directory that is not so, and the others are reached already.
+    for (roots.items) |root| {
+        const holds_sources_only = for ([_][]const u8{ lib_dir, test_dir, tools_dir }) |source_dir| {
+            if (std.mem.eql(u8, root.path, source_dir)) break true;
+        } else false;
+        const extent: build_inputs.SourceExtent = if (holds_sources_only) .tree else .directory;
+        try testing.expectEqual(extent, root.extent);
+    }
+}
+
+test "a directory without sources is no change of a project's source roots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(global_io, "lib/list");
+    for ([_][]const u8{ "build.zap", "lib/app.zap", "lib/list/item.zap" }) |name| {
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = name, .data = "" });
+    }
+    const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    var roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
+    try appendProjectSourceRoots(allocator, &reader, &roots, project_root);
+    for (roots.items) |root| _ = try reader.sourceFiles(root.path, root.extent);
+
+    // What builds and programs leave.
+    for ([_][]const u8{ "zap-out/bin", "coverage", "lib/tmp", "lib/list/tmp" }) |name| try tmp_dir.dir.createDirPath(global_io, name);
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "lib/tmp/notes.txt", .data = "" });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{}), try reader.touchedSubjects(allocator));
+
+    const Addition = struct { name: []const u8, touched_root: []const u8 };
+    for ([_]Addition{
+        .{ .name = "lib/tmp/new.zap", .touched_root = "lib" },
+        .{ .name = "new.zap", .touched_root = "" },
+    }) |addition| {
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = addition.name, .data = "" });
+        const touched = try reader.touchedSubjects(allocator);
+        try testing.expectEqual(@as(usize, 1), touched.len);
+        try testing.expectEqualStrings(try std.fs.path.resolve(allocator, &.{ project_root, addition.touched_root }), touched[0]);
+        try tmp_dir.dir.deleteFile(global_io, addition.name);
+    }
 }
 
 test "manifest source roots skip absent optional project roots with typed reason" {
@@ -20696,10 +21222,11 @@ test "manifest source roots skip absent optional project roots with typed reason
     const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     const missing_lib = try std.fs.path.join(allocator, &.{ project_root, "lib" });
 
-    try testing.expectEqual(OptionalSourceRootSkipReason.missing, try optionalDirectorySkipReason(missing_lib));
-
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
     var roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
-    try appendProjectSourceRoots(allocator, &roots, project_root);
+    try testing.expectEqual(OptionalSourceRootSkipReason.missing, try appendOptionalSourceRoot(allocator, &reader, &roots, "project", missing_lib));
+    try appendProjectSourceRoots(allocator, &reader, &roots, project_root);
 
     try testing.expectEqual(@as(usize, 1), roots.items.len);
     try testing.expectEqualStrings("project", roots.items[0].name);
@@ -20721,7 +21248,11 @@ test "manifest source roots classify optional file root as not_directory" {
     const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     const lib_path = try std.fs.path.join(allocator, &.{ project_root, "lib" });
 
-    try testing.expectEqual(OptionalSourceRootSkipReason.not_directory, try optionalDirectorySkipReason(lib_path));
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    var roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
+    try testing.expectEqual(OptionalSourceRootSkipReason.not_directory, try appendOptionalSourceRoot(allocator, &reader, &roots, "project", lib_path));
+    try testing.expectEqual(@as(usize, 0), roots.items.len);
 }
 
 test "required project source scans propagate missing root" {
@@ -20736,14 +21267,11 @@ test "required project source scans propagate missing root" {
 
     var source_files: std.ArrayListUnmanaged([]const u8) = .empty;
     var discovered = std.StringHashMap(void).init(allocator);
-    try testing.expectError(
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    for (std.enums.values(build_inputs.SourceExtent)) |extent| try testing.expectError(
         error.FileNotFound,
-        appendImmediateProjectZapFiles(allocator, missing_root, &source_files, &discovered),
-    );
-
-    try testing.expectError(
-        error.FileNotFound,
-        scanZapFilesRecursive(allocator, missing_root, &source_files, &discovered),
+        appendSourceFilesInRoot(allocator, &reader, .{ .name = "project", .path = missing_root, .extent = extent }, &source_files, &discovered),
     );
 }
 
@@ -20772,8 +21300,9 @@ test "required project source scans free duplicate owned paths" {
     try discovered.put(key, {});
     key_owned = false;
 
-    try appendImmediateProjectZapFiles(allocator, project_root, &source_files, &discovered);
-    try scanZapFilesRecursive(allocator, project_root, &source_files, &discovered);
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    try appendSourceFilesInRoot(allocator, &reader, .{ .name = "project", .path = project_root }, &source_files, &discovered);
     try testing.expectEqual(@as(usize, 0), source_files.items.len);
 }
 
@@ -20800,15 +21329,17 @@ test "project source roots and source files are collected in name order" {
     }
     const root_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
 
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
     var source_roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
-    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path);
+    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path, try reader.sourceDirectories(root_path), .directory);
     var source_root_paths: std.ArrayListUnmanaged([]const u8) = .empty;
     for (source_roots.items) |source_root| try source_root_paths.append(allocator, source_root.path);
     try expectPathsUnder(root_path, &.{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot" }, source_root_paths.items);
 
     var immediate_files: std.ArrayListUnmanaged([]const u8) = .empty;
     var immediate_seen = std.StringHashMap(void).init(allocator);
-    try appendImmediateProjectZapFiles(allocator, root_path, &immediate_files, &immediate_seen);
+    try appendSourceFilesInRoot(allocator, &reader, .{ .name = "project", .path = root_path, .extent = .directory }, &immediate_files, &immediate_seen);
     try expectPathsUnder(root_path, &.{ "alpha.zap", "bravo.zap", "charlie.zap", "delta.zap", "echo.zap", "foxtrot.zap" }, immediate_files.items);
 
     const recursive_order = [_][]const u8{
@@ -20821,15 +21352,15 @@ test "project source roots and source files are collected in name order" {
     };
     var scanned_files: std.ArrayListUnmanaged([]const u8) = .empty;
     var scanned_seen = std.StringHashMap(void).init(allocator);
-    try scanZapFilesRecursive(allocator, root_path, &scanned_files, &scanned_seen);
+    try appendSourceFilesInRoot(allocator, &reader, .{ .name = "project", .path = root_path }, &scanned_files, &scanned_seen);
     try expectPathsUnder(root_path, &recursive_order, scanned_files.items);
 
     var globbed_files: std.ArrayListUnmanaged([]const u8) = .empty;
-    try globCollectFiles(allocator, root_path, "**/*.zap", &globbed_files);
+    try globCollectFiles(allocator, &reader, root_path, "**/*.zap", &globbed_files);
     try expectPathsUnder(root_path, &recursive_order, globbed_files.items);
 }
 
-fn exerciseAppendImmediateProjectZapFilesAllocationFailures(
+fn exerciseAppendSourceFilesInRootAllocationFailures(
     allocator: std.mem.Allocator,
     project_root: []const u8,
 ) !void {
@@ -20837,38 +21368,12 @@ fn exerciseAppendImmediateProjectZapFilesAllocationFailures(
     defer deinitOwnedPathList(allocator, &source_files);
     var discovered = std.StringHashMap(void).init(allocator);
     defer deinitOwnedPathSet(allocator, &discovered);
-    try appendImmediateProjectZapFiles(allocator, project_root, &source_files, &discovered);
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    try appendSourceFilesInRoot(allocator, &reader, .{ .name = "project", .path = project_root }, &source_files, &discovered);
 }
 
-test "appendImmediateProjectZapFiles cleans owned paths on allocation failures" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    try tmp_dir.dir.writeFile(global_io, .{
-        .sub_path = "app.zap",
-        .data = "pub struct App {}",
-    });
-
-    const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
-    defer testing.allocator.free(project_root);
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseAppendImmediateProjectZapFilesAllocationFailures,
-        .{project_root},
-    );
-}
-
-fn exerciseScanZapFilesRecursiveAllocationFailures(
-    allocator: std.mem.Allocator,
-    project_root: []const u8,
-) !void {
-    var source_files: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer deinitOwnedPathList(allocator, &source_files);
-    var discovered = std.StringHashMap(void).init(allocator);
-    defer deinitOwnedPathSet(allocator, &discovered);
-    try scanZapFilesRecursive(allocator, project_root, &source_files, &discovered);
-}
-
-test "scanZapFilesRecursive cleans owned paths on allocation failures" {
+test "appendSourceFilesInRoot cleans owned paths on allocation failures" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     try tmp_dir.dir.createDirPath(global_io, "lib/nested");
@@ -20885,95 +21390,8 @@ test "scanZapFilesRecursive cleans owned paths on allocation failures" {
     defer testing.allocator.free(project_root);
     try testing.checkAllAllocationFailures(
         testing.allocator,
-        exerciseScanZapFilesRecursiveAllocationFailures,
+        exerciseAppendSourceFilesInRootAllocationFailures,
         .{project_root},
-    );
-}
-
-fn exerciseAppendFileFingerprintAllocationFailures(allocator: std.mem.Allocator) !void {
-    var files: std.ArrayListUnmanaged(build_cache.FileFingerprint) = .empty;
-    defer {
-        for (files.items) |fingerprint| allocator.free(fingerprint.path);
-        files.deinit(allocator);
-    }
-    try appendFileFingerprint(allocator, &files, "missing-p4j2-file.zap");
-}
-
-fn exerciseAppendAbsentFileFingerprintAllocationFailures(allocator: std.mem.Allocator) !void {
-    var files: std.ArrayListUnmanaged(build_cache.FileFingerprint) = .empty;
-    defer {
-        for (files.items) |fingerprint| allocator.free(fingerprint.path);
-        files.deinit(allocator);
-    }
-    try appendAbsentFileFingerprint(allocator, &files, "missing-p4j2-absent.zap");
-}
-
-fn exerciseAppendDirectoryFingerprintAllocationFailures(allocator: std.mem.Allocator) !void {
-    var directories: std.ArrayListUnmanaged(build_cache.DirectoryFingerprint) = .empty;
-    defer {
-        for (directories.items) |fingerprint| allocator.free(fingerprint.path);
-        directories.deinit(allocator);
-    }
-    try appendDirectoryFingerprint(allocator, &directories, "missing-p4j2-dir", false);
-}
-
-fn exerciseAppendManifestEnvFingerprintAllocationFailures(allocator: std.mem.Allocator) !void {
-    var env_vars: std.ArrayListUnmanaged(build_cache.EnvFingerprint) = .empty;
-    defer {
-        for (env_vars.items) |fingerprint| allocator.free(fingerprint.name);
-        env_vars.deinit(allocator);
-    }
-
-    try appendManifestEnvFingerprint(allocator, &env_vars, "P4J2_ENV", true, 0x1234);
-
-    try testing.expectEqual(@as(usize, 1), env_vars.items.len);
-    try testing.expectEqualStrings("P4J2_ENV", env_vars.items[0].name);
-    try testing.expect(env_vars.items[0].present);
-    try testing.expectEqual(@as(u64, 0x1234), env_vars.items[0].value_hash);
-}
-
-fn exerciseAppendManifestGlobFingerprintAllocationFailures(allocator: std.mem.Allocator) !void {
-    var globs: std.ArrayListUnmanaged(build_cache.GlobFingerprint) = .empty;
-    defer {
-        for (globs.items) |fingerprint| allocator.free(fingerprint.pattern);
-        globs.deinit(allocator);
-    }
-
-    try appendManifestGlobFingerprint(allocator, &globs, "lib/**/*.zap", 0x5678);
-
-    try testing.expectEqual(@as(usize, 1), globs.items.len);
-    try testing.expectEqualStrings("lib/**/*.zap", globs.items[0].pattern);
-    try testing.expectEqual(@as(u64, 0x5678), globs.items[0].result_hash);
-}
-
-test "manifest fingerprint append helpers clean owned paths on allocation failures" {
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseAppendFileFingerprintAllocationFailures,
-        .{},
-    );
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseAppendAbsentFileFingerprintAllocationFailures,
-        .{},
-    );
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseAppendDirectoryFingerprintAllocationFailures,
-        .{},
-    );
-}
-
-test "P4J2: manifest dependency append helpers clean env and glob payloads on allocation failures" {
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseAppendManifestEnvFingerprintAllocationFailures,
-        .{},
-    );
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseAppendManifestGlobFingerprintAllocationFailures,
-        .{},
     );
 }
 
@@ -20984,12 +21402,11 @@ fn exerciseCollectMemoryAdapterSourceUnitsAllocationFailures(
     const source_roots = [_]zap.discovery.SourceRoot{
         .{ .name = "zap_stdlib", .path = source_root_path },
     };
-    const units = try collectMemoryAdapterSourceUnits(allocator, &source_roots);
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    const units = try collectMemoryAdapterSourceUnits(allocator, &reader, &source_roots);
     defer {
-        for (units) |unit| {
-            allocator.free(unit.file_path);
-            allocator.free(unit.source);
-        }
+        for (units) |unit| allocator.free(unit.file_path);
         allocator.free(units);
     }
 }
@@ -21021,9 +21438,11 @@ test "manifest path glob expansion propagates missing base directory" {
     const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     var results: std.ArrayListUnmanaged([]const u8) = .empty;
 
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
     try testing.expectError(
         error.FileNotFound,
-        globCollectFiles(allocator, project_root, "missing/**/*.zap", &results),
+        globCollectFiles(allocator, &reader, project_root, "missing/**/*.zap", &results),
     );
 }
 
@@ -21034,10 +21453,12 @@ test "manifest source roots include path deps, local overrides, and stdlib roots
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.createDirPath(global_io, "lib");
-    try tmp_dir.dir.createDirPath(global_io, "deps/math/lib/extra");
-    try tmp_dir.dir.createDirPath(global_io, "override/logging/src");
-    try tmp_dir.dir.createDirPath(global_io, "stdlib/zap");
+    for ([_][]const u8{ "lib", "deps/math/lib/extra", "override/logging/src", "stdlib/zap" }) |sub_path| {
+        try tmp_dir.dir.createDirPath(global_io, sub_path);
+    }
+    for ([_][]const u8{ "deps/math/lib/extra/first.zap", "override/logging/src/first.zap" }) |sub_path| {
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = sub_path, .data = "" });
+    }
 
     const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     defer allocator.free(project_root);
@@ -21056,7 +21477,9 @@ test "manifest source roots include path deps, local overrides, and stdlib roots
         .deps = &deps,
     };
 
-    const roots = try resolveManifestSourceRoots(allocator, project_root, config, zap_lib_dir, .{
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    const roots = try resolveManifestSourceRoots(allocator, &reader, project_root, config, zap_lib_dir, .{
         .write_lockfile = false,
         .print_local_overrides = false,
     });
@@ -21084,6 +21507,7 @@ const FailingSourceRootLockfileWriter = struct {
     fn writeLockfile(
         _: FailingSourceRootLockfileWriter,
         _: std.mem.Allocator,
+        _: *build_inputs.Reader,
         _: []const u8,
         _: []const zap.lockfile.LockEntry,
     ) !void {
@@ -21114,10 +21538,13 @@ test "manifest source roots propagate required lockfile write failure" {
         .deps = &deps,
     };
 
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
     try testing.expectError(
         error.TestLockfileWriteFailed,
         resolveManifestSourceRootsWithLockfileWriter(
             allocator,
+            &reader,
             project_root,
             config,
             null,
@@ -21152,9 +21579,11 @@ test "manifest source roots propagate malformed lockfile reads" {
         .root = "App.main/0",
     };
 
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
     try testing.expectError(
         error.InvalidLockfile,
-        resolveManifestSourceRoots(allocator, project_root, config, null, .{
+        resolveManifestSourceRoots(allocator, &reader, project_root, config, null, .{
             .write_lockfile = false,
             .print_local_overrides = false,
         }),
@@ -21204,15 +21633,6 @@ test "lockfile entry changed detection compares source and integrity fields" {
         .commit = "1234567890abcdef",
         .integrity = "sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     }));
-}
-
-test "manifest source-root recursive scan policy covers protocol and impl roots" {
-    try testing.expect(sourceRootShouldScanRecursively(.{ .name = "project", .path = "lib" }));
-    try testing.expect(sourceRootShouldScanRecursively(.{ .name = "project", .path = "test" }));
-    try testing.expect(sourceRootShouldScanRecursively(.{ .name = "project", .path = "tools" }));
-    try testing.expect(sourceRootShouldScanRecursively(.{ .name = "dep:math", .path = "vendor/math" }));
-    try testing.expect(sourceRootShouldScanRecursively(.{ .name = "zap_stdlib", .path = "stdlib" }));
-    try testing.expect(!sourceRootShouldScanRecursively(.{ .name = "project", .path = "." }));
 }
 
 test "project source file honors manifest paths globs for the supplementary protocol/impl scan" {
@@ -21811,6 +22231,7 @@ fn globMatch(pattern: []const u8, path: []const u8) bool {
 /// Always excludes build.zap.
 fn globCollectFiles(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     project_root: []const u8,
     pattern: []const u8,
     results: *std.ArrayListUnmanaged([]const u8),
@@ -21832,67 +22253,21 @@ fn globCollectFiles(
         try std.fs.path.join(alloc, &.{ project_root, base_rel });
     defer alloc.free(base_dir);
 
-    try walkAndMatch(alloc, base_dir, base_dir, sub_pattern, project_root, has_double_star, results);
-}
-
-fn walkAndMatch(
-    alloc: std.mem.Allocator,
-    dir_path: []const u8,
-    base_dir: []const u8,
-    pattern: []const u8,
-    project_root: []const u8,
-    recurse: bool,
-    results: *std.ArrayListUnmanaged([]const u8),
-) !void {
-    var dir = try std.Io.Dir.cwd().openDir(global_io, dir_path, .{ .iterate = true });
-    defer dir.close(global_io);
-    const listing = try zap.directory_listing.sorted(alloc, global_io, dir);
-    defer listing.deinit();
-
-    for (listing.entries) |entry| {
-        const full_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-        var full_path_owned = true;
-        defer if (full_path_owned) alloc.free(full_path);
-
-        if (entry.kind == .directory and recurse) {
-            try walkAndMatch(alloc, full_path, base_dir, pattern, project_root, recurse, results);
-        }
-
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
-
-        // Build path relative to base_dir for matching against sub_pattern
-        const match_path = if (std.mem.startsWith(u8, dir_path, base_dir) and dir_path.len > base_dir.len)
-            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_path[base_dir.len + 1 ..], entry.name })
-        else
-            try alloc.dupe(u8, entry.name);
-        defer alloc.free(match_path);
-
-        // Strip leading "./" from pattern for matching
-        const clean_pattern = if (std.mem.startsWith(u8, pattern, "./"))
-            pattern[2..]
-        else
-            pattern;
-
-        if (!globMatch(clean_pattern, match_path)) continue;
+    const clean_pattern = if (std.mem.startsWith(u8, sub_pattern, "./")) sub_pattern[2..] else sub_pattern;
+    for (try reader.sourceFiles(base_dir, if (has_double_star) .tree else .directory)) |source_file| {
+        if (!globMatch(clean_pattern, source_file[base_dir.len + 1 ..])) continue;
 
         // Always exclude build.zap in the project root
-        if (std.mem.eql(u8, std.fs.path.basename(full_path), "build.zap")) {
-            const dir_of_file = std.fs.path.dirname(full_path) orelse ".";
-            if (std.mem.eql(u8, dir_of_file, project_root)) continue;
-        }
+        if (std.mem.eql(u8, std.fs.path.basename(source_file), "build.zap") and
+            std.mem.eql(u8, std.fs.path.dirname(source_file) orelse ".", project_root)) continue;
 
         // Avoid duplicates
-        var dup = false;
         for (results.items) |existing| {
-            if (std.mem.eql(u8, existing, full_path)) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) {
-            try results.append(alloc, full_path);
-            full_path_owned = false;
+            if (std.mem.eql(u8, existing, source_file)) break;
+        } else {
+            const owned_source_file = try alloc.dupe(u8, source_file);
+            errdefer alloc.free(owned_source_file);
+            try results.append(alloc, owned_source_file);
         }
     }
 }
@@ -21939,8 +22314,10 @@ test "globCollectFiles frees skipped paths during recursive collection" {
     var results: std.ArrayListUnmanaged([]const u8) = .empty;
     defer deinitOwnedPathList(allocator, &results);
 
-    try globCollectFiles(allocator, project_root, "lib/**/target.zap", &results);
-    try globCollectFiles(allocator, project_root, "lib/**/target.zap", &results);
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    try globCollectFiles(allocator, &reader, project_root, "lib/**/target.zap", &results);
+    try globCollectFiles(allocator, &reader, project_root, "lib/**/target.zap", &results);
 
     try std.testing.expectEqual(@as(usize, 1), results.items.len);
     try std.testing.expect(std.mem.endsWith(u8, results.items[0], "lib/nested/target.zap"));
@@ -21953,7 +22330,9 @@ fn exerciseGlobCollectFilesAllocationFailures(
     var results: std.ArrayListUnmanaged([]const u8) = .empty;
     defer deinitOwnedPathList(allocator, &results);
 
-    try globCollectFiles(allocator, project_root, "**/*.zap", &results);
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    try globCollectFiles(allocator, &reader, project_root, "**/*.zap", &results);
 }
 
 test "globCollectFiles cleans owned paths on allocation failures" {
@@ -22254,13 +22633,6 @@ const embedded_zig_lib_staging_prefix = embedded_zig_lib_staging_dir_name ++ std
 const EmbeddedZigLibPrivateTreePath = [embedded_zig_lib_staging_prefix.len + @sizeOf(EmbeddedZigLibPrivateTreeId)]u8;
 const EmbeddedZigLibPrivateTreeLeasePath = [@sizeOf(EmbeddedZigLibPrivateTreePath) + embedded_zig_lib_lease_suffix.len]u8;
 
-/// Upper bound on attempts to lock a lease file that is still linked under
-/// its name, and on the names `claim` draws for one private tree. An attempt
-/// is lost only when another process takes the name or retires the file
-/// within a few system calls of this one; the bound keeps a pathological
-/// filesystem from spinning forever.
-const max_embedded_zig_lib_lease_attempts = 16;
-
 /// Most flushes one batch keeps in flight at once. Flushing the ~19k entries
 /// of the real archive one at a time is a measurable share of a first run,
 /// and filesystems serve concurrent flushes together (ext4 and XFS fold them
@@ -22316,181 +22688,25 @@ const EmbeddedZigLibDurability = struct {
 const EmbeddedZigLibGeneration = struct {
     /// Absolute path of the generation, owned by the caller's allocator.
     path: []const u8,
-    lease: EmbeddedZigLibLease,
+    lease: file_lease.Lease,
 };
 
-/// A held advisory lock on a lease file in the store.
-const EmbeddedZigLibLease = struct {
-    file: std.Io.File,
-
-    /// Drops the lock and leaves the lease file for its next holder.
-    fn release(lease: EmbeddedZigLibLease, io: Io) void {
-        lease.file.close(io);
-    }
-
-    /// Unlinks the lease file while the lock is still held, then drops the
-    /// lock. A process that opened the file before the unlink locks an
-    /// unlinked file afterwards, which `lockedEmbeddedZigLibLease` detects,
-    /// so nobody ever relies on a retired lease.
-    fn retire(lease: EmbeddedZigLibLease, io: Io, store_dir: std.Io.Dir, lease_path: []const u8) EmbeddedZigLibError!void {
-        defer lease.file.close(io);
-        store_dir.deleteFile(io, lease_path) catch |err| {
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
-        };
-    }
-};
-
-/// A lock to take on a lease file.
-const EmbeddedZigLibLeaseRequest = struct {
-    lock: std.Io.File.Lock,
-    /// Wait for an incompatible holder to finish. When false, an incompatible
-    /// holder makes the attempt report contention.
-    wait: bool,
-};
-
-/// What locking an existing lease file came to.
-const EmbeddedZigLibLeaseOpening = union(enum) {
-    held: EmbeddedZigLibLease,
-    /// An incompatible lock is held and the request does not wait.
-    contended,
-    /// No file is linked under the name.
-    missing,
-    /// The file was retired between the open and the lock.
-    retired,
-};
-
-/// What creating and locking a new lease file came to.
-const EmbeddedZigLibLeaseCreation = union(enum) {
-    held: EmbeddedZigLibLease,
-    /// An incompatible lock is held and the request does not wait. Only a
-    /// reclaimer that found the new file before it was locked, where locking
-    /// is a separate system call, can hold one.
-    contended,
-    /// A file is already linked under the name.
-    taken,
-    /// The file was retired between the open and the lock.
-    retired,
-};
-
-/// Locks the existing lease file at `lease_path` under `store_dir`. The open
-/// grants the access the lock needs where `flock` is emulated with POSIX
-/// record locks (Linux on NFS and CIFS): read access for a shared lock, so a
-/// lease file without write permission still serves shared leases, and write
-/// access for an exclusive one, so such a file cannot be locked exclusively
-/// and its reclamation is skipped.
-fn openEmbeddedZigLibLease(
-    io: Io,
-    store_dir: std.Io.Dir,
-    lease_path: []const u8,
-    request: EmbeddedZigLibLeaseRequest,
-) EmbeddedZigLibError!EmbeddedZigLibLeaseOpening {
-    const file = store_dir.openFile(io, lease_path, .{
-        .mode = switch (request.lock) {
-            .exclusive => .read_write,
-            .shared, .none => .read_only,
-        },
-        .lock = request.lock,
-        .lock_nonblocking = !request.wait,
-    }) catch |err| switch (err) {
-        error.WouldBlock => return .contended,
-        error.FileNotFound => return .missing,
-        else => return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed),
-    };
-    const lease = (try lockedEmbeddedZigLibLease(io, store_dir, lease_path, file)) orelse return .retired;
-    return .{ .held = lease };
-}
-
-/// Creates the lease file at `lease_path` under `store_dir`, which must not
-/// exist yet, and locks it. The file is opened for reading as well as
-/// writing, which an emulated `flock` (see `openEmbeddedZigLibLease`) needs
-/// for a shared lock.
-fn createEmbeddedZigLibLease(
-    io: Io,
-    store_dir: std.Io.Dir,
-    lease_path: []const u8,
-    request: EmbeddedZigLibLeaseRequest,
-) EmbeddedZigLibError!EmbeddedZigLibLeaseCreation {
-    const file = store_dir.createFile(io, lease_path, .{
-        .read = true,
-        .exclusive = true,
-        .truncate = false,
-        .lock = request.lock,
-        .lock_nonblocking = !request.wait,
-    }) catch |err| switch (err) {
-        error.WouldBlock => return .contended,
-        error.PathAlreadyExists => return .taken,
-        else => return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed),
-    };
-    const lease = (try lockedEmbeddedZigLibLease(io, store_dir, lease_path, file)) orelse return .retired;
-    return .{ .held = lease };
-}
-
-/// Trusts the lock just taken on `file` only while `file` is still the one
-/// linked under `lease_path`: a reclaimer may retire the file between our
-/// open and our lock (on Linux and Windows the lock is a separate system
-/// call), and a lock on a retired file guards nothing. Otherwise closes
-/// `file` and returns null.
-fn lockedEmbeddedZigLibLease(
-    io: Io,
-    store_dir: std.Io.Dir,
-    lease_path: []const u8,
-    file: std.Io.File,
-) EmbeddedZigLibError!?EmbeddedZigLibLease {
-    const linked = embeddedZigLibLeaseIsLinked(io, store_dir, lease_path, file) catch |err| {
-        file.close(io);
-        return err;
-    };
-    if (linked) return .{ .file = file };
-    file.close(io);
-    return null;
-}
-
-/// Locks the lease file at `lease_path` under `store_dir`, creating it only
-/// when it is missing. Returns null only when `request.wait` is false and an
-/// incompatible lock is held.
+/// `file_lease.acquire` with the store's error for a lease it cannot take.
 fn acquireEmbeddedZigLibLease(
     io: Io,
     store_dir: std.Io.Dir,
     lease_path: []const u8,
-    request: EmbeddedZigLibLeaseRequest,
-) EmbeddedZigLibError!?EmbeddedZigLibLease {
-    for (0..max_embedded_zig_lib_lease_attempts) |_| {
-        switch (try openEmbeddedZigLibLease(io, store_dir, lease_path, request)) {
-            .held => |lease| return lease,
-            .contended => return null,
-            .retired => continue,
-            .missing => switch (try createEmbeddedZigLibLease(io, store_dir, lease_path, request)) {
-                .held => |lease| return lease,
-                .contended => return null,
-                // A concurrent creator got there first: lock its file.
-                .taken, .retired => continue,
-            },
-        }
-    }
-    return error.EmbeddedZigLibLeaseFailed;
-}
-
-/// True when `file` is the file currently linked under `lease_path`.
-fn embeddedZigLibLeaseIsLinked(
-    io: Io,
-    store_dir: std.Io.Dir,
-    lease_path: []const u8,
-    file: std.Io.File,
-) EmbeddedZigLibError!bool {
-    const held = file.stat(io) catch |err| {
+    request: file_lease.Request,
+) EmbeddedZigLibError!?file_lease.Lease {
+    return file_lease.acquire(io, store_dir, lease_path, request) catch |err| {
         return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed);
     };
-    const linked = store_dir.statFile(io, lease_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed),
-    };
-    return held.inode == linked.inode;
 }
 
 /// A directory under `.staging/` together with the exclusive lease that marks
 /// it as owned by a live process.
 const EmbeddedZigLibPrivateTree = struct {
-    lease: EmbeddedZigLibLease,
+    lease: file_lease.Lease,
     /// `.staging/<id>`, relative to the store.
     tree_path: EmbeddedZigLibPrivateTreePath,
     /// `.staging/<id>.lease`, relative to the store.
@@ -22503,7 +22719,7 @@ const EmbeddedZigLibPrivateTree = struct {
         store_dir.createDirPath(io, embedded_zig_lib_staging_dir_name) catch |err| {
             return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheCreateFailed);
         };
-        for (0..max_embedded_zig_lib_lease_attempts) |_| {
+        for (0..file_lease.max_attempts) |_| {
             var id_bytes: [embedded_zig_lib_private_tree_id_bytes]u8 = undefined;
             io.random(&id_bytes);
             const id = std.fmt.bytesToHex(id_bytes, .lower);
@@ -22516,7 +22732,10 @@ const EmbeddedZigLibPrivateTree = struct {
     /// free, so `claim` draws another name instead of reusing this one.
     fn claimNamed(io: Io, store_dir: std.Io.Dir, id: *const EmbeddedZigLibPrivateTreeId) EmbeddedZigLibError!?EmbeddedZigLibPrivateTree {
         var tree = paths(id);
-        switch (try createEmbeddedZigLibLease(io, store_dir, &tree.lease_path, .{ .lock = .exclusive, .wait = false })) {
+        const creation = file_lease.create(io, store_dir, &tree.lease_path, .{ .lock = .exclusive, .wait = false }) catch |err| {
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed);
+        };
+        switch (creation) {
             .held => |lease| {
                 tree.lease = lease;
                 return tree;
@@ -22533,7 +22752,10 @@ const EmbeddedZigLibPrivateTree = struct {
     /// reclaimed it.
     fn adoptAbandoned(io: Io, store_dir: std.Io.Dir, id: *const EmbeddedZigLibPrivateTreeId) EmbeddedZigLibError!?EmbeddedZigLibPrivateTree {
         var tree = paths(id);
-        switch (try openEmbeddedZigLibLease(io, store_dir, &tree.lease_path, .{ .lock = .exclusive, .wait = false })) {
+        const opening = file_lease.open(io, store_dir, &tree.lease_path, .{ .lock = .exclusive, .wait = false }) catch |err| {
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed);
+        };
+        switch (opening) {
             .held => |lease| {
                 tree.lease = lease;
                 return tree;
@@ -22557,7 +22779,9 @@ const EmbeddedZigLibPrivateTree = struct {
             tree.lease.release(io);
             return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
         };
-        try tree.lease.retire(io, store_dir, &tree.lease_path);
+        tree.lease.retire(io, store_dir, &tree.lease_path) catch |err| {
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
+        };
     }
 
     /// Reclaims the tree once the outcome no longer depends on it: the call is
@@ -23082,7 +23306,7 @@ fn reclaimSupersededEmbeddedZigLibGeneration(
     };
     generation_lease.retire(io, store_dir, &lease_path) catch |err| {
         trash.discard(io, store_dir);
-        return err;
+        return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
     };
     try trash.reclaim(io, store_dir);
 }

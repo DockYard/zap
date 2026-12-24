@@ -24,6 +24,7 @@ const runtime_os_posix_source = @embedFile("runtime_os/posix.zig");
 const runtime_os_windows_source = @embedFile("runtime_os/windows.zig");
 const runtime_os_wasi_source = @embedFile("runtime_os/wasi.zig");
 
+const build_inputs = @import("build_inputs.zig");
 const lexer = @import("lexer.zig");
 const progress_mod = @import("progress.zig");
 const frontend_policy = @import("frontend_policy.zig");
@@ -918,6 +919,9 @@ pub const CompileOptions = struct {
     ctfe_target: ?[]const u8 = null,
     /// Optimize mode used when hashing CTFE cache keys.
     ctfe_optimize: ?[]const u8 = null,
+    /// Reads for the compile-time code of the program, so that the build knows
+    /// what the program depends on. Without one, nobody keeps that.
+    build_reader: ?*build_inputs.Reader = null,
     /// Io instance for parallel compilation. When set with level_boundaries,
     /// structs within the same dependency level are compiled concurrently
     /// using Io.Group.
@@ -4075,49 +4079,6 @@ fn registerSourceUnits(graph: *zap.scope.ScopeGraph, source_units: []const Sourc
     }
 }
 
-/// A memory-mapped file that provides zero-copy read access to source contents.
-/// Uses Zig 0.16's std.Io.File.MemoryMap for cross-platform memory mapping.
-pub const MappedFile = struct {
-    memory_map: ?std.Io.File.MemoryMap,
-    file: ?std.Io.File,
-
-    pub fn deinit(self: *MappedFile, io: std.Io) void {
-        if (self.memory_map) |*mm| mm.destroy(io);
-        if (self.file) |f| f.close(io);
-    }
-
-    /// Return the mapped bytes as a plain slice for use in SourceUnit.source.
-    pub fn bytes(self: MappedFile) []const u8 {
-        if (self.memory_map) |mm| return mm.memory;
-        return &.{};
-    }
-};
-
-/// Memory-map a source file for read-only access using Zig 0.16's
-/// std.Io.File.MemoryMap. Empty files return a null memory map.
-pub fn mmapSourceFile(io: std.Io, file_path: []const u8, fallback_allocator: std.mem.Allocator) !MappedFile {
-    _ = fallback_allocator;
-    const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
-    errdefer file.close(io);
-
-    const file_stat = try file.stat(io);
-    const file_size = file_stat.size;
-
-    if (file_size == 0) {
-        file.close(io);
-        return MappedFile{ .memory_map = null, .file = null };
-    }
-
-    const mm = try file.createMemoryMap(io, .{
-        .len = file_size,
-        .protection = .{ .read = true, .write = false },
-        .populate = false,
-    });
-    errdefer mm.destroy(io);
-
-    return MappedFile{ .memory_map = mm, .file = file };
-}
-
 /// Pass 1: Parse all source files and collect declarations into a shared context.
 ///
 /// Takes a merged source string (all files concatenated) and a file path for
@@ -4485,6 +4446,7 @@ pub fn collectAllFromUnits(
             interner,
             &collector,
             &diag_engine,
+            options.build_reader,
         ) catch |err| {
             progressClear(options);
             try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
@@ -4762,6 +4724,7 @@ fn collectAllFromParsedPrograms(
         interner,
         &collector,
         &diag_engine,
+        options.build_reader,
     ) catch |err| {
         progressClear(options);
         try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
@@ -5106,6 +5069,7 @@ const Pipeline = struct {
         self.progress("Expand macros");
         var macro_engine = zap.MacroEngine.init(self.alloc, self.ctx.interner, &self.ctx.collector.graph);
         defer macro_engine.deinit();
+        macro_engine.build_reader = self.options.build_reader;
         const expanded = macro_engine.expandProgram(program) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             for (macro_engine.errors.items) |macro_err| {
@@ -5615,6 +5579,7 @@ const Pipeline = struct {
                 order,
                 cache_dir,
                 opts_hash,
+                self.options.build_reader,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
             }
@@ -5626,6 +5591,7 @@ const Pipeline = struct {
                 self.ctx.interner,
                 cache_dir,
                 opts_hash,
+                self.options.build_reader,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
             };
@@ -5648,6 +5614,7 @@ const Pipeline = struct {
             mod_name,
             self.options.cache_dir,
             ctfeCompileOptionsHash(self.options),
+            self.options.build_reader,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -5770,9 +5737,11 @@ fn legacyMacroExpandAndDesugar(
     interner: *ast.StringInterner,
     collector: *zap.Collector,
     diag_engine: *zap.DiagnosticEngine,
+    build_reader: ?*build_inputs.Reader,
 ) CompileError!ast.Program {
     var macro_engine = zap.MacroEngine.init(alloc, interner, &collector.graph);
     defer macro_engine.deinit();
+    macro_engine.build_reader = build_reader;
     const expanded_program = macro_engine.expandProgram(program) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         for (macro_engine.errors.items) |macro_err| {
@@ -5847,6 +5816,7 @@ fn stagedMacroExpandAndDesugar(
             interner,
             collector,
             diag_engine,
+            options.build_reader,
             &compiled_executor,
             null,
             alloc,
@@ -5897,6 +5867,7 @@ fn stagedMacroExpandAndDesugar(
             interner,
             collector,
             diag_engine,
+            options.build_reader,
             &compiled_executor,
             null,
             alloc,
@@ -5913,6 +5884,7 @@ fn stagedMacroExpandAndDesugar(
             interner,
             collector,
             diag_engine,
+            options.build_reader,
             &compiled_executor,
             null,
             alloc,
@@ -6034,6 +6006,7 @@ fn stagedMacroExpandAndDesugarCached(
             interner,
             collector,
             diag_engine,
+            options.build_reader,
             &compiled_executor,
             cache,
             &shared_desugar_counters,
@@ -6092,6 +6065,7 @@ fn stagedMacroExpandAndDesugarCached(
         interner,
         collector,
         diag_engine,
+        options.build_reader,
         &compiled_executor,
         cache,
         &shared_desugar_counters,
@@ -6226,6 +6200,7 @@ fn cachedOrExpandTopLevelProgram(
     interner: *ast.StringInterner,
     collector: *zap.Collector,
     diag_engine: *zap.DiagnosticEngine,
+    build_reader: ?*build_inputs.Reader,
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: *ExpansionCacheWork,
     shared_desugar_counters: *zap.Desugarer.SharedCounters,
@@ -6251,6 +6226,7 @@ fn cachedOrExpandTopLevelProgram(
             interner,
             collector,
             diag_engine,
+            build_reader,
             compiled_executor,
             cache,
             alloc,
@@ -6278,6 +6254,7 @@ fn cachedOrExpandTopLevelProgram(
         interner,
         collector,
         diag_engine,
+        build_reader,
         compiled_executor,
         cache,
         artifact_alloc,
@@ -6299,6 +6276,7 @@ fn cachedOrExpandStagedStruct(
     interner: *ast.StringInterner,
     collector: *zap.Collector,
     diag_engine: *zap.DiagnosticEngine,
+    build_reader: ?*build_inputs.Reader,
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: *ExpansionCacheWork,
     shared_desugar_counters: *zap.Desugarer.SharedCounters,
@@ -6339,6 +6317,7 @@ fn cachedOrExpandStagedStruct(
         interner,
         collector,
         diag_engine,
+        build_reader,
         compiled_executor,
         cache,
         artifact_alloc,
@@ -6385,6 +6364,7 @@ fn expandAndDesugarTopLevelProgram(
     interner: *ast.StringInterner,
     collector: *zap.Collector,
     diag_engine: *zap.DiagnosticEngine,
+    build_reader: ?*build_inputs.Reader,
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
@@ -6395,6 +6375,7 @@ fn expandAndDesugarTopLevelProgram(
 
     var macro_engine = zap.MacroEngine.init(alloc, interner, &collector.graph);
     defer macro_engine.deinit();
+    macro_engine.build_reader = build_reader;
     macro_engine.setCompiledExecutor(compiled_executor);
     const expanded = macro_engine.expandProgram(&top_program) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -6437,6 +6418,7 @@ fn expandAndDesugarStagedStruct(
     interner: *ast.StringInterner,
     collector: *zap.Collector,
     diag_engine: *zap.DiagnosticEngine,
+    build_reader: ?*build_inputs.Reader,
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
@@ -6465,6 +6447,7 @@ fn expandAndDesugarStagedStruct(
 
     var macro_engine = zap.MacroEngine.init(alloc, interner, &collector.graph);
     defer macro_engine.deinit();
+    macro_engine.build_reader = build_reader;
     macro_engine.setCompiledExecutor(compiled_executor);
     const expanded = macro_engine.expandProgram(&substituted) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -6516,6 +6499,7 @@ fn expandAndDesugarStagedStruct(
         interner,
         collector,
         diag_engine,
+        build_reader,
         compiled_executor,
         cache,
         dependency_key_allocator,
@@ -6548,6 +6532,7 @@ fn expandGraphImplsForProgram(
     interner: *ast.StringInterner,
     collector: *zap.Collector,
     diag_engine: *zap.DiagnosticEngine,
+    build_reader: ?*build_inputs.Reader,
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
@@ -6584,6 +6569,7 @@ fn expandGraphImplsForProgram(
 
         var macro_engine = zap.MacroEngine.init(alloc, interner, &collector.graph);
         defer macro_engine.deinit();
+        macro_engine.build_reader = build_reader;
         macro_engine.setCompiledExecutor(compiled_executor);
         const expanded = macro_engine.expandProgram(&impl_program) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;

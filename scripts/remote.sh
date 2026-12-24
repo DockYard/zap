@@ -21,9 +21,10 @@
 #                           `log zir-test/N` shows test N
 #   accept [NAME...]        acceptance scripts, script_fixtures/run_NAME.sh
 #   run [-j CORES] CMD...   any command, in the copied tree. It gets as many
-#                           cores as it says, 1 by default, and waits until they
-#                           are free. What it leaves in $TMPDIR is deleted when
-#                           it ends.
+#                           cores as it says, 1 by default, with 8 GB of memory
+#                           for each and 4 GB more, and waits until they are
+#                           free. What it leaves in $TMPDIR is deleted when it
+#                           ends.
 #   log [NAME]              print a log of the last runs, or list them
 #   mac zap                 build Zap for macOS there, copy it to tmp/mac/
 #   mac kernel              build the tests of the kernel and of the runtime's

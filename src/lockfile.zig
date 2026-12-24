@@ -7,6 +7,7 @@
 const std = @import("std");
 const atomic_publication = @import("atomic_publication.zig");
 const build_cache = @import("build_cache.zig");
+const build_inputs = @import("build_inputs.zig");
 const env = @import("env.zig");
 
 const io = std.Options.debug_io;
@@ -20,18 +21,14 @@ pub const LockEntry = struct {
     integrity: []const u8, // "sha256-..." or "–"
 };
 
-/// Owned zap.lock contents and parsed entries.
-///
-/// Each `LockEntry` string slice points into `content`; callers must keep the
-/// `OwnedLockfile` alive for as long as they use `entries`.
+/// The parsed entries of zap.lock. Their strings belong to the reader that has
+/// read the file.
 pub const OwnedLockfile = struct {
     allocator: std.mem.Allocator,
-    content: []u8,
     entries: []const LockEntry,
 
     pub fn deinit(self: *OwnedLockfile) void {
         self.allocator.free(self.entries);
-        self.allocator.free(self.content);
         self.* = undefined;
     }
 };
@@ -53,22 +50,22 @@ pub const ReadLockfileResult = union(enum) {
     }
 };
 
-pub const ReadLockfileError = std.mem.Allocator.Error || std.Io.Dir.ReadFileAllocError || error{
+pub const ReadLockfileError = build_inputs.Reader.ReadFileError || error{
     InvalidLockfile,
 };
 
 /// Read and parse zap.lock.
 pub fn readLockfile(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     project_root: []const u8,
 ) ReadLockfileError!ReadLockfileResult {
     const lock_path = try std.fs.path.join(alloc, &.{ project_root, "zap.lock" });
     defer alloc.free(lock_path);
-    const content = std.Io.Dir.cwd().readFileAlloc(io, lock_path, alloc, .limited(1024 * 1024)) catch |err| switch (err) {
+    const content = reader.readFile(lock_path, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => |read_err| return read_err,
     };
-    errdefer alloc.free(content);
 
     var entries: std.ArrayListUnmanaged(LockEntry) = .empty;
     errdefer entries.deinit(alloc);
@@ -89,7 +86,6 @@ pub fn readLockfile(
     const owned_entries = try entries.toOwnedSlice(alloc);
     return .{ .present = .{
         .allocator = alloc,
-        .content = content,
         .entries = owned_entries,
     } };
 }
@@ -120,9 +116,11 @@ fn parseLockEntryLine(line: []const u8) error{InvalidLockfile}!LockEntry {
     };
 }
 
-/// Write zap.lock from a list of resolved deps.
+/// Write zap.lock from a list of resolved deps. The build of `reader` depends
+/// on what it has written.
 pub fn writeLockfile(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     project_root: []const u8,
     entries: []const LockEntry,
 ) !void {
@@ -150,6 +148,7 @@ pub fn writeLockfile(
     }
 
     try build_cache.writeFileAtomic(alloc, lock_path, content.items);
+    try reader.recordWrittenFile(lock_path, content.items);
 }
 
 /// Find a lock entry by dep name.
@@ -790,14 +789,18 @@ test "readLockfile: distinguishes absent lockfile from malformed lockfile" {
     defer tmp_dir.cleanup();
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
 
-    const absent = try readLockfile(alloc, tmp_path);
-    try std.testing.expectEqual(std.meta.Tag(ReadLockfileResult).absent, std.meta.activeTag(absent));
+    {
+        var reader: build_inputs.Reader = .initUnkept(alloc, io);
+        const absent = try readLockfile(alloc, &reader, tmp_path);
+        try std.testing.expectEqual(std.meta.Tag(ReadLockfileResult).absent, std.meta.activeTag(absent));
+    }
 
     try tmp_dir.dir.writeFile(io, .{
         .sub_path = "zap.lock",
         .data = "missing\tfields\n",
     });
-    try std.testing.expectError(error.InvalidLockfile, readLockfile(alloc, tmp_path));
+    var reader: build_inputs.Reader = .initUnkept(alloc, io);
+    try std.testing.expectError(error.InvalidLockfile, readLockfile(alloc, &reader, tmp_path));
 }
 
 test "readLockfile: propagates infrastructure read failures" {
@@ -810,7 +813,8 @@ test "readLockfile: propagates infrastructure read failures" {
     try tmp_dir.dir.createDir(io, "zap.lock", .default_dir);
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
 
-    var result = readLockfile(alloc, tmp_path) catch |err| {
+    var reader: build_inputs.Reader = .initUnkept(alloc, io);
+    var result = readLockfile(alloc, &reader, tmp_path) catch |err| {
         try std.testing.expect(err != error.FileNotFound);
         try std.testing.expect(err != error.InvalidLockfile);
         return;
@@ -847,10 +851,12 @@ test "writeLockfile and readLockfile round-trip" {
         },
     };
 
-    try writeLockfile(alloc, tmp_path, entries);
+    var writing: build_inputs.Reader = .initUnkept(alloc, io);
+    try writeLockfile(alloc, &writing, tmp_path, entries);
 
     // Read it back
-    var read_result = try readLockfile(alloc, tmp_path);
+    var reader: build_inputs.Reader = .initUnkept(alloc, io);
+    var read_result = try readLockfile(alloc, &reader, tmp_path);
     defer read_result.deinit();
     const read_entries = switch (read_result) {
         .absent => return error.TestExpectedNonNull,
@@ -895,18 +901,21 @@ test "writeLockfile: overwrites existing" {
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
 
     // Write initial lockfile
-    try writeLockfile(alloc, tmp_path, &.{
+    var reader: build_inputs.Reader = .initUnkept(alloc, io);
+    try writeLockfile(alloc, &reader, tmp_path, &.{
         .{ .name = "old_dep", .source_type = "path", .url = ".", .resolved_ref = "-", .commit = "-", .integrity = "-" },
     });
 
     // Overwrite with new deps (simulates adding a dep)
-    try writeLockfile(alloc, tmp_path, &.{
+    try writeLockfile(alloc, &reader, tmp_path, &.{
         .{ .name = "old_dep", .source_type = "path", .url = ".", .resolved_ref = "-", .commit = "-", .integrity = "-" },
         .{ .name = "new_dep", .source_type = "git", .url = "url", .resolved_ref = "v2", .commit = "def456", .integrity = "sha256-y" },
     });
 
-    var read_result = try readLockfile(alloc, tmp_path);
+    // Who has written the file, knows what is in it now.
+    var read_result = try readLockfile(alloc, &reader, tmp_path);
     defer read_result.deinit();
+    for (reader.dependencies.items) |dependency| try std.testing.expectEqual(null, try dependency.change(alloc, io, null));
     const entries = switch (read_result) {
         .absent => return error.TestExpectedNonNull,
         .present => |lockfile| lockfile.entries,

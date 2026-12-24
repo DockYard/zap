@@ -2,6 +2,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const scope = @import("scope.zig");
 const ast_data = @import("ast_data.zig");
+const build_inputs = @import("build_inputs.zig");
 const ctfe = @import("ctfe.zig");
 const ir = @import("ir.zig");
 const macro_eval_mod = @import("macro_eval.zig");
@@ -112,6 +113,9 @@ pub const MacroEngine = struct {
     /// registered here, expansion must use compiled CTFE and must not
     /// fall back to the tree-walking evaluator on failure.
     compiled_executor: ?*CompiledMacroExecutor = null,
+    /// The build that this expansion is part of, if there is one. It reads
+    /// for the macros, so it knows what its program depends on.
+    build_reader: ?*build_inputs.Reader = null,
     /// Tracks which `@before_compile` callbacks have already fired
     /// for each struct scope. The callback runs at most once per
     /// struct per `expandProgram` invocation; subsequent expansion
@@ -2110,6 +2114,7 @@ pub const MacroEngine = struct {
         setup: SelectedMacroEnvSetup,
     ) void {
         env.compiled_program = self.compiledProgram();
+        env.build_reader = self.build_reader;
         env.struct_ctx = .{
             .graph = self.graph,
             .interner = self.interner,
@@ -2232,6 +2237,7 @@ pub const MacroEngine = struct {
         var env = macro_eval_mod.Env.init(self.allocator, guard_store);
         defer env.deinit();
         env.compiled_program = self.compiledProgram();
+        env.build_reader = self.build_reader;
         env.struct_ctx = .{
             .graph = self.graph,
             .interner = self.interner,
@@ -3043,6 +3049,7 @@ pub const MacroEngine = struct {
         interpreter.interner = self.interner;
         interpreter.current_struct_scope = self.current_struct_scope;
         interpreter.capabilities = family.required_caps;
+        interpreter.build_reader = self.build_reader;
         interpreter.steps_remaining = interpreter.step_budget;
 
         var result = interpreter.evalFunction(function_id, compiled_args) catch |err| {
@@ -8853,6 +8860,58 @@ test "capability: declaration macro read_file resolves relative to macro source"
     for (engine.errors.items) |err| {
         try std.testing.expect(std.mem.indexOf(u8, err.message, "read_file") == null);
     }
+}
+
+test "a build knows which files its macros have read, and where they have found none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const asset_name = "zap_build_reader_asset.txt";
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = asset_name, .data = "asset" });
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+
+    // The file lies beside the source of the macros. A macro reads it for
+    // another one.
+    const macros_decl = try std.fmt.allocPrint(alloc,
+        \\  pub macro inner_io() {{
+        \\    read_file("{s}")
+        \\  }}
+        \\
+        \\  pub macro outer_io() {{
+        \\    inner_io()
+        \\  }}
+    , .{asset_name});
+    const source = try buildCapTestSource(alloc, macros_decl, "outer_io()");
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var parser = Parser.initWithSharedInterner(alloc, source, &interner, 0);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+    try collector.graph.registerSourceFileWithContent(0, try std.fs.path.join(alloc, &.{ tmp_path, "macros.zap" }), source);
+    try inferCapabilitiesForTest(alloc, &collector, parser.interner);
+
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
+    var engine = MacroEngine.init(alloc, parser.interner, &collector.graph);
+    defer engine.deinit();
+    engine.build_reader = &reader;
+    _ = try engine.expandProgram(&program);
+
+    try std.testing.expectEqual(@as(usize, 0), engine.errors.items.len);
+    try std.testing.expectEqualDeep(&[_]build_inputs.Dependency{
+        .{ .file = .{ .path = asset_name, .content_digest = null } },
+        .{ .file = .{
+            .path = try std.fs.path.join(alloc, &.{ tmp_path, asset_name }),
+            .content_digest = build_inputs.contentDigest("asset"),
+        } },
+    }, reader.compile_time.items);
 }
 
 test "macro eval rejects bare underscore-prefixed call in macro body" {
