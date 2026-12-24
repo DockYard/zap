@@ -132,6 +132,42 @@ pub struct BranchValuesTest {
     }
   }
 
+  describe("what a try gives is given back once") {
+    test("a list, whether the body raises or not") {
+      assert(rescued_list(1) == 2183)
+      assert(rescued_list(-1) == 1183)
+    }
+
+    test("a map") {
+      assert(rescued_map(1) == 1183)
+      assert(rescued_map(-1) == 2183)
+    }
+
+    test("a list of strings") {
+      assert(rescued_texts(1) == "t1 t2")
+      assert(rescued_texts(-1) == "none")
+    }
+
+    test("a struct with a list") {
+      assert(rescued_basket(1) == 2183)
+      assert(rescued_basket(-1) == 1183)
+    }
+
+    test("a variable of the body") {
+      assert(rescued_variable(1) == 3183)
+      assert(rescued_variable(-1) == 1183)
+    }
+
+    test("that is the result of the function") {
+      assert(List.length(rescued_result(1)) == 2)
+      assert(List.length(rescued_result(-1)) == 1)
+    }
+
+    test("many times") {
+      assert(rescued_rounds(50, 0) == 50 * 1000 + 25 * 1000 + 50 * 183)
+    }
+  }
+
   describe("a branch inside") {
     test("a function that calls itself") {
       assert(collected(10) == 330)
@@ -367,5 +403,102 @@ pub struct BranchValuesTest {
       List.length(one) * 10 + List.length(other)
     })
     List.get(lengths, 0) + List.get(lengths, 1)
+  }
+
+  # New lists of the same size show whether one was freed that is still there.
+  fn others() -> i64 {
+    first = [9, 9]
+    second = [8, 8]
+    third = [7, 7]
+    List.at(first, 0) * 10 + List.at(second, 0) * 10 + List.at(third, 0) + List.length(second) * 3
+  }
+
+  fn checked(number :: i64) -> i64 {
+    if number < 0 { raise "negative" } else { number * 2 }
+  }
+
+  fn doubled(numbers :: [i64]) -> [i64] {
+    [checked(List.at(numbers, 0)), checked(List.at(numbers, 1))]
+  }
+
+  fn rescued_list(seed :: i64) -> i64 {
+    numbers = [seed, 2]
+    made = try {
+      doubled(numbers)
+    } rescue {
+      _ -> [0]
+    }
+    List.length(made) * 1000 + others()
+  }
+
+  fn scored(numbers :: [i64]) -> %{i64 => i64} {
+    key = List.at(numbers, 0)
+    value = checked(key)
+    %{key => value}
+  }
+
+  fn rescued_map(seed :: i64) -> i64 {
+    numbers = [seed, 2]
+    made = try {
+      scored(numbers)
+    } rescue {
+      _ -> %{1 => 1, 2 => 2}
+    }
+    Map.size(made) * 1000 + others()
+  }
+
+  fn told(numbers :: [i64]) -> [String] {
+    ["t#{checked(List.at(numbers, 0)) / 2}", "t#{checked(List.at(numbers, 1)) / 2}"]
+  }
+
+  fn rescued_texts(seed :: i64) -> String {
+    numbers = [seed, 2]
+    made = try {
+      told(numbers)
+    } rescue {
+      _ -> ["none"]
+    }
+    String.join(made, " ")
+  }
+
+  fn packed(numbers :: [i64]) -> BranchValuesTest.Basket {
+    %BranchValuesTest.Basket{items: doubled(numbers), owner: "packed"}
+  }
+
+  fn rescued_basket(seed :: i64) -> i64 {
+    numbers = [seed, 2]
+    made = try {
+      packed(numbers)
+    } rescue {
+      _ -> %BranchValuesTest.Basket{items: [0], owner: "none"}
+    }
+    List.length(made.items) * 1000 + others()
+  }
+
+  fn rescued_variable(seed :: i64) -> i64 {
+    numbers = [seed, 2]
+    made = try {
+      first = doubled(numbers)
+      List.push(first, List.length(numbers))
+    } rescue {
+      _ -> [0]
+    }
+    List.length(made) * 1000 + others()
+  }
+
+  fn rescued_result(seed :: i64) -> [i64] {
+    numbers = [seed, 2]
+    try {
+      doubled(numbers)
+    } rescue {
+      _ -> [0]
+    }
+  }
+
+  fn rescued_rounds(times :: i64, seen :: i64) -> i64 {
+    case times {
+      0 -> seen
+      _ -> rescued_rounds(times - 1, seen + rescued_list(1 - Integer.remainder(times, 2) * 2))
+    }
   }
 }
