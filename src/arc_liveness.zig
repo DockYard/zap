@@ -4142,74 +4142,10 @@ pub const DefList = struct {
 /// not collected here — the recursive walk visits them.
 pub fn collectDefs(instr: ir.Instruction) DefList {
     var out: DefList = .{};
+    if (ir.primaryDefinedLocal(&instr)) |local| out.append(local);
     switch (instr) {
-        .const_int => |x| out.append(x.dest),
-        .const_float => |x| out.append(x.dest),
-        .const_string => |x| out.append(x.dest),
-        .const_bool => |x| out.append(x.dest),
-        .const_atom => |x| out.append(x.dest),
-        .const_nil => |x| out.append(x),
-        .local_get => |x| out.append(x.dest),
-        .borrow_value => |x| out.append(x.dest),
-        .copy_value => |x| out.append(x.dest),
-        .local_set => |x| out.append(x.dest),
-        .move_value => |x| out.append(x.dest),
-        .share_value => |x| out.append(x.dest),
-        .param_get => |x| out.append(x.dest),
-        .tuple_init => |x| out.append(x.dest),
-        .list_init => |x| out.append(x.dest),
-        .list_cons => |x| out.append(x.dest),
-        .map_init => |x| out.append(x.dest),
-        .struct_init => |x| out.append(x.dest),
-        .union_init => |x| out.append(x.dest),
-        // `box_as_protocol` defines the box (a `ProtocolBox` value) that
-        // OWNS its heap-allocated inner. Without this arm the box dest is
-        // invisible to `identifyArcLocals` (which flags ARC-managed
-        // locals by walking `collectDefs` and consulting
-        // `local_ownership[def]`), so the box is never owned-at-ret and
-        // its scope-exit drop is never scheduled — leaking the inner the
-        // construction-site `allocAny` produced (G-box, round 2).
-        .box_as_protocol => |x| out.append(x.dest),
-        .enum_literal => |x| out.append(x.dest),
-        .field_get => |x| out.append(x.dest),
-        .index_get => |x| out.append(x.dest),
-        .list_len_check => |x| out.append(x.dest),
-        .list_get => |x| out.append(x.dest),
-        .list_is_not_empty => |x| out.append(x.dest),
-        .list_head, .list_tail => |x| out.append(x.dest),
-        .map_has_key => |x| out.append(x.dest),
-        .map_get => |x| out.append(x.dest),
-        .binary_op => |x| out.append(x.dest),
-        .unary_op => |x| out.append(x.dest),
-        .call_direct => |x| out.append(x.dest),
-        .call_named => |x| out.append(x.dest),
-        .call_closure => |x| out.append(x.dest),
-        .call_dispatch => |x| out.append(x.dest),
-        .call_builtin => |x| out.append(x.dest),
-        .try_call_named => |x| {
-            out.append(x.dest);
-            if (x.payload_local) |payload_local| out.append(payload_local);
-        },
-        .error_catch => |x| out.append(x.dest),
-        .unwrap_error_union => |x| out.append(x.dest),
-        .if_expr => |x| out.append(x.dest),
-        .case_block => |x| out.append(x.dest),
-        .switch_literal => |x| out.append(x.dest),
-        .union_switch => |x| out.append(x.dest),
-        .match_atom => |x| out.append(x.dest),
-        .match_variant_tag => |x| out.append(x.dest),
-        .variant_payload_get => |x| out.append(x.dest),
-        .match_int => |x| out.append(x.dest),
-        .match_float => |x| out.append(x.dest),
-        .match_string => |x| out.append(x.dest),
-        .match_type => |x| out.append(x.dest),
-        .make_closure => |x| out.append(x.dest),
-        .capture_get => |x| out.append(x.dest),
-        .optional_unwrap => |x| out.append(x.dest),
-        .bin_len_check => |x| out.append(x.dest),
+        .try_call_named => |x| if (x.payload_local) |payload_local| out.append(payload_local),
         .bin_read_int => |x| out.append(x.dest),
-        .bin_read_float => |x| out.append(x.dest),
-        .bin_slice => |x| out.append(x.dest),
         .bin_read_utf8 => |x| {
             out.append(x.dest_valid);
             out.append(x.dest_codepoint);
