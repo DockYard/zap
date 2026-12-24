@@ -44,6 +44,35 @@ pub struct FunctionHeadMatchTest {
     }
   }
 
+  # A clause numbers its names from the first one on. The first name of one
+  # clause and the first name of the next are different variables all the same.
+  describe("the clauses of a function that bind different things in one place") {
+    test("a list and then a number") {
+      assert(List.length(list_then_number(0)) == 5)
+      assert(List.length(list_then_number(1)) == 2)
+    }
+
+    test("a number and then a list") {
+      assert(number_then_list(0) == 2)
+      assert(number_then_list(1) == 3)
+    }
+
+    test("a map and then a number") {
+      assert(map_then_number(:map, 1) == 21)
+      assert(map_then_number(:other, 4) == 4)
+    }
+
+    test("a struct with a list and then a number") {
+      assert(struct_then_number(0) == 3)
+      assert(struct_then_number(4) == 4)
+    }
+
+    test("in their heads") {
+      assert(heads_with_list_and_number([7, 8], 0) == 8)
+      assert(heads_with_list_and_number([7, 8], 5) == 3)
+    }
+  }
+
   describe("a struct pattern in a checked function head -- leak freedom") {
     # `assert_no_leaks` observes the releases under `Memory.Tracking`; it is a
     # documented no-op under the refcounted `Memory.ARC` corpus manager.
@@ -113,6 +142,64 @@ pub struct FunctionHeadMatchTest {
 
   fn children_of(%FunctionHeadMatchTest.Node{kind: :branch, children: children} :: FunctionHeadMatchTest.Node) -> [i64] {
     children
+  }
+
+  fn list_then_number(0 :: i64) -> [i64] {
+    items = [1, 2, 3]
+    other = items
+    longer = List.push(other, 4)
+    List.push(longer, List.length(items))
+  }
+
+  fn list_then_number(count :: i64) -> [i64] {
+    next = count + 1
+    again = next
+    [next, again]
+  }
+
+  fn number_then_list(0 :: i64) -> i64 {
+    next = 1
+    again = next
+    next + again
+  }
+
+  fn number_then_list(count :: i64) -> i64 {
+    items = [count, 2]
+    longer = List.push(items, 3)
+    List.length(longer)
+  }
+
+  fn map_then_number(:map, count :: i64) -> i64 {
+    items = %{1 => count}
+    more = Map.put(items, 2, 3)
+    Map.size(more) * 10 + Map.size(items)
+  }
+
+  fn map_then_number(_ :: Atom, count :: i64) -> i64 {
+    next = count
+    again = next
+    again
+  }
+
+  fn struct_then_number(0 :: i64) -> i64 {
+    node = %FunctionHeadMatchTest.Node{kind: :branch, children: [1, 2, 3]}
+    other = node
+    List.length(other.children)
+  }
+
+  fn struct_then_number(count :: i64) -> i64 {
+    next = count
+    next
+  }
+
+  fn heads_with_list_and_number([_head | rest] :: [i64], 0 :: i64) -> i64 {
+    others = rest
+    List.head(others)
+  }
+
+  fn heads_with_list_and_number(values :: [i64], count :: i64) -> i64 {
+    longer = List.push(values, count)
+    List.length(longer)
   }
 }
 
