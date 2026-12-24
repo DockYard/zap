@@ -48,6 +48,10 @@
 #   16) Two scripts, and two single test files, with the same text in different
 #      directories (#591). Their macros read the files beside them, but the
 #      second one used to get the program of the first.
+#   17) A memory manager and a source of the kernel that are replaced by a file
+#      of the same size and time (#590), as `cp -p` does with files of
+#      reproducible archives. zap compiled them again, but the Zig compiler took
+#      the text of the old file from its own cache.
 #
 # A compiler that is to have an input changed under it is stopped (SIGSTOP)
 # once it has read the input, and goes on after the change. If it has finished
@@ -899,6 +903,45 @@ copies_of_scripts_and_single_tests() {
   check_copies "test file" cached_inputs_test.zap test
 }
 
+# ---------------------------------------------------------------------------
+# 17) Zig sources of the same size and time
+# ---------------------------------------------------------------------------
+
+announce_with_old_time() {
+  # announce_with_old_time <file> <function> <name> — the function prints that
+  # name, and nothing but the content of the file changes when the name before
+  # was as long.
+  local original="$section_dir/original_$(basename "$1")"
+  [ -f "$original" ] || cp "$1" "$original"
+  cat "$original" >"$1"
+  announce "$1" "$2" "$3"
+  touch -t 202601010000 "$1"
+}
+
+check_old_time() {
+  # check_old_time <what> <file> <function> <name>...
+  local what=$1 file=$2 function=$3 name
+  shift 3
+  for name in "$@"; do
+    announce_with_old_time "$file" "$function" "$name"
+    run_project
+    expect_line "$what of the same size and time is compiled ($name)" "$name: changed"
+  done
+}
+
+zig_sources_with_their_old_times() {
+  local manager_function="fn arcInit(" kernel_function="export fn zap_proc_runtime_init("
+  copy_library
+  local manager="$library/src/memory/arc/manager.zig" kernel="$library/src/runtime/concurrency/abi.zig"
+  copy_project cached_inputs_project
+  check_old_time "a manager" "$manager" "$manager_function" red dog
+  check_old_time "a kernel source" "$kernel" "$kernel_function" cat sun
+  stop_project_daemons "$project"
+  export ZAP_NO_MANIFEST_DAEMON=1
+  check_old_time "without a daemon, a manager" "$manager" "$manager_function" one two
+  check_old_time "without a daemon, a kernel source" "$kernel" "$kernel_function" six ten
+}
+
 start_section changes_between_builds
 start_section changes_during_a_build
 start_section changes_under_a_daemon
@@ -915,6 +958,7 @@ start_section managers_of_scripts_and_single_tests
 start_section functions_of_the_manifest
 start_section two_targets_with_one_program_name
 start_section copies_of_scripts_and_single_tests
+start_section zig_sources_with_their_old_times
 
 if ! finish_sections; then
   echo "cached program inputs acceptance: FAIL"
