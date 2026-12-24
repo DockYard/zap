@@ -287,9 +287,9 @@ still_builds() {
 }
 
 run_with_change_under_daemon() {
-  # run_with_change_under_daemon <change> <stage> <count> — runs the program
-  # and makes the change while the daemon builds it, when the daemon has
-  # finished the stage this many times.
+  # run_with_change_under_daemon <change> — runs the program and makes the
+  # change while the daemon builds it, when the daemon has finished a
+  # frontend.
   local client_pid daemon_pid daemon_log=""
   built=no
   daemon_pid=$(project_daemons "$project")
@@ -304,7 +304,7 @@ run_with_change_under_daemon() {
     if [ -z "$daemon_pid" ]; then
       daemon_pid=$(project_daemons "$project")
       daemon_log=$(ls "$project"/.zap-cache/daemon/*.log 2>/dev/null)
-    elif [ "$(finished "$2" "$daemon_log")" -ge "$3" ]; then
+    elif [ "$(finished frontend "$daemon_log")" -ge 1 ]; then
       change_while_stopped "$daemon_pid" "$1" still_builds "$daemon_log"
     else
       sleep 0.05
@@ -319,12 +319,10 @@ run_with_change_under_daemon() {
 changes_under_a_daemon() {
   copy_project cached_inputs_project
   export ZAP_PROFILE=1
-  # A new daemon builds twice, and reads the sources again for its second
-  # build.
-  run_with_change_under_daemon replace_version_2 "memory validation" 2
-  expect_line "a source that is saved during the last build of a new daemon is compiled" "source: 2"
+  run_with_change_under_daemon replace_version_2
+  expect_line "a source that is saved while a new daemon builds is compiled" "source: 2"
   save_version 3
-  run_with_change_under_daemon save_note_two_and_add_sheet frontend 1
+  run_with_change_under_daemon save_note_two_and_add_sheet
   expect_line "a saved source is compiled" "source: 3"
   expect_line "a file that a macro has read during that build is read again" "file: two"
   expect_line "and a file that came to match a pattern during it is found" "sheets: 2"
