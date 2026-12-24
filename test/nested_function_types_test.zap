@@ -149,6 +149,18 @@ pub struct NestedFunctionTypesTest.Outer {
     _fillers = NestedFunctionTypesTest.Outer.fillers(first)
     List.length(numbers) * 1000 + List.get(numbers, 0) * 100 + List.length(extra) * 10 + List.length(values)
   }
+
+  @doc = """
+    Closures that a closure calls. A parameter for a function has a type
+    variable, but the closure is compiled once, with the function around it: the
+    empty list is one of numbers, as it is outside.
+    """
+
+  pub fn closures_and_empty_list(number :: i64) -> i64 {
+    thunks = [fn() -> i64 { 6 }, fn() -> i64 { 10 }]
+    results = Enum.map(thunks, fn(thunk :: fn() -> i64) -> i64 { thunk() + Enum.count([]) })
+    List.get(results, 0) * 100 + List.get(results, 1) + number
+  }
 }
 
 pub struct NestedFunctionTypesTest {
@@ -186,6 +198,10 @@ pub struct NestedFunctionTypesTest {
 
     test("a nested function in a nested function") {
       assert(NestedFunctionTypesTest.Outer.three_deep(5) == 572)
+    }
+
+    test("an empty list in a closure that takes a closure") {
+      assert(NestedFunctionTypesTest.Outer.closures_and_empty_list(5) == 615)
     }
   }
 }
