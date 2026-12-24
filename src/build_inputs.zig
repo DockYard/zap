@@ -1089,6 +1089,24 @@ fn fileSystemTime(io: Io, directory: []const u8) Reader.InitError!i128 {
     return (try file.stat(io)).mtime.nanoseconds;
 }
 
+/// What follows `directory` in `path`, or null when the path does not lead into
+/// the directory. That compares the text, so both have to be real paths.
+pub fn pathInDirectory(directory: []const u8, path: []const u8) ?[]const u8 {
+    const directory_name = std.mem.trimEnd(u8, directory, std.fs.path.sep_str);
+    if (!std.mem.startsWith(u8, path, directory_name)) return null;
+    const rest = path[directory_name.len..];
+    return if (rest.len > 1 and rest[0] == std.fs.path.sep) rest[1..] else null;
+}
+
+test "a path leads into a directory, and not into one whose name is longer" {
+    try testing.expectEqualStrings("io.zap", pathInDirectory("/zap/lib", "/zap/lib/io.zap").?);
+    try testing.expectEqualStrings("zap/map.zap", pathInDirectory("/zap/lib/", "/zap/lib/zap/map.zap").?);
+    try testing.expectEqualStrings("zap", pathInDirectory("/", "/zap").?);
+    for ([_][]const u8{ "/zap/lib", "/zap/lib/", "/zap/library/io.zap", "/zap", "/other/lib/io.zap" }) |path| {
+        try testing.expectEqual(null, pathInDirectory("/zap/lib", path));
+    }
+}
+
 /// `path` without the parts that say "here", which spell one file in several
 /// ways ("./lib//a.zap" and "lib/a.zap").
 fn withoutCurrentDirectories(allocator: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]const u8 {
