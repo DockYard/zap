@@ -2500,8 +2500,9 @@ pub const type_name_spelling = struct {
 /// Types that share a definition share its name. Those are the types that only
 /// the literal tag of a tuple tells apart: `{:ok, i64}`, `{:error, i64}` and
 /// `{Atom, i64}` are the same pair at run time, and the checker takes the first
-/// two where the third is expected. A union of tagged tuples has a variant for
-/// each tag, so its name keeps them.
+/// two where the third is expected. A union of tagged tuples is not among them.
+/// It has a variant for each tag, and every such union has a definition of its
+/// own, so its name keeps all tags in it.
 ///
 /// The caller owns the returned slice. Structural type graphs are traversed
 /// with explicit depth and node budgets, so pathological names fail with
@@ -2579,7 +2580,8 @@ const TypeNameWalker = struct {
     depth: usize = 0,
     name: std.ArrayListUnmanaged(u8) = .empty,
 
-    /// Which tuples keep their literal tag in the name.
+    /// Which tuples keep their literal tag in the name: those in a union of
+    /// tagged tuples, or all of them.
     const TupleTags = enum { in_unions, everywhere };
 
     fn init(
@@ -2659,17 +2661,14 @@ const TypeNameWalker = struct {
 
     /// `(i64|String)`. The brackets are there wherever a union is.
     fn appendUnion(self: *TypeNameWalker, members: []const TypeId) TypeMangleError!void {
-        const keeps_tags = self.store.areTaggedTuples(members);
+        const outer_tuple_tags = self.tuple_tags;
+        defer self.tuple_tags = outer_tuple_tags;
+        if (self.store.areTaggedTuples(members)) self.tuple_tags = .everywhere;
+
         try self.append("(");
         for (members, 0..) |member, index| {
             if (index > 0) try self.append("|");
-            if (keeps_tags) {
-                try self.enter();
-                defer self.leave();
-                try self.appendTupleWithTag(self.store.getType(member).tuple);
-            } else {
-                try self.appendType(member);
-            }
+            try self.appendType(member);
         }
         try self.append(")");
     }
@@ -17952,10 +17951,15 @@ test "the name of a definition leaves out what only the checker knows" {
     }
     try std.testing.expectEqualStrings("({Atom,i64}|Nil)", try types.definitionNameOf(try types.unionOf(&.{ ok, TypeStore.NIL })));
 
-    // A union of tagged tuples has a variant for each tag.
+    // A union of tagged tuples has a variant for each tag, and a definition of
+    // its own. So has what holds it.
     try std.testing.expectEqualStrings("({:ok,i64}|{:error,i64})", try types.definitionNameOf(try types.unionOf(&.{ ok, failed })));
     const nested = try types.unionOf(&.{ try types.taggedTuple("reply", &.{ok}), try types.taggedTuple("two words", &.{}) });
-    try std.testing.expectEqualStrings("({:reply,{Atom,i64}}|{:two%20words})", try types.definitionNameOf(nested));
+    try std.testing.expectEqualStrings("({:reply,{:ok,i64}}|{:two%20words})", try types.definitionNameOf(nested));
+    try std.testing.expectEqualStrings(
+        "Option({({:reply,{:ok,i64}}|{:two%20words}),{Atom,i64}})",
+        try types.definitionNameOf(try types.applied("Option", &.{try types.tuple(&.{ nested, ok })})),
+    );
 
     // What a function may raise is no part of its type definition either.
     const raising = try types.store.addFunctionTypeWithEffectAndRow(&.{}, TypeStore.I64, null, .shared, true, null, &.{types.declaration("Foo")});

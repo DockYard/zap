@@ -212,9 +212,10 @@ All new ids are non-exhaustive `enum(u32) { _ }`, not bare `u32`, so that an `Im
     backend errors and symbols, and the protocol of an instance is what stands before its `(`.
   - `List` and `Map` have their element types, integers and floats their width, and `usize` and `isize` their own names.
   - The name of a type definition leaves out the literal tag of a tuple, because `{:ok, i64}` is a `{Atom, i64}` at run
-    time and the checker takes one for the other. A union of tagged tuples keeps the tags: its definition has a variant
-    for each. The name of a specialized function (`types.specializedFunctionName`) keeps every tag, because overloads
-    are selected by them.
+    time and the checker takes one for the other. A union of tagged tuples keeps every tag in it: each such union has a
+    definition of its own, with a variant for each tag. The name of a specialized function
+    (`types.specializedFunctionName`) keeps every tag, because a call in its body that names its struct selects its
+    clause in each specialization.
 
   A decoder exists only in tests, for the round-trip property. `build_cache.zig` `identity_version` is 9 since then.
 - **Fingerprint.** The first 16 bytes of SHA-256 over the encoder's bytes, stored as `[2]u64` so 32-bit targets keep
