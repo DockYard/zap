@@ -1027,13 +1027,17 @@ pub fn rewriteProtocolBoxReleases(
     // closure that is called but not consumed) is NEITHER move-consumed NOR a
     // binding target, so it correctly stays a transient `.protocol_box_retain`
     // — cloning it there would leak.
-    var move_consumed: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
-    defer move_consumed.deinit(allocator);
-    try collectMoveConsumedLocals(allocator, function, &move_consumed);
+    //
+    // Whatever else takes a copy of the box over does the same: a tuple, a
+    // struct, a list, a union, another box, and the caller or the branch that a
+    // function or an arm hands it to.
+    var taken_over: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
+    defer taken_over.deinit(allocator);
+    try collectTakenOverLocals(allocator, function, &taken_over);
 
     for (function.body) |*block_const| {
         const block: *ir.Block = @constCast(block_const);
-        try rewriteProtocolBoxReleasesInStream(allocator, function, @constCast(block.instructions), &binding_targets, &move_consumed);
+        try rewriteProtocolBoxReleasesInStream(allocator, function, @constCast(block.instructions), &binding_targets, &taken_over);
     }
 }
 
@@ -1079,16 +1083,17 @@ fn collectBoundLocals(
     if (ctx.err) |err| return err;
 }
 
-/// Collect every local whose ownership is TRANSFERRED by a `.move` anywhere in
-/// the function body (walking nested control-flow streams): the `source` of a
-/// `move_value`, a `.move` argument of any call/dispatch, or a
-/// receiver-consuming protocol dispatch's receiver. Used by
+/// Collect every local that something takes over, anywhere in the function body
+/// (walking nested control-flow streams): the `source` of a `move_value`, a
+/// `.move` argument of any call/dispatch, a receiver-consuming protocol
+/// dispatch's receiver, what goes into a tuple, a struct, a list, a union or
+/// another box, and what leaves the function or an arm of a branch. Used by
 /// `rewriteProtocolBoxReleases` to recognise a `.persistent` box retain whose
-/// value is a genuine SECOND OWNER because a move-consumer frees its inner —
-/// the complement of `collectBoundLocals` (a value bound to a named
+/// value is a genuine SECOND OWNER because whoever took it over frees its
+/// inner — the complement of `collectBoundLocals` (a value bound to a named
 /// local). A box value that is only BORROWED (a `.share`/`.borrow` receiver)
 /// is neither and stays a transient `.protocol_box_retain`.
-fn collectMoveConsumedLocals(
+fn collectTakenOverLocals(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     out: *std.AutoHashMapUnmanaged(ir.LocalId, void),
@@ -1119,10 +1124,43 @@ fn collectMoveConsumedLocals(
                 .call_closure => |c| self.recordMoveArgs(c.args, c.arg_modes),
                 .call_dispatch => |c| self.recordMoveArgs(c.args, c.arg_modes),
                 .call_builtin => |c| self.recordMoveArgs(c.args, c.arg_modes),
-                .try_call_named => |c| self.recordMoveArgs(c.args, c.arg_modes),
                 .protocol_dispatch => |pd| {
                     self.recordMoveArgs(pd.args, pd.arg_modes);
                     if (pd.receiver_consuming) self.record(pd.receiver);
+                },
+                .tuple_init => |init| for (init.elements) |element| self.record(element),
+                .list_init => |init| for (init.elements) |element| self.record(element),
+                .list_cons => |cons| {
+                    self.record(cons.head);
+                    self.record(cons.tail);
+                },
+                .struct_init => |init| for (init.fields) |field| self.record(field.value),
+                .union_init => |init| self.record(init.value),
+                .box_as_protocol => |box| self.record(box.value),
+                .ret => |ret| if (ret.value) |value| self.record(value),
+                .cond_return => |ret| if (ret.value) |value| self.record(value),
+                .case_break => |leave| if (leave.value) |value| self.record(value),
+                .if_expr => |branch| {
+                    if (branch.then_result) |result| self.record(result);
+                    if (branch.else_result) |result| self.record(result);
+                },
+                .switch_literal => |branch| {
+                    for (branch.cases) |case| if (case.result) |result| self.record(result);
+                    if (branch.default_result) |result| self.record(result);
+                },
+                .case_block => |branch| {
+                    for (branch.arms) |arm| if (arm.result) |result| self.record(result);
+                    if (branch.default_result) |result| self.record(result);
+                },
+                .switch_return => |branch| {
+                    for (branch.cases) |case| if (case.return_value) |result| self.record(result);
+                    if (branch.default_result) |result| self.record(result);
+                },
+                .union_switch => |branch| if (branch.else_result) |result| self.record(result),
+                .try_call_named => |c| {
+                    self.recordMoveArgs(c.args, c.arg_modes);
+                    if (c.handler_result) |result| self.record(result);
+                    if (c.success_result) |result| self.record(result);
                 },
                 else => {},
             }
@@ -1139,12 +1177,12 @@ fn rewriteProtocolBoxReleasesInStream(
     function: *const ir.Function,
     stream: []ir.Instruction,
     binding_targets: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-    move_consumed: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
+    taken_over: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
 ) std.mem.Allocator.Error!void {
     const Ctx = struct {
         function: *const ir.Function,
         binding_targets: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-        move_consumed: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
+        taken_over: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
 
         fn visit(self: *@This(), instr: *const ir.Instruction) error{OutOfMemory}!ExplicitWalkControl {
             const instr_ptr: *ir.Instruction = @constCast(instr);
@@ -1195,12 +1233,15 @@ fn rewriteProtocolBoxReleasesInStream(
                             // new-owner SHARE (clone under no-REFCOUNT_V1) when
                             // its value is a real second owner: either bound to
                             // a named local (a `local_set.value`, e.g.
-                            // `also = add5`) OR MOVE-consumed — moved into a
+                            // `also = add5`) OR taken over — moved into a
                             // consuming callee / receiver-consuming dispatch
                             // while the aggregate slot it was copied from is
                             // also dropped (e.g. `next_state` copied out of the
                             // `{:cont, ...}` tuple and moved into `Enum`'s
-                            // `dispose_and_return`). Both reach a genuine second
+                            // `dispose_and_return`), put into another value, or
+                            // handed out of an arm or the function while the
+                            // name it was copied from is dropped there. All of
+                            // them reach a genuine second
                             // free, so under a clone-on-share manager the retain
                             // must CLONE — mirroring the non-boxed `.persistent`
                             // path (`shareAnyPersistent`). A `.persistent`
@@ -1210,7 +1251,7 @@ fn rewriteProtocolBoxReleasesInStream(
                             // `.protocol_box_retain`; cloning it would leak.
                             const box_kind: ir.RetainKind = switch (ret.kind) {
                                 .persistent => if (self.binding_targets.contains(ret.value) or
-                                    self.move_consumed.contains(ret.value))
+                                    self.taken_over.contains(ret.value))
                                     .protocol_box_share
                                 else
                                     .protocol_box_retain,
@@ -1233,7 +1274,7 @@ fn rewriteProtocolBoxReleasesInStream(
 
     var walker = ExplicitInstructionWalker.init(allocator);
     defer walker.deinit();
-    var ctx = Ctx{ .function = function, .binding_targets = binding_targets, .move_consumed = move_consumed };
+    var ctx = Ctx{ .function = function, .binding_targets = binding_targets, .taken_over = taken_over };
     _ = try walker.walkStream(stream, &ctx, Ctx.visit);
 }
 
