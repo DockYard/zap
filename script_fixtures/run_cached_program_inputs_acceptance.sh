@@ -150,8 +150,8 @@ change_while_stopped() {
   shift 2
   kill -STOP "$pid"
   if ! "$@"; then
-    echo "  FAIL: the build had finished before it was stopped"
-    fail=1
+    output=$(cat "${daemon_log:-${watch_log:-$build_log}}")
+    report_failure "the build is stopped before it has finished" "it was not"
   fi
   "$change"
   kill -CONT "$pid"
@@ -316,11 +316,21 @@ run_with_change_under_daemon() {
   [ "$built" = yes ] || report_failure "the daemon builds the program" "it did not"
 }
 
+await_idle_daemon() {
+  # await_idle_daemon — a client leaves its daemon a last request, to look
+  # whether anything has changed since. A change that is saved before then is
+  # compiled by that request, and not by the next client's.
+  while ls "$project"/.zap-cache/daemon/*.req >/dev/null 2>&1; do
+    sleep 0.05
+  done
+}
+
 changes_under_a_daemon() {
   copy_project cached_inputs_project
   export ZAP_PROFILE=1
   run_with_change_under_daemon replace_version_2
   expect_line "a source that is saved while a new daemon builds is compiled" "source: 2"
+  await_idle_daemon
   save_version 3
   run_with_change_under_daemon save_note_two_and_add_sheet
   expect_line "a saved source is compiled" "source: 3"
