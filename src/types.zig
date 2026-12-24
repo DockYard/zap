@@ -9159,8 +9159,6 @@ pub const TypeChecker = struct {
         }
     }
 
-
-
     /// Recursively traverse statements to infer and record binding types.
     /// Handles nested blocks, case expressions, and if expressions that
     /// may contain assignments in macro-generated test function bodies.
@@ -17627,6 +17625,242 @@ test "typeIdMangledName reports node budget exhaustion" {
         error.TypeMangleNodeLimitExceeded,
         typeIdMangledNameWithLimits(alloc, &store, tuple_type, .{ .max_depth = 8, .max_nodes = 2 }),
     );
+}
+
+/// The types that the tests of `typeIdMangledName` are about: declarations
+/// whose names look like parts of other names, and what is made of them.
+const TypeNamesForTest = struct {
+    arena: *std.heap.ArenaAllocator,
+    store: *TypeStore,
+    /// Structs and unions, also the ones a type is applied to.
+    declared: []const TypeId,
+    protocols: []const ast.StringId,
+
+    /// Names that a program may give its types. Joined by `_` alone they spell
+    /// each other and the names of built-in constructors.
+    const declared_names = [_][]const u8{
+        "Foo",           "Bar",         "Foo_Bar",        "Foo__Bar",     "Foo.Bar",
+        "Box",           "Box_i64",     "Option",         "Option_i64",   "Option_Union_i64_String",
+        "List",          "List_i64",    "Map",            "Map_Atom_i64", "Tuple",
+        "Tuple_i64_i64", "Fn",          "Fn_i64_ret_i64", "FnRaises",     "Union",
+        "TypeVar0",      "Socket.Recv", "Socket_Recv",    "i64_Pair",     "Pair_i64",
+    };
+    const protocol_names = [_][]const u8{
+        "Callable", "Callable_Tuple_i64_i64", "Error", "Socket.Stream", "Socket_Stream", "Foo_i64",
+    };
+
+    fn init(arena: *std.heap.ArenaAllocator) !TypeNamesForTest {
+        const allocator = arena.allocator();
+        const interner = try allocator.create(ast.StringInterner);
+        interner.* = ast.StringInterner.init(allocator);
+        const store = try allocator.create(TypeStore);
+        store.* = try TypeStore.init(allocator, interner);
+        const declared = try allocator.alloc(TypeId, declared_names.len);
+        for (declared, declared_names, 0..) |*type_id, name, index| {
+            const name_id = try interner.intern(name);
+            type_id.* = try store.addType(if (index % 3 == 2)
+                .{ .tagged_union = .{ .name = name_id, .variants = &.{} } }
+            else
+                .{ .struct_type = .{ .name = name_id, .fields = &.{} } });
+        }
+        const protocols = try allocator.alloc(ast.StringId, protocol_names.len);
+        for (protocols, protocol_names) |*name_id, name| name_id.* = try interner.intern(name);
+        return .{ .arena = arena, .store = store, .declared = declared, .protocols = protocols };
+    }
+
+    fn declaration(self: *const TypeNamesForTest, name: []const u8) TypeId {
+        for (declared_names, self.declared) |declared_name, type_id| {
+            if (std.mem.eql(u8, declared_name, name)) return type_id;
+        }
+        unreachable;
+    }
+
+    fn components(self: *const TypeNamesForTest, type_ids: []const TypeId) ![]const TypeId {
+        return self.arena.allocator().dupe(TypeId, type_ids);
+    }
+
+    fn list(self: *const TypeNamesForTest, element: TypeId) !TypeId {
+        return self.store.addType(.{ .list = .{ .element = element } });
+    }
+
+    fn map(self: *const TypeNamesForTest, key: TypeId, value: TypeId) !TypeId {
+        return self.store.addType(.{ .map = .{ .key = key, .value = value } });
+    }
+
+    fn tuple(self: *const TypeNamesForTest, elements: []const TypeId) !TypeId {
+        return self.store.addType(.{ .tuple = .{ .elements = try self.components(elements) } });
+    }
+
+    fn unionOf(self: *const TypeNamesForTest, members: []const TypeId) !TypeId {
+        return self.store.addType(.{ .union_type = .{ .members = try self.components(members) } });
+    }
+
+    fn function(self: *const TypeNamesForTest, params: []const TypeId, return_type: TypeId, raises: bool) !TypeId {
+        return self.store.addType(.{ .function = .{ .params = try self.components(params), .return_type = return_type, .raises = raises } });
+    }
+
+    fn applied(self: *const TypeNamesForTest, name: []const u8, args: []const TypeId) !TypeId {
+        return self.store.addType(.{ .applied = .{ .base = self.declaration(name), .args = try self.components(args) } });
+    }
+
+    fn protocol(self: *const TypeNamesForTest, name: []const u8, args: []const TypeId) !TypeId {
+        return self.store.addType(.{ .protocol_constraint = .{
+            .protocol_name = try self.store.interner.intern(name),
+            .type_params = try self.components(args),
+        } });
+    }
+
+    fn nameOf(self: *const TypeNamesForTest, type_id: TypeId) ![]const u8 {
+        return typeIdMangledName(self.arena.allocator(), self.store, type_id);
+    }
+
+    /// A type made of up to three of `parts`.
+    fn randomType(self: *const TypeNamesForTest, random: std.Random, parts: []const TypeId) !TypeId {
+        var chosen: [3]TypeId = undefined;
+        for (&chosen) |*part| part.* = parts[random.uintLessThan(usize, parts.len)];
+        const some = chosen[0..random.uintAtMost(usize, chosen.len)];
+        return switch (random.uintLessThan(u8, 8)) {
+            0 => self.list(chosen[0]),
+            1 => self.map(chosen[0], chosen[1]),
+            2 => self.tuple(some),
+            3 => self.unionOf(chosen[0..random.intRangeAtMost(usize, 2, 3)]),
+            4 => self.randomFunction(random, some[0..@min(some.len, 2)], chosen[2]),
+            5 => self.applied(declared_names[random.uintLessThan(usize, declared_names.len)], chosen[0..random.intRangeAtMost(usize, 1, 3)]),
+            6 => self.protocol(protocol_names[random.uintLessThan(usize, protocol_names.len)], some),
+            7 => self.store.addType(.{ .int = .{
+                .signedness = if (random.boolean()) .signed else .unsigned,
+                .bits = random.uintAtMost(u16, 70),
+            } }),
+            else => unreachable,
+        };
+    }
+
+    fn randomFunction(self: *const TypeNamesForTest, random: std.Random, params: []const TypeId, return_type: TypeId) !TypeId {
+        const ownerships = try self.arena.allocator().alloc(Ownership, params.len);
+        for (ownerships) |*ownership| ownership.* = random.enumValue(Ownership);
+        return self.store.addType(.{ .function = .{
+            .params = try self.components(params),
+            .return_type = return_type,
+            .param_ownerships = ownerships,
+            .return_ownership = random.enumValue(Ownership),
+            .raises = random.boolean(),
+        } });
+    }
+};
+
+test "P0-05 typeIdMangledName is injective" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const types = try TypeNamesForTest.init(&arena);
+
+    const i64_type = TypeStore.I64;
+    const string = TypeStore.STRING;
+    const pairs = [_]struct { what: []const u8, first: TypeId, second: TypeId }{
+        .{
+            .what = "lists of different elements",
+            .first = try types.list(try types.list(i64_type)),
+            .second = try types.list(try types.list(string)),
+        },
+        .{
+            .what = "maps of different values",
+            .first = try types.map(TypeStore.ATOM, i64_type),
+            .second = try types.map(TypeStore.ATOM, string),
+        },
+        .{
+            .what = "maps of different keys",
+            .first = try types.map(TypeStore.ATOM, i64_type),
+            .second = try types.map(string, i64_type),
+        },
+        .{
+            .what = "the arguments of two closures over lists",
+            .first = try types.protocol("Callable", &.{ try types.tuple(&.{try types.list(i64_type)}), i64_type }),
+            .second = try types.protocol("Callable", &.{ try types.tuple(&.{try types.list(string)}), i64_type }),
+        },
+        .{
+            .what = "tuples nested in another way",
+            .first = try types.protocol("Callable", &.{ try types.tuple(&.{ try types.tuple(&.{ i64_type, i64_type }), i64_type }), i64_type }),
+            .second = try types.protocol("Callable", &.{ try types.tuple(&.{try types.tuple(&.{ i64_type, i64_type, i64_type })}), i64_type }),
+        },
+        .{
+            .what = "one name with `_` and two names",
+            .first = try types.tuple(&.{types.declaration("Foo_Bar")}),
+            .second = try types.tuple(&.{ types.declaration("Foo"), types.declaration("Bar") }),
+        },
+        .{
+            .what = "a struct and an instance of another",
+            .first = types.declaration("Option_i64"),
+            .second = try types.applied("Option", &.{i64_type}),
+        },
+        .{
+            .what = "a protocol and an instance of another",
+            .first = try types.protocol("Callable_Tuple_i64_i64", &.{}),
+            .second = try types.protocol("Callable", &.{ try types.tuple(&.{i64_type}), i64_type }),
+        },
+        .{
+            .what = "an instance of a union type and a union in another place",
+            .first = try types.applied("Option", &.{try types.unionOf(&.{ i64_type, string })}),
+            .second = types.declaration("Option_Union_i64_String"),
+        },
+        .{
+            .what = "a declared type and a constructor of the language",
+            .first = types.declaration("Tuple_i64_i64"),
+            .second = try types.tuple(&.{ i64_type, i64_type }),
+        },
+        .{
+            .what = "a declared type and a function",
+            .first = types.declaration("Fn_i64_ret_i64"),
+            .second = try types.function(&.{i64_type}, i64_type, false),
+        },
+        .{
+            .what = "a function that may raise and one that does not",
+            .first = try types.function(&.{i64_type}, i64_type, false),
+            .second = try types.function(&.{i64_type}, i64_type, true),
+        },
+        .{
+            .what = "functions that take a parameter over and borrow it",
+            .first = try types.store.addFunctionType(&.{string}, i64_type, &.{.unique}, .shared),
+            .second = try types.store.addFunctionType(&.{string}, i64_type, &.{.borrowed}, .shared),
+        },
+        .{ .what = "usize and u64", .first = TypeStore.USIZE, .second = TypeStore.U64 },
+        .{ .what = "isize and i64", .first = TypeStore.ISIZE, .second = TypeStore.I64 },
+        .{ .what = "a declared type and a type variable", .first = types.declaration("TypeVar0"), .second = try types.store.freshVar() },
+        .{ .what = "a protocol and a type in error", .first = try types.protocol("Error", &.{}), .second = TypeStore.ERROR },
+        .{ .what = "a dotted name and one with `_`", .first = types.declaration("Foo.Bar"), .second = types.declaration("Foo_Bar") },
+    };
+    var shared_names: usize = 0;
+    for (pairs) |pair| {
+        try std.testing.expect(pair.first != pair.second);
+        const first_name = try types.nameOf(pair.first);
+        if (!std.mem.eql(u8, first_name, try types.nameOf(pair.second))) continue;
+        shared_names += 1;
+        std.debug.print("{s}: both are `{s}`\n", .{ pair.what, first_name });
+    }
+    try std.testing.expectEqual(@as(usize, 0), shared_names);
+
+    var owners: std.StringHashMapUnmanaged(TypeId) = .empty;
+    var parts: std.ArrayListUnmanaged(TypeId) = .empty;
+    const allocator = arena.allocator();
+    for (0..@min(types.store.types.items.len, TypeStore.F128 + 1)) |type_id| {
+        if (type_id == TypeStore.UNKNOWN or type_id == TypeStore.ERROR) continue;
+        try parts.append(allocator, @intCast(type_id));
+    }
+    try parts.appendSlice(allocator, types.declared);
+    for (parts.items) |type_id| try owners.putNoClobber(allocator, try types.nameOf(type_id), type_id);
+
+    var random_source = std.Random.DefaultPrng.init(0x9e37_79b9);
+    for (0..4_000) |_| {
+        const type_id = try types.randomType(random_source.random(), parts.items);
+        const name = try types.nameOf(type_id);
+        const owner = try owners.getOrPut(allocator, name);
+        if (!owner.found_existing) {
+            owner.value_ptr.* = type_id;
+            // Short names keep the types that are made of this one readable.
+            if (name.len < 80) try parts.append(allocator, type_id);
+        } else if (owner.value_ptr.* != type_id) {
+            std.debug.print("types {d} and {d} are both `{s}`\n", .{ owner.value_ptr.*, type_id, name });
+            return error.TestSharedName;
+        }
+    }
 }
 
 test "typeIdMangledName preserves OutOfMemory" {
