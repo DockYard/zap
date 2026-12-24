@@ -160,6 +160,7 @@ test {
     _ = @import("contification_rewrite.zig");
     _ = @import("arc_optimizer.zig");
     _ = @import("arc_liveness.zig");
+    _ = @import("test_ownership_machine.zig");
     _ = @import("arc_ownership.zig");
     _ = @import("arc_param_convention.zig");
     _ = @import("arc_verifier.zig");

@@ -1,0 +1,1390 @@
+//! Runs the instructions of a compiled program the way the runtime would, and
+//! stops at the first mistake with a reference: a value that is read, retained
+//! or released after its last reference is gone, a value that changes under one
+//! of its names, and at the end a value that still has a reference.
+//!
+//! The ARC passes decide where each reference is retained, handed on and
+//! released, and a mistake of theirs shows in a compiled program only by luck.
+//! Here every program is a test of all of them (see the tests in
+//! `compiler.zig`).
+
+const std = @import("std");
+const arc_liveness = @import("arc_liveness.zig");
+const ir = @import("ir.zig");
+const elision = @import("memory/elision.zig");
+
+pub const Error = error{
+    OutOfMemory,
+    /// The program did something with a reference that it may not do. `fault`
+    /// tells what.
+    Fault,
+    /// The program needs something that this machine does not have.
+    Unsupported,
+};
+
+pub const Value = union(enum) {
+    nil,
+    int: i64,
+    bool: bool,
+    text: []const u8,
+    /// A list or a map.
+    counted: Reference,
+    /// A tuple or a struct. It has no count of its own.
+    aggregate: []const Field,
+    variant: struct { name: []const u8, payload: *const Value },
+    closure: struct { function: ir.FunctionId, captures: []const Value },
+
+    pub const Field = struct { name: []const u8 = "", value: Value };
+};
+
+/// One name's view of a list or a map.
+pub const Reference = struct {
+    /// Null for an empty one, which needs no memory.
+    cell: ?*Cell,
+    /// What the name stands for, whatever happens to the cell.
+    contents: []const Value,
+};
+
+pub const Cell = struct {
+    /// The instruction that made it.
+    made_by: Place,
+    count: usize = 1,
+    /// The elements of a list, or key, value, key, value, ... of a map.
+    items: []const Value,
+};
+
+/// An instruction of a function, as the machine names it in its messages.
+pub const Place = struct {
+    function: []const u8 = "",
+    instruction: ?*const ir.Instruction = null,
+
+    pub fn format(self: Place, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const instruction = self.instruction orelse return writer.writeAll("the test");
+        switch (instruction.*) {
+            .call_builtin => |call| try writer.writeAll(call.name),
+            .release => |release| try writer.print("release %{d}", .{release.value}),
+            .retain => |retain| try writer.print("retain %{d}", .{retain.value}),
+            else => try writer.writeAll(@tagName(instruction.*)),
+        }
+        const defined = arc_liveness.collectDefs(instruction.*);
+        for (defined.slice()) |local| try writer.print(" %{d}", .{local});
+        try writer.print(" in {s}", .{self.function});
+    }
+};
+
+/// What a second owner of a value gets.
+pub const Sharing = enum {
+    /// The same cell, whose count goes up (`Memory.ARC`, `Memory.ORC`).
+    counted,
+    /// A copy of its own (`Memory.Tracking`).
+    copied,
+};
+
+pub const Machine = struct {
+    arena: std.mem.Allocator,
+    program: *const ir.Program,
+    sharing: Sharing = .counted,
+    cells: std.ArrayListUnmanaged(*Cell) = .empty,
+    steps_left: usize = 200_000,
+    depth: usize = 0,
+    /// Where the program is.
+    place: Place = .{},
+    fault: []const u8 = "",
+
+    /// Runs a function without counted parameters to its end and looks for
+    /// what it left behind.
+    pub fn run(self: *Machine, name: []const u8, args: []const Value) Error!Value {
+        const function = self.functionByName(name) orelse return self.unsupported("no function {s}", .{name});
+        const result = try self.call(function, args, &.{});
+        self.place = .{};
+        try self.release(result);
+        for (self.cells.items) |cell| {
+            if (cell.count != 0) return self.fail("what {f} made still has {d} references at the end", .{ cell.made_by, cell.count });
+        }
+        return result;
+    }
+
+    fn fail(self: *Machine, comptime format: []const u8, args: anytype) Error {
+        self.fault = try std.fmt.allocPrint(self.arena, format, args);
+        return error.Fault;
+    }
+
+    fn unsupported(self: *Machine, comptime format: []const u8, args: anytype) Error {
+        self.fault = try std.fmt.allocPrint(self.arena, format, args);
+        return error.Unsupported;
+    }
+
+    fn functionByName(self: *const Machine, name: []const u8) ?*const ir.Function {
+        for (self.program.functions) |*function| {
+            if (std.mem.eql(u8, function.name, name)) return function;
+        }
+        return null;
+    }
+
+    fn functionById(self: *const Machine, id: ir.FunctionId) ?*const ir.Function {
+        for (self.program.functions) |*function| {
+            if (function.id == id) return function;
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------
+    // References
+    // ------------------------------------------------------------
+
+    fn newCell(self: *Machine, items: []const Value) Error!Value {
+        if (items.len == 0) return .{ .counted = .{ .cell = null, .contents = &.{} } };
+        const cell = try self.arena.create(Cell);
+        cell.* = .{ .made_by = self.place, .items = items };
+        try self.cells.append(self.arena, cell);
+        return .{ .counted = .{ .cell = cell, .contents = items } };
+    }
+
+    /// A read of `value`: it must still be there and be what it was.
+    fn read(self: *Machine, value: Value) Error!void {
+        try self.compare(value, value);
+    }
+
+    /// Whether `value` holds what `expected` stands for.
+    fn compare(self: *Machine, value: Value, expected: Value) Error!void {
+        const same = std.meta.activeTag(value) == std.meta.activeTag(expected) and switch (value) {
+            .nil => true,
+            .int => |int| int == expected.int,
+            .bool => |boolean| boolean == expected.bool,
+            .text => |text| std.mem.eql(u8, text, expected.text),
+            .counted => |reference| blk: {
+                const contents = expected.counted.contents;
+                const cell = reference.cell orelse break :blk contents.len == 0;
+                if (cell.count == 0) return self.fail("{f} reads what {f} made after its last reference is gone", .{ self.place, cell.made_by });
+                if (cell.items.len != contents.len) return self.fail("{f} reads what {f} made, which had {d} items under this name and now has {d}", .{ self.place, cell.made_by, contents.len, cell.items.len });
+                for (cell.items, contents) |item, content| try self.compare(item, content);
+                break :blk true;
+            },
+            .aggregate => |fields| blk: {
+                for (fields, expected.aggregate) |field, other| try self.compare(field.value, other.value);
+                break :blk true;
+            },
+            .variant => |variant| blk: {
+                try self.compare(variant.payload.*, expected.variant.payload.*);
+                break :blk true;
+            },
+            .closure => |closure| blk: {
+                for (closure.captures, expected.closure.captures) |capture, other| try self.compare(capture, other);
+                break :blk true;
+            },
+        };
+        if (!same) return self.fail("{f} reads a value that has changed under this name", .{self.place});
+    }
+
+    fn retain(self: *Machine, value: Value) Error!void {
+        switch (value) {
+            .nil, .int, .bool, .text, .closure => {},
+            .counted => |reference| {
+                const cell = reference.cell orelse return;
+                if (cell.count == 0) return self.fail("{f} retains what {f} made after its last reference is gone", .{ self.place, cell.made_by });
+                cell.count += 1;
+            },
+            .aggregate => |fields| for (fields) |field| try self.retain(field.value),
+            .variant => |variant| try self.retain(variant.payload.*),
+        }
+    }
+
+    fn release(self: *Machine, value: Value) Error!void {
+        switch (value) {
+            .nil, .int, .bool, .text, .closure => {},
+            .counted => |reference| {
+                const cell = reference.cell orelse return;
+                if (cell.count == 0) return self.fail("{f} releases what {f} made after its last reference is gone", .{ self.place, cell.made_by });
+                cell.count -= 1;
+                if (cell.count == 0) for (cell.items) |item| try self.release(item);
+            },
+            .aggregate => |fields| for (fields) |field| try self.release(field.value),
+            .variant => |variant| try self.release(variant.payload.*),
+        }
+    }
+
+    /// What a second owner of `value` holds.
+    fn share(self: *Machine, value: Value) Error!Value {
+        if (self.sharing == .counted) {
+            try self.retain(value);
+            return value;
+        }
+        return switch (value) {
+            .nil, .int, .bool, .text, .closure => value,
+            .counted => |reference| blk: {
+                const cell = reference.cell orelse break :blk value;
+                if (cell.count == 0) return self.fail("{f} copies what {f} made after its last reference is gone", .{ self.place, cell.made_by });
+                break :blk try self.newCell(try self.shareAll(cell.items));
+            },
+            .aggregate => |fields| blk: {
+                const copies = try self.arena.dupe(Value.Field, fields);
+                for (copies) |*copy| copy.value = try self.share(copy.value);
+                break :blk .{ .aggregate = copies };
+            },
+            .variant => |variant| blk: {
+                const payload = try self.arena.create(Value);
+                payload.* = try self.share(variant.payload.*);
+                break :blk .{ .variant = .{ .name = variant.name, .payload = payload } };
+            },
+        };
+    }
+
+    fn shareAll(self: *Machine, items: []const Value) Error![]const Value {
+        const copies = try self.arena.dupe(Value, items);
+        for (copies) |*copy| copy.* = try self.share(copy.*);
+        return copies;
+    }
+
+    /// A list or map that a runtime function changes. It gives up the
+    /// reference that the function got.
+    const Changed = struct {
+        /// Whether nobody else has the cell, so that it can be used again.
+        cell: ?*Cell,
+        items: []const Value,
+    };
+
+    fn takeOver(self: *Machine, value: Value, unchecked: bool) Error!Changed {
+        const cell = value.counted.cell orelse return .{ .cell = null, .items = &.{} };
+        try self.read(value);
+        if (cell.count == 1) return .{ .cell = cell, .items = cell.items };
+        if (unchecked) return self.fail("{f} changes in place what {f} made, which has {d} references", .{ self.place, cell.made_by, cell.count });
+        const items = try self.shareAll(cell.items);
+        cell.count -= 1;
+        return .{ .cell = null, .items = items };
+    }
+
+    fn putBack(self: *Machine, changed: Changed, items: []const Value) Error!Value {
+        const cell = changed.cell orelse return self.newCell(items);
+        cell.items = items;
+        return .{ .counted = .{ .cell = cell, .contents = items } };
+    }
+
+    // ------------------------------------------------------------
+    // Functions
+    // ------------------------------------------------------------
+
+    const Frame = struct {
+        function: *const ir.Function,
+        args: []const Value,
+        captures: []const Value,
+        locals: std.AutoHashMapUnmanaged(ir.LocalId, Value) = .empty,
+        /// The locals that share a value for one call and own nothing where
+        /// sharing is copying.
+        lent: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+    };
+
+    /// How a stream of instructions was left.
+    const Exit = union(enum) { end, case_break: Value, returned: Value, tail_call: []const Value };
+
+    fn call(self: *Machine, function: *const ir.Function, args: []const Value, captures: []const Value) Error!Value {
+        if (self.depth > 200) return self.unsupported("too deep", .{});
+        self.depth += 1;
+        defer self.depth -= 1;
+        var frame = Frame{ .function = function, .args = args, .captures = captures };
+        again: while (true) {
+            frame.locals = .empty;
+            frame.lent = .empty;
+            for (function.body) |block| {
+                switch (try self.runStream(&frame, block.instructions)) {
+                    .end => {},
+                    .case_break => return self.unsupported("case_break outside of a case", .{}),
+                    .returned => |value| return value,
+                    .tail_call => |next| {
+                        frame.args = next;
+                        continue :again;
+                    },
+                }
+            }
+            return .nil;
+        }
+    }
+
+    fn get(self: *Machine, frame: *const Frame, local: ir.LocalId) Error!Value {
+        return frame.locals.get(local) orelse self.unsupported("%{d} in {s} has no value", .{ local, frame.function.name });
+    }
+
+    fn set(self: *Machine, frame: *Frame, local: ir.LocalId, value: Value) Error!void {
+        try frame.locals.put(self.arena, local, value);
+        _ = frame.lent.remove(local);
+    }
+
+    /// The operand of an instruction that looks at the value.
+    fn operand(self: *Machine, frame: *const Frame, local: ir.LocalId) Error!Value {
+        const value = try self.get(frame, local);
+        try self.read(value);
+        return value;
+    }
+
+    fn operands(self: *Machine, frame: *const Frame, locals: []const ir.LocalId) Error![]Value {
+        const values = try self.arena.alloc(Value, locals.len);
+        for (values, locals) |*value, local| value.* = try self.operand(frame, local);
+        return values;
+    }
+
+    fn runStream(self: *Machine, frame: *Frame, stream: []const ir.Instruction) Error!Exit {
+        for (stream) |*instruction| {
+            if (self.steps_left == 0) return self.unsupported("too many steps", .{});
+            self.steps_left -= 1;
+            const exit = try self.runInstruction(frame, instruction);
+            if (exit != .end) return exit;
+        }
+        return .end;
+    }
+
+    /// Runs one arm of a branch. When it reaches its end, the branch's local
+    /// gets the arm's result.
+    fn runArm(self: *Machine, frame: *Frame, branch: *const ir.Instruction, dest: ?ir.LocalId, stream: []const ir.Instruction, result: ?ir.LocalId) Error!Exit {
+        const exit = try self.runStream(frame, stream);
+        if (exit != .end) return exit;
+        self.place = .{ .function = frame.function.name, .instruction = branch };
+        if (result) |local| if (dest) |into| try self.set(frame, into, try self.operand(frame, local));
+        return .end;
+    }
+
+    fn runInstruction(self: *Machine, frame: *Frame, instruction: *const ir.Instruction) Error!Exit {
+        self.place = .{ .function = frame.function.name, .instruction = instruction };
+        switch (instruction.*) {
+            .dbg_stmt, .dbg_var, .set_safety => {},
+            .const_int => |x| try self.set(frame, x.dest, .{ .int = x.value }),
+            .const_bool => |x| try self.set(frame, x.dest, .{ .bool = x.value }),
+            .const_string => |x| try self.set(frame, x.dest, .{ .text = x.value }),
+            .const_atom => |x| try self.set(frame, x.dest, .{ .text = x.value }),
+            .const_nil => |dest| try self.set(frame, dest, .nil),
+            .param_get => |x| try self.set(frame, x.dest, frame.args[x.index]),
+            .capture_get => |x| try self.set(frame, x.dest, frame.captures[x.index]),
+            .local_get => |x| try self.set(frame, x.dest, try self.get(frame, x.source)),
+            .local_set => |x| try self.set(frame, x.dest, try self.get(frame, x.value)),
+            .move_value => |x| try self.set(frame, x.dest, try self.get(frame, x.source)),
+            .borrow_value => |x| try self.set(frame, x.dest, try self.get(frame, x.source)),
+            .copy_value => |x| try self.lend(frame, x.dest, x.source),
+            .share_value => |x| try self.lend(frame, x.dest, x.source),
+            .int_widen, .float_widen => |x| try self.set(frame, x.dest, try self.get(frame, x.source)),
+            .retain => |x| {
+                const value = try self.get(frame, x.value);
+                switch (x.kind) {
+                    .normal => if (self.sharing == .counted) try self.retain(value),
+                    .persistent => try self.set(frame, x.value, try self.share(value)),
+                    else => return self.unsupported("a boxed value", .{}),
+                }
+            },
+            .release => |x| {
+                if (x.kind == .protocol_box_drop) return self.unsupported("a boxed value", .{});
+                if (self.sharing == .copied and frame.lent.contains(x.value)) return .end;
+                try self.release(try self.get(frame, x.value));
+            },
+            .tuple_init => |x| {
+                const fields = try self.arena.alloc(Value.Field, x.elements.len);
+                for (fields, x.elements) |*field, element| field.* = .{ .value = try self.operand(frame, element) };
+                try self.set(frame, x.dest, .{ .aggregate = fields });
+            },
+            .struct_init => |x| {
+                const fields = try self.arena.alloc(Value.Field, x.fields.len);
+                for (fields, x.fields) |*field, init| field.* = .{ .name = init.name, .value = try self.operand(frame, init.value) };
+                try self.set(frame, x.dest, .{ .aggregate = fields });
+            },
+            .list_init => |x| try self.set(frame, x.dest, try self.newCell(try self.operands(frame, x.elements))),
+            .map_init => |x| {
+                const items = try self.arena.alloc(Value, 2 * x.entries.len);
+                for (x.entries, 0..) |entry, index| {
+                    const key = try self.operand(frame, entry.key);
+                    const value = try self.operand(frame, entry.value);
+                    // A map takes a reference of its own.
+                    items[2 * index] = try self.share(key);
+                    items[2 * index + 1] = try self.share(value);
+                }
+                try self.set(frame, x.dest, try self.newCell(items));
+            },
+            .union_init => |x| {
+                const payload = try self.arena.create(Value);
+                payload.* = try self.operand(frame, x.value);
+                try self.set(frame, x.dest, .{ .variant = .{ .name = x.variant_name, .payload = payload } });
+            },
+            .index_get => |x| {
+                const object = try self.get(frame, x.object);
+                if (object != .aggregate) return self.unsupported("index_get of a {s}", .{@tagName(object)});
+                try self.set(frame, x.dest, object.aggregate[x.index].value);
+            },
+            .field_get => |x| {
+                const object = try self.get(frame, x.object);
+                if (object != .aggregate) return self.unsupported("field_get of a {s}", .{@tagName(object)});
+                const value = for (object.aggregate) |field| {
+                    if (std.mem.eql(u8, field.name, x.field)) break field.value;
+                } else return self.unsupported("no field {s}", .{x.field});
+                try self.set(frame, x.dest, value);
+            },
+            .list_len_check => |x| {
+                const list = try self.operand(frame, x.scrutinee);
+                const len = list.counted.contents.len;
+                try self.set(frame, x.dest, .{ .bool = if (x.minimum) len >= x.expected_len else len == x.expected_len });
+            },
+            .list_is_not_empty => |x| {
+                const list = try self.operand(frame, x.list);
+                try self.set(frame, x.dest, .{ .bool = list.counted.contents.len > 0 });
+            },
+            .list_get => |x| {
+                const list = try self.operand(frame, x.list);
+                try self.set(frame, x.dest, try self.share(list.counted.contents[x.index]));
+            },
+            .list_head => |x| {
+                const list = try self.operand(frame, x.list);
+                try self.set(frame, x.dest, try self.share(list.counted.contents[0]));
+            },
+            .list_tail => |x| {
+                const list = try self.operand(frame, x.list);
+                const rest = try self.newCell(try self.shareAll(list.counted.contents[x.start_index..]));
+                if (x.consume_source) try self.release(list);
+                try self.set(frame, x.dest, rest);
+            },
+            .list_cons => |x| {
+                const head = try self.operand(frame, x.head);
+                const tail = try self.operand(frame, x.tail);
+                try self.set(frame, x.dest, try self.cons(head, tail));
+            },
+            .binary_op => |x| try self.set(frame, x.dest, try self.binary(x.op, try self.operand(frame, x.lhs), try self.operand(frame, x.rhs))),
+            .match_atom => |x| {
+                const scrutinee = try self.get(frame, x.scrutinee);
+                try self.set(frame, x.dest, .{ .bool = scrutinee == .text and std.mem.eql(u8, scrutinee.text, x.atom_name) });
+            },
+            .match_int => |x| {
+                const scrutinee = try self.get(frame, x.scrutinee);
+                try self.set(frame, x.dest, .{ .bool = scrutinee == .int and scrutinee.int == x.value });
+            },
+            .match_type => |x| {
+                const scrutinee = try self.get(frame, x.scrutinee);
+                const matches = if (x.expected_arity) |arity| scrutinee == .aggregate and scrutinee.aggregate.len == arity else true;
+                try self.set(frame, x.dest, .{ .bool = matches });
+            },
+            .match_variant_tag => |x| {
+                const scrutinee = try self.get(frame, x.scrutinee);
+                if (scrutinee != .variant) return self.unsupported("match_variant_tag of a {s}", .{@tagName(scrutinee)});
+                try self.set(frame, x.dest, .{ .bool = std.mem.eql(u8, scrutinee.variant.name, x.variant_name) });
+            },
+            .variant_payload_get => |x| {
+                const scrutinee = try self.get(frame, x.scrutinee);
+                if (scrutinee != .variant) return self.unsupported("variant_payload_get of a {s}", .{@tagName(scrutinee)});
+                try self.set(frame, x.dest, scrutinee.variant.payload.*);
+            },
+            .make_closure => |x| {
+                const captures = try self.arena.alloc(Value, x.captures.len);
+                for (captures, x.captures) |*capture, local| capture.* = try self.get(frame, local);
+                try self.set(frame, x.dest, .{ .closure = .{ .function = x.function, .captures = captures } });
+            },
+            .call_direct => |x| {
+                const function = self.functionById(x.function) orelse return self.unsupported("no function {d}", .{x.function});
+                try self.set(frame, x.dest, try self.call(function, try self.operands(frame, x.args), &.{}));
+            },
+            .call_named => |x| {
+                const function = self.functionByName(x.name) orelse return self.unsupported("no function {s}", .{x.name});
+                try self.set(frame, x.dest, try self.call(function, try self.operands(frame, x.args), &.{}));
+            },
+            .call_closure => |x| {
+                const callee = try self.operand(frame, x.callee);
+                if (callee != .closure) return self.unsupported("call of a {s}", .{@tagName(callee)});
+                const function = self.functionById(callee.closure.function) orelse return self.unsupported("no function {d}", .{callee.closure.function});
+                try self.set(frame, x.dest, try self.call(function, try self.operands(frame, x.args), callee.closure.captures));
+            },
+            .call_builtin => |x| try self.set(frame, x.dest, try self.runtimeCall(x.name, try self.operands(frame, x.args))),
+            .tail_call => |x| return .{ .tail_call = try self.operands(frame, x.args) },
+            .ret => |x| return .{ .returned = if (x.value) |local| try self.operand(frame, local) else .nil },
+            .case_break => |x| return .{ .case_break = if (x.value) |local| try self.operand(frame, local) else .nil },
+            .if_expr => |x| return if (try self.holds(frame, x.condition))
+                self.runArm(frame, instruction, x.dest, x.then_instrs, x.then_result)
+            else
+                self.runArm(frame, instruction, x.dest, x.else_instrs, x.else_result),
+            .guard_block => |x| if (try self.holds(frame, x.condition)) return self.runStream(frame, x.body),
+            .case_block => |x| {
+                const exit = try self.runCase(frame, instruction, x);
+                if (exit != .case_break) return exit;
+                try self.set(frame, x.dest, exit.case_break);
+            },
+            .switch_literal => |x| {
+                const scrutinee = try self.get(frame, x.scrutinee);
+                for (x.cases) |case| {
+                    if (equalsLiteral(scrutinee, case.value)) return self.runArm(frame, instruction, x.dest, case.body_instrs, case.result);
+                }
+                return self.runArm(frame, instruction, x.dest, x.default_instrs, x.default_result);
+            },
+            .switch_return => |x| {
+                const scrutinee = frame.args[x.scrutinee_param];
+                const stream, const result = for (x.cases) |case| {
+                    if (equalsLiteral(scrutinee, case.value)) break .{ case.body_instrs, case.return_value };
+                } else .{ x.default_instrs, x.default_result };
+                const exit = try self.runStream(frame, stream);
+                if (exit != .end) return exit;
+                return .{ .returned = if (result) |local| try self.operand(frame, local) else .nil };
+            },
+            .union_switch => |x| {
+                const scrutinee = try self.get(frame, x.scrutinee);
+                if (scrutinee != .variant) return self.unsupported("union_switch of a {s}", .{@tagName(scrutinee)});
+                for (x.cases) |case| {
+                    if (!std.mem.eql(u8, case.variant_name, scrutinee.variant.name)) continue;
+                    try self.bindFields(frame, case, scrutinee);
+                    return self.runStream(frame, case.body_instrs);
+                }
+                return self.runArm(frame, instruction, x.dest, x.else_instrs, x.else_result);
+            },
+            .union_switch_return => |x| {
+                const scrutinee = frame.args[x.scrutinee_param];
+                if (scrutinee != .variant) return self.unsupported("union_switch_return of a {s}", .{@tagName(scrutinee)});
+                for (x.cases) |case| {
+                    if (!std.mem.eql(u8, case.variant_name, scrutinee.variant.name)) continue;
+                    try self.bindFields(frame, case, scrutinee);
+                    return self.runStream(frame, case.body_instrs);
+                }
+                return self.unsupported("no case for {s}", .{scrutinee.variant.name});
+            },
+            .match_fail => return self.unsupported("no clause matches", .{}),
+            else => return self.unsupported("{s}", .{@tagName(instruction.*)}),
+        }
+        return .end;
+    }
+
+    fn bindFields(self: *Machine, frame: *Frame, case: ir.UnionCase, scrutinee: Value) Error!void {
+        for (case.field_bindings) |binding| try self.set(frame, binding.local_index, scrutinee.variant.payload.*);
+    }
+
+    fn runCase(self: *Machine, frame: *Frame, instruction: *const ir.Instruction, case_block: ir.CaseBlock) Error!Exit {
+        const before = try self.runStream(frame, case_block.pre_instrs);
+        if (before != .end) return before;
+        for (case_block.arms) |arm| {
+            const exit = try self.runStream(frame, arm.cond_instrs);
+            if (exit != .end) return exit;
+            if (try self.holds(frame, arm.condition)) return self.runArm(frame, instruction, case_block.dest, arm.body_instrs, arm.result);
+        }
+        return self.runArm(frame, instruction, case_block.dest, case_block.default_instrs, case_block.default_result);
+    }
+
+    fn holds(self: *Machine, frame: *const Frame, condition: ir.LocalId) Error!bool {
+        const value = try self.get(frame, condition);
+        return if (value == .bool) value.bool else self.unsupported("a condition that is a {s}", .{@tagName(value)});
+    }
+
+    /// `dest` becomes another name for `source` that owns nothing by itself; a
+    /// retain that follows gives it a reference of its own.
+    fn lend(self: *Machine, frame: *Frame, dest: ir.LocalId, source: ir.LocalId) Error!void {
+        try self.set(frame, dest, try self.get(frame, source));
+        try frame.lent.put(self.arena, dest, {});
+    }
+
+    fn equalsLiteral(value: Value, literal: ir.LiteralValue) bool {
+        return switch (literal) {
+            .int => |int| value == .int and value.int == int,
+            .bool_val => |boolean| value == .bool and value.bool == boolean,
+            .string => |text| value == .text and std.mem.eql(u8, value.text, text),
+            .float => false,
+        };
+    }
+
+    fn binary(self: *Machine, op: ir.BinaryOp.Op, left: Value, right: Value) Error!Value {
+        if (left == .bool and right == .bool) return switch (op) {
+            .bool_and => .{ .bool = left.bool and right.bool },
+            .bool_or => .{ .bool = left.bool or right.bool },
+            else => self.unsupported("{s} of bools", .{@tagName(op)}),
+        };
+        if (left != .int or right != .int) return self.unsupported("{s} of a {s}", .{ @tagName(op), @tagName(left) });
+        return switch (op) {
+            .add => .{ .int = left.int +% right.int },
+            .sub => .{ .int = left.int -% right.int },
+            .mul => .{ .int = left.int *% right.int },
+            .eq => .{ .bool = left.int == right.int },
+            .neq => .{ .bool = left.int != right.int },
+            .lt => .{ .bool = left.int < right.int },
+            .gt => .{ .bool = left.int > right.int },
+            .lte => .{ .bool = left.int <= right.int },
+            .gte => .{ .bool = left.int >= right.int },
+            else => self.unsupported("{s}", .{@tagName(op)}),
+        };
+    }
+
+    // ------------------------------------------------------------
+    // The runtime's lists and maps
+    // ------------------------------------------------------------
+
+    fn cons(self: *Machine, head: Value, tail: Value) Error!Value {
+        const changed = try self.takeOver(tail, false);
+        return self.putBack(changed, try std.mem.concat(self.arena, Value, &.{ &.{head}, changed.items }));
+    }
+
+    fn runtimeCall(self: *Machine, name: []const u8, args: []const Value) Error!Value {
+        const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return self.unsupported("{s}", .{name});
+        const suffix = "_owned_unchecked";
+        const unchecked = std.mem.endsWith(u8, name, suffix);
+        const method = if (unchecked) name[dot + 1 .. name.len - suffix.len] else name[dot + 1 ..];
+        const Method = enum { length, get, push, set, append, cons, next, put, size, delete, hasKey, other };
+        const list = if (args.len > 0 and args[0] == .counted) args[0].counted.contents else &.{};
+        const is_map = std.mem.startsWith(u8, name, "Map");
+        switch (std.meta.stringToEnum(Method, method) orelse .other) {
+            .length => return .{ .int = @intCast(list.len) },
+            .size => return .{ .int = @intCast(list.len / 2) },
+            .get => {
+                if (is_map) return self.share(if (indexOfKey(list, args[1])) |index| list[index + 1] else args[2]);
+                if (args[1].int < 0 or args[1].int >= list.len) return self.unsupported("index out of bounds", .{});
+                return self.share(list[@intCast(args[1].int)]);
+            },
+            .push => {
+                const changed = try self.takeOver(args[0], unchecked);
+                return self.putBack(changed, try std.mem.concat(self.arena, Value, &.{ changed.items, &.{args[1]} }));
+            },
+            .set => {
+                const changed = try self.takeOver(args[0], unchecked);
+                const items = try self.arena.dupe(Value, changed.items);
+                const index: usize = @intCast(args[1].int);
+                if (index >= items.len) return self.unsupported("index out of bounds", .{});
+                try self.release(items[index]);
+                items[index] = args[2];
+                return self.putBack(changed, items);
+            },
+            .append => {
+                // The second list stays with the caller.
+                const more = try self.shareAll(args[1].counted.contents);
+                const changed = try self.takeOver(args[0], unchecked);
+                return self.putBack(changed, try std.mem.concat(self.arena, Value, &.{ changed.items, more }));
+            },
+            .cons => return self.cons(args[0], args[1]),
+            .next => {
+                const fields = try self.arena.alloc(Value.Field, 3);
+                if (list.len == 0) {
+                    fields[0..3].* = .{ .{ .value = .{ .text = "done" } }, .{ .value = .{ .int = 0 } }, .{ .value = args[0] } };
+                } else {
+                    const items = try self.shareAll(list);
+                    try self.release(args[0]);
+                    fields[0..3].* = .{ .{ .value = .{ .text = "cont" } }, .{ .value = items[0] }, .{ .value = try self.newCell(items[1..]) } };
+                }
+                return .{ .aggregate = fields };
+            },
+            .put => {
+                const changed = try self.takeOver(args[0], unchecked);
+                var items = try self.arena.dupe(Value, changed.items);
+                const value = try self.share(args[2]);
+                if (indexOfKey(items, args[1])) |index| {
+                    try self.release(items[index + 1]);
+                    items[index + 1] = value;
+                } else {
+                    items = try std.mem.concat(self.arena, Value, &.{ items, &.{ args[1], value } });
+                }
+                return self.putBack(changed, items);
+            },
+            else => return self.unsupported("{s}", .{name}),
+        }
+    }
+
+    fn indexOfKey(items: []const Value, key: Value) ?usize {
+        var index: usize = 0;
+        while (index < items.len) : (index += 2) {
+            switch (key) {
+                .int => |int| if (items[index].int == int) return index,
+                .text => |text| if (std.mem.eql(u8, items[index].text, text)) return index,
+                else => {},
+            }
+        }
+        return null;
+    }
+};
+
+/// Writes random programs that make lists, maps, tuples, structs, unions and
+/// closures, hand them around under many names, and change them. The function
+/// `run` takes a number and returns what it read from them.
+pub const ProgramMaker = struct {
+    arena: std.mem.Allocator,
+    random: std.Random,
+    text: std.ArrayListUnmanaged(u8) = .empty,
+    /// The struct that the program is.
+    name: []const u8 = "Case",
+    names: std.ArrayListUnmanaged(Name) = .empty,
+    functions: std.ArrayListUnmanaged(Function) = .empty,
+    next_name: usize = 0,
+    /// The kinds of values that the program uses.
+    kinds: []const Kind = std.enums.values(Kind),
+
+    pub const Kind = enum { number, list, rows, map, pair, holder, cargo, closure };
+    const Name = struct { text: []const u8, kind: Kind };
+    /// A loop has the number of its rounds as one more parameter.
+    const Function = struct { name: []const u8, params: []const Kind, result: Kind, is_loop: bool = false };
+    const OutOfMemory = std.mem.Allocator.Error;
+
+    pub const Unit = struct { name: []const u8, source: []const u8 };
+
+    /// What the programs are written with. It has the shape of the standard
+    /// library's lists and maps.
+    pub const library = [_]Unit{
+        .{ .name = "L", .source =
+        \\pub struct L {
+        \\  pub fn push(list :: [i64], value :: i64) -> [i64] {
+        \\    :zig.List.push(list, value)
+        \\  }
+        \\
+        \\  pub fn append(first :: [i64], second :: [i64]) -> [i64] {
+        \\    :zig.List.append(first, second)
+        \\  }
+        \\
+        \\  pub fn length(list :: [i64]) -> i64 {
+        \\    :zig.List.length(list)
+        \\  }
+        \\
+        \\  pub fn first(list :: [i64]) -> i64 {
+        \\    case list {
+        \\      [] -> 0
+        \\      [head | _] -> head
+        \\    }
+        \\  }
+        \\
+        \\  pub fn next(list :: [i64]) -> {Atom, i64, [i64]} {
+        \\    :zig.List.next(list)
+        \\  }
+        \\}
+        },
+        .{ .name = "R", .source =
+        \\pub struct R {
+        \\  pub fn push(rows :: [[i64]], row :: [i64]) -> [[i64]] {
+        \\    :zig.List.push(rows, row)
+        \\  }
+        \\
+        \\  pub fn set(rows :: [[i64]], index :: i64, row :: [i64]) -> [[i64]] {
+        \\    :zig.List.set(rows, index, row)
+        \\  }
+        \\
+        \\  pub fn length(rows :: [[i64]]) -> i64 {
+        \\    :zig.List.length(rows)
+        \\  }
+        \\
+        \\  pub fn first(rows :: [[i64]]) -> [i64] {
+        \\    case rows {
+        \\      [] -> [0]
+        \\      [row | _] -> row
+        \\    }
+        \\  }
+        \\
+        \\  pub fn at(rows :: [[i64]], index :: i64) -> [i64] {
+        \\    :zig.List.get(rows, index)
+        \\  }
+        \\}
+        },
+        .{ .name = "M", .source =
+        \\pub struct M {
+        \\  pub fn put(map :: %{i64 => i64}, key :: i64, value :: i64) -> %{i64 => i64} {
+        \\    :zig.Map.put(map, key, value)
+        \\  }
+        \\
+        \\  pub fn get(map :: %{i64 => i64}, key :: i64, default :: i64) -> i64 {
+        \\    :zig.Map.get(map, key, default)
+        \\  }
+        \\
+        \\  pub fn size(map :: %{i64 => i64}) -> i64 {
+        \\    :zig.Map.size(map)
+        \\  }
+        \\}
+        },
+        .{ .name = "Holder", .source =
+        \\pub struct Holder {
+        \\  items :: [i64]
+        \\  count :: i64
+        \\}
+        },
+        .{ .name = "Cargo", .source =
+        \\pub union Cargo {
+        \\  Nothing,
+        \\  Load :: [i64]
+        \\}
+        },
+    };
+
+    fn typeOf(kind: Kind) []const u8 {
+        return switch (kind) {
+            .number => "i64",
+            .list => "[i64]",
+            .rows => "[[i64]]",
+            .map => "%{i64 => i64}",
+            .pair => "{[i64], i64}",
+            .holder => "Holder",
+            .cargo => "Cargo",
+            .closure => "fn(i64) -> i64",
+        };
+    }
+
+    pub fn make(self: *ProgramMaker) OutOfMemory!Unit {
+        try self.write("pub struct {s} {{\n", .{self.name});
+        if (self.uses(.closure)) try self.write(
+            \\  pub fn apply(callback :: fn(i64) -> i64, times :: i64) -> i64 {{
+            \\    case times {{
+            \\      0 -> 0
+            \\      _ -> callback(times) + {s}.apply(callback, times - 1)
+            \\    }}
+            \\  }}
+            \\
+            \\
+        , .{self.name});
+        for (0..self.random.uintAtMost(usize, 3)) |index| {
+            if (self.random.uintLessThan(usize, 3) == 0) try self.loop(index) else try self.function(index);
+        }
+        self.names.clearRetainingCapacity();
+        try self.names.append(self.arena, .{ .text = "seed", .kind = .number });
+        try self.write("  pub fn run(seed :: i64) -> i64 {{\n", .{});
+        for (0..self.random.intRangeAtMost(usize, 2, 6)) |_| try self.statement(2);
+        // Whatever still has a name must still be what it was.
+        try self.write("    ", .{});
+        for (self.names.items, 0..) |name, index| {
+            if (index > 0) try self.write(" + ", .{});
+            try self.look(name.text, name.kind);
+        }
+        try self.write("\n  }}\n}}\n", .{});
+        return .{ .name = self.name, .source = self.text.items };
+    }
+
+    fn uses(self: *const ProgramMaker, kind: Kind) bool {
+        return std.mem.indexOfScalar(Kind, self.kinds, kind) != null;
+    }
+
+    fn write(self: *ProgramMaker, comptime format: []const u8, args: anytype) OutOfMemory!void {
+        try self.text.appendSlice(self.arena, try std.fmt.allocPrint(self.arena, format, args));
+    }
+
+    fn indent(self: *ProgramMaker, depth: usize) OutOfMemory!void {
+        for (0..depth) |_| try self.write("  ", .{});
+    }
+
+    fn below(self: *ProgramMaker, count: usize) usize {
+        return self.random.uintLessThan(usize, count);
+    }
+
+    fn anyKind(self: *ProgramMaker) Kind {
+        return self.kinds[self.below(self.kinds.len)];
+    }
+
+    fn newName(self: *ProgramMaker, kind: Kind) OutOfMemory![]const u8 {
+        const text = try std.fmt.allocPrint(self.arena, "v{d}", .{self.next_name});
+        self.next_name += 1;
+        try self.names.append(self.arena, .{ .text = text, .kind = kind });
+        return text;
+    }
+
+    fn pick(self: *ProgramMaker, kind: Kind) ?[]const u8 {
+        var count: usize = 0;
+        for (self.names.items) |name| {
+            if (name.kind == kind) count += 1;
+        }
+        if (count == 0) return null;
+        var index = self.below(count);
+        for (self.names.items) |name| {
+            if (name.kind != kind) continue;
+            if (index == 0) return name.text;
+            index -= 1;
+        }
+        unreachable;
+    }
+
+    /// A number that depends on what the value holds.
+    fn look(self: *ProgramMaker, name: []const u8, kind: Kind) OutOfMemory!void {
+        switch (kind) {
+            .number => try self.write("{s}", .{name}),
+            .list => try self.write("L.length({s}) + L.first({s})", .{ name, name }),
+            .rows => try self.write("R.length({s}) + L.length(R.first({s}))", .{ name, name }),
+            .map => try self.write("M.size({s}) + M.get({s}, 1, 0)", .{ name, name }),
+            .pair => try self.write("(case {s} {{ {{items, count}} -> L.length(items) + count }})", .{name}),
+            .holder => try self.write("L.length({s}.items) + {s}.count", .{ name, name }),
+            .cargo => try self.write("(case {s} {{ Cargo.Load(items) -> L.length(items)  Cargo.Nothing -> 0 }})", .{name}),
+            .closure => try self.write("{s}(1)", .{name}),
+        }
+    }
+
+    fn function(self: *ProgramMaker, index: usize) OutOfMemory!void {
+        self.names.clearRetainingCapacity();
+        const params = try self.arena.alloc(Kind, self.random.intRangeAtMost(usize, 1, 3));
+        for (params) |*param| param.* = self.anyKind();
+        const result = while (true) {
+            const kind = self.anyKind();
+            if (kind != .closure) break kind;
+        } else unreachable;
+        const name = try std.fmt.allocPrint(self.arena, "f{d}", .{index});
+        try self.write("  pub fn {s}(", .{name});
+        for (params, 0..) |param, position| {
+            if (position > 0) try self.write(", ", .{});
+            try self.write("{s} :: {s}", .{ try self.newName(param), typeOf(param) });
+        }
+        try self.write(") -> {s} {{\n", .{typeOf(result)});
+        try self.blockBody(result, 2, self.below(3));
+        try self.write("  }}\n\n", .{});
+        try self.functions.append(self.arena, .{ .name = name, .params = params, .result = result });
+    }
+
+    /// A function that calls itself in tail position. One parameter grows
+    /// with each round, the other stays.
+    fn loop(self: *ProgramMaker, index: usize) OutOfMemory!void {
+        self.names.clearRetainingCapacity();
+        const changing = while (true) {
+            const kind = self.anyKind();
+            if (kind == .list or kind == .rows or kind == .map) break kind;
+        } else unreachable;
+        const staying = self.anyKind();
+        const name = try std.fmt.allocPrint(self.arena, "f{d}", .{index});
+        const first = try self.newName(changing);
+        const second = try self.newName(staying);
+        const times = try self.newName(.number);
+        try self.write("  pub fn {s}({s} :: {s}, {s} :: {s}, {s} :: i64) -> {s} {{\n    case {s} {{\n      0 -> {s}\n      _ -> ", .{
+            name, first, typeOf(changing), second, typeOf(staying), times, typeOf(changing), times, first,
+        });
+        const statements = self.below(3);
+        if (statements > 0) try self.write("{{\n", .{});
+        for (0..statements) |_| try self.statement(4);
+        try self.write("        {s}.{s}(", .{ self.name, name });
+        switch (changing) {
+            .map => {
+                try self.write("M.put({s}, {d}, ", .{ first, self.below(4) });
+                try self.expression(.number, 1);
+            },
+            .rows => {
+                try self.write("R.push({s}, ", .{first});
+                try self.expression(.list, 1);
+            },
+            else => {
+                try self.write("L.push({s}, ", .{first});
+                try self.expression(.number, 1);
+            },
+        }
+        try self.write("), {s}, {s} - 1)\n", .{ second, times });
+        if (statements > 0) try self.write("      }}\n", .{});
+        try self.write("    }}\n  }}\n\n", .{});
+        try self.functions.append(self.arena, .{ .name = name, .params = try self.arena.dupe(Kind, &.{ changing, staying }), .result = changing, .is_loop = true });
+    }
+
+    fn blockBody(self: *ProgramMaker, kind: Kind, depth: usize, statements: usize) OutOfMemory!void {
+        const count = self.names.items.len;
+        defer self.names.shrinkRetainingCapacity(count);
+        for (0..statements) |_| try self.statement(depth);
+        const value = try self.expressionText(kind, 2);
+        try self.indent(depth);
+        // A line that begins with a parenthesis would go on with the last one.
+        if (value[0] == '(') try self.write("result = {s}\n", .{value});
+        if (value[0] == '(') try self.indent(depth);
+        try self.write("{s}\n", .{if (value[0] == '(') "result" else value});
+    }
+
+    /// Closures are made in statements of a function's own block and passed on
+    /// by name. In other places many of them do not compile yet (#568).
+    fn closure(self: *ProgramMaker, depth: usize) OutOfMemory!void {
+        if (depth != 2) return self.write("{s} = 1\n", .{try self.newName(.number)});
+        const count = self.names.items.len;
+        const number = try self.newName(.number);
+        const value = try self.expressionText(.number, 1);
+        self.names.shrinkRetainingCapacity(count);
+        try self.write("{s} = fn({s} :: i64) -> i64 {{ {s} + {s} }}\n", .{ try self.newName(.closure), number, number, value });
+    }
+
+    fn expressionText(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory![]const u8 {
+        const start = self.text.items.len;
+        try self.expression(kind, depth);
+        defer self.text.shrinkRetainingCapacity(start);
+        return self.arena.dupe(u8, self.text.items[start..]);
+    }
+
+    fn statement(self: *ProgramMaker, depth: usize) OutOfMemory!void {
+        try self.indent(depth);
+        if (self.uses(.pair) and self.below(5) == 0) {
+            const value = try self.expressionText(.pair, 1);
+            const items = try self.newName(.list);
+            const number = try self.newName(.number);
+            return self.write("{{{s}, {s}}} = {s}\n", .{ items, number, value });
+        }
+        const kind = self.anyKind();
+        if (kind == .closure) return self.closure(depth);
+        const value = try self.expressionText(kind, 2);
+        try self.write("{s} = {s}\n", .{ try self.newName(kind), value });
+    }
+
+    fn expression(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        if (self.random.boolean()) if (self.pick(kind)) |name| return self.write("{s}", .{name});
+        if (depth == 0) return self.leaf(kind);
+        if (self.below(4) == 0) return self.branch(kind, depth - 1);
+        if (self.below(4) == 0) for (self.functions.items) |callee| {
+            if (callee.result != kind or self.random.boolean()) continue;
+            const has_closure = std.mem.indexOfScalar(Kind, callee.params, .closure) != null;
+            if (has_closure and self.pick(.closure) == null) continue;
+            try self.write("{s}.{s}(", .{ self.name, callee.name });
+            for (callee.params, 0..) |param, position| {
+                if (position > 0) try self.write(", ", .{});
+                if (callee.is_loop and position == 0) {
+                    try self.ownValue(param, depth - 1);
+                    continue;
+                }
+                if (param == .closure) try self.write("{s}", .{self.pick(.closure).?}) else try self.expression(param, depth - 1);
+            }
+            return if (callee.is_loop) self.write(", 2)", .{}) else self.write(")", .{});
+        };
+        switch (kind) {
+            .number => switch (self.below(6)) {
+                0 => try self.leaf(.number),
+                1 => {
+                    try self.expression(.number, depth - 1);
+                    try self.write(" + ", .{});
+                    try self.expression(.number, depth - 1);
+                },
+                2 => if (self.pick(.closure)) |name| try self.write("{s}.apply({s}, 2)", .{ self.name, name }) else try self.leaf(.number),
+                3 => if (self.uses(.map)) {
+                    try self.write("M.get(", .{});
+                    try self.expression(.map, depth - 1);
+                    try self.write(", 1, 0)", .{});
+                } else try self.leaf(.number),
+                else => {
+                    try self.write("L.{s}(", .{if (self.random.boolean()) "length" else "first"});
+                    try self.expression(.list, depth - 1);
+                    try self.write(")", .{});
+                },
+            },
+            .list => switch (self.below(5)) {
+                0 => try self.leaf(.list),
+                1 => {
+                    try self.write("L.append(", .{});
+                    try self.expression(.list, depth - 1);
+                    try self.write(", ", .{});
+                    try self.expression(.list, depth - 1);
+                    try self.write(")", .{});
+                },
+                2 => if (self.pick(.holder)) |name| try self.write("{s}.items", .{name}) else if (self.uses(.rows)) {
+                    // Every list of lists has at least one.
+                    try self.write("R.{s}(", .{if (self.random.boolean()) "first" else "at"});
+                    const with_index = std.mem.endsWith(u8, self.text.items, "at(");
+                    try self.expression(.rows, depth - 1);
+                    try self.write("{s}", .{if (with_index) ", 0)" else ")"});
+                } else try self.leaf(.list),
+                else => {
+                    try self.write("L.push(", .{});
+                    try self.expression(.list, depth - 1);
+                    try self.write(", ", .{});
+                    try self.expression(.number, depth - 1);
+                    try self.write(")", .{});
+                },
+            },
+            .rows => switch (self.below(4)) {
+                0 => {
+                    try self.write("[", .{});
+                    try self.expression(.list, depth - 1);
+                    try self.write(", ", .{});
+                    try self.expression(.list, depth - 1);
+                    try self.write("]", .{});
+                },
+                1 => {
+                    try self.write("R.set(", .{});
+                    try self.expression(.rows, depth - 1);
+                    try self.write(", 0, ", .{});
+                    try self.expression(.list, depth - 1);
+                    try self.write(")", .{});
+                },
+                else => {
+                    try self.write("R.push(", .{});
+                    try self.expression(.rows, depth - 1);
+                    try self.write(", ", .{});
+                    try self.expression(.list, depth - 1);
+                    try self.write(")", .{});
+                },
+            },
+            .map => if (self.below(3) == 0) try self.leaf(.map) else {
+                try self.write("M.put(", .{});
+                try self.expression(.map, depth - 1);
+                try self.write(", {d}, ", .{self.below(4)});
+                try self.expression(.number, depth - 1);
+                try self.write(")", .{});
+            },
+            .pair => {
+                try self.write("{{", .{});
+                try self.expression(.list, depth - 1);
+                try self.write(", ", .{});
+                try self.expression(.number, depth - 1);
+                try self.write("}}", .{});
+            },
+            .holder => {
+                try self.write("%Holder{{items: ", .{});
+                try self.expression(.list, depth - 1);
+                try self.write(", count: ", .{});
+                try self.expression(.number, depth - 1);
+                try self.write("}}", .{});
+            },
+            .cargo => {
+                try self.write("Cargo.Load(", .{});
+                try self.expression(.list, depth - 1);
+                try self.write(")", .{});
+            },
+            .closure => unreachable,
+        }
+    }
+
+    /// A value that nothing else has a name for. A loop needs one to start with:
+    /// if its caller uses the first value again, every round leaks (#111).
+    fn ownValue(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        try self.write("{s}(", .{switch (kind) {
+            .list => "L.push",
+            .rows => "R.push",
+            .map => "M.put",
+            else => unreachable,
+        }});
+        try self.expression(kind, depth);
+        try self.write("{s})", .{switch (kind) {
+            .list => ", 1",
+            .rows => ", [1]",
+            else => ", 1, 1",
+        }});
+    }
+
+    fn leaf(self: *ProgramMaker, kind: Kind) OutOfMemory!void {
+        switch (kind) {
+            .number => try self.write("{d}", .{self.random.intRangeAtMost(usize, 1, 9)}),
+            .list => try self.write("[{d}, {d}]", .{ self.below(9), self.below(9) }),
+            .rows => try self.write("[[{d}]]", .{self.below(9)}),
+            .map => try self.write("%{{1 => {d}}}", .{self.below(9)}),
+            .pair => try self.write("{{[{d}], {d}}}", .{ self.below(9), self.below(9) }),
+            .holder => try self.write("%Holder{{items: [{d}], count: {d}}}", .{ self.below(9), self.below(9) }),
+            .cargo => if (self.random.boolean()) try self.write("Cargo.Nothing", .{}) else try self.write("Cargo.Load([{d}])", .{self.below(9)}),
+            .closure => unreachable,
+        }
+    }
+
+    fn arm(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        if (self.below(4) == 0) {
+            try self.write("{{\n", .{});
+            // Braces around an expression alone would make a tuple of it.
+            try self.blockBody(kind, 5, 1);
+            return self.write("    }}\n", .{});
+        }
+        try self.expression(kind, depth);
+        try self.write("\n", .{});
+    }
+
+    /// What a `case` looks at. It does not begin with a parenthesis, which the
+    /// language does not take there.
+    fn scrutinee(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        const value = try self.expressionText(kind, depth);
+        if (value[0] == '(') return self.leaf(kind);
+        try self.write("{s}", .{value});
+    }
+
+    /// A `case` whose arms all make a value of one kind.
+    fn branch(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        const count = self.names.items.len;
+        try self.write("(case ", .{});
+        // The last forms take a tuple apart.
+        switch (self.below(if (self.uses(.pair)) 6 else 4)) {
+            0, 1 => {
+                try self.expression(.number, 0);
+                try self.write(" {{\n    1 -> ", .{});
+                try self.arm(kind, depth);
+                if (self.random.boolean()) {
+                    try self.write("    2 -> ", .{});
+                    try self.arm(kind, depth);
+                }
+                try self.write("    _ -> ", .{});
+                try self.arm(kind, depth);
+            },
+            2 => {
+                try self.expression(.number, 0);
+                const number = try self.newName(.number);
+                try self.write(" {{\n    {s} if ", .{number});
+                try self.expression(.number, depth);
+                try self.write(" > {s} -> ", .{number});
+                try self.arm(kind, depth);
+                self.names.shrinkRetainingCapacity(count);
+                try self.write("    _ -> ", .{});
+                try self.arm(kind, depth);
+            },
+            3 => {
+                try self.scrutinee(.list, depth);
+                try self.write(" {{\n    [] -> ", .{});
+                try self.arm(kind, depth);
+                try self.write("    [{s} | {s}] -> ", .{ try self.newName(.number), try self.newName(.list) });
+                try self.arm(kind, depth);
+            },
+            4 => {
+                try self.write("{{", .{});
+                try self.expression(.number, 0);
+                try self.write(", ", .{});
+                try self.expression(.list, depth);
+                try self.write("}} {{\n    {{1, {s}}} -> ", .{try self.newName(.list)});
+                try self.arm(kind, depth);
+                self.names.shrinkRetainingCapacity(count);
+                try self.write("    {{{s}, _}} -> ", .{try self.newName(.number)});
+                try self.arm(kind, depth);
+            },
+            else => switch (self.anyKind()) {
+                .pair => {
+                    try self.scrutinee(.pair, depth);
+                    try self.write(" {{\n    {{{s}, {s}}} -> ", .{ try self.newName(.list), try self.newName(.number) });
+                    try self.arm(kind, depth);
+                },
+                .cargo => {
+                    try self.scrutinee(.cargo, depth);
+                    try self.write(" {{\n    Cargo.Load({s}) -> ", .{try self.newName(.list)});
+                    try self.arm(kind, depth);
+                    self.names.shrinkRetainingCapacity(count);
+                    try self.write("    Cargo.Nothing -> ", .{});
+                    try self.arm(kind, depth);
+                },
+                else => {
+                    try self.write("L.next(", .{});
+                    try self.expression(.list, depth);
+                    try self.write(") {{\n    {{:cont, {s}, {s}}} -> ", .{ try self.newName(.number), try self.newName(.list) });
+                    try self.arm(kind, depth);
+                    self.names.shrinkRetainingCapacity(count);
+                    try self.write("    {{:done, _, _}} -> ", .{});
+                    try self.arm(kind, depth);
+                },
+            },
+        }
+        self.names.shrinkRetainingCapacity(count);
+        try self.write("  }})", .{});
+    }
+};
+
+// ============================================================
+// Tests
+// ============================================================
+
+const compiler = @import("compiler.zig");
+const diagnostics = @import("diagnostics.zig");
+
+test "ownership machine: it names each kind of mistake and the instructions that have to do with it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Call = struct {
+        fn of(dest: ir.LocalId, name: []const u8, args: []const ir.LocalId) ir.Instruction {
+            return .{ .call_builtin = .{ .dest = dest, .name = name, .args = args, .arg_modes = &.{} } };
+        }
+    };
+    const make: [2]ir.Instruction = .{
+        .{ .const_int = .{ .dest = 0, .value = 7 } },
+        .{ .list_init = .{ .dest = 1, .elements = &.{0} } },
+    };
+    const release: ir.Instruction = .{ .release = .{ .value = 1 } };
+    const retain: ir.Instruction = .{ .retain = .{ .value = 1 } };
+    const second_name: ir.Instruction = .{ .borrow_value = .{ .dest = 2, .source = 1 } };
+    const push: ir.Instruction = Call.of(3, "List.push", &.{ 1, 0 });
+    const push_in_place: ir.Instruction = Call.of(3, "List.push_owned_unchecked", &.{ 1, 0 });
+    const push_again: ir.Instruction = Call.of(4, "List.push", &.{ 1, 0 });
+    const length: ir.Instruction = Call.of(5, "List.length", &.{1});
+    const length_of_second_name: ir.Instruction = Call.of(5, "List.length", &.{2});
+    const release_pushed: ir.Instruction = .{ .release = .{ .value = 3 } };
+    for ([_]struct { instructions: []const ir.Instruction, fault: []const u8 }{
+        .{ .instructions = &(make ++ .{ length, release }), .fault = "" },
+        .{ .instructions = &(make ++ .{ retain, push, length, release, release_pushed }), .fault = "" },
+        .{ .instructions = &(make ++ .{ push_in_place, release_pushed }), .fault = "" },
+        .{ .instructions = &make, .fault = "what list_init %1 in run made still has 1 references at the end" },
+        .{ .instructions = &(make ++ .{ release, release }), .fault = "release %1 in run releases what list_init %1 in run made after its last reference is gone" },
+        .{ .instructions = &(make ++ .{ release, retain }), .fault = "retain %1 in run retains what list_init %1 in run made after its last reference is gone" },
+        .{ .instructions = &(make ++ .{ release, length }), .fault = "List.length %5 in run reads what list_init %1 in run made after its last reference is gone" },
+        .{ .instructions = &(make ++ .{ second_name, push, length_of_second_name }), .fault = "List.length %5 in run reads what list_init %1 in run made, which had 1 items under this name and now has 2" },
+        .{ .instructions = &(make ++ .{ push, release_pushed, push_again }), .fault = "List.push %4 in run reads what list_init %1 in run made after its last reference is gone" },
+        .{ .instructions = &(make ++ .{ retain, push_in_place }), .fault = "List.push_owned_unchecked %3 in run changes in place what list_init %1 in run made, which has 2 references" },
+    }) |expected| {
+        const program = ir.Program{ .functions = &.{.{
+            .id = 0,
+            .name = "run",
+            .scope_id = 0,
+            .arity = 0,
+            .params = &.{},
+            .return_type = .void,
+            .body = &.{.{ .label = 0, .instructions = expected.instructions }},
+            .is_closure = false,
+            .captures = &.{},
+        }}, .type_defs = &.{}, .entry = null };
+        var machine = Machine{ .arena = arena, .program = &program };
+        if (machine.run("run", &.{})) |_| {
+            try std.testing.expectEqualStrings(expected.fault, "");
+        } else |err| {
+            try std.testing.expectEqual(error.Fault, err);
+            try std.testing.expectEqualStrings(expected.fault, machine.fault);
+        }
+    }
+}
+
+/// Compiles programs with the passes that every program goes through.
+fn compilePrograms(arena: std.mem.Allocator, programs: []const ProgramMaker.Unit, options: compiler.CompileOptions) !ir.Program {
+    const units = try std.mem.concat(arena, ProgramMaker.Unit, &.{ &ProgramMaker.library, programs });
+    const source_units = try arena.alloc(compiler.SourceUnit, units.len);
+    const struct_order = try arena.alloc([]const u8, units.len);
+    for (units, source_units, struct_order) |unit, *source_unit, *name| {
+        source_unit.* = .{ .file_path = unit.name, .source = unit.source };
+        name.* = unit.name;
+    }
+    var with_order = options;
+    with_order.show_progress = false;
+    with_order.struct_order = struct_order;
+    var context = try compiler.collectAllFromUnits(arena, source_units, with_order);
+    const result = try compiler.compileStructByStruct(arena, &context, struct_order, with_order);
+    return result.ir_program;
+}
+
+const Settings = struct {
+    kinds: []const ProgramMaker.Kind = std.enums.values(ProgramMaker.Kind),
+    model: elision.ReclamationModel = .refcounted,
+    mode: compiler.FrontendOptimizeMode = .debug,
+};
+
+/// Runs a fixed set of programs, or as many as `ZAP_OWNERSHIP_PROGRAMS` says,
+/// which a change in the passes deserves. What it finds it prints together with
+/// the program.
+fn checkPrograms(settings: Settings) !void {
+    const count = if (std.c.getenv("ZAP_OWNERSHIP_PROGRAMS")) |text| try std.fmt.parseInt(usize, std.mem.span(text), 10) else 60;
+    const options = compiler.CompileOptions{
+        .declared_caps = elision.canonicalCaps(settings.model),
+        .frontend_optimize_mode = settings.mode,
+    };
+    var failed: usize = 0;
+    var first: usize = 0;
+    while (first < count) : (first += 10) {
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var programs: [10]ProgramMaker.Unit = undefined;
+        for (&programs, first..) |*program, number| {
+            var random_state = std.Random.DefaultPrng.init(number);
+            var maker = ProgramMaker{
+                .arena = arena,
+                .random = random_state.random(),
+                .name = try std.fmt.allocPrint(arena, "Case{d}", .{number}),
+                .kinds = settings.kinds,
+            };
+            program.* = try maker.make();
+        }
+        const compiled = compilePrograms(arena, &programs, options) catch |err| {
+            // One by one, and with the compiler's message this time.
+            diagnostics.setStderrEnabled(true);
+            defer diagnostics.setStderrEnabled(false);
+            for (programs) |program| {
+                _ = compilePrograms(arena, &.{program}, options) catch |reason| {
+                    failed += 1;
+                    std.debug.print("{s}does not compile: {t}\n\n", .{ program.source, reason });
+                };
+            }
+            if (failed == 0) return err;
+            continue;
+        };
+        for (programs) |program| {
+            const run = try std.fmt.allocPrint(arena, "{s}__run__1", .{program.name});
+            for (1..4) |argument| {
+                var machine = Machine{
+                    .arena = arena,
+                    .program = &compiled,
+                    .sharing = if (settings.model == .individual_no_refcount) .copied else .counted,
+                };
+                _ = machine.run(run, &.{.{ .int = @intCast(argument) }}) catch |err| {
+                    failed += 1;
+                    std.debug.print("{s}run({d}), {t}: {s}\n\n", .{ program.source, argument, err, machine.fault });
+                    break;
+                };
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+/// Everything but tuples (#549) and unions (#567).
+const kinds_that_work = [_]ProgramMaker.Kind{ .number, .list, .rows, .map, .holder, .closure };
+
+test "ownership machine: random programs give every reference back exactly once with counted references" {
+    try checkPrograms(.{ .kinds = &kinds_that_work });
+}
+
+test "ownership machine: random programs give every reference back exactly once in the release modes" {
+    try checkPrograms(.{ .kinds = &kinds_that_work, .mode = .release_fast });
+}
+
+test "ownership machine: random programs give every value back exactly once where sharing is copying" {
+    try checkPrograms(.{ .kinds = &kinds_that_work, .model = .individual_no_refcount });
+}
