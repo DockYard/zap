@@ -1772,6 +1772,17 @@ fn preservesUnconsumedColumn(constructor: *const MatchPattern) bool {
     };
 }
 
+/// Whether the pattern in column 0 of `row` looks at the parts of the value.
+/// Nil has none, so such a row does not match it and must not look.
+fn takesValueApart(row: PatternRow) bool {
+    if (row.patterns.len == 0) return false;
+    const pattern = row.patterns[0] orelse return false;
+    return switch (pattern.*) {
+        .tuple, .list, .list_cons, .struct_match, .map_match, .binary_match, .tagged_variant_match => true,
+        .wildcard, .fresh_bind, .repeated_bind, .lexical_pin, .literal => false,
+    };
+}
+
 /// Whether column 0 carries an equality-constrained occurrence — a `^pin`
 /// or a repeated binding — anywhere in the matrix.
 fn columnHasEqualityConstraint(matrix: PatternMatrix) bool {
@@ -2565,6 +2576,7 @@ fn compileLiteralSwitch(
             }
         }
         for (suffix_rows) |row| {
+            if (dv.value == .nil and takesValueApart(row)) continue;
             try sub_rows.append(allocator, row);
         }
 

@@ -3142,8 +3142,7 @@ pub const OptionalUnwrap = struct {
     dest: LocalId,
     source: LocalId,
     /// When true, lower as a user-visible force unwrap and emit the nil
-    /// safety check. Case-pattern narrowing sets this to false only after the
-    /// decision tree has already proven the optional is non-nil.
+    /// safety check. False behind the check for nil of a `case`.
     safety_check: bool = true,
 };
 
@@ -3867,7 +3866,7 @@ fn isArcManagedInside(
             if (isArcManagedPart(type_store, payload, &here)) break true;
         } else false,
         .union_type => |union_type| for (union_type.members) |member| {
-            if (isArcManagedInside(type_store, member, &here)) break true;
+            if (isArcManagedPart(type_store, member, &here)) break true;
         } else false,
         // An instance of a parametric struct or union (`Option(Error)`)
         // holds what its declaration says. A counted type argument does not
@@ -3886,8 +3885,8 @@ fn isArcManagedInside(
     };
 }
 
-/// The same for the type of a struct's field, a tuple's element or a union's
-/// payload.
+/// The same for the type of a struct's field, a tuple's element, a union's
+/// payload or a value that may be nil.
 fn isArcManagedPart(
     type_store: *const types_mod.TypeStore,
     type_id: types_mod.TypeId,
@@ -5914,30 +5913,6 @@ pub fn fingerprintInstruction(instr: *const Instruction) InstructionIdentity {
 // IR Builder — lowers HIR to IR
 // ============================================================
 
-const CaseOptionalNarrowingContext = struct {
-    non_nil_scrutinees: std.AutoHashMap(u32, void),
-
-    fn init(allocator: std.mem.Allocator) CaseOptionalNarrowingContext {
-        return .{ .non_nil_scrutinees = std.AutoHashMap(u32, void).init(allocator) };
-    }
-
-    fn deinit(self: *CaseOptionalNarrowingContext) void {
-        self.non_nil_scrutinees.deinit();
-    }
-
-    fn isNonNil(self: *const CaseOptionalNarrowingContext, scrutinee_id: u32) bool {
-        return self.non_nil_scrutinees.contains(scrutinee_id);
-    }
-
-    fn markNonNil(self: *CaseOptionalNarrowingContext, scrutinee_id: u32) !void {
-        try self.non_nil_scrutinees.put(scrutinee_id, {});
-    }
-
-    fn unmarkNonNil(self: *CaseOptionalNarrowingContext, scrutinee_id: u32) void {
-        _ = self.non_nil_scrutinees.remove(scrutinee_id);
-    }
-};
-
 pub const IrBuilder = struct {
     pub const Error = struct {
         message: []const u8,
@@ -7238,32 +7213,21 @@ pub const IrBuilder = struct {
         return false;
     }
 
-    fn emitCaseBindingLocalGet(
-        self: *IrBuilder,
-        binding_local: LocalId,
-        source_scrutinee_id: u32,
-        source_local: LocalId,
-        narrowing_context: *const CaseOptionalNarrowingContext,
-    ) !void {
-        if (narrowing_context.isNonNil(source_scrutinee_id)) {
-            if (self.trueOptionalPayloadTypeIdForLocal(source_local)) |payload_type_id| {
-                try self.current_instrs.append(self.allocator, .{
-                    .optional_unwrap = .{
-                        .dest = binding_local,
-                        .source = source_local,
-                        .safety_check = false,
-                    },
-                });
-                try self.local_hir_types.put(binding_local, payload_type_id);
-                const payload_zig_type = try typeIdToZigTypeWithStore(payload_type_id, self.type_store);
-                if (payload_zig_type != .any and payload_zig_type != .void) {
-                    try self.known_local_types.put(binding_local, payload_zig_type);
-                }
-                return;
-            }
-        }
-
-        try self.emitLocalGet(binding_local, source_local);
+    /// Takes the value out of `optional_local`, which has been found not to be
+    /// nil. Null if its type is none that may be nil.
+    fn takeOutOptionalPayload(self: *IrBuilder, optional_local: LocalId) !?LocalId {
+        const payload_type_id = self.trueOptionalPayloadTypeIdForLocal(optional_local) orelse return null;
+        const payload_local = self.next_local;
+        self.next_local += 1;
+        try self.current_instrs.append(self.allocator, .{
+            .optional_unwrap = .{
+                .dest = payload_local,
+                .source = optional_local,
+                .safety_check = false,
+            },
+        });
+        try self.ownPart(payload_local, payload_type_id);
+        return payload_local;
     }
 
     /// When `current_expected_type` names a concrete integer type, return
@@ -14849,9 +14813,7 @@ pub const IrBuilder = struct {
             );
         }
 
-        var narrowing_context = CaseOptionalNarrowingContext.init(self.allocator);
-        defer narrowing_context.deinit();
-        try self.lowerDecisionTreeForCaseNode(decision, case_arms, scrutinee_map, dest, span, &narrowing_context);
+        try self.lowerDecisionTreeForCaseNode(decision, case_arms, scrutinee_map, dest, span);
     }
 
     fn lowerDecisionTreeForCaseNode(
@@ -14861,7 +14823,6 @@ pub const IrBuilder = struct {
         scrutinee_map: *std.AutoHashMap(u32, LocalId),
         dest: LocalId,
         span: ast.SourceSpan,
-        narrowing_context: *CaseOptionalNarrowingContext,
     ) anyerror!void {
         const budget_root = self.beginDecisionTreeLoweringBudget(span);
         defer self.endDecisionTreeLoweringBudget(budget_root);
@@ -14878,7 +14839,7 @@ pub const IrBuilder = struct {
                 for (arm.bindings) |binding| {
                     if (binding.kind == .scrutinee) {
                         const scr_local = scrutinee_map.get(0) orelse return error.UnresolvedScrutinee;
-                        try self.emitCaseBindingLocalGet(binding.local_index, 0, scr_local, narrowing_context);
+                        try self.emitLocalGet(binding.local_index, scr_local);
                     }
                 }
                 const body_result = try self.lowerBlock(arm.body);
@@ -14900,7 +14861,7 @@ pub const IrBuilder = struct {
                 // scrutinee_get resolve to it.
                 const pin_local = try self.lowerExpr(load.storage);
                 try scrutinee_map.put(load.scrutinee_id, pin_local);
-                try self.lowerDecisionTreeForCaseNode(load.next, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(load.next, case_arms, scrutinee_map, dest, span);
             },
             .guard => |guard_node| {
                 try self.current_instrs.append(self.allocator, .{ .set_safety = false });
@@ -14908,12 +14869,12 @@ pub const IrBuilder = struct {
                 try self.current_instrs.append(self.allocator, .{ .set_safety = true });
                 var frame = self.pushInstructionBuffer();
                 errdefer frame.discardAndRestore();
-                try self.lowerDecisionTreeForCaseNode(guard_node.success, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(guard_node.success, case_arms, scrutinee_map, dest, span);
                 const guard_body = try frame.takeOwnedSliceAndRestore();
                 try self.current_instrs.append(self.allocator, .{
                     .guard_block = .{ .condition = guard_local, .body = guard_body },
                 });
-                try self.lowerDecisionTreeForCaseNode(guard_node.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(guard_node.failure, case_arms, scrutinee_map, dest, span);
             },
             .switch_literal => |sw| {
                 const scrutinee_local = try self.resolveScrutinee(sw.scrutinee, scrutinee_map);
@@ -14922,26 +14883,21 @@ pub const IrBuilder = struct {
                     const check_local = try self.emitSubPatternCheck(scrutinee_local, case.value);
                     var frame = self.pushInstructionBuffer();
                     errdefer frame.discardAndRestore();
-                    try self.lowerDecisionTreeForCaseNode(case.next, case_arms, scrutinee_map, dest, span, narrowing_context);
+                    try self.lowerDecisionTreeForCaseNode(case.next, case_arms, scrutinee_map, dest, span);
                     const case_body = try frame.takeOwnedSliceAndRestore();
                     try self.current_instrs.append(self.allocator, .{
                         .guard_block = .{ .condition = check_local, .body = case_body },
                     });
                 }
-                if (scrutinee_id) |sid| {
-                    const default_excludes_nil =
-                        literalCasesContainNil(sw.cases) and
-                        self.trueOptionalPayloadTypeIdForLocal(scrutinee_local) != null;
-                    if (default_excludes_nil and !narrowing_context.isNonNil(sid)) {
-                        try narrowing_context.markNonNil(sid);
-                        defer narrowing_context.unmarkNonNil(sid);
-                        try self.lowerDecisionTreeForCaseNode(sw.default, case_arms, scrutinee_map, dest, span, narrowing_context);
-                    } else {
-                        try self.lowerDecisionTreeForCaseNode(sw.default, case_arms, scrutinee_map, dest, span, narrowing_context);
-                    }
-                } else {
-                    try self.lowerDecisionTreeForCaseNode(sw.default, case_arms, scrutinee_map, dest, span, narrowing_context);
-                }
+                // Behind a check for nil the names and patterns stand for the
+                // value that is there.
+                const payload_local = if (scrutinee_id != null and literalCasesContainNil(sw.cases))
+                    try self.takeOutOptionalPayload(scrutinee_local)
+                else
+                    null;
+                if (payload_local) |local| try scrutinee_map.put(scrutinee_id.?, local);
+                defer if (payload_local != null) scrutinee_map.putAssumeCapacity(scrutinee_id.?, scrutinee_local);
+                try self.lowerDecisionTreeForCaseNode(sw.default, case_arms, scrutinee_map, dest, span);
             },
             .switch_tag => |sw| {
                 const scrutinee_local = try self.resolveScrutinee(sw.scrutinee, scrutinee_map);
@@ -14954,13 +14910,13 @@ pub const IrBuilder = struct {
                     });
                     var frame = self.pushInstructionBuffer();
                     errdefer frame.discardAndRestore();
-                    try self.lowerDecisionTreeForCaseNode(case.next, case_arms, scrutinee_map, dest, span, narrowing_context);
+                    try self.lowerDecisionTreeForCaseNode(case.next, case_arms, scrutinee_map, dest, span);
                     const case_body = try frame.takeOwnedSliceAndRestore();
                     try self.current_instrs.append(self.allocator, .{
                         .guard_block = .{ .condition = match_local, .body = case_body },
                     });
                 }
-                try self.lowerDecisionTreeForCaseNode(sw.default, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(sw.default, case_arms, scrutinee_map, dest, span);
             },
             .switch_variant => |sw| {
                 // Comptime-safe tagged-union matching. Emit ONE `union_switch`
@@ -15028,7 +14984,7 @@ pub const IrBuilder = struct {
                 }
                 // Lower success subtree at the same level — inner guards become
                 // sibling guard_blocks of this decision stream
-                try self.lowerDecisionTreeForCaseNode(ct.success, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(ct.success, case_arms, scrutinee_map, dest, span);
             },
             .check_list => |cl| {
                 const scrutinee_local = try self.resolveScrutinee(cl.scrutinee, scrutinee_map);
@@ -15073,12 +15029,12 @@ pub const IrBuilder = struct {
                     if (i >= cl.element_scrutinee_ids.len) return error.MalformedDecisionTree;
                     try scrutinee_map.put(cl.element_scrutinee_ids[i], elem_local);
                 }
-                try self.lowerDecisionTreeForCaseNode(cl.success, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(cl.success, case_arms, scrutinee_map, dest, span);
                 const success_body = try frame.takeOwnedSliceAndRestore();
                 try self.current_instrs.append(self.allocator, .{
                     .guard_block = .{ .condition = len_check_local, .body = success_body },
                 });
-                try self.lowerDecisionTreeForCaseNode(cl.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(cl.failure, case_arms, scrutinee_map, dest, span);
             },
             .check_list_cons => |clc| {
                 const scrutinee_local = try self.resolveScrutinee(clc.scrutinee, scrutinee_map);
@@ -15129,12 +15085,12 @@ pub const IrBuilder = struct {
                 try self.known_local_types.put(tail_local, scrutinee_list_type);
                 try self.recordListChildHirType(scrutinee_local, tail_local, .list);
                 try scrutinee_map.put(clc.tail_scrutinee_id, tail_local);
-                try self.lowerDecisionTreeForCaseNode(clc.success, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(clc.success, case_arms, scrutinee_map, dest, span);
                 const success_body = try frame.takeOwnedSliceAndRestore();
                 try self.current_instrs.append(self.allocator, .{
                     .guard_block = .{ .condition = len_check_local, .body = success_body },
                 });
-                try self.lowerDecisionTreeForCaseNode(clc.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(clc.failure, case_arms, scrutinee_map, dest, span);
             },
             .check_binary => |cb| {
                 const owner_index: usize = @intCast(cb.owner_body_index);
@@ -15183,16 +15139,15 @@ pub const IrBuilder = struct {
                     resolver,
                     &read_plan,
                 );
-                try self.lowerDecisionTreeForCaseNode(cb.success, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(cb.success, case_arms, scrutinee_map, dest, span);
                 const success_body = try success_frame.takeOwnedSliceAndRestore();
                 const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, &value_conditions, success_body);
                 dominated_frame.discardAndRestore();
                 try self.current_instrs.append(self.allocator, outer_guard);
-                try self.lowerDecisionTreeForCaseNode(cb.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(cb.failure, case_arms, scrutinee_map, dest, span);
             },
             .bind => |bind_node| {
                 const scrutinee_local = try self.resolveScrutinee(bind_node.source, scrutinee_map);
-                const source_scrutinee_id = decisionScrutineeId(bind_node.source) orelse return error.UnresolvedScrutinee;
                 const active_storage = self.active_decision_binding_storage orelse
                     return error.MissingPatternBindingStorage;
                 switch (active_storage.source) {
@@ -15209,13 +15164,8 @@ pub const IrBuilder = struct {
                     .parameter => return error.MalformedDecisionTree,
                     .local => |local| local,
                 };
-                try self.emitCaseBindingLocalGet(
-                    binding_local,
-                    source_scrutinee_id,
-                    scrutinee_local,
-                    narrowing_context,
-                );
-                try self.lowerDecisionTreeForCaseNode(bind_node.next, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.emitLocalGet(binding_local, scrutinee_local);
+                try self.lowerDecisionTreeForCaseNode(bind_node.next, case_arms, scrutinee_map, dest, span);
             },
             .extract_struct => |es| {
                 const scrutinee_local = try self.resolveScrutinee(es.scrutinee, scrutinee_map);
@@ -15267,7 +15217,7 @@ pub const IrBuilder = struct {
                     }
                     try scrutinee_map.put(fe.scrutinee_id, field_local);
                 }
-                try self.lowerDecisionTreeForCaseNode(es.success, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(es.success, case_arms, scrutinee_map, dest, span);
             },
             .extract_map => |em| {
                 const extraction = try self.resolveMapPatternExtraction(em, scrutinee_map);
@@ -15275,14 +15225,14 @@ pub const IrBuilder = struct {
                 var frame = self.pushInstructionBuffer();
                 errdefer frame.discardAndRestore();
                 try self.emitMapPatternValueExtraction(extraction, em.keys, scrutinee_map);
-                try self.lowerDecisionTreeForCaseNode(em.success, case_arms, scrutinee_map, dest, span, narrowing_context);
+                try self.lowerDecisionTreeForCaseNode(em.success, case_arms, scrutinee_map, dest, span);
                 const success_body = try frame.takeOwnedSliceAndRestore();
 
                 if (presence_condition) |condition| {
                     try self.current_instrs.append(self.allocator, .{
                         .guard_block = .{ .condition = condition, .body = success_body },
                     });
-                    try self.lowerDecisionTreeForCaseNode(em.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
+                    try self.lowerDecisionTreeForCaseNode(em.failure, case_arms, scrutinee_map, dest, span);
                 } else {
                     // No keys to check (an empty `%{}` pattern matches any
                     // map): the extraction body is unconditional.
@@ -18588,13 +18538,15 @@ pub const IrBuilder = struct {
     }
 
     /// Emit `.retain {value=dest}` when `dest` holds an ARC-managed
-    /// value extracted from a tuple or a struct. The tuple or struct
-    /// owns what it holds (by the Phase E.10 "aggregate-store
-    /// consumes" rule) until it is released itself, and the underlying
-    /// runtime read (`elem_val_imm` / `field_val`) does not retain. So
-    /// `dest`, which is released on its own, needs a reference of its
-    /// own. `arc_liveness.findWholes` leaves it out where a tuple ends
-    /// with all its parts taken out: there each part is handed over.
+    /// value taken out of a tuple, a struct, a union or a value that
+    /// may be nil. That one owns what it holds (by the Phase E.10
+    /// "aggregate-store consumes" rule) until it is released itself,
+    /// and the underlying runtime read (`elem_val_imm` / `field_val` /
+    /// a switch capture / `optional_payload_unsafe`) does not retain.
+    /// So `dest`, which is released on its own, needs a reference of
+    /// its own. `arc_liveness.endWholes` leaves it out where all parts
+    /// have been taken out of one and nothing reads it again: there
+    /// each part is handed over.
     ///
     /// `dest`'s HIR type must be recorded in `local_hir_types` before
     /// this helper is called — `isArcManagedLocal` consults that map.
