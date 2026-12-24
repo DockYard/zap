@@ -4364,6 +4364,18 @@ pub const HirBuilder = struct {
         return types_mod.TypeStore.UNKNOWN;
     }
 
+    /// The type of the value that an assignment of the enclosing function gives
+    /// to a closure. A generic call's own type still names the callee's type
+    /// variables (`resolveClauseCallInfo`). The monomorphizer replaces them in
+    /// the enclosing function, but not in the closure's environment, which it
+    /// does not copy. There the type that the checker gave the variable counts,
+    /// as it does for the closure's reads of it.
+    fn capturedAssignmentType(self: *const HirBuilder, binding: AssignmentBinding) anyerror!types_mod.TypeId {
+        const is_known = binding.type_id != types_mod.TypeStore.UNKNOWN and
+            !(try self.type_store.containsTypeVars(binding.type_id));
+        return if (is_known) binding.type_id else self.resolveBindingTypeById(binding.binding_id);
+    }
+
     /// Look up a function's declared return type from the scope graph.
     /// Searches current struct scope, then prelude.
     /// Resolve a generic function's return type by unifying argument types with
@@ -5484,7 +5496,7 @@ pub const HirBuilder = struct {
                 try self.current_capture_list.append(self.allocator, .{
                     .binding_id = binding_id,
                     .name = binding.name,
-                    .type_id = binding.type_id,
+                    .type_id = try self.capturedAssignmentType(binding),
                     .ownership = capture_ownership,
                 });
                 try self.current_capture_map.put(binding_id, capture_index);
@@ -15375,6 +15387,45 @@ test "P0-07 parent capture adopts the binding's recorded ownership" {
     // The capture must carry the binding's recorded ownership, not a
     // hardcoded `.shared` that silently downgrades a unique value.
     try std.testing.expectEqual(Ownership.unique, builder.current_capture_list.items[0].ownership);
+}
+
+test "a capture has the type that the checker gave its variable when a generic call made the value" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    // `value = List.push([1], 2)`: the call's own type still names the callee's
+    // type variable (`resolveClauseCallInfo`), the variable's does not.
+    const generic_list = try type_store.addType(.{ .list = .{ .element = try type_store.freshVar() } });
+    const number_list = try type_store.addType(.{ .list = .{ .element = types_mod.TypeStore.I64 } });
+
+    const parent_scope = try graph.createScope(graph.prelude_scope, .function);
+    const parent_binding = try graph.createBinding(value_name, parent_scope, .variable, makeHirTestMeta().span);
+    graph.bindings.items[parent_binding].type_id = .{
+        .type_id = number_list,
+        .source_span = makeHirTestMeta().span,
+    };
+    try builder.parent_assignment_bindings.append(allocator, .{
+        .binding_id = parent_binding,
+        .name = value_name,
+        .local_index = 4,
+        .type_id = generic_list,
+    });
+
+    _ = (try builder.buildBindingReferenceById(parent_binding, number_list, makeHirTestMeta().span)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), builder.current_capture_list.items.len);
+    try std.testing.expectEqual(number_list, builder.current_capture_list.items[0].type_id);
 }
 
 test "P0-07 effect-polymorphic param preference consumes pattern occurrence identity" {

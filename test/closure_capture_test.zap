@@ -280,6 +280,13 @@ pub struct ClosureCaptureTest {
         assert(reads_parameter(ClosureCaptureTest.Values.list(1)) == 25)
       }
     }
+
+    test("list and map that a generic function made") {
+      assert_no_leaks {
+        assert(reads_pushed(1) == 35)
+        assert(reads_stored(1) == 30)
+      }
+    }
   }
 
   describe("a captured list is there after the closure ran") {
@@ -472,6 +479,16 @@ pub struct ClosureCaptureTest {
 
   fn reads_parameter(captured :: [i64]) -> i64 {
     ClosureCaptureTest.Caller.many(fn(number :: i64) -> i64 { number + List.get(captured, 1) }, 5)
+  }
+
+  fn reads_pushed(first :: i64) -> i64 {
+    captured = List.push(ClosureCaptureTest.Values.list(first), 9)
+    ClosureCaptureTest.Caller.many(fn(number :: i64) -> i64 { number + List.length(captured) }, 5)
+  }
+
+  fn reads_stored(first :: i64) -> i64 {
+    captured = Map.put(ClosureCaptureTest.Values.map(first), :three, 3)
+    ClosureCaptureTest.Caller.many(fn(number :: i64) -> i64 { number + Map.size(captured) }, 5)
   }
 
   fn called_never(first :: i64) -> i64 {
