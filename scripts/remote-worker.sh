@@ -235,7 +235,7 @@ run_suite() { # run_suite <mode> <suite>: appends one line to the summary
     -Druntime-concurrency=on "$tree/$suite" || status=$?
   remove "$HOME"
   counts=$(grep -E '^[0-9]+ tests, [0-9]+ failures' "$logs/$log.log" | tail -1 || true)
-  echo "$suite exit=$status ${counts:-no tests ran}" >> "$logs/suites-$mode/summary.txt"
+  echo "$suite exit=$status ${counts:-no tests ran}" >> "$scratch/suites.txt"
 }
 
 run_suites() {
@@ -256,8 +256,7 @@ run_suites() {
   fi
 
   start=$SECONDS
-  summary=$logs/suites-$mode/summary.txt
-  rm -rf "$logs/suites-$mode" && mkdir -p "$logs/suites-$mode"
+  summary=$scratch/suites.txt # not among the logs, which another command may be writing too
   printf '%s\n' "${suites[@]}" | xargs -P "$slot_count" -n 1 bash "$worker" --suite "$mode"
   sort -o "$summary" "$summary"
   echo "suites $mode: ${#suites[@]} run in $((SECONDS - start)) s, $(grep -c ' exit=0 ' "$summary" || true) pass, $(grep -vc ' exit=0 ' "$summary" || true) fail"
@@ -328,7 +327,14 @@ run_zir_test() {
 }
 
 run_zir_tests() {
-  local start=$SECONDS count results=$logs/zir-test/results.log
+  local start alone count results=$logs/zir-test/results.log
+  # The filter is compiled into the test program, and numbers its tests.
+  exec {alone}> "$lane_dir/zir-test.lock"
+  if ! flock --nonblock "$alone"; then
+    echo "waiting for the ZIR tests that this worktree already runs" >&2
+    flock "$alone"
+  fi
+  start=$SECONDS
   rm -rf "$logs/zir-test"
   cd "$tree"
   if ! run_logged zir-test/build 1 timeout 1800 "$zig" build zir-test-binary -Doptimize=ReleaseSafe "${linux_flags[@]}" \
@@ -562,7 +568,7 @@ case $command in
       zap) build_zap ;;
       suites) run_suites "$@" ;;
       kernel) run_build_step kernel test-kernel 4 1800 ;;
-      unit) run_build_step unit test-unit 2 5400 ${1:+"-Dtest-filter=$1"} ;;
+      unit) run_build_step "unit${1:+-$(tr -c 'A-Za-z0-9._\n-' - <<< "${1:0:100}")}" test-unit 2 5400 ${1:+"-Dtest-filter=$1"} ;;
       # The tests that drive an installed zap run many compiles, so they get the
       # ReleaseSafe one: it takes half the time of the Debug one.
       test) build_zap && export ZAP_LONG_COMMAND=yes && run_build_step test test 8 7200 "-Dzap-under-test=$zap" ;;
