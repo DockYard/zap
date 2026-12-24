@@ -90,6 +90,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.cache/zap/zig-lib` and `~/.cache/zap/embedded-zig-lib`, about 290 MB
   each. zap does not delete those, because an older zap may still compile from
   them. Delete them by hand once no such zap is left.
+- Some programs that compiled by mistake are errors now. In most of them a value
+  had no type, or the wrong one, and nobody was told:
+  - The last word of a type's name no longer stands for the type. With a struct
+    `Shapes.Box`, write `box :: Shapes.Box`, not `box :: Box`; the same in
+    fields, results, type arguments, `raises`, `rescue`, `extends`, `impl` and
+    the signatures of a protocol. (#511)
+  - A struct that holds only functions is no type. Write `value :: i64`, not
+    `value :: Integer`. As the type argument of a generic struct,
+    `Length(Meters)`, use a union or a struct with a field instead; #604 asks
+    whether that should be allowed. (#511)
+  - `List` and `Map` alone are no types. Write `[i64]` or `List(i64)`, and
+    `%{Atom => i64}` or `Map(Atom, i64)`. (#511)
+  - `Expr`, `Pat`, `Type`, `Decl`, `Ident` and `Block` are kinds of syntax only
+    in the signature of a macro. An ordinary function that takes every value
+    says `value :: any`. A type of your own may have one of these names. (#585)
+  - A struct literal or update names its struct in full. For a `Shapes.Box`,
+    write `%Shapes.Box{box | height: 3}`, not `%Box{box | height: 3}`. An
+    unknown name is an error, and no longer a value without a type. (#459)
+  - A struct update sets only fields that the struct has, and each of them once.
+    Leave out the others; they did nothing. If it names type arguments, they are
+    those of the value: `%Slot(i64){slot | value: 3}`. (#459)
+  - A function that a macro declares belongs to the block of the macro. Call it
+    in the same `quote`, or let the macro declare it in the body of a struct.
+    (#458)
+  - An `import` with `only:` or `except:` that a macro adds imports just what it
+    says. Name the other functions there as well, or leave the filter out.
+    (#458)
 
 ### Fixed
 
