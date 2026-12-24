@@ -825,6 +825,8 @@ fn compileKernelUnit(
         // only isolation from its neighbour is one guard page — see
         // `KERNEL_OBJECT_STACK_CHECK`.
         KERNEL_OBJECT_STACK_CHECK,
+        null,
+        null,
     );
 
     switch (result) {
@@ -1019,7 +1021,11 @@ fn mockForkCompileKernel(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: memory_driver.ZapForkLinkLibc,
     stack_check: memory_driver.ZapForkStackCheck,
+    receive_input: ?memory_driver.ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) memory_driver.ZapForkResult {
+    _ = receive_input;
+    _ = input_context;
     _ = source_path;
     _ = target;
     _ = optimize;
@@ -1055,7 +1061,11 @@ fn mockForkCompileGarbage(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: memory_driver.ZapForkLinkLibc,
     stack_check: memory_driver.ZapForkStackCheck,
+    receive_input: ?memory_driver.ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) memory_driver.ZapForkResult {
+    _ = receive_input;
+    _ = input_context;
     _ = source_path;
     _ = target;
     _ = optimize;

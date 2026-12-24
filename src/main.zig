@@ -8240,6 +8240,7 @@ fn compileAndLink(
 
     const memory_driver_source_roots = sourceRootsForMemoryDriver(alloc, inputs.source_roots) catch return error.OutOfMemory;
     const memory_driver_options: zap.memory_driver.ResolveOptions = .{
+        .reader = inputs.reader,
         .adapter = .{
             .type_name = manifest_memory_manager.type_name,
             .adapter_source_path = manifest_memory_manager.adapter_source_path,
@@ -10322,6 +10323,7 @@ const IncrementalWatchState = struct {
         var resolved_manager = zap.memory_driver.resolve(
             alloc,
             .{
+                .reader = reader,
                 .adapter = .{
                     .type_name = manifest_memory_manager.type_name,
                     .adapter_source_path = manifest_memory_manager.adapter_source_path,
@@ -10795,6 +10797,7 @@ const IncrementalWatchState = struct {
             .target_name = target_name,
             .build_opts = build_opts,
             .driver_options_template = .{
+                .reader = reader,
                 .adapter = .{ .type_name = "", .adapter_source_path = null },
                 .source_roots = rebuild_memory_driver_source_roots,
                 .project_root = project_root,
