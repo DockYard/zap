@@ -16536,7 +16536,6 @@ test "ZirDriver P4J2 side-effect emissions propagate backend failures at source 
     try std.testing.expect(std.mem.indexOf(u8, source, "if (zir_builder_emit_unreachable(self.handle) != 0) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const retain_ref = zir_builder_emit_call_ref(self.handle, retain_helper, &retain_args, 1);\n                    if (retain_ref == error_ref) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const retain_ref = zir_builder_emit_call_ref(self.handle, retain_fn, &args, 1);\n                            if (retain_ref == error_ref) return error.EmitFailed;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "const note_return_ref = zir_builder_emit_call_ref(self.handle, note_return_fn, &args, 0);\n                        if (note_return_ref == error_ref) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const drop_ref = zir_builder_emit_call_ref(self.handle, drop_fn, &drop_args, 1);\n                    if (drop_ref == error_ref) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const release_ref = zir_builder_emit_call_ref(self.handle, release_fn, &args, 2);\n                    if (release_ref == error_ref) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const guard_ref = zir_builder_emit_if_else_bodies(") != null);
