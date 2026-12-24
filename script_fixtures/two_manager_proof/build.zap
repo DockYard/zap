@@ -21,8 +21,16 @@ pub struct TwoManagerProof.Builder {
           root: &TwoManagerProof.first_party_children/1,
           paths: ["lib/**/*.zap"]
         }
+      :splitting_child ->
+        %Zap.Manifest{
+          name: "splitting_child",
+          version: "0.1.0",
+          kind: :bin,
+          root: &TwoManagerProof.splitting_child/1,
+          paths: ["lib/**/*.zap"]
+        }
       _ ->
-        panic("Unknown target: use 'witness_child' or 'first_party_children'")
+        panic("Unknown target: use 'witness_child', 'splitting_child' or 'first_party_children'")
     }
   }
 }

@@ -14,6 +14,8 @@
 #   T1  a Custom.BulkArena child takes every one of its cells from its own heap:
 #       as many blocks under a Memory.ARC manifest as in a program where
 #       Custom.BulkArena is the only manager (Debug and ReleaseFast)
+#       The runtime's own loops grow one list there: a child that splits a string
+#       into a thousand parts takes a handful of blocks, not one per part
 #   T2  the other way round: Memory.ARC, Memory.ORC and Memory.Tracking children
 #       of a Custom.BulkArena program never reach the manifest's manager with
 #       their contexts (Debug and ReleaseFast)
@@ -108,6 +110,16 @@ for mode in Debug ReleaseFast; do
   else
     report_failure "every cell of the child comes from its own manager" \
       "expected ${expected_blocks:-no} blocks as with Custom.BulkArena alone, the child's heap handed out ${child_blocks:-none}"
+  fi
+
+  build_and_run splitting_child Memory.ARC "$mode"
+  expect_lines "a child splits a string into a thousand parts" "Custom.BulkArena child: 1000"
+  child_blocks=$(blocks_of_heap 1)
+  if [ -n "$child_blocks" ] && [ "$child_blocks" -lt 100 ]; then
+    pass "the runtime grows the list of the parts in place ($child_blocks blocks)"
+  else
+    report_failure "the runtime grows the list of the parts in place" \
+      "expected fewer than 100 blocks, the child's heap handed out ${child_blocks:-none}"
   fi
 
   echo

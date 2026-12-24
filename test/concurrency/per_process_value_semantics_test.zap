@@ -13,6 +13,49 @@
 ## run_two_manager_proof.sh` runs this suite with other manifest managers.
 
 @doc = """
+  A protocol whose values are boxed when they are passed on under its name.
+  """
+
+pub protocol Concurrency.Weighed {
+  @doc = """
+    The weight of `thing`.
+    """
+
+  fn weight(thing) -> i64
+}
+
+@doc = """
+  A value to box.
+  """
+
+pub struct Concurrency.Stone {
+  mass :: i64
+}
+
+@doc = """
+  A stone weighs its mass.
+  """
+
+pub impl Concurrency.Weighed for Concurrency.Stone {
+  @doc = """
+    The stone's mass.
+    """
+
+  pub fn weight(stone :: Concurrency.Stone) -> i64 {
+    stone.mass
+  }
+}
+
+@doc = """
+  A struct that holds one of its own kind, which gets a cell of its own.
+  """
+
+pub struct Concurrency.Link {
+  value :: i64
+  next :: Concurrency.Link | nil
+}
+
+@doc = """
   Functions that derive one value from another and report both.
   """
 
@@ -117,6 +160,32 @@ pub struct Concurrency.ValueSemanticsWorkload {
     doubled = for number <- numbers { number * 2 }
     List.length(doubled) * 100 + List.last(doubled) * 10 + List.head(numbers)
   }
+
+  ## A boxed value lies in a cell of the process's heap and goes back there.
+  pub fn boxed_with_two_owners() -> i64 {
+    Concurrency.ValueSemanticsWorkload.weighed_twice(%Concurrency.Stone{mass: 7}) * 100 + Concurrency.ValueSemanticsWorkload.weighed_twice(%Concurrency.Stone{mass: 4})
+  }
+
+  pub fn weighed_twice(thing :: Concurrency.Weighed) -> i64 {
+    second_owner = thing
+    Concurrency.Weighed.weight(second_owner) + Concurrency.Weighed.weight(thing)
+  }
+
+  ## Two links hold the same tail.
+  pub fn linked() -> i64 {
+    tail = %Concurrency.Link{value: 5, next: nil}
+    left = %Concurrency.Link{value: 1, next: tail}
+    right = %Concurrency.Link{value: 2, next: tail}
+    Concurrency.ValueSemanticsWorkload.link_total(left) * 100 + Concurrency.ValueSemanticsWorkload.link_total(right) * 10 + Concurrency.ValueSemanticsWorkload.link_total(tail)
+  }
+
+  pub fn link_total(nil) -> i64 {
+    0 :: i64
+  }
+
+  pub fn link_total(link :: Concurrency.Link) -> i64 {
+    link.value + Concurrency.ValueSemanticsWorkload.link_total(link.next)
+  }
 }
 
 pub struct Concurrency.PerProcessValueSemanticsTest {
@@ -163,7 +232,9 @@ pub struct Concurrency.PerProcessValueSemanticsTest {
     map_steps = wrong_unless("map_steps_from_one_state ", 22)
     nested = wrong_unless("nested ", 2237)
     iterated = wrong_unless("iterated ", 10042)
-    prepended <> appended <> pushed <> replaced <> grown <> put <> merged <> list_steps <> map_steps <> nested <> iterated
+    boxed = wrong_unless("boxed_with_two_owners ", 1408)
+    linked = wrong_unless("linked ", 675)
+    prepended <> appended <> pushed <> replaced <> grown <> put <> merged <> list_steps <> map_steps <> nested <> iterated <> boxed <> linked
   }
 
   fn wrong_unless(name :: String, expected :: i64) -> String {
@@ -186,6 +257,8 @@ pub struct Concurrency.PerProcessValueSemanticsTest {
     _map_steps = Process.send(parent, Concurrency.ValueSemanticsWorkload.map_steps_from_one_state())
     _nested = Process.send(parent, Concurrency.ValueSemanticsWorkload.nested())
     _iterated = Process.send(parent, Concurrency.ValueSemanticsWorkload.iterated())
+    _boxed = Process.send(parent, Concurrency.ValueSemanticsWorkload.boxed_with_two_owners())
+    _linked = Process.send(parent, Concurrency.ValueSemanticsWorkload.linked())
     nil
   }
 }
