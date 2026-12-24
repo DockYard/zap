@@ -1314,12 +1314,15 @@ const Analyzer = struct {
     }
 
     fn findWholes(self: *Analyzer) error{OutOfMemory}!void {
-        // A borrow is one more name for what its source names.
+        // A borrow is one more name for what its source names. So is what a call
+        // gets as a share: where a second owner has a copy of its own, a share
+        // refers to the value itself.
         var borrowed_from: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty;
         defer borrowed_from.deinit(self.allocator);
         for (self.records.items) |rec| {
             const alias = ir.aliasEdge(rec.instr.*) orelse continue;
-            if (self.isOwner(alias.dest) or !self.local_to_arc_index.contains(alias.dest)) continue;
+            if (!self.local_to_arc_index.contains(alias.dest)) continue;
+            if (self.isOwner(alias.dest) and rec.instr.* != .share_value) continue;
             try borrowed_from.put(self.allocator, alias.dest, alias.source);
         }
         // A closure refers to what it captured as long as it lives.
@@ -1375,8 +1378,8 @@ const Analyzer = struct {
         ownership: *ArcOwnership,
     ) error{OutOfMemory}!void {
         if (self.wholes.owners.items.len == 0) return;
-        // What was just taken out gets its own reference first.
-        if (wholeOf(stream[k]) != null and isRetainedAt(stream, k + 1, collectDefs(stream[k]).slice())) return;
+        // What was just taken out or copied gets its own reference first.
+        if (isRetainedAt(stream, k + 1, collectDefs(stream[k]).slice())) return;
         var done = try LocalSet.init(self.allocator, owners.locals.bit_count);
         defer done.deinit(self.allocator);
         for (self.wholes.owners.items, 0..) |owner, whole| {
@@ -4151,13 +4154,6 @@ pub fn collectDefs(instr: ir.Instruction) DefList {
             out.append(x.dest_codepoint);
             out.append(x.dest_len);
         },
-        .bin_match_prefix => |x| out.append(x.dest),
-        .reset => |x| out.append(x.dest),
-        .reuse_alloc => |x| out.append(x.dest),
-        .int_widen, .float_widen => |x| out.append(x.dest),
-        .typed_undef => |x| out.append(x.dest),
-        .phi => |x| out.append(x.dest),
-        .jump => |x| if (x.bind_dest) |d| out.append(d),
         else => {},
     }
     return out;
