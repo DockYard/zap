@@ -12785,7 +12785,8 @@ pub const ArcRuntime = struct {
     /// union must become a no-op when that invocation carries a scalar member.
     /// Keeping this check inside the generic runtime boundary makes retain and
     /// release total over every canonical union member without pretending that
-    /// a scalar is an ARC cell. A pointer to a function is no ARC cell either.
+    /// a scalar is an ARC cell. Neither is a pointer to a function, nor one to
+    /// an array: a string literal in a tuple keeps that type.
     pub fn isArcDispatchPointer(comptime T: type) bool {
         if (comptime pointerChildIsErasedOpaque(T)) return false;
         const pointer_info = switch (@typeInfo(T)) {
@@ -12797,7 +12798,10 @@ pub const ArcRuntime = struct {
             else => return false,
         };
         if (pointer_info.size != .one) return false;
-        return @typeInfo(pointer_info.child) != .@"fn";
+        return switch (@typeInfo(pointer_info.child)) {
+            .@"fn", .array => false,
+            else => true,
+        };
     }
 
     fn typeHasArcChildren(comptime T: type) bool {
