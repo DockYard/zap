@@ -5830,6 +5830,8 @@ pub const HirBuilder = struct {
             self.hir_type_var_scope = saved_hir_type_var_scope;
         }
 
+        // The clauses of a function share its locals.
+        self.next_local = 0;
         var clauses: std.ArrayList(Clause) = .empty;
         for (decls) |func| {
             for (func.clauses) |clause| {
@@ -5959,6 +5961,8 @@ pub const HirBuilder = struct {
         self.current_map_bindings = .empty;
         self.current_case_bindings = .empty;
 
+        // The clauses of a function share its locals.
+        self.next_local = 0;
         // Each clause has its own function scope, so the root that
         // separates a clause's own bindings from captured ones is that
         // clause's scope.
@@ -6255,8 +6259,6 @@ pub const HirBuilder = struct {
     }
 
     fn buildClause(self: *HirBuilder, clause: *const ast.FunctionClause) !Clause {
-        self.next_local = 0;
-
         // While building an impl block's clauses, pre-populate the
         // type-var scope with the impl's declared type parameters so
         // their occurrences in this clause's signatures resolve to the
