@@ -46,6 +46,12 @@
 #      publish what was there, and run what was there after that. When another
 #      mode was built in between, that was the other mode's program, and it
 #      stayed in the cache as this one's.
+#   9) A program that asks for its target gets the one that it is compiled for,
+#      with the daemon, without it and in a watch session (#584). A session
+#      used to take the name of the manifest's target for it. `default` was
+#      this machine then, also in a cross build, and any other name was no
+#      target at all: `@target` did not compile, and nobody looked whether the
+#      target has what the program needs.
 #
 # The discriminator is emitted code (CD-21): the runtime's integer-overflow
 # policy switches on Zig's `builtin.mode` of the compiled program, so an
@@ -634,6 +640,61 @@ expect_nothing_staged() {
   fi
 }
 
+expect_compiled_for() {
+  # expect_compiled_for <description> <ABI> — the build succeeded, and its
+  # program is the one for this ABI. The other text is not in it: the compiler
+  # drops the branch of another target.
+  if [ "$code" -eq 0 ] && grep -qaF "compiled for $2" "$target_project/zap-out/bin/target_probe"; then
+    echo "  PASS: $1"
+  else
+    report_failure "$1" "expected exit 0 and a program that was compiled for $2"
+  fi
+}
+
+build_for_targets() {
+  # build_for_targets <with or without the daemon>
+  run_in_project "$target_project" build any_name
+  expect_compiled_for "a program is compiled for this machine, whatever the manifest calls its target ($1)" "another ABI"
+  run_in_project "$target_project" build -Dtarget=aarch64-linux-musl
+  expect_compiled_for "for the target of the command line" musl
+  run_in_project "$target_project" build for_musl
+  expect_compiled_for "and for the target that the manifest names" musl
+  run_in_project "$target_project" build -Dtarget=wasm32-wasi
+  if [ "$code" -eq 1 ] && printf '%s\n' "$output" | grep -qF 'lacks the `:terminal` capability'; then
+    echo "  PASS: but not for one without a terminal, which it needs"
+  else
+    report_failure "but not for one without a terminal, which it needs" "expected exit 1 and the reason"
+  fi
+}
+
+a_program_that_asks_for_its_target() {
+  target_project="$section_dir/target"
+  cp -R script_fixtures/target_probe_project "$target_project"
+  build_for_targets "with the daemon"
+  stop_project_daemons "$target_project"
+
+  target_project="$section_dir/target without a daemon"
+  cp -R script_fixtures/target_probe_project "$target_project"
+  export ZAP_NO_MANIFEST_DAEMON=1
+  build_for_targets "without it"
+  unset ZAP_NO_MANIFEST_DAEMON
+
+  target_project="$section_dir/watched target"
+  cp -R script_fixtures/target_probe_project "$target_project"
+  watch_log="$section_dir/watch.log"
+  watch_pid=""
+  trap '[ -z "$watch_pid" ] || kill -KILL "$watch_pid" 2>/dev/null' EXIT
+  (cd "$target_project" && exec "$ZAP" build -Dtarget=aarch64-linux-musl --watch) >"$watch_log" 2>&1 &
+  watch_pid=$!
+  wait_for_watch_builds "$watch_log" "$watch_pid" 1
+  code=$?
+  output=$(cat "$watch_log")
+  expect_compiled_for "a watch session compiles for the target of the command line" musl
+  kill -TERM "$watch_pid" 2>/dev/null
+  wait "$watch_pid" 2>/dev/null
+  watch_pid=""
+}
+
 start_section one_project_opted_out_of_the_daemon
 start_section one_project_with_two_optimize_modes
 start_section a_watch_session_beside_another_build
@@ -642,6 +703,7 @@ start_section a_daemon_that_cannot_start
 start_section zap_installed_again
 start_section a_cross_build_while_zap_is_installed_again
 start_section two_modes_at_once_without_a_daemon
+start_section a_program_that_asks_for_its_target
 
 if ! finish_sections; then
   echo "manifest-daemon identity acceptance: FAIL"
