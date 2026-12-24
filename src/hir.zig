@@ -1285,7 +1285,7 @@ const MAX_HIR_RAISE_SCAN_DEPTH: usize = 1024;
 const MAX_HIR_TYPE_WALK_NODES: usize = 1_000_000;
 const MAX_HIR_TYPE_WALK_DEPTH: usize = 1024;
 
-const HirTypeExprResolveError = error{
+pub const HirTypeExprResolveError = error{
     OutOfMemory,
     HirTypeExprResolutionBudgetExceeded,
 };
@@ -4204,7 +4204,9 @@ pub const HirBuilder = struct {
         return types_mod.TypeStore.UNKNOWN;
     }
 
-    fn resolveImplProtocolTypeData(
+    /// The TypeIds in the head of `impl_d`: the type arguments it gives the
+    /// protocol (`impl Enumerable(i64) for Range`: `i64`) and its target.
+    pub fn resolveImplProtocolTypeData(
         self: *HirBuilder,
         impl_d: *const ast.ImplDecl,
     ) !struct { protocol_type_args: []const TypeId, target_type_pattern: TypeId } {
@@ -4229,6 +4231,53 @@ pub const HirBuilder = struct {
         return .{
             .protocol_type_args = protocol_type_args,
             .target_type_pattern = try self.resolveImplTargetTypePattern(impl_d),
+        };
+    }
+
+    /// The types in the signature of a protocol method.
+    pub const ProtocolMethodSignature = struct {
+        /// Of every parameter, the receiver first. `UNKNOWN` for one without
+        /// an annotation.
+        params: []const TypeId,
+        /// `VOID` without an annotation.
+        result: TypeId,
+    };
+
+    /// Resolve the types in `signature`, a method of a protocol whose formal
+    /// type parameters `formal_names` stand for `type_args`. They go through
+    /// the resolver of every function signature, so a protocol's method and
+    /// the function of an impl that spells the same types have the same ones.
+    pub fn resolveProtocolMethodSignature(
+        self: *HirBuilder,
+        formal_names: []const ast.StringId,
+        type_args: []const TypeId,
+        signature: *const ast.ProtocolFunctionSig,
+    ) HirTypeExprResolveError!ProtocolMethodSignature {
+        const saved_scope = self.hir_type_var_scope;
+        self.hir_type_var_scope = std.StringHashMap(types_mod.TypeId).init(self.allocator);
+        defer {
+            self.hir_type_var_scope.deinit();
+            self.hir_type_var_scope = saved_scope;
+        }
+        const bound_count = @min(formal_names.len, type_args.len);
+        for (formal_names[0..bound_count], type_args[0..bound_count]) |formal_name, type_arg| {
+            try self.hir_type_var_scope.put(self.interner.get(formal_name), type_arg);
+        }
+
+        const params = try self.allocator.alloc(TypeId, signature.params.len);
+        errdefer self.allocator.free(params);
+        for (params, signature.params) |*param_type, param| {
+            param_type.* = if (param.type_annotation) |annotation|
+                try self.resolveTypeExpr(annotation)
+            else
+                types_mod.TypeStore.UNKNOWN;
+        }
+        return .{
+            .params = params,
+            .result = if (signature.return_type) |return_type|
+                try self.resolveTypeExpr(return_type)
+            else
+                types_mod.TypeStore.VOID,
         };
     }
 
@@ -10101,7 +10150,7 @@ pub const HirBuilder = struct {
         return null;
     }
 
-    fn resolveTypeExpr(self: *const HirBuilder, type_expr: *const ast.TypeExpr) HirTypeExprResolveError!TypeId {
+    pub fn resolveTypeExpr(self: *const HirBuilder, type_expr: *const ast.TypeExpr) HirTypeExprResolveError!TypeId {
         var budget = TypeExprResolutionBudget{};
         return self.resolveTypeExprBudgeted(type_expr, &budget);
     }
