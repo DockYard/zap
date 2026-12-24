@@ -11602,6 +11602,7 @@ fn dumpStream(stream: []const ir.Instruction, indent: usize) void {
                 }
                 std.debug.print("]", .{});
             },
+            .call_closure => |cc| std.debug.print(" dest={d} callee={d} args={any} returns={s}", .{ cc.dest, cc.callee, cc.args, @tagName(cc.return_type) }),
             .call_direct => |cd| {
                 std.debug.print(" dest={d} fn={d} args=[", .{ cd.dest, cd.function });
                 for (cd.args, 0..) |a, ai| {

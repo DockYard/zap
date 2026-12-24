@@ -6938,24 +6938,26 @@ pub const IrBuilder = struct {
         if (zig_type != .any and zig_type != .void) {
             try self.known_local_types.put(dest, zig_type);
         }
-        // FCC Phase 2 — a call whose result ZigType is `.protocol_box`
-        // returns an OWNED boxed existential (the callee transfers the box;
-        // a function returning `fn(i64) -> i64` lowers it to
-        // `.protocol_box(Callable_…)` and its result convention is owned).
-        // Mark the result local as a boxed owner so the caller's binding
-        // (`add5 = Maker.make_adder(5)`) gets a scope-exit
-        // `.protocol_box_drop`. This is the cross-function counterpart of the
-        // `box_as_protocol` construction-site mark — precise (only
-        // `.protocol_box`-typed call results, never a devirtualized
-        // `.function` closure result nor a devirtualized `Enumerable`, which
-        // `Enum.*` never RETURNS as a box) and builder-local (no
-        // whole-program "boxed families" set, which is inconsistent across
-        // the stdlib/user per-struct build split and tripped V11). Bare
-        // protocol existentials (`-> Error`) are already owned via the
-        // type-level predicate; marking them here is redundant but harmless.
-        if (zig_type == .protocol_box) {
-            try self.boxed_existential_locals.put(self.allocator, dest, {});
-        }
+        try self.ownReturnedBox(dest, zig_type);
+    }
+
+    /// FCC Phase 2 — a call whose result ZigType is `.protocol_box`
+    /// returns an OWNED boxed existential (the callee transfers the box;
+    /// a function returning `fn(i64) -> i64` lowers it to
+    /// `.protocol_box(Callable_…)` and its result convention is owned).
+    /// Mark the result local as a boxed owner so the caller's binding
+    /// (`add5 = Maker.make_adder(5)`) gets a scope-exit
+    /// `.protocol_box_drop`. This is the cross-function counterpart of the
+    /// `box_as_protocol` construction-site mark — precise (only
+    /// `.protocol_box`-typed call results, never a devirtualized
+    /// `.function` closure result nor a devirtualized `Enumerable`, which
+    /// `Enum.*` never RETURNS as a box) and builder-local (no
+    /// whole-program "boxed families" set, which is inconsistent across
+    /// the stdlib/user per-struct build split and tripped V11). Bare
+    /// protocol existentials (`-> Error`) are already owned via the
+    /// type-level predicate; marking them here is redundant but harmless.
+    fn ownReturnedBox(self: *IrBuilder, dest: LocalId, result_type: ZigType) !void {
+        if (result_type == .protocol_box) try self.boxed_existential_locals.put(self.allocator, dest, {});
     }
 
     /// True when a `==`/`!=` operand cannot safely use Zig's own `==`, so the
@@ -20414,6 +20416,7 @@ pub const IrBuilder = struct {
                         if (return_type != .any and return_type != .void) {
                             try self.known_local_types.put(dest, return_type);
                         }
+                        try self.ownReturnedBox(dest, return_type);
                         // #201 — when the invoked closure's type carries the
                         // `raises` effect, its body returned
                         // `error{ZapRaise}!T` in `dest`. Unwrap it in place to
@@ -20648,6 +20651,7 @@ pub const IrBuilder = struct {
                         if (call_result_type != .any and call_result_type != .void) {
                             try self.known_local_types.put(dest, call_result_type);
                         }
+                        try self.ownReturnedBox(dest, call_result_type);
                     },
                 }
                 // Phase 3.b: when the callee carries the `raises` effect it
