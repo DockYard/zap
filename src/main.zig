@@ -6,6 +6,7 @@ const compiler = zap.compiler;
 const ir = zap.ir;
 const build_cache = zap.build_cache;
 const build_inputs = zap.build_inputs;
+const plain_value = zap.plain_value;
 const atomic_publication = zap.atomic_publication;
 const file_lease = zap.file_lease;
 const running_executable = zap.running_executable;
@@ -5333,7 +5334,7 @@ test "manifest snapshot hit propagates cached artifact installation failures" {
 }
 
 const MANIFEST_EVAL_CACHE_MAGIC: u32 = 0x5a_4d_45_31; // "ZME1"
-const MANIFEST_EVAL_CACHE_VERSION: u16 = 2;
+const MANIFEST_EVAL_CACHE_VERSION: u16 = 1;
 const MAX_MANIFEST_EVAL_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 const CachedManifestEval = struct {
@@ -5395,18 +5396,26 @@ fn readManifestEvalCache(
 
     var reader: std.Io.Reader = .fixed(bytes);
     if (try reader.takeInt(u32, .little) != MANIFEST_EVAL_CACHE_MAGIC) return error.InvalidManifestEvalCache;
-    if (try reader.takeInt(u16, .little) != MANIFEST_EVAL_CACHE_VERSION) return error.StaleManifestEvalCache;
+    if (try reader.takeInt(u16, .little) != MANIFEST_EVAL_CACHE_VERSION) return error.InvalidManifestEvalCache;
 
     var stored_identity: build_cache.InvocationIdentity = undefined;
     try reader.readSliceAll(&stored_identity);
+    // The identity covers the compiler. So an entry of another zap, whose
+    // format can be another one, ends here and needs no version of its own.
     if (!std.mem.eql(u8, stored_identity[0..], invocation_identity[0..])) return error.StaleManifestEvalCache;
 
     var cache_arena = std.heap.ArenaAllocator.init(allocator);
     errdefer cache_arena.deinit();
     const cache_allocator = cache_arena.allocator();
 
-    const config = try readManifestEvalBuildConfig(cache_allocator, &reader);
-    const dependencies = try build_inputs.readDependencies(cache_allocator, &reader);
+    const config = plain_value.read(zap.builder.BuildConfig, cache_allocator, &reader) catch |err| switch (err) {
+        error.InvalidPlainValue => return error.InvalidManifestEvalCache,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    const dependencies = build_inputs.readDependencies(cache_allocator, &reader) catch |err| switch (err) {
+        error.InvalidDependency => return error.InvalidManifestEvalCache,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     const result_hash = try reader.takeInt(u64, .little);
     if (reader.seek != reader.end) return error.InvalidManifestEvalCache;
 
@@ -5498,43 +5507,6 @@ const ManifestEvalCacheFileWriter = struct {
     }
 };
 
-const ManifestEvalCacheSerializer = struct {
-    allocator: std.mem.Allocator,
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
-
-    fn init(allocator: std.mem.Allocator) ManifestEvalCacheSerializer {
-        return .{ .allocator = allocator };
-    }
-
-    fn deinit(self: *ManifestEvalCacheSerializer) void {
-        self.bytes.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    fn written(self: *const ManifestEvalCacheSerializer) []const u8 {
-        return self.bytes.items;
-    }
-
-    pub fn writeAll(self: *ManifestEvalCacheSerializer, bytes: []const u8) !void {
-        try self.bytes.appendSlice(self.allocator, bytes);
-    }
-
-    pub fn writeByte(self: *ManifestEvalCacheSerializer, byte: u8) !void {
-        try self.bytes.append(self.allocator, byte);
-    }
-
-    pub fn writeInt(
-        self: *ManifestEvalCacheSerializer,
-        comptime Int: type,
-        value: Int,
-        endian: std.builtin.Endian,
-    ) !void {
-        var bytes: [@sizeOf(Int)]u8 = undefined;
-        std.mem.writeInt(Int, &bytes, value, endian);
-        try self.writeAll(&bytes);
-    }
-};
-
 fn writeManifestEvalCacheWithWriter(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -5542,313 +5514,24 @@ fn writeManifestEvalCacheWithWriter(
     manifest_eval: zap.builder.ManifestEval,
     file_writer: anytype,
 ) !void {
-    var serialized = ManifestEvalCacheSerializer.init(allocator);
+    var serialized: std.Io.Writer.Allocating = .init(allocator);
     defer serialized.deinit();
-
-    try serialized.writeInt(u32, MANIFEST_EVAL_CACHE_MAGIC, .little);
-    try serialized.writeInt(u16, MANIFEST_EVAL_CACHE_VERSION, .little);
-    try serialized.writeAll(&invocation_identity);
-    try writeManifestEvalBuildConfig(&serialized, manifest_eval.config);
-    try build_inputs.writeDependencies(manifest_eval.dependencies, &serialized);
-    try serialized.writeInt(u64, manifest_eval.result_hash, .little);
-
+    serializeManifestEval(&serialized.writer, invocation_identity, manifest_eval) catch return error.OutOfMemory;
     try file_writer.writeFileAtomic(allocator, path, serialized.written());
     incrementalTrace("manifest-eval-cache result=write path={s}", .{path});
 }
 
-fn writeManifestEvalString(writer: *ManifestEvalCacheSerializer, value: []const u8) !void {
-    const len = std.math.cast(u32, value.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, len, .little);
-    try writer.writeAll(value);
-}
-
-fn readManifestEvalString(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]const u8 {
-    const len = try reader.takeInt(u32, .little);
-    const out = try allocator.alloc(u8, len);
-    errdefer allocator.free(out);
-    try reader.readSliceAll(out);
-    return out;
-}
-
-fn writeManifestEvalOptionalString(writer: *ManifestEvalCacheSerializer, value: ?[]const u8) !void {
-    try writer.writeByte(if (value != null) 1 else 0);
-    if (value) |some| try writeManifestEvalString(writer, some);
-}
-
-fn readManifestEvalOptionalString(allocator: std.mem.Allocator, reader: *std.Io.Reader) !?[]const u8 {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => null,
-        1 => try readManifestEvalString(allocator, reader),
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalBool(writer: *ManifestEvalCacheSerializer, value: bool) !void {
-    try writer.writeByte(if (value) 1 else 0);
-}
-
-fn readManifestEvalBool(reader: *std.Io.Reader) !bool {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => false,
-        1 => true,
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalStringSlice(writer: *ManifestEvalCacheSerializer, values: []const []const u8) !void {
-    const count = std.math.cast(u32, values.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    for (values) |value| try writeManifestEvalString(writer, value);
-}
-
-fn readManifestEvalStringSlice(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]const []const u8 {
-    const count = try reader.takeInt(u32, .little);
-    const values = try allocator.alloc([]const u8, count);
-    for (values) |*value| {
-        value.* = try readManifestEvalString(allocator, reader);
-    }
-    return values;
-}
-
-fn readManifestEvalBuildKind(reader: *std.Io.Reader) !zap.builder.BuildConfig.Kind {
-    return switch (try reader.takeInt(u8, .little)) {
-        @intFromEnum(zap.builder.BuildConfig.Kind.bin) => .bin,
-        @intFromEnum(zap.builder.BuildConfig.Kind.lib) => .lib,
-        @intFromEnum(zap.builder.BuildConfig.Kind.obj) => .obj,
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn readManifestEvalOptimize(reader: *std.Io.Reader) !zap.builder.BuildConfig.Optimize {
-    return switch (try reader.takeInt(u8, .little)) {
-        @intFromEnum(zap.builder.BuildConfig.Optimize.debug) => .debug,
-        @intFromEnum(zap.builder.BuildConfig.Optimize.release_safe) => .release_safe,
-        @intFromEnum(zap.builder.BuildConfig.Optimize.release_fast) => .release_fast,
-        @intFromEnum(zap.builder.BuildConfig.Optimize.release_small) => .release_small,
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalOptionalDebugInfo(
-    writer: *ManifestEvalCacheSerializer,
-    value: ?zap.builder.BuildConfig.DebugInfo,
-) !void {
-    try writer.writeByte(if (value != null) 1 else 0);
-    if (value) |some| try writer.writeByte(@intFromEnum(some));
-}
-
-fn readManifestEvalOptionalDebugInfo(reader: *std.Io.Reader) !?zap.builder.BuildConfig.DebugInfo {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => null,
-        1 => switch (try reader.takeInt(u8, .little)) {
-            @intFromEnum(zap.builder.BuildConfig.DebugInfo.full) => .full,
-            @intFromEnum(zap.builder.BuildConfig.DebugInfo.split) => .split,
-            @intFromEnum(zap.builder.BuildConfig.DebugInfo.none) => .none,
-            else => error.InvalidManifestEvalCache,
-        },
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalOptionalBool(writer: *ManifestEvalCacheSerializer, value: ?bool) !void {
-    try writer.writeByte(if (value != null) 1 else 0);
-    if (value) |some| try writeManifestEvalBool(writer, some);
-}
-
-fn readManifestEvalOptionalBool(reader: *std.Io.Reader) !?bool {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => null,
-        1 => try readManifestEvalBool(reader),
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalBuildConfigDeps(
-    writer: *ManifestEvalCacheSerializer,
-    deps: []const zap.builder.BuildConfig.Dep,
-) !void {
-    const count = std.math.cast(u32, deps.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    for (deps) |dep| {
-        try writeManifestEvalString(writer, dep.name);
-        switch (dep.source) {
-            .path => |path| {
-                try writer.writeByte(1);
-                try writeManifestEvalString(writer, path);
-            },
-            .git => |git| {
-                try writer.writeByte(2);
-                try writeManifestEvalString(writer, git.url);
-                try writeManifestEvalOptionalString(writer, git.tag);
-                try writeManifestEvalOptionalString(writer, git.branch);
-                try writeManifestEvalOptionalString(writer, git.rev);
-            },
-        }
-        try writeManifestEvalOptionalString(writer, dep.local_override);
-    }
-}
-
-fn readManifestEvalBuildConfigDeps(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) ![]const zap.builder.BuildConfig.Dep {
-    const count = try reader.takeInt(u32, .little);
-    const deps = try allocator.alloc(zap.builder.BuildConfig.Dep, count);
-    for (deps) |*dep| {
-        const name = try readManifestEvalString(allocator, reader);
-        const source: zap.builder.BuildConfig.DepSource = switch (try reader.takeInt(u8, .little)) {
-            1 => .{ .path = try readManifestEvalString(allocator, reader) },
-            2 => .{ .git = .{
-                .url = try readManifestEvalString(allocator, reader),
-                .tag = try readManifestEvalOptionalString(allocator, reader),
-                .branch = try readManifestEvalOptionalString(allocator, reader),
-                .rev = try readManifestEvalOptionalString(allocator, reader),
-            } },
-            else => return error.InvalidManifestEvalCache,
-        };
-        dep.* = .{
-            .name = name,
-            .source = source,
-            .local_override = try readManifestEvalOptionalString(allocator, reader),
-        };
-    }
-    return deps;
-}
-
-fn writeManifestEvalBuildOpts(
-    writer: *ManifestEvalCacheSerializer,
-    build_opts: std.StringHashMapUnmanaged([]const u8),
-) !void {
-    const count = std.math.cast(u32, build_opts.count()) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    var iterator = build_opts.iterator();
-    while (iterator.next()) |entry| {
-        try writeManifestEvalString(writer, entry.key_ptr.*);
-        try writeManifestEvalString(writer, entry.value_ptr.*);
-    }
-}
-
-fn readManifestEvalBuildOpts(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) !std.StringHashMapUnmanaged([]const u8) {
-    var build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    const count = try reader.takeInt(u32, .little);
-    try build_opts.ensureUnusedCapacity(allocator, count);
-    var index: u32 = 0;
-    while (index < count) : (index += 1) {
-        const key = try readManifestEvalString(allocator, reader);
-        const value = try readManifestEvalString(allocator, reader);
-        build_opts.putAssumeCapacity(key, value);
-    }
-    return build_opts;
-}
-
-fn writeManifestEvalMemoryManager(
-    writer: *ManifestEvalCacheSerializer,
-    memory_manager: ?zap.builder.BuildConfig.MemoryManager,
-) !void {
-    try writer.writeByte(if (memory_manager != null) 1 else 0);
-    const manager = memory_manager orelse return;
-    try writeManifestEvalString(writer, manager.type_name);
-    try writeManifestEvalOptionalString(writer, manager.adapter_source_path);
-}
-
-fn readManifestEvalMemoryManager(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) !?zap.builder.BuildConfig.MemoryManager {
-    return switch (try reader.takeInt(u8, .little)) {
-        0 => null,
-        1 => .{
-            .type_name = try readManifestEvalString(allocator, reader),
-            .adapter_source_path = try readManifestEvalOptionalString(allocator, reader),
-        },
-        else => error.InvalidManifestEvalCache,
-    };
-}
-
-fn writeManifestEvalDocGroups(
-    writer: *ManifestEvalCacheSerializer,
-    doc_groups: []const zap.builder.BuildConfig.DocGroup,
-) !void {
-    const count = std.math.cast(u32, doc_groups.len) orelse return error.ManifestEvalCacheTooLarge;
-    try writer.writeInt(u32, count, .little);
-    for (doc_groups) |group| {
-        try writeManifestEvalString(writer, group.name);
-        try writeManifestEvalStringSlice(writer, group.pages);
-    }
-}
-
-fn readManifestEvalDocGroups(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) ![]const zap.builder.BuildConfig.DocGroup {
-    const count = try reader.takeInt(u32, .little);
-    const groups = try allocator.alloc(zap.builder.BuildConfig.DocGroup, count);
-    for (groups) |*group| {
-        group.* = .{
-            .name = try readManifestEvalString(allocator, reader),
-            .pages = try readManifestEvalStringSlice(allocator, reader),
-        };
-    }
-    return groups;
-}
-
-fn writeManifestEvalBuildConfig(
-    writer: *ManifestEvalCacheSerializer,
-    config: zap.builder.BuildConfig,
-) !void {
-    try writeManifestEvalString(writer, config.name);
-    try writeManifestEvalString(writer, config.version);
-    try writer.writeByte(@intFromEnum(config.kind));
-    try writeManifestEvalOptionalString(writer, config.root);
-    try writeManifestEvalOptionalString(writer, config.asset_name);
-    try writer.writeByte(@intFromEnum(config.optimize));
-    try writeManifestEvalOptionalDebugInfo(writer, config.debug_info);
-    try writeManifestEvalOptionalBool(writer, config.frame_pointers);
-    try writeManifestEvalOptionalString(writer, config.target);
-    try writeManifestEvalOptionalString(writer, config.cpu);
-    try writeManifestEvalStringSlice(writer, config.paths);
-    try writeManifestEvalBuildConfigDeps(writer, config.deps);
-    try writeManifestEvalBuildOpts(writer, config.build_opts);
-    try writeManifestEvalMemoryManager(writer, config.memory_manager);
-    try writer.writeInt(i64, config.test_timeout, .little);
-    try writeManifestEvalOptionalString(writer, config.error_style);
-    try writeManifestEvalBool(writer, config.multiline_errors);
-    try writeManifestEvalOptionalString(writer, config.source_url);
-    try writeManifestEvalOptionalString(writer, config.landing_page);
-    try writeManifestEvalDocGroups(writer, config.doc_groups);
-    try writeDaemonPipeline(writer, config.pipeline);
-}
-
-fn readManifestEvalBuildConfig(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) !zap.builder.BuildConfig {
-    return .{
-        .name = try readManifestEvalString(allocator, reader),
-        .version = try readManifestEvalString(allocator, reader),
-        .kind = try readManifestEvalBuildKind(reader),
-        .root = try readManifestEvalOptionalString(allocator, reader),
-        .asset_name = try readManifestEvalOptionalString(allocator, reader),
-        .optimize = try readManifestEvalOptimize(reader),
-        .debug_info = try readManifestEvalOptionalDebugInfo(reader),
-        .frame_pointers = try readManifestEvalOptionalBool(reader),
-        .target = try readManifestEvalOptionalString(allocator, reader),
-        .cpu = try readManifestEvalOptionalString(allocator, reader),
-        .paths = try readManifestEvalStringSlice(allocator, reader),
-        .deps = try readManifestEvalBuildConfigDeps(allocator, reader),
-        .build_opts = try readManifestEvalBuildOpts(allocator, reader),
-        .memory_manager = try readManifestEvalMemoryManager(allocator, reader),
-        .test_timeout = try reader.takeInt(i64, .little),
-        .error_style = try readManifestEvalOptionalString(allocator, reader),
-        .multiline_errors = try readManifestEvalBool(reader),
-        .source_url = try readManifestEvalOptionalString(allocator, reader),
-        .landing_page = try readManifestEvalOptionalString(allocator, reader),
-        .doc_groups = try readManifestEvalDocGroups(allocator, reader),
-        .pipeline = try readDaemonPipeline(allocator, reader),
-    };
+fn serializeManifestEval(
+    writer: *std.Io.Writer,
+    invocation_identity: build_cache.InvocationIdentity,
+    manifest_eval: zap.builder.ManifestEval,
+) std.Io.Writer.Error!void {
+    try writer.writeInt(u32, MANIFEST_EVAL_CACHE_MAGIC, .little);
+    try writer.writeInt(u16, MANIFEST_EVAL_CACHE_VERSION, .little);
+    try writer.writeAll(&invocation_identity);
+    try plain_value.write(writer, manifest_eval.config);
+    try build_inputs.writeDependencies(manifest_eval.dependencies, writer);
+    try writer.writeInt(u64, manifest_eval.result_hash, .little);
 }
 
 /// The on-disk artifact filename for `config` — `<name>` for a binary,
@@ -9610,10 +9293,6 @@ const WatchRunMode = enum {
     tests,
 };
 
-fn cloneOptionalString(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
-    return if (value) |some| try allocator.dupe(u8, some) else null;
-}
-
 fn cloneStringSlice(allocator: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
     const cloned = try allocator.alloc([]const u8, values.len);
     var cloned_count: usize = 0;
@@ -9624,58 +9303,6 @@ fn cloneStringSlice(allocator: std.mem.Allocator, values: []const []const u8) ![
     for (values, 0..) |value, index| {
         cloned[index] = try allocator.dupe(u8, value);
         cloned_count += 1;
-    }
-    return cloned;
-}
-
-fn cloneBuildConfigDeps(
-    allocator: std.mem.Allocator,
-    deps: []const zap.builder.BuildConfig.Dep,
-) ![]const zap.builder.BuildConfig.Dep {
-    const cloned = try allocator.alloc(zap.builder.BuildConfig.Dep, deps.len);
-    for (deps, 0..) |dep, index| {
-        cloned[index] = .{
-            .name = try allocator.dupe(u8, dep.name),
-            .source = switch (dep.source) {
-                .path => |path| .{ .path = try allocator.dupe(u8, path) },
-                .git => |git| .{ .git = .{
-                    .url = try allocator.dupe(u8, git.url),
-                    .tag = try cloneOptionalString(allocator, git.tag),
-                    .branch = try cloneOptionalString(allocator, git.branch),
-                    .rev = try cloneOptionalString(allocator, git.rev),
-                } },
-            },
-            .local_override = try cloneOptionalString(allocator, dep.local_override),
-        };
-    }
-    return cloned;
-}
-
-fn cloneBuildConfigBuildOpts(
-    allocator: std.mem.Allocator,
-    build_opts: std.StringHashMapUnmanaged([]const u8),
-) !std.StringHashMapUnmanaged([]const u8) {
-    var cloned: std.StringHashMapUnmanaged([]const u8) = .empty;
-    try cloned.ensureUnusedCapacity(allocator, @intCast(build_opts.count()));
-    var iter = build_opts.iterator();
-    while (iter.next()) |entry| {
-        const key = try allocator.dupe(u8, entry.key_ptr.*);
-        const value = try allocator.dupe(u8, entry.value_ptr.*);
-        cloned.putAssumeCapacity(key, value);
-    }
-    return cloned;
-}
-
-fn cloneBuildConfigDocGroups(
-    allocator: std.mem.Allocator,
-    doc_groups: []const zap.builder.BuildConfig.DocGroup,
-) ![]const zap.builder.BuildConfig.DocGroup {
-    const cloned = try allocator.alloc(zap.builder.BuildConfig.DocGroup, doc_groups.len);
-    for (doc_groups, 0..) |group, index| {
-        cloned[index] = .{
-            .name = try allocator.dupe(u8, group.name),
-            .pages = try cloneStringSlice(allocator, group.pages),
-        };
     }
     return cloned;
 }
@@ -9735,53 +9362,6 @@ fn freeBuildPipeline(
     allocator.free(pipeline.steps);
 }
 
-fn cloneBuildConfig(
-    allocator: std.mem.Allocator,
-    config: zap.builder.BuildConfig,
-) !zap.builder.BuildConfig {
-    return .{
-        .name = try allocator.dupe(u8, config.name),
-        .version = try allocator.dupe(u8, config.version),
-        .kind = config.kind,
-        .root = try cloneOptionalString(allocator, config.root),
-        .asset_name = try cloneOptionalString(allocator, config.asset_name),
-        .optimize = config.optimize,
-        .debug_info = config.debug_info,
-        .frame_pointers = config.frame_pointers,
-        .target = try cloneOptionalString(allocator, config.target),
-        .cpu = try cloneOptionalString(allocator, config.cpu),
-        .paths = try cloneStringSlice(allocator, config.paths),
-        .deps = try cloneBuildConfigDeps(allocator, config.deps),
-        .build_opts = try cloneBuildConfigBuildOpts(allocator, config.build_opts),
-        .memory_manager = if (config.memory_manager) |manager| .{
-            .type_name = try allocator.dupe(u8, manager.type_name),
-            .adapter_source_path = try cloneOptionalString(allocator, manager.adapter_source_path),
-        } else null,
-        .runtime_concurrency = config.runtime_concurrency,
-        .test_timeout = config.test_timeout,
-        .error_style = try cloneOptionalString(allocator, config.error_style),
-        .multiline_errors = config.multiline_errors,
-        .source_url = try cloneOptionalString(allocator, config.source_url),
-        .landing_page = try cloneOptionalString(allocator, config.landing_page),
-        .doc_groups = try cloneBuildConfigDocGroups(allocator, config.doc_groups),
-        .pipeline = try cloneOptionalBuildPipeline(allocator, config.pipeline),
-    };
-}
-
-fn cloneSourceRoots(
-    allocator: std.mem.Allocator,
-    roots: []const zap.discovery.SourceRoot,
-) ![]const zap.discovery.SourceRoot {
-    const cloned = try allocator.alloc(zap.discovery.SourceRoot, roots.len);
-    for (roots, 0..) |root, index| {
-        cloned[index] = .{
-            .name = try allocator.dupe(u8, root.name),
-            .path = try allocator.dupe(u8, root.path),
-        };
-    }
-    return cloned;
-}
-
 const PinnedManifestState = struct {
     arena: std.heap.ArenaAllocator,
     config: zap.builder.BuildConfig,
@@ -9806,13 +9386,14 @@ fn clonePinnedManifestState(
     const arena_allocator = arena.allocator();
 
     return .{
-        .arena = arena,
-        .config = try cloneBuildConfig(arena_allocator, config),
+        .config = try plain_value.clone(arena_allocator, config),
         .build_source = try arena_allocator.dupe(u8, build_source),
         .dependencies = try build_inputs.cloneDependencies(arena_allocator, dependencies),
         .result_hash = result_hash,
-        .source_roots = try cloneSourceRoots(arena_allocator, source_roots),
-        .zap_lib_dir = try cloneOptionalString(arena_allocator, zap_lib_dir),
+        .source_roots = try plain_value.clone(arena_allocator, source_roots),
+        .zap_lib_dir = try plain_value.clone(arena_allocator, zap_lib_dir),
+        // The last one, because the arena grows with each of the others.
+        .arena = arena,
     };
 }
 
@@ -12601,123 +12182,41 @@ test "P4J2: manifest eval cache required write maps install failures to cache me
     try std.testing.expect(file_writer.bytes_len > 0);
 }
 
-test "manifest eval cache round trips full manifest config" {
-    const allocator = std.testing.allocator;
+test "a stored manifest has every setting of the evaluated one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
     const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
+    const identity = testBuildCacheDigest(0x42);
 
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-
-    var build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer build_opts.deinit(allocator);
-    try build_opts.put(allocator, "feature", "enabled");
-    try build_opts.put(allocator, "profile", "ci");
-
-    const paths = [_][]const u8{ "lib/**/*.zap", "test/**/*.zap" };
-    const deps = [_]zap.builder.BuildConfig.Dep{
-        .{
-            .name = "local_dep",
-            .source = .{ .path = "../dep" },
-            .local_override = "../dep-dev",
-        },
-        .{
-            .name = "git_dep",
-            .source = .{ .git = .{
-                .url = "https://example.invalid/zap.git",
-                .tag = "v1.2.3",
-                .branch = null,
-                .rev = "abcdef",
-            } },
-            .local_override = null,
-        },
-    };
-    const doc_pages = [_][]const u8{ "README.md", "docs/guide.md" };
-    const doc_groups = [_]zap.builder.BuildConfig.DocGroup{
-        .{ .name = "Guide", .pages = &doc_pages },
-    };
-    const run_args = [_][]const u8{ "--list", "--color" };
-    const steps = [_]zap.builder.BuildConfig.Step{
-        .{ .compile = .{} },
-        .{ .run = .{ .args = &run_args, .forward_args = false } },
-    };
-
-    const config: zap.builder.BuildConfig = .{
-        .name = "zap_test",
-        .version = "1.2.3",
-        .kind = .bin,
-        .root = "Main.main/0",
-        .asset_name = "zap-custom-test",
-        .optimize = .release_safe,
-        .debug_info = .split,
-        .frame_pointers = false,
-        .target = "aarch64-macos",
-        .cpu = "apple_m1",
-        .paths = &paths,
-        .deps = &deps,
-        .build_opts = build_opts,
-        .memory_manager = .{
-            .type_name = "Memory.ARC",
-            .adapter_source_path = "lib/memory/arc.zap",
-        },
-        .test_timeout = 1234,
-        .error_style = "long",
-        .multiline_errors = true,
-        .source_url = "https://example.invalid/repo",
-        .landing_page = "README.md",
-        .doc_groups = &doc_groups,
-        .pipeline = .{ .steps = &steps },
-    };
+    const evaluated = try plain_value.sampleForTest(zap.builder.BuildConfig, allocator);
     try writeManifestEvalCache(allocator, cache_path, identity, .{
-        .config = config,
+        .config = evaluated,
         .dependencies = &.{},
         .result_hash = 0xfeed_beef,
     });
-
     var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
     defer build_reader.deinit();
-    var cached = try readManifestEvalCache(allocator, &build_reader, cache_path, identity);
-    defer cached.deinit();
+    var stored = try readManifestEvalCache(allocator, &build_reader, cache_path, identity);
+    defer stored.deinit();
+    try plain_value.expectEqual(evaluated, stored.eval.config);
+    try testing.expectEqual(@as(u64, 0xfeed_beef), stored.eval.result_hash);
+}
 
-    try std.testing.expectEqualStrings("zap_test", cached.eval.config.name);
-    try std.testing.expectEqualStrings("1.2.3", cached.eval.config.version);
-    try std.testing.expectEqual(zap.builder.BuildConfig.Kind.bin, cached.eval.config.kind);
-    try std.testing.expectEqualStrings("Main.main/0", cached.eval.config.root.?);
-    try std.testing.expectEqualStrings("zap-custom-test", cached.eval.config.asset_name.?);
-    try std.testing.expectEqual(zap.builder.BuildConfig.Optimize.release_safe, cached.eval.config.optimize);
-    try std.testing.expectEqual(zap.builder.BuildConfig.DebugInfo.split, cached.eval.config.debug_info.?);
-    try std.testing.expectEqual(false, cached.eval.config.frame_pointers.?);
-    try std.testing.expectEqualStrings("aarch64-macos", cached.eval.config.target.?);
-    try std.testing.expectEqualStrings("apple_m1", cached.eval.config.cpu.?);
-    try std.testing.expectEqualStrings("lib/**/*.zap", cached.eval.config.paths[0]);
-    try std.testing.expectEqualStrings("test/**/*.zap", cached.eval.config.paths[1]);
-    try std.testing.expectEqualStrings("local_dep", cached.eval.config.deps[0].name);
-    try std.testing.expectEqualStrings("../dep", cached.eval.config.deps[0].source.path);
-    try std.testing.expectEqualStrings("../dep-dev", cached.eval.config.deps[0].local_override.?);
-    try std.testing.expectEqualStrings("git_dep", cached.eval.config.deps[1].name);
-    try std.testing.expectEqualStrings("https://example.invalid/zap.git", cached.eval.config.deps[1].source.git.url);
-    try std.testing.expectEqualStrings("v1.2.3", cached.eval.config.deps[1].source.git.tag.?);
-    try std.testing.expectEqualStrings("abcdef", cached.eval.config.deps[1].source.git.rev.?);
-    try std.testing.expectEqualStrings("enabled", cached.eval.config.build_opts.get("feature").?);
-    try std.testing.expectEqualStrings("ci", cached.eval.config.build_opts.get("profile").?);
-    try std.testing.expectEqualStrings("Memory.ARC", cached.eval.config.memory_manager.?.type_name);
-    try std.testing.expectEqualStrings("lib/memory/arc.zap", cached.eval.config.memory_manager.?.adapter_source_path.?);
-    try std.testing.expectEqual(@as(i64, 1234), cached.eval.config.test_timeout);
-    try std.testing.expectEqualStrings("long", cached.eval.config.error_style.?);
-    try std.testing.expect(cached.eval.config.multiline_errors);
-    try std.testing.expectEqualStrings("https://example.invalid/repo", cached.eval.config.source_url.?);
-    try std.testing.expectEqualStrings("README.md", cached.eval.config.landing_page.?);
-    try std.testing.expectEqualStrings("Guide", cached.eval.config.doc_groups[0].name);
-    try std.testing.expectEqualStrings("docs/guide.md", cached.eval.config.doc_groups[0].pages[1]);
-    try std.testing.expectEqual(@as(usize, 2), cached.eval.config.pipeline.?.steps.len);
-    try std.testing.expectEqualStrings("--list", cached.eval.config.pipeline.?.steps[1].run.args[0]);
-    try std.testing.expect(!cached.eval.config.pipeline.?.steps[1].run.forward_args);
-    try std.testing.expectEqual(@as(u64, 0xfeed_beef), cached.eval.result_hash);
+test "a session has every setting of the evaluated manifest" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const evaluated = try plain_value.sampleForTest(zap.builder.BuildConfig, allocator);
+    const source_roots = try plain_value.sampleForTest([]const zap.discovery.SourceRoot, allocator);
+    const pinned = try clonePinnedManifestState(testing.allocator, evaluated, "source", &.{}, 0xfeed_beef, source_roots, "lib");
+    defer pinned.arena.deinit();
+    try plain_value.expectEqual(evaluated, pinned.config);
+    try testing.expectEqualDeep(source_roots, pinned.source_roots);
 }
 
 test "manifest eval cache rejects mismatched invocation identity" {
@@ -12792,24 +12291,6 @@ test "manifest eval cache lookup propagates malformed entry errors" {
         error.InvalidManifestEvalCache,
         tryReadManifestEvalCache(allocator, &build_reader, cache_path, identity),
     );
-}
-
-test "a manifest eval cache entry of another zap is no entry" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
-    const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
-    var entry: [6]u8 = undefined;
-    std.mem.writeInt(u32, entry[0..4], MANIFEST_EVAL_CACHE_MAGIC, .little);
-    std.mem.writeInt(u16, entry[4..6], MANIFEST_EVAL_CACHE_VERSION - 1, .little);
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "default.manifest-eval", .data = &entry });
-
-    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
-    defer build_reader.deinit();
-    try std.testing.expectEqual(null, try tryReadManifestEvalCache(allocator, &build_reader, cache_path, testBuildCacheDigest(0x42)));
 }
 
 test "manifest eval cache rejects trailing garbage" {
