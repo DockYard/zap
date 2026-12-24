@@ -5233,34 +5233,23 @@ pub const TypeChecker = struct {
     }
 
     /// Record what a call of the generated helper `name` tells about its
-    /// signature. What one call leaves open another one can tell: a `for` starts
-    /// with an empty list, and only the helper's call of itself has the type of
-    /// the elements. The rest of the body that this call stands in then sees the
-    /// parameter with its type.
+    /// signature. A `for` starts with an empty list, and only the helper's call
+    /// of itself has the type of the elements. The rest of the body that this
+    /// call stands in then sees the parameter with its type.
     fn recordInferredHelperSignature(
         self: *TypeChecker,
         scope_id: scope_mod.ScopeId,
         name: ast.StringId,
-        param_types: []TypeId,
+        param_types: []const TypeId,
         return_type: TypeId,
     ) !void {
-        if (self.store.inferred_signatures.get(name)) |known| {
-            const helper = if (self.eager_helper_in_flight.contains(name))
-                self.lookupFunctionDecl(scope_id, name, @intCast(param_types.len))
-            else
-                null;
-            for (param_types, 0..) |*param_type, index| {
-                if (index >= known.param_types.len) break;
-                if (param_type.* == TypeStore.UNKNOWN) {
-                    param_type.* = known.param_types[index];
-                } else if (known.param_types[index] == TypeStore.UNKNOWN) {
-                    if (helper) |declaration| {
-                        for (declaration.clauses) |clause| try self.recordInferredParamType(clause.params[index], param_type.*);
-                    }
-                }
-            }
+        const known = try self.store.inferred_signatures.fetchPut(name, .{ .param_types = param_types, .return_type = return_type });
+        if (known == null or !self.eager_helper_in_flight.contains(name)) return;
+        const helper = self.lookupFunctionDecl(scope_id, name, @intCast(param_types.len)) orelse return;
+        for (param_types, known.?.value.param_types, 0..) |param_type, known_type, index| {
+            if (known_type != TypeStore.UNKNOWN or param_type == TypeStore.UNKNOWN) continue;
+            for (helper.clauses) |clause| try self.recordInferredParamType(clause.params[index], param_type);
         }
-        try self.store.inferred_signatures.put(name, .{ .param_types = param_types, .return_type = return_type });
     }
 
     /// Type-check a synthetic helper immediately when its call-site-inferred
@@ -11658,7 +11647,7 @@ pub const TypeChecker = struct {
 
                     if (has_unknown_params or signature.return_type == TypeStore.UNKNOWN) {
                         try self.reportTypeBoundsOfUncheckedCall(signature, call.args);
-                        var inferred_params = try self.allocator.alloc(TypeId, signature.params.len);
+                        const inferred_params = try self.allocator.alloc(TypeId, signature.params.len);
                         for (call.args, 0..) |arg, idx| {
                             const arg_type = try self.inferExpr(arg);
                             if (idx < signature.params.len) {
@@ -19492,7 +19481,15 @@ test "a for has the type of the list that it builds" {
         defer arena.deinit();
         const alloc = arena.allocator();
         const right = try std.mem.concat(alloc, u8, &.{ library, "pub struct Probe {\n", case.function, "\n}\n" });
-        try expectNoTypeErrorsForTest((try @import("desugar.zig").desugarAndCheckForTest(alloc, right)).checker);
+        const checker = (try @import("desugar.zig").desugarAndCheckForTest(alloc, right)).checker;
+        try expectNoTypeErrorsForTest(checker);
+        // The call that starts a helper has an empty list, which tells nothing,
+        // and it may be the last one that the checker sees.
+        var signatures = checker.store.inferred_signatures.iterator();
+        while (signatures.next()) |signature| {
+            if (!std.mem.startsWith(u8, checker.interner.get(signature.key_ptr.*), "__for_")) continue;
+            try std.testing.expect(signature.value_ptr.param_types[1] != TypeStore.UNKNOWN);
+        }
 
         const wrong = try std.mem.replaceOwned(u8, alloc, right, case.wrong, "String {");
         const errors = (try @import("desugar.zig").desugarAndCheckForTest(alloc, wrong)).checker.errors.items;
@@ -19632,6 +19629,18 @@ test "a type that was refused is compared with nothing" {
         \\
         \\pub struct Probe {
         \\  fn widths(box :: TYPE) -> [i64] { List.push([], box.width) }
+        \\}
+        ,
+        // What a generic function gives back for a refused argument, and for a
+        // part of one.
+        \\pub struct Probe {
+        \\  fn kept(value :: item, _number :: i64) -> item { value }
+        \\  fn run(box :: TYPE) -> String { kept(box, 1) }
+        \\}
+        ,
+        \\pub struct Probe {
+        \\  fn left(pair :: {first, second}) -> first { pair.0 }
+        \\  fn run(box :: TYPE) -> String { left({box, 1}) }
         \\}
         ,
         \\pub struct Probe {
@@ -23164,6 +23173,22 @@ test "unify function type_vars with concrete types binds both" {
     try std.testing.expectEqual(TypeStore.I64, subs.resolve(0).?);
     // Var 1 should be bound to String
     try std.testing.expectEqual(TypeStore.STRING, subs.resolve(1).?);
+}
+
+test "a type variable that stands for a refused type is refused itself" {
+    const allocator = std.testing.allocator;
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var store = try TypeStore.init(allocator, &interner);
+    defer store.deinit();
+
+    const variable = try store.freshVar();
+    for ([_][2]TypeId{ .{ variable, TypeStore.ERROR }, .{ TypeStore.ERROR, variable } }) |pair| {
+        var subs = SubstitutionMap.init(allocator);
+        defer subs.deinit();
+        try std.testing.expect(try store.unify(pair[0], pair[1], &subs));
+        try std.testing.expectEqual(TypeStore.ERROR, try subs.applyToType(&store, variable));
+    }
 }
 
 test "unify incompatible primitives fails" {
