@@ -253,6 +253,20 @@ one_project_opted_out_of_the_daemon() {
   stop_project_daemons "$opt_out_project"
 }
 
+ended_from_outside() {
+  # ended_from_outside <project dir> <pid>... — which of these daemons of the
+  # project have not ended by themselves. One that nobody has used for five
+  # minutes does, and builds take that long on a busy machine. It removes its
+  # files then; whoever ends it from outside leaves its pid file.
+  local project_dir=$1 pid running
+  shift
+  running=$(running_daemons_in "$project_dir")
+  for pid in "$@"; do
+    printf '%s\n' "$running" | grep -qxF -- "$pid" && continue
+    grep -lxF -- "$pid" "$project_dir"/.zap-cache/daemon/*.pid
+  done 2>/dev/null
+}
+
 one_project_with_two_optimize_modes() {
   shared_project=$(new_project shared)
   run_in_project "$shared_project" run "$TARGET" -Doptimize=Debug
@@ -287,11 +301,11 @@ one_project_with_two_optimize_modes() {
   printf '# Another comment.\n' >>"$copied_project/lib/optimize_probe.zap"
   run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
   expect_wrapped "and runs once more after a change"
-  output=$(running_daemons_in "$shared_project")
-  if [ -n "$output" ] && [ "$output" = "$original_daemons" ]; then
-    echo "  PASS: the daemons of the original still run"
+  output=$(ended_from_outside "$shared_project" $original_daemons)
+  if [ -n "$original_daemons" ] && [ -z "$output" ]; then
+    echo "  PASS: nobody has ended the daemons of the original"
   else
-    report_failure "the daemons of the original still run" "expected ${original_daemons:-some}"
+    report_failure "nobody has ended the daemons of the original" "started: ${original_daemons:-none}"
   fi
   stop_project_daemons "$copied_project"
 
