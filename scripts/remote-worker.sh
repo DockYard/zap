@@ -127,19 +127,19 @@ use_toolchain() {
 # overloading the machine, which makes tests with a time limit fail.
 #
 # One process at a time collects slots: two that need several could otherwise
-# wait for each other. The many parts of a long command, say all suites, have a
-# queue of their own (ZAP_LONG_COMMAND), or a short command would wait behind
-# them. No command gets more than half of the slots, so these two never wait for
-# each other either.
+# wait for each other. Short commands do it in the order in which they came. The
+# many parts of a long command, say all suites, have a queue of their own
+# (ZAP_LONG_COMMAND), or a short command would wait behind them. No command gets
+# more than half of the slots, so these two never wait for each other either.
 held_slots=()
 take_slots() { # take_slots <count>
-  local collecting queue=commands slot descriptor stamps=() start=$SECONDS
+  local collecting queue=commands slot descriptor stamps=() start=$SECONDS turn="" ticket=""
   local announced=${ZAP_LONG_COMMAND:-}
   if [ "$1" -gt $((slot_count / 2)) ]; then
     echo "error: a command gets at most $((slot_count / 2)) of the $slot_count cores" >&2
     return 2
   fi
-  [ -z "${ZAP_LONG_COMMAND:-}" ] || queue=collecting
+  if [ -n "${ZAP_LONG_COMMAND:-}" ]; then queue=collecting; else wait_for_turn "$1"; fi
   exec {collecting}> "$slot_dir/$queue"
   until flock --timeout 20 "$collecting"; do announce_wait "$1"; done
   until [ ${#held_slots[@]} = "$1" ] && enough_memory "$1"; do
@@ -158,6 +158,27 @@ take_slots() { # take_slots <count>
   done
   touch "${stamps[@]}"
   exec {collecting}>&-
+  if [ -n "$ticket" ]; then rm "$ticket" && exec {turn}>&-; fi
+}
+
+# Every waiting command has a ticket, a file with the time of its arrival as its
+# name, and holds a lock on it. A ticket that nobody holds is of a command that
+# was ended.
+wait_for_turn() { # wait_for_turn <count>: sets `turn` and `ticket` of take_slots
+  local line=$slot_dir/line tickets
+  mkdir -p "$line"
+  ticket=$line/$(date +%s%N)-$BASHPID
+  exec {turn}> "$slot_dir/ticket-$BASHPID"
+  flock "$turn"
+  mv "$slot_dir/ticket-$BASHPID" "$ticket" # it joins the line with its lock on
+  while tickets=("$line"/*) && [ "${tickets[0]}" != "$ticket" ]; do
+    if flock --nonblock "${tickets[0]}" true; then
+      rm -f "${tickets[0]}"
+    else
+      [ $((SECONDS - start)) -lt 20 ] || announce_wait "$1"
+      sleep 1
+    fi
+  done
 }
 
 announce_wait() { # announce_wait <count>: once for each time that slots are taken
