@@ -57,6 +57,14 @@ pub const FileState = struct {
             .ctime_nanos = stat.ctime.nanoseconds,
         };
     }
+
+    /// Whether the file was saved between the two looks at it. Another name,
+    /// owner or permission of the file and its attributes only move its
+    /// `ctime`. So does whoever writes to it and puts its old `mtime` back,
+    /// which only the content tells.
+    fn wasSaved(state: FileState, later: FileState) bool {
+        return state.size != later.size or state.inode != later.inode or state.mtime_nanos != later.mtime_nanos;
+    }
 };
 
 /// Which names of a directory a build looks at.
@@ -659,8 +667,7 @@ pub const Reader = struct {
                 error.FileNotFound, error.NotDir => return false,
                 else => |stat_err| return stat_err,
             };
-            if (!std.meta.eql(state, FileState.of(stat))) return false;
-            if (dependency.file.state != null) return true;
+            if (state.wasSaved(.of(stat))) return false;
         };
         return try dependency.change(allocator, reader.io, null) == null;
     }
