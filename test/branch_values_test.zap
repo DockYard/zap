@@ -432,9 +432,7 @@ pub struct BranchValuesTest {
   }
 
   fn scored(numbers :: [i64]) -> %{i64 => i64} {
-    key = List.at(numbers, 0)
-    value = checked(key)
-    %{key => value}
+    %{7 => checked(List.at(numbers, 0))}
   }
 
   fn rescued_map(seed :: i64) -> i64 {
