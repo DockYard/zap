@@ -13,6 +13,7 @@ const zir_builder = @import("zir_builder.zig");
 const ZirContext = zir_builder.ZirContext;
 const ir = @import("ir.zig");
 const env = @import("env.zig");
+const running_executable = @import("running_executable.zig");
 const progress_mod = @import("progress.zig");
 const zap_symbol_table = @import("zap_symbol_table.zig");
 const diagnostics = @import("diagnostics.zig");
@@ -265,7 +266,8 @@ pub const CompileOptions = struct {
     builder_entry: ?[]const u8 = null,
     /// Create a persistent Zig incremental compilation. Output artifacts are
     /// emitted into Zig's cache artifact directory, then copied to
-    /// `output_path` after a successful update.
+    /// `output_path` after a successful update. The directory of `output_path`
+    /// belongs to this compilation alone (`localCacheDirectory`).
     incremental: bool = false,
     /// Cross-compilation target triple (e.g., "wasm32-wasi", "aarch64-linux-gnu").
     /// null means native target.
@@ -495,6 +497,41 @@ pub const StackCheckPolicy = enum(u8) {
     off = 2,
 };
 
+/// The local cache of a compilation.
+///
+/// An incremental compilation links in there, in a directory that is named
+/// after its options and the name of its program. The programs of two targets
+/// can agree in both. So each of these compilations has a local cache of its
+/// own, beside its output, or one would publish what the other has linked.
+fn localCacheDirectory(allocator: std.mem.Allocator, options: CompileOptions) std.mem.Allocator.Error![:0]const u8 {
+    if (!options.incremental) return allocator.dupeZ(u8, options.cache_dir);
+    return std.fs.path.joinZ(allocator, &.{ std.fs.path.dirname(options.output_path) orelse ".", "zig-cache" });
+}
+
+test "incremental compilations with different outputs do not share their local cache" {
+    const options: CompileOptions = .{
+        .zig_lib_dir = "",
+        .cache_dir = ".zap-cache",
+        .global_cache_dir = ".zap-cache",
+        .output_path = ".zap-cache/daemon/one.link/app",
+        .name = "app",
+        .active_manager_source_path = "",
+    };
+    const one_shot_cache = try localCacheDirectory(std.testing.allocator, options);
+    defer std.testing.allocator.free(one_shot_cache);
+    try std.testing.expectEqualStrings(".zap-cache", one_shot_cache);
+
+    var incremental_options = options;
+    incremental_options.incremental = true;
+    const first_cache = try localCacheDirectory(std.testing.allocator, incremental_options);
+    defer std.testing.allocator.free(first_cache);
+    try std.testing.expectEqualStrings(".zap-cache/daemon/one.link/zig-cache", first_cache);
+    incremental_options.output_path = ".zap-cache/daemon/two.link/app";
+    const second_cache = try localCacheDirectory(std.testing.allocator, incremental_options);
+    defer std.testing.allocator.free(second_cache);
+    try std.testing.expectEqualStrings(".zap-cache/daemon/two.link/zig-cache", second_cache);
+}
+
 /// Create a ZirContext compilation context from the given options.
 ///
 /// This is the first phase of compilation: it creates the Zig compilation
@@ -506,8 +543,12 @@ pub const StackCheckPolicy = enum(u8) {
 pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) CompileError!*ZirContext {
     const zig_lib_z = allocator.dupeZ(u8, options.zig_lib_dir) catch return error.OutOfMemory;
     defer allocator.free(zig_lib_z);
-    const cache_z = allocator.dupeZ(u8, options.cache_dir) catch return error.OutOfMemory;
-    defer allocator.free(cache_z);
+    const local_cache_z = localCacheDirectory(allocator, options) catch return error.OutOfMemory;
+    defer allocator.free(local_cache_z);
+    std.Io.Dir.cwd().createDirPath(std.Options.debug_io, local_cache_z) catch |err| {
+        std.debug.print("Error: could not create {s}: {s}\n", .{ local_cache_z, @errorName(err) });
+        return error.CompilationCreateFailed;
+    };
     const global_cache_z = allocator.dupeZ(u8, options.global_cache_dir) catch return error.OutOfMemory;
     defer allocator.free(global_cache_z);
     const output_z = allocator.dupeZ(u8, options.output_path) catch return error.OutOfMemory;
@@ -546,7 +587,7 @@ pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) Comp
         .stack_check_policy = @intFromEnum(options.stack_check_policy),
         .incremental = options.incremental,
         .zig_lib_dir = zig_lib_z.ptr,
-        .local_cache_dir = cache_z.ptr,
+        .local_cache_dir = local_cache_z.ptr,
         .global_cache_dir = global_cache_z.ptr,
         .output_path = output_z.ptr,
         .root_name = name_z.ptr,
@@ -1357,13 +1398,6 @@ fn isMissingZigLibPathError(err: anyerror) bool {
     };
 }
 
-fn zigLibExecutablePathError(err: anyerror) ZigLibDirProbeError {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.ZigLibDirExecutablePathFailed,
-    };
-}
-
 fn zigLibDirAccessError(err: anyerror) ZigLibDirProbeError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -1467,13 +1501,8 @@ pub fn detectZigLibDir(allocator: std.mem.Allocator) ZigLibDirProbeError!?[]cons
     //    e.g., if exe is /usr/local/bin/zap, check:
     //      /usr/local/lib/zig/std/std.zig  (../lib/zig/)
     //      /usr/local/lib/std/std.zig      (../lib/)
-    const exe_path_z = std.process.executablePathAlloc(std.Options.debug_io, allocator) catch |err| {
-        return zigLibExecutablePathError(err);
-    };
-    defer allocator.free(exe_path_z);
-    const exe_path = try canonicalizeZigLibPath(allocator, exe_path_z);
-    defer allocator.free(exe_path);
-    const exe_dir = std.fs.path.dirname(exe_path) orelse "";
+    const executable = running_executable.get(std.Options.debug_io) catch return error.ZigLibDirExecutablePathFailed;
+    const exe_dir = std.fs.path.dirname(executable.path) orelse "";
     const parent_dir = std.fs.path.dirname(exe_dir) orelse "";
 
     const exe_relative_candidates = [_][]const u8{
@@ -1711,17 +1740,6 @@ test "P4J2: trusted Zig lib detection preserves OutOfMemory" {
 test "P4J2: system Zig lib fallback preserves OutOfMemory" {
     var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     try testing.expectError(error.OutOfMemory, detectZigLibDirSystemFallback(failing_allocator.allocator()));
-}
-
-test "P4J2: Zig lib executable path failures are infrastructure errors" {
-    try testing.expectEqual(
-        @as(ZigLibDirProbeError, error.ZigLibDirExecutablePathFailed),
-        zigLibExecutablePathError(error.AccessDenied),
-    );
-    try testing.expectEqual(
-        @as(ZigLibDirProbeError, error.OutOfMemory),
-        zigLibExecutablePathError(error.OutOfMemory),
-    );
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@
 const std = @import("std");
 const zap = @import("root.zig");
 const compiler = zap.compiler;
+const build_inputs = zap.build_inputs;
 
 /// Parsed manifest from the builder output.
 pub const BuildConfig = struct {
@@ -164,7 +165,8 @@ pub const BuildConfig = struct {
 /// keep all owned fields inside a broader allocator lifetime such as an arena.
 pub const ManifestEval = struct {
     config: BuildConfig,
-    dependencies: []const zap.ctfe.CtDependency,
+    /// All that the build had read once the manifest was evaluated.
+    dependencies: []const build_inputs.Dependency,
     result_hash: u64,
     owns_config: bool = true,
     owns_dependencies: bool = true,
@@ -176,7 +178,7 @@ pub const ManifestEval = struct {
             freeConstValueBuildConfig(alloc, self.config);
         }
         if (self.owns_dependencies) {
-            deinitManifestEvalDependencies(alloc, self.dependencies);
+            build_inputs.deinitDependencies(alloc, self.dependencies);
         }
         self.owns_config = false;
         self.owns_dependencies = false;
@@ -262,17 +264,20 @@ pub const SCRIPT_DEFAULT_MEMORY: BuildConfig.MemoryManager = .{
     .adapter_source_path = null,
 };
 
-/// Read every `.zap` file under `dir_path` (recursively) into
-/// `source_units`. Public wrapper over the builder-internal stdlib
-/// reader so the single-file script path in the CLI can assemble the
-/// stdlib source units exactly the way the manifest path does, without
-/// duplicating the recursive scan.
+/// Appends every Zap file in `dir_path` and below it to `source_units`, each
+/// directory's entries in name order. The reader owns the paths and the texts.
 pub fn readStdlibSourceUnits(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     dir_path: []const u8,
     source_units: *std.ArrayListUnmanaged(compiler.SourceUnit),
 ) !void {
-    try readLibSourceUnits(alloc, dir_path, source_units);
+    for (try reader.sourceFiles(dir_path, .tree)) |file_path| {
+        try source_units.append(alloc, .{
+            .file_path = file_path,
+            .source = try reader.readFile(file_path, build_inputs.source_file_limit),
+        });
+    }
 }
 
 /// Extract a BuildConfig by compiling build.zap and evaluating manifest/1
@@ -280,26 +285,16 @@ pub fn readStdlibSourceUnits(
 /// the builder struct to IR and runs the manifest function at compile time.
 pub fn ctfeManifest(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     build_source: []const u8,
     target_name: []const u8,
     cross_target: ?[]const u8,
     build_opts: std.StringHashMapUnmanaged([]const u8),
     zap_lib_dir: ?[]const u8,
 ) !BuildConfig {
-    var manifest_eval = try ctfeManifestDetailed(alloc, build_source, target_name, cross_target, build_opts, zap_lib_dir);
+    var manifest_eval = try ctfeManifestDetailedWithProgress(alloc, reader, build_source, target_name, cross_target, build_opts, zap_lib_dir, null);
     defer manifest_eval.deinit(alloc);
     return manifest_eval.takeConfig();
-}
-
-pub fn ctfeManifestDetailed(
-    alloc: std.mem.Allocator,
-    build_source: []const u8,
-    target_name: []const u8,
-    cross_target: ?[]const u8,
-    build_opts: std.StringHashMapUnmanaged([]const u8),
-    zap_lib_dir: ?[]const u8,
-) !ManifestEval {
-    return ctfeManifestDetailedWithProgress(alloc, build_source, target_name, cross_target, build_opts, zap_lib_dir, null);
 }
 
 /// `target_name` is the manifest TARGET LABEL the `build.zap` dispatches on
@@ -309,8 +304,11 @@ pub fn ctfeManifestDetailed(
 /// Keeping these distinct is essential: a `-Dtarget=aarch64-linux-musl`
 /// cross-build must still match the manifest's `:test_prog`/`:release`
 /// label while reporting the cross os/arch.
+///
+/// `build_source` is what `reader` has read in build.zap.
 pub fn ctfeManifestDetailedWithProgress(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     build_source: []const u8,
     target_name: []const u8,
     cross_target: ?[]const u8,
@@ -320,23 +318,16 @@ pub fn ctfeManifestDetailedWithProgress(
 ) !ManifestEval {
     // Build source units: stdlib lib files + build.zap
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    var owned_stdlib_source_unit_count: usize = 0;
-    defer deinitManifestSourceUnitList(alloc, &source_units, owned_stdlib_source_unit_count);
+    defer source_units.deinit(alloc);
 
     // Read stdlib files from zap lib dir if available
     if (progress) |reporter| reporter.stage("Manifest: reading stdlib sources", .{});
-    if (zap_lib_dir) |lib_dir| {
-        readLibSourceUnits(alloc, lib_dir, &source_units) catch |err| {
-            owned_stdlib_source_unit_count = source_units.items.len;
-            return err;
-        };
-        owned_stdlib_source_unit_count = source_units.items.len;
-    }
+    if (zap_lib_dir) |lib_dir| try readStdlibSourceUnits(alloc, reader, lib_dir, &source_units);
 
     // Add build.zap as the final source unit
     try source_units.append(alloc, .{ .file_path = "build.zap", .source = build_source });
 
-    return evaluateManifestSourceUnits(alloc, source_units.items, build_source, target_name, cross_target, build_opts, zap_lib_dir, progress);
+    return evaluateManifestSourceUnits(alloc, reader, source_units.items, build_source, target_name, cross_target, build_opts, zap_lib_dir, progress);
 }
 
 /// Compile `source_units`, the stdlib's files and `build_source` as
@@ -344,6 +335,7 @@ pub fn ctfeManifestDetailedWithProgress(
 /// does not depend on the order of the units.
 fn evaluateManifestSourceUnits(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_units: []const compiler.SourceUnit,
     build_source: []const u8,
     target_name: []const u8,
@@ -366,6 +358,7 @@ fn evaluateManifestSourceUnits(
     var discovery_err_info: zap.discovery.ErrorInfo = .{};
     const struct_order_data = computeStructOrder(
         alloc,
+        reader,
         build_source,
         source_units,
         zap_lib_dir,
@@ -384,6 +377,7 @@ fn evaluateManifestSourceUnits(
         .progress = progress,
         .progress_context = "Manifest",
         .allow_external_static_references = true,
+        .build_reader = reader,
     };
     collect_options.struct_order = struct_order_data.struct_order;
     collect_options.level_boundaries = struct_order_data.level_boundaries;
@@ -396,6 +390,7 @@ fn evaluateManifestSourceUnits(
         .progress = progress,
         .progress_context = "Manifest",
         .allow_external_static_references = true,
+        .build_reader = reader,
     });
 
     // Create CTFE interpreter with build capabilities and persistent cache
@@ -406,6 +401,7 @@ fn evaluateManifestSourceUnits(
     interp.interner = ctx.interner;
     interp.capabilities = ctfe.CapabilitySet.build;
     interp.build_opts = build_opts;
+    interp.build_reader = reader;
     interp.compile_options_hash = ctfe.hashCompileOptions(target_name, build_opts.get("optimize") orelse "release_safe");
     try configureManifestPersistentCache(&interp, ".zap-cache/ctfe");
 
@@ -452,17 +448,11 @@ fn evaluateManifestSourceUnits(
     errdefer if (!config_transferred) freeConstValueBuildConfig(alloc, config);
     config.memory_manager = try memoryManagerSelectionFromManifest(alloc, manifest_result.value);
 
-    const dependencies = try manifestEvalDependencies(
-        alloc,
-        struct_order_data.source_files,
-        source_units,
-        manifest_result.dependencies,
-    );
-    var dependencies_transferred = false;
-    errdefer if (!dependencies_transferred) deinitManifestEvalDependencies(alloc, dependencies);
-
+    const dependencies = try build_inputs.cloneDependencies(alloc, reader.dependencies.items);
+    // The key of the program has the manifest's result instead of what the
+    // manifest's own compile-time code has read.
+    reader.compile_time = .empty;
     config_transferred = true;
-    dependencies_transferred = true;
     return .{
         .config = config,
         .dependencies = dependencies,
@@ -845,6 +835,7 @@ fn deinitStructOrderData(alloc: std.mem.Allocator, data: StructOrderData) void {
 /// different compile-time behavior for manifests that rely on staged order.
 fn computeStructOrder(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     build_source: []const u8,
     source_units: []const compiler.SourceUnit,
     zap_lib_dir: ?[]const u8,
@@ -867,6 +858,7 @@ fn computeStructOrder(
 
     var graph = try zap.discovery.discoverWithSourceFiles(
         alloc,
+        reader,
         entry,
         source_roots.items,
         &zap.discovery.BUILTIN_TYPE_NAMES,
@@ -1002,10 +994,12 @@ test "builder manifest struct order propagates discovery failure" {
     });
     defer _ = zap.diagnostics.installStderrCapture(previous_capture);
 
+    var reader: build_inputs.Reader = .initUnkept(alloc, testing.io);
     try testing.expectError(
         error.ManifestDiscoveryFailed,
         ctfeManifestDetailedWithProgress(
             alloc,
+            &reader,
             "",
             "default",
             null,
@@ -1062,9 +1056,11 @@ test "builder manifest struct order preserves discovered dependency order" {
         .{ .file_path = helper_path, .source = helper_source },
     };
 
+    var reader: build_inputs.Reader = .initUnkept(alloc, testing.io);
     var discovery_err_info: zap.discovery.ErrorInfo = .{};
     const struct_order_data = try computeStructOrder(
         alloc,
+        &reader,
         build_source,
         &source_units,
         tmp_path,
@@ -1113,197 +1109,6 @@ test "P4J2: struct order graph conversion frees duplicated path and struct names
     );
 }
 
-fn manifestEvalDependencies(
-    alloc: std.mem.Allocator,
-    reachable_source_files: []const []const u8,
-    source_units: []const compiler.SourceUnit,
-    runtime_dependencies: []const zap.ctfe.CtDependency,
-) ![]const zap.ctfe.CtDependency {
-    var dependencies: std.ArrayListUnmanaged(zap.ctfe.CtDependency) = .empty;
-    var dependencies_transferred = false;
-    errdefer if (!dependencies_transferred) deinitManifestEvalDependencyList(alloc, &dependencies);
-
-    for (reachable_source_files) |source_file| {
-        var owned_source: ?[]u8 = null;
-        defer if (owned_source) |source| alloc.free(source);
-        const source = sourceForManifestDependency(source_units, source_file) orelse blk: {
-            const read_source = try std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, source_file, alloc, .limited(10 * 1024 * 1024));
-            owned_source = read_source;
-            break :blk read_source;
-        };
-        try appendManifestFileDependency(alloc, &dependencies, source_file, source);
-    }
-
-    for (runtime_dependencies) |dependency| {
-        const owned_dependency = try dependency.cloneOwned(alloc);
-        var dependency_transferred = false;
-        errdefer if (!dependency_transferred) owned_dependency.deinitOwned(alloc);
-        try dependencies.append(alloc, owned_dependency);
-        dependency_transferred = true;
-    }
-
-    const owned_dependencies = try dependencies.toOwnedSlice(alloc);
-    dependencies_transferred = true;
-    return owned_dependencies;
-}
-
-fn deinitManifestEvalDependencies(
-    alloc: std.mem.Allocator,
-    dependencies: []const zap.ctfe.CtDependency,
-) void {
-    for (dependencies) |dependency| {
-        dependency.deinitOwned(alloc);
-    }
-    alloc.free(dependencies);
-}
-
-fn deinitManifestEvalDependencyList(
-    alloc: std.mem.Allocator,
-    dependencies: *std.ArrayListUnmanaged(zap.ctfe.CtDependency),
-) void {
-    for (dependencies.items) |dependency| {
-        dependency.deinitOwned(alloc);
-    }
-    dependencies.deinit(alloc);
-}
-
-fn sourceForManifestDependency(
-    source_units: []const compiler.SourceUnit,
-    source_file: []const u8,
-) ?[]const u8 {
-    for (source_units) |source_unit| {
-        if (std.mem.eql(u8, source_unit.file_path, source_file)) return source_unit.source;
-    }
-    return null;
-}
-
-fn appendManifestFileDependency(
-    alloc: std.mem.Allocator,
-    dependencies: *std.ArrayListUnmanaged(zap.ctfe.CtDependency),
-    path: []const u8,
-    source: []const u8,
-) !void {
-    for (dependencies.items) |existing| {
-        if (existing == .file and std.mem.eql(u8, existing.file.path, path)) return;
-    }
-    const owned_path = try alloc.dupe(u8, path);
-    var path_transferred = false;
-    errdefer if (!path_transferred) alloc.free(owned_path);
-    try dependencies.append(alloc, .{ .file = .{
-        .path = owned_path,
-        .content_hash = std.hash.Wyhash.hash(0, source),
-    } });
-    path_transferred = true;
-}
-
-test "manifestEvalDependencies uses reachable compile inputs when discovery succeeds" {
-    const alloc = std.testing.allocator;
-
-    const source_units = [_]compiler.SourceUnit{
-        .{ .file_path = "build.zap", .source = "manifest" },
-        .{ .file_path = "lib/zap/manifest.zap", .source = "pub struct Zap.Manifest {}" },
-        .{ .file_path = "lib/simd.zap", .source = "pub struct Simd {}" },
-    };
-    const reachable_source_files = [_][]const u8{
-        "build.zap",
-        "lib/zap/manifest.zap",
-    };
-    const runtime_dependencies = [_]zap.ctfe.CtDependency{
-        .{ .env_var = .{ .name = "ZAP_ENV", .value_hash = 123, .present = true } },
-    };
-
-    const dependencies = try manifestEvalDependencies(
-        alloc,
-        &reachable_source_files,
-        &source_units,
-        &runtime_dependencies,
-    );
-    defer deinitManifestEvalDependencies(alloc, dependencies);
-
-    try std.testing.expectEqual(@as(usize, 3), dependencies.len);
-    try std.testing.expectEqualStrings("build.zap", dependencies[0].file.path);
-    try std.testing.expectEqualStrings("lib/zap/manifest.zap", dependencies[1].file.path);
-    try std.testing.expectEqualStrings("ZAP_ENV", dependencies[2].env_var.name);
-    for (dependencies) |dependency| {
-        if (dependency == .file) {
-            try std.testing.expect(!std.mem.eql(u8, dependency.file.path, "lib/simd.zap"));
-        }
-    }
-}
-
-test "manifestEvalDependencies deep-clones runtime dependencies" {
-    const alloc = testing.allocator;
-
-    var runtime_name = try alloc.dupe(u8, "ZAP_ENV");
-    defer alloc.free(runtime_name);
-    const runtime_dependencies = [_]zap.ctfe.CtDependency{
-        .{ .env_var = .{ .name = runtime_name, .value_hash = 123, .present = true } },
-    };
-
-    const dependencies = try manifestEvalDependencies(
-        alloc,
-        &.{},
-        &.{},
-        &runtime_dependencies,
-    );
-    defer deinitManifestEvalDependencies(alloc, dependencies);
-
-    try testing.expectEqual(@as(usize, 1), dependencies.len);
-    try testing.expectEqualStrings("ZAP_ENV", dependencies[0].env_var.name);
-    runtime_name[0] = 'X';
-    try testing.expectEqualStrings("ZAP_ENV", dependencies[0].env_var.name);
-    try testing.expect(@intFromPtr(dependencies[0].env_var.name.ptr) != @intFromPtr(runtime_name.ptr));
-}
-
-fn exerciseManifestEvalDependenciesRuntimeCloneAllocationFailures(alloc: std.mem.Allocator) !void {
-    const source_units = [_]compiler.SourceUnit{
-        .{ .file_path = "build.zap", .source = "manifest" },
-    };
-    const reachable_source_files = [_][]const u8{"build.zap"};
-    const reflected_source_paths = [_][]const u8{ "lib/config.zap", "lib/runtime.zap" };
-    const runtime_dependencies = [_]zap.ctfe.CtDependency{
-        .{ .env_var = .{ .name = "ZAP_ENV", .value_hash = 123, .present = true } },
-        .{ .reflected_source = .{ .paths = &reflected_source_paths, .graph_hash = 456 } },
-    };
-
-    const dependencies = try manifestEvalDependencies(
-        alloc,
-        &reachable_source_files,
-        &source_units,
-        &runtime_dependencies,
-    );
-    defer deinitManifestEvalDependencies(alloc, dependencies);
-
-    try testing.expectEqual(@as(usize, 3), dependencies.len);
-}
-
-test "P4J2: manifestEvalDependencies frees cloned runtime dependencies on allocation failure" {
-    try std.testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseManifestEvalDependenciesRuntimeCloneAllocationFailures,
-        .{},
-    );
-}
-
-fn exerciseAppendManifestFileDependencyAllocationFailures(alloc: std.mem.Allocator) !void {
-    var dependencies: std.ArrayListUnmanaged(zap.ctfe.CtDependency) = .empty;
-    defer deinitManifestEvalDependencyList(alloc, &dependencies);
-
-    try appendManifestFileDependency(alloc, &dependencies, "build.zap", "pub struct Build {}");
-
-    try testing.expectEqual(@as(usize, 1), dependencies.items.len);
-    try testing.expect(dependencies.items[0] == .file);
-    try testing.expectEqualStrings("build.zap", dependencies.items[0].file.path);
-}
-
-test "P4J2: appendManifestFileDependency frees path duplicate when dependency append fails" {
-    try std.testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseAppendManifestFileDependencyAllocationFailures,
-        .{},
-    );
-}
-
 fn p4j2OwnedManifestConfigValue() zap.ctfe.ConstValue {
     return .{ .struct_val = .{
         .type_name = "Zap.Manifest",
@@ -1323,24 +1128,11 @@ fn makeP4J2OwnedManifestEval(alloc: std.mem.Allocator) !ManifestEval {
     var config_transferred = false;
     errdefer if (!config_transferred) freeConstValueBuildConfig(alloc, config);
 
-    const source_units = [_]compiler.SourceUnit{
-        .{ .file_path = "build.zap", .source = "manifest" },
-    };
-    const reachable_source_files = [_][]const u8{"build.zap"};
-    const runtime_dependencies = [_]zap.ctfe.CtDependency{
+    const dependencies = try build_inputs.cloneDependencies(alloc, &.{
+        .{ .file = .{ .path = "build.zap", .content_digest = build_inputs.contentDigest("manifest") } },
         .{ .env_var = .{ .name = "ZAP_ENV", .value_hash = 123, .present = true } },
-    };
-    const dependencies = try manifestEvalDependencies(
-        alloc,
-        &reachable_source_files,
-        &source_units,
-        &runtime_dependencies,
-    );
-    var dependencies_transferred = false;
-    errdefer if (!dependencies_transferred) deinitManifestEvalDependencies(alloc, dependencies);
-
+    });
     config_transferred = true;
-    dependencies_transferred = true;
     return .{
         .config = config,
         .dependencies = dependencies,
@@ -1376,129 +1168,7 @@ test "P4J2: ManifestEval.deinit preserves transferred config ownership" {
     );
 }
 
-/// Read all .zap files from a directory and its subdirectories recursively,
-/// adding them as source units, each directory's entries in name order.
-fn readLibSourceUnits(
-    alloc: std.mem.Allocator,
-    dir_path: []const u8,
-    source_units: *std.ArrayListUnmanaged(compiler.SourceUnit),
-) !void {
-    var dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, dir_path, .{ .iterate = true });
-    defer dir.close(std.Options.debug_io);
-    const listing = try zap.directory_listing.sorted(alloc, std.Options.debug_io, dir);
-    defer listing.deinit();
-    for (listing.entries) |entry| {
-        if (entry.kind == .directory) {
-            const subdir_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-            defer alloc.free(subdir_path);
-            try readLibSourceUnits(alloc, subdir_path, source_units);
-            continue;
-        }
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
-        const file_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-        errdefer alloc.free(file_path);
-        const source = try std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, file_path, alloc, .limited(10 * 1024 * 1024));
-        errdefer alloc.free(source);
-        try source_units.append(alloc, .{ .file_path = file_path, .source = source });
-    }
-}
-
-fn deinitSourceUnitList(
-    alloc: std.mem.Allocator,
-    source_units: *std.ArrayListUnmanaged(compiler.SourceUnit),
-) void {
-    for (source_units.items) |source_unit| {
-        alloc.free(source_unit.file_path);
-        alloc.free(source_unit.source);
-    }
-    source_units.deinit(alloc);
-}
-
-fn deinitManifestSourceUnitList(
-    alloc: std.mem.Allocator,
-    source_units: *std.ArrayListUnmanaged(compiler.SourceUnit),
-    owned_stdlib_source_unit_count: usize,
-) void {
-    std.debug.assert(owned_stdlib_source_unit_count <= source_units.items.len);
-    for (source_units.items[0..owned_stdlib_source_unit_count]) |source_unit| {
-        alloc.free(source_unit.file_path);
-        alloc.free(source_unit.source);
-    }
-    source_units.deinit(alloc);
-}
-
-fn exerciseManifestSourceUnitListCleanupAllocationFailures(alloc: std.mem.Allocator) !void {
-    var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    var owned_stdlib_source_unit_count: usize = 0;
-    defer deinitManifestSourceUnitList(alloc, &source_units, owned_stdlib_source_unit_count);
-
-    const stdlib_path = try alloc.dupe(u8, "lib/kernel.zap");
-    var stdlib_path_transferred = false;
-    errdefer if (!stdlib_path_transferred) alloc.free(stdlib_path);
-    const stdlib_source = try alloc.dupe(u8, "pub struct Kernel {}");
-    var stdlib_source_transferred = false;
-    errdefer if (!stdlib_source_transferred) alloc.free(stdlib_source);
-    try source_units.append(alloc, .{
-        .file_path = stdlib_path,
-        .source = stdlib_source,
-    });
-    stdlib_path_transferred = true;
-    stdlib_source_transferred = true;
-    owned_stdlib_source_unit_count = source_units.items.len;
-
-    try source_units.append(alloc, .{
-        .file_path = "build.zap",
-        .source = "pub struct App.Builder {}",
-    });
-
-    try testing.expectEqual(@as(usize, 2), source_units.items.len);
-}
-
-test "P4J2: manifest source-unit cleanup frees owned stdlib units only" {
-    try std.testing.checkAllAllocationFailures(
-        testing.allocator,
-        exerciseManifestSourceUnitListCleanupAllocationFailures,
-        .{},
-    );
-}
-
-fn exerciseReadLibSourceUnitsAllocationFailures(
-    alloc: std.mem.Allocator,
-    root_path: []const u8,
-) !void {
-    var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    defer deinitSourceUnitList(alloc, &source_units);
-
-    try readLibSourceUnits(alloc, root_path, &source_units);
-    try std.testing.expectEqual(@as(usize, 2), source_units.items.len);
-}
-
-test "P4J2: readLibSourceUnits frees recursive paths and unappended source units on allocation failure" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.createDirPath(std.Options.debug_io, "stdlib/nested");
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "stdlib/kernel.zap",
-        .data = "pub struct Kernel {}",
-    });
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "stdlib/nested/list.zap",
-        .data = "pub struct List {}",
-    });
-
-    const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, "stdlib", std.testing.allocator);
-    defer std.testing.allocator.free(root_path);
-
-    try std.testing.checkAllAllocationFailures(
-        std.testing.allocator,
-        exerciseReadLibSourceUnitsAllocationFailures,
-        .{root_path},
-    );
-}
-
-test "readLibSourceUnits reads each directory's entries in name order" {
+test "readStdlibSourceUnits reads each directory's entries in name order" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1510,8 +1180,9 @@ test "readLibSourceUnits reads each directory's entries in name order" {
     }
     const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
 
+    var reader: build_inputs.Reader = .initUnkept(alloc, testing.io);
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    try readLibSourceUnits(alloc, root_path, &source_units);
+    try readStdlibSourceUnits(alloc, &reader, root_path, &source_units);
     const expected_order = [_][]const u8{ "alpha.zap", "bravo.zap", "charlie/bud.zap", "charlie/leaf.zap", "charlie.zap", "delta.zap" };
     try testing.expectEqual(expected_order.len, source_units.items.len);
     for (expected_order, source_units.items) |expected_source, source_unit| {
@@ -1520,10 +1191,12 @@ test "readLibSourceUnits reads each directory's entries in name order" {
 }
 
 test "readStdlibSourceUnits propagates missing required directory" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, testing.io);
+    defer reader.deinit();
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
     try std.testing.expectError(
         error.FileNotFound,
-        readStdlibSourceUnits(std.testing.allocator, "missing-required-zap-stdlib-root", &source_units),
+        readStdlibSourceUnits(std.testing.allocator, &reader, "missing-required-zap-stdlib-root", &source_units),
     );
 }
 
@@ -1539,11 +1212,13 @@ test "readStdlibSourceUnits propagates allocator failure during discovery" {
     defer arena.deinit();
     const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", arena.allocator());
 
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, testing.io);
+    defer reader.deinit();
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
     try std.testing.expectError(
         error.OutOfMemory,
-        readStdlibSourceUnits(failing_allocator.allocator(), root_path, &source_units),
+        readStdlibSourceUnits(failing_allocator.allocator(), &reader, root_path, &source_units),
     );
 }
 
@@ -1788,6 +1463,7 @@ pub const MemoryAdapterEval = struct {
 
 pub fn evaluateMemoryManagerAdapterFromSources(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: []const zap.discovery.SourceRoot,
     source_units: []const compiler.SourceUnit,
     selected_manager: ?BuildConfig.MemoryManager,
@@ -1797,13 +1473,13 @@ pub fn evaluateMemoryManagerAdapterFromSources(
     const selected = selected_manager orelse return .{ .manager = null };
     if (selected.type_name.len == 0) return .{ .manager = null };
 
-    var graph = try discoverMemoryAdapterGraph(alloc, selected.type_name, source_roots, source_units);
+    var graph = try discoverMemoryAdapterGraph(alloc, reader, selected.type_name, source_roots, source_units);
     defer graph.deinit();
     if (!graph.struct_to_file.contains(selected.type_name)) return error.InvalidMemoryManagerAdapter;
 
-    var collect_source_units: AdapterSourceUnitCollection = .{};
+    var collect_source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
     defer collect_source_units.deinit(alloc);
-    try appendDiscoveredSourceUnits(alloc, &collect_source_units, graph.topo_order.items, source_units, &graph);
+    try appendDiscoveredSourceUnits(alloc, reader, &collect_source_units, graph.topo_order.items, source_units, &graph);
 
     var struct_order: std.ArrayListUnmanaged([]const u8) = .empty;
     defer struct_order.deinit(alloc);
@@ -1833,7 +1509,7 @@ pub fn evaluateMemoryManagerAdapterFromSources(
     collect_options.struct_order = struct_order.items;
     collect_options.level_boundaries = graph.level_boundaries.items;
 
-    var ctx = try collectMemoryManagerAdapterFrontend(alloc, collect_source_units.units.items, collect_options);
+    var ctx = try collectMemoryManagerAdapterFrontend(alloc, collect_source_units.items, collect_options);
 
     const source_path = try resolveMemoryManagerBackendFromSourceGraph(
         alloc,
@@ -1857,12 +1533,14 @@ fn collectMemoryManagerAdapterFrontend(
 
 fn discoverMemoryAdapterGraph(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     adapter_type_name: []const u8,
     source_roots: []const zap.discovery.SourceRoot,
     source_units: []const compiler.SourceUnit,
 ) !zap.discovery.FileGraph {
     var graph = try zap.discovery.discoverWithSourceFiles(
         alloc,
+        reader,
         adapter_type_name,
         source_roots,
         &zap.discovery.BUILTIN_TYPE_NAMES,
@@ -1877,6 +1555,7 @@ fn discoverMemoryAdapterGraph(
     defer alloc.free(explicit_source_files);
     var explicit_graph = try zap.discovery.discoverWithSourceFiles(
         alloc,
+        reader,
         adapter_type_name,
         source_roots,
         &zap.discovery.BUILTIN_TYPE_NAMES,
@@ -1934,58 +1613,10 @@ fn sourceDeclaresStructName(
     }
 }
 
-const AdapterSourceUnitCollection = struct {
-    units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty,
-    owned_sources: std.ArrayListUnmanaged([]const u8) = .empty,
-
-    fn deinit(self: *AdapterSourceUnitCollection, alloc: std.mem.Allocator) void {
-        for (self.owned_sources.items) |source| {
-            alloc.free(source);
-        }
-        self.owned_sources.deinit(alloc);
-        self.units.deinit(alloc);
-        self.* = .{};
-    }
-
-    fn appendBorrowedUnique(
-        self: *AdapterSourceUnitCollection,
-        alloc: std.mem.Allocator,
-        source_unit: compiler.SourceUnit,
-    ) std.Io.Dir.RealPathFileAllocError!void {
-        try appendUniqueSourceUnit(alloc, &self.units, source_unit);
-    }
-
-    fn appendOwnedUnique(
-        self: *AdapterSourceUnitCollection,
-        alloc: std.mem.Allocator,
-        source_unit: compiler.SourceUnit,
-    ) std.Io.Dir.RealPathFileAllocError!void {
-        const previous_len = self.units.items.len;
-        var source_tracked = false;
-        errdefer {
-            if (!source_tracked) {
-                alloc.free(source_unit.source);
-                if (self.units.items.len > previous_len) {
-                    self.units.items.len = previous_len;
-                }
-            }
-        }
-
-        try appendUniqueSourceUnit(alloc, &self.units, source_unit);
-        if (self.units.items.len == previous_len) {
-            alloc.free(source_unit.source);
-            source_tracked = true;
-            return;
-        }
-
-        try self.owned_sources.append(alloc, source_unit.source);
-        source_tracked = true;
-    }
-};
-
 fn appendDiscoveredSourceUnits(
     alloc: std.mem.Allocator,
-    out: *AdapterSourceUnitCollection,
+    reader: *build_inputs.Reader,
+    out: *std.ArrayListUnmanaged(compiler.SourceUnit),
     file_paths: []const []const u8,
     provided_units: []const compiler.SourceUnit,
     graph: *const zap.discovery.FileGraph,
@@ -1995,23 +1626,15 @@ fn appendDiscoveredSourceUnits(
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.ReadError,
         };
-        if (provided) |unit| {
-            out.appendBorrowedUnique(alloc, unit) catch |err| switch (err) {
+        const source_unit: compiler.SourceUnit = provided orelse .{
+            .file_path = file_path,
+            .source = reader.readFile(file_path, build_inputs.source_file_limit) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.ReadError,
-            };
-            continue;
-        }
-
-        const source = std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, file_path, alloc, .limited(10 * 1024 * 1024)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ReadError,
-        };
-        out.appendOwnedUnique(alloc, .{
-            .file_path = file_path,
-            .source = source,
+            },
             .primary_struct_name = graph.file_to_struct.get(file_path),
-        }) catch |err| switch (err) {
+        };
+        appendUniqueSourceUnit(alloc, out, source_unit) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.ReadError,
         };
@@ -3439,8 +3062,10 @@ test "ctfe manifest evaluates minimal valid manifest with real stdlib" {
     defer _ = zap.diagnostics.installStderrCapture(previous_capture);
 
     const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var reader: build_inputs.Reader = .initUnkept(alloc, testing.io);
     var manifest_eval = ctfeManifestDetailedWithProgress(
         alloc,
+        &reader,
         minimal_valid_manifest_source,
         "default",
         null,
@@ -3461,13 +3086,14 @@ test "ctfe manifest evaluates minimal valid manifest with real stdlib" {
 test "ctfe manifest evaluates the same with the real stdlib's files in the opposite order" {
     // The order of the files decides the order names are interned and
     // declarations are collected in. The test above has them as
-    // `readLibSourceUnits` returns them.
+    // `readStdlibSourceUnits` returns them.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
+    var reader: build_inputs.Reader = .initUnkept(alloc, testing.io);
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    try readLibSourceUnits(alloc, "lib", &source_units);
+    try readStdlibSourceUnits(alloc, &reader, "lib", &source_units);
     std.mem.reverse(compiler.SourceUnit, source_units.items);
     try source_units.append(alloc, .{ .file_path = "build.zap", .source = minimal_valid_manifest_source });
 
@@ -3481,6 +3107,7 @@ test "ctfe manifest evaluates the same with the real stdlib's files in the oppos
 
     var manifest_eval = evaluateManifestSourceUnits(
         alloc,
+        &reader,
         source_units.items,
         minimal_valid_manifest_source,
         "default",
@@ -4341,7 +3968,8 @@ test "silent-nil S2: the manifest compile lowers pub error overrides that interp
         \\}
     ;
 
-    var manifest_eval = try ctfeManifestDetailed(alloc, build_source, "default", null, .empty, lib_dir);
+    var reader: build_inputs.Reader = .initUnkept(alloc, testing.io);
+    var manifest_eval = try ctfeManifestDetailedWithProgress(alloc, &reader, build_source, "default", null, .empty, lib_dir, null);
     defer manifest_eval.deinit(alloc);
     try testing.expectEqualStrings("bad label app", manifest_eval.config.name);
 }
@@ -4412,10 +4040,13 @@ test "P4J2: discoverMemoryAdapterGraph frees explicit source-file slice on later
         },
     };
 
+    var reader: build_inputs.Reader = .initUnkept(testing.allocator, testing.io);
+    defer reader.deinit();
     try testing.expectError(
         error.ReadError,
         discoverMemoryAdapterGraph(
             testing.allocator,
+            &reader,
             "ThirdParty.ProjectArena",
             &.{},
             source_units,
@@ -4534,13 +4165,16 @@ test "appendDiscoveredSourceUnits preserves read OutOfMemory" {
     defer graph.deinit();
 
     var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    var collected: AdapterSourceUnitCollection = .{};
-    defer collected.deinit(failing_allocator.allocator());
+    var reader: build_inputs.Reader = .initUnkept(failing_allocator.allocator(), testing.io);
+    defer reader.deinit();
+    var collected: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
+    defer collected.deinit(testing.allocator);
 
     try testing.expectError(
         error.OutOfMemory,
         appendDiscoveredSourceUnits(
-            failing_allocator.allocator(),
+            testing.allocator,
+            &reader,
             &collected,
             &.{manager_path},
             &.{},
@@ -4548,49 +4182,6 @@ test "appendDiscoveredSourceUnits preserves read OutOfMemory" {
         ),
     );
     try testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "P4J2: adapter source-unit collection frees owned read sources after later allocation failure" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "manager.zap",
-        .data = "pub struct Project.Manager {}",
-    });
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const path_alloc = arena.allocator();
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", path_alloc);
-    const manager_path = try std.fs.path.join(path_alloc, &.{ tmp_path, "manager.zap" });
-
-    var graph = zap.discovery.FileGraph.init(testing.allocator);
-    defer graph.deinit();
-
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{});
-    const alloc = failing_allocator.allocator();
-    var collected: AdapterSourceUnitCollection = .{};
-    defer collected.deinit(alloc);
-
-    try appendDiscoveredSourceUnits(
-        alloc,
-        &collected,
-        &.{manager_path},
-        &.{},
-        &graph,
-    );
-    try testing.expectEqual(@as(usize, 1), collected.units.items.len);
-    try testing.expectEqual(@as(usize, 1), collected.owned_sources.items.len);
-
-    failing_allocator.fail_index = failing_allocator.alloc_index;
-    const later_allocation = alloc.dupe(u8, "later adapter frontend allocation") catch |err| {
-        try testing.expectEqual(error.OutOfMemory, err);
-        try testing.expect(failing_allocator.has_induced_failure);
-        return;
-    };
-    defer alloc.free(later_allocation);
-    return error.TestExpectedError;
 }
 
 test "memory adapter source evaluation ignores unrelated project sources" {
@@ -4650,9 +4241,11 @@ test "memory adapter source evaluation ignores unrelated project sources" {
         .{ .file_path = unrelated_path, .source = unrelated_source },
     };
 
+    var reader: build_inputs.Reader = .initUnkept(alloc, testing.io);
     const build_opts = std.StringHashMapUnmanaged([]const u8).empty;
     const memory_eval = try evaluateMemoryManagerAdapterFromSources(
         alloc,
+        &reader,
         source_roots,
         source_units,
         .{ .type_name = "ThirdParty.ProjectArena" },

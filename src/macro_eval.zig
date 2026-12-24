@@ -13,6 +13,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const ctfe = @import("ctfe.zig");
 const ast_data = @import("ast_data.zig");
+const build_inputs = @import("build_inputs.zig");
 const scope = @import("scope.zig");
 const ir = @import("ir.zig");
 const signature = @import("signature.zig");
@@ -79,6 +80,9 @@ pub const Env = struct {
     /// current macro expansion. Qualified Zap function calls are
     /// executed through this program when available.
     compiled_program: ?*const ir.Program = null,
+    /// The build that the macro is expanded for, if there is one. It reads
+    /// for the macro, so it knows what its program depends on.
+    build_reader: ?*build_inputs.Reader = null,
     /// Recursion depth for comptime function dispatch. Bumped each
     /// time `dispatchComptimeCall` recurses into another function.
     /// Limits runaway evaluation of recursive functions.
@@ -1038,11 +1042,6 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
             // Gated by the `read_file` capability, inferred by
             // `capability_inference.zig` from the macro's call graph.
             // Returns a `string` CtValue containing the file's bytes.
-            //
-            // Resource bound: the read is capped at 1 MiB to keep
-            // comptime evaluation deterministic — a multi-gig file
-            // would silently extend build time and explode allocator
-            // pressure. Authors who need larger inputs should chunk.
             if (std.mem.eql(u8, form_name, "read_file")) {
                 if (arg_elems.len != 1) return MacroEvalError.EvalFailed;
                 if (!env.current_macro_caps.has(.read_file)) {
@@ -1063,14 +1062,13 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                 // macro) get correct resolution regardless of the
                 // consumer's compilation cwd; consumer-cwd lookups still
                 // win for paths the consumer itself owns.
-                const cwd_attempt = std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, path_ct.string, env.alloc, .limited(1 << 20));
-                if (cwd_attempt) |bytes| {
+                if (readFileForMacro(env, path_ct.string)) |bytes| {
                     return CtValue{ .string = bytes };
                 } else |cwd_err| {
                     if (env.current_macro_source_path) |macro_path| {
                         if (std.fs.path.dirname(macro_path)) |macro_dir| {
                             const joined = try std.fs.path.join(env.alloc, &.{ macro_dir, path_ct.string });
-                            if (std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, joined, env.alloc, .limited(1 << 20))) |bytes| {
+                            if (readFileForMacro(env, joined)) |bytes| {
                                 env.alloc.free(joined);
                                 return CtValue{ .string = bytes };
                             } else |_| {
@@ -3670,6 +3668,18 @@ fn dispatchQualifiedComptimeCall(
     return null;
 }
 
+/// The content of the file at `path`, owned by `env.alloc`.
+///
+/// Resource bound: the read is capped at 1 MiB to keep comptime evaluation
+/// deterministic — a multi-gig file would silently extend build time and
+/// explode allocator pressure. Authors who need larger inputs should chunk.
+fn readFileForMacro(env: *Env, path: []const u8) build_inputs.Reader.ReadFileError![]const u8 {
+    const limit: std.Io.Limit = .limited(1 << 20);
+    const reader = env.build_reader orelse
+        return std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, path, env.alloc, limit);
+    return env.alloc.dupe(u8, try reader.readFileAtCompileTime(path, limit));
+}
+
 fn evalCompiledQualifiedFunction(
     env: *Env,
     segments: []const []const u8,
@@ -3689,6 +3699,7 @@ fn evalCompiledQualifiedFunction(
         interpreter.current_struct_scope = attributeStructScope(ctx);
     }
     interpreter.capabilities = env.current_macro_caps;
+    interpreter.build_reader = env.build_reader;
     interpreter.steps_remaining = interpreter.step_budget;
     if (!interpreter.function_by_name.contains(compiled_name)) return null;
 
@@ -3789,6 +3800,7 @@ fn evalDispatchedClause(
         .attribute_struct_scope = attributeStructScope(ctx),
     };
     child_env.compiled_program = env.compiled_program;
+    child_env.build_reader = env.build_reader;
     child_env.dispatch_depth = env.dispatch_depth + 1;
     if (callee_is_macro) {
         child_env.current_macro_caps = callee_caps;
@@ -4106,6 +4118,7 @@ fn dispatchComptimeCall(
         .attribute_struct_scope = attributeStructScope(ctx),
     };
     child_env.compiled_program = env.compiled_program;
+    child_env.build_reader = env.build_reader;
     child_env.dispatch_depth = env.dispatch_depth + 1;
     // When dispatching into a macro body, narrow the child env's
     // capability set to the callee's declared caps so its impure-call
