@@ -6986,6 +6986,116 @@ test "closure: captured values are there for every call, whatever the memory man
         \\left 40 left box 30 in arms 46
         \\
     ;
+    try expectOutputWithEveryManager("closure_captures.zap", source, expected);
+}
+
+test "values: a second owner of a value has its own list in it, whatever the memory manager" {
+    // `List.push` changes a list in place that has one owner. A list in a tuple,
+    // a union or a struct has as many as that, and Memory.Tracking, which counts
+    // no owners, gives each of them a copy. The suites `tuple_values_test`,
+    // `union_values_test` and `optional_values_test` ask more of the default
+    // manager. The sum goes through a box, whose steps leave nothing behind.
+    const source =
+        \\pub union Cargo {
+        \\  Nothing,
+        \\  Load :: [i64]
+        \\}
+        \\
+        \\pub struct Basket {
+        \\  items :: [i64]
+        \\  count :: i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  fn same_pair(pair :: {[i64], i64}) -> {[i64], i64} {
+        \\    pair
+        \\  }
+        \\
+        \\  pub fn tuple(seed :: i64) -> i64 {
+        \\    pair = {[seed, 2, 3], seed}
+        \\    {items, _} = same_pair(pair)
+        \\    longer = List.push(items, 9)
+        \\    {again, _} = pair
+        \\    List.length(longer) * 10 + List.length(again)
+        \\  }
+        \\
+        \\  pub fn in_list(seed :: i64) -> i64 {
+        \\    pairs = [{[seed, 2, 3], seed}]
+        \\    {items, _} = List.get(pairs, 0)
+        \\    longer = List.push(items, 9)
+        \\    {again, _} = List.get(pairs, 0)
+        \\    List.length(longer) * 10 + List.length(again)
+        \\  }
+        \\
+        \\  pub fn in_map(seed :: i64) -> i64 {
+        \\    pairs = %{seed => {[seed, 2, 3], seed}}
+        \\    {items, _} = Map.get(pairs, seed, {[0], 0})
+        \\    longer = List.push(items, 9)
+        \\    {again, _} = Map.get(pairs, seed, {[0], 0})
+        \\    List.length(longer) * 10 + List.length(again)
+        \\  }
+        \\
+        \\  fn same_cargo(cargo :: Cargo) -> Cargo {
+        \\    cargo
+        \\  }
+        \\
+        \\  pub fn cargo(seed :: i64) -> i64 {
+        \\    cargo = Cargo.Load([seed, 2, 3])
+        \\    longer = case same_cargo(cargo) {
+        \\      Cargo.Load(items) -> List.length(List.push(items, 9))
+        \\      Cargo.Nothing -> 0
+        \\    }
+        \\    again = case cargo {
+        \\      Cargo.Load(items) -> List.length(items)
+        \\      Cargo.Nothing -> 0
+        \\    }
+        \\    longer * 10 + again
+        \\  }
+        \\
+        \\  fn found(seed :: i64) -> Basket | nil {
+        \\    if seed > 0 { %Basket{items: [seed, 2, 3], count: seed} } else { nil }
+        \\  }
+        \\
+        \\  fn same_basket(basket :: Basket | nil) -> Basket | nil {
+        \\    basket
+        \\  }
+        \\
+        \\  pub fn basket(seed :: i64) -> i64 {
+        \\    basket = found(seed)
+        \\    longer = case same_basket(basket) {
+        \\      nil -> 0
+        \\      there -> List.length(List.push(there.items, 9))
+        \\    }
+        \\    again = case basket {
+        \\      nil -> 0
+        \\      there -> List.length(there.items)
+        \\    }
+        \\    longer * 10 + again
+        \\  }
+        \\
+        \\  pub fn sum(seed :: i64) -> i64 {
+        \\    lengths = for row <- [[seed], [2, 3], [4, 5, 6]] { List.length(row) }
+        \\    Enum.sum(lengths)
+        \\  }
+        \\}
+        \\
+        \\fn main(_args :: [String]) -> u8 {
+        \\  IO.puts("tuple #{Probe.tuple(1)} in list #{Probe.in_list(1)} in map #{Probe.in_map(1)}")
+        \\  IO.puts("union #{Probe.cargo(1)} or nil #{Probe.basket(1)} sum #{Probe.sum(1)}")
+        \\  0
+        \\}
+    ;
+    const expected =
+        \\tuple 43 in list 43 in map 43
+        \\union 43 or nil 43 sum 6
+        \\
+    ;
+    try expectOutputWithEveryManager("shared_values.zap", source, expected);
+}
+
+/// Runs a program with managers that free values in different ways, or never,
+/// in Debug and in ReleaseFast.
+fn expectOutputWithEveryManager(file_name: []const u8, source: []const u8, expected: []const u8) !void {
     const allocator = std.testing.allocator;
     const managers = [_][]const u8{ "Memory.ARC", "Memory.ORC", "Memory.Tracking", "Memory.Arena", "Memory.Leak" };
     const modes = [_][]const u8{ "Debug", "ReleaseFast" };
@@ -7001,7 +7111,7 @@ test "closure: captured values are there for every call, whatever the memory man
             var result = try runScriptInTmpWithFlags(
                 allocator,
                 &tmp_dir,
-                "closure_captures.zap",
+                file_name,
                 source,
                 &.{ memory_flag, mode_flag, "-Druntime-concurrency=off" },
                 &.{},
