@@ -526,9 +526,12 @@ const MonomorphContext = struct {
     /// argument whose type is not known here is no error yet, and an empty
     /// literal is not taken for one of `i64`.
     current_scan_is_generic: bool = false,
-    /// Tracks concrete types for local variables during scanning.
-    /// When a local_set assigns from a call that was specialized, the local
-    /// gets the concrete return type. Later local_get references can use this.
+    /// Concrete types of the locals of the clause that is scanned
+    /// (`scanClauseBudgeted`). When a local_set assigns from a call that was
+    /// specialized, the local gets the concrete return type. Later local_get
+    /// references can use this. HIR gives every local of a clause a number of
+    /// its own (`HirBuilder.next_local`), so what an arm of a `case` or a
+    /// `rescue` records needs no undoing when the arm ends.
     local_types: std.AutoHashMap(u32, TypeId),
     /// Active substitution map during cloning. Set by cloneGroupWithSubs,
     /// used by cloneExpr/cloneDecision to substitute type_ids.
@@ -3168,9 +3171,6 @@ const MonomorphContext = struct {
                 try self.scanExprBudgeted(cd.scrutinee, budget, depth + 1);
                 const scrutinee_type = try self.effectiveExprType(cd.scrutinee);
                 for (cd.arms) |arm| {
-                    var local_type_snapshot = try self.cloneLocalTypes();
-                    defer local_type_snapshot.deinit();
-
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
                         self.recordCasePatternLocalTypesBudgeted(pattern, scrutinee_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
@@ -3180,7 +3180,6 @@ const MonomorphContext = struct {
                     }
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
-                    self.restoreLocalTypes(&local_type_snapshot);
                 }
             },
             .try_rescue => |tr| {
@@ -3189,8 +3188,6 @@ const MonomorphContext = struct {
                 try self.scanExprBudgeted(tr.take_raise_call, budget, depth + 1);
                 const error_type = try self.effectiveExprType(tr.take_raise_call);
                 for (tr.arms) |arm| {
-                    var local_type_snapshot = try self.cloneLocalTypes();
-                    defer local_type_snapshot.deinit();
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
                         self.recordCasePatternLocalTypesBudgeted(pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
@@ -3200,7 +3197,6 @@ const MonomorphContext = struct {
                     }
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
-                    self.restoreLocalTypes(&local_type_snapshot);
                 }
                 if (tr.after_block) |cleanup| try self.scanBlockBudgeted(cleanup, budget, depth + 1);
             },

@@ -78,12 +78,13 @@ pub struct NestedFunctionTypesTest.Outer {
   }
 
   @doc = """
-    A number outside, a list in a closure that is handed on.
+    A number outside, a list in a closure that is handed on and that captured
+    the number.
     """
 
   pub fn number_and_closure(first :: i64) -> i64 {
     items = [first, 20]
-    longer = NestedFunctionTypesTest.Outer.joined(fn(more :: [i64], extra :: [i64]) -> [i64] { List.push(more, List.get(extra, 0) + List.get(extra, 1)) }, items)
+    longer = NestedFunctionTypesTest.Outer.joined(fn(more :: [i64], extra :: [i64]) -> [i64] { List.push(more, List.get(extra, 0) + List.get(extra, 1) + first) }, items)
     _fillers = NestedFunctionTypesTest.Outer.fillers(first)
     List.get(longer, 2) * 100 + List.length(longer) * 10 + List.length(items)
   }
@@ -134,16 +135,19 @@ pub struct NestedFunctionTypesTest.Outer {
   }
 
   @doc = """
-    A type variable outside, a number inside. The empty list holds what the
-    outer function was called with.
+    A type variable outside, a number and a list of numbers inside. The nested
+    function is the same one whatever `element` is.
     """
 
-  pub fn wrapped(value :: element, start :: i64) -> [element] {
-    fn put(_index :: i64) -> [element] {
-      List.push([], value)
+  pub fn values_and_number(values :: [element], first :: i64) -> i64 {
+    fn grow(number :: i64, more :: [i64]) -> [i64] {
+      List.append(List.push([], number), more)
     }
 
-    put(start)
+    extra = [3, 4]
+    numbers = grow(first, extra)
+    _fillers = NestedFunctionTypesTest.Outer.fillers(first)
+    List.length(numbers) * 1000 + List.get(numbers, 0) * 100 + List.length(extra) * 10 + List.length(values)
   }
 }
 
@@ -168,16 +172,16 @@ pub struct NestedFunctionTypesTest {
     }
 
     test("a list in a closure where the outer function has a number") {
-      assert(NestedFunctionTypesTest.Outer.number_and_closure(5) == 732)
+      assert(NestedFunctionTypesTest.Outer.number_and_closure(5) == 1232)
     }
 
     test("the outer function keeps its own types after a nested one") {
       assert(NestedFunctionTypesTest.Outer.list_and_number([5, 20], [3, 4]) == 10732)
     }
 
-    test("an empty list in a nested function of a generic one") {
-      assert(List.get(NestedFunctionTypesTest.Outer.wrapped("text", 1), 0) == "text")
-      assert(List.get(NestedFunctionTypesTest.Outer.wrapped(7, 1), 0) == 7)
+    test("a number where the generic outer function has a list of anything") {
+      assert(NestedFunctionTypesTest.Outer.values_and_number(["a", "b"], 5) == 3522)
+      assert(NestedFunctionTypesTest.Outer.values_and_number([1, 2, 3], 5) == 3523)
     }
 
     test("a nested function in a nested function") {
