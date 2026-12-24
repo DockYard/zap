@@ -2297,9 +2297,9 @@ pub const ZirDriver = struct {
 
             for (func.captures, 0..) |capture, capture_index| {
                 const field_name = index_field_name_batch.get(capture_index);
+                // The body reads a captured value like a parameter.
                 const field_type = self.closureCaptureFieldType(func.id, capture_index, capture.type_expr);
-                const simple = mapReturnType(field_type);
-                if (simple != 0) {
+                if (self.wellKnownSignatureTypeRef(field_type)) |simple| {
                     if (zir_builder_named_struct_field_static(
                         self.handle,
                         field_name.ptr,
@@ -2310,10 +2310,7 @@ pub const ZirDriver = struct {
                     }
                     continue;
                 }
-                // Compound capture type — record its type-expression body. A
-                // recursive struct is held through a pointer, here as in a
-                // local, a parameter and a struct field.
-                const value_type = try self.boxRecursiveZigType(field_type);
+                // Compound capture type — record its type-expression body.
                 if (zir_builder_begin_named_struct_field_body(
                     self.handle,
                     field_name.ptr,
@@ -2321,7 +2318,7 @@ pub const ZirDriver = struct {
                 ) != 0) {
                     return error.EmitFailed;
                 }
-                const final_ref = self.emitImportedTypeRef(value_type) catch |err| {
+                const final_ref = self.emitSignatureTypeRef(field_type) catch |err| {
                     // Best-effort: close the field body so the builder is not
                     // left mid-recording; propagate the original error.
                     _ = zir_builder_end_named_struct_field_body(
