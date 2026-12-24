@@ -1684,6 +1684,11 @@ The record of a program works the same way. It has the files of every manager th
 
 A build that finds a file changed after the compile cannot know what the compiler has read, so it compiles again. It keeps nothing that it is not certain about.
 
+Two kinds of files are in no record, because the Zig compiler does not name them:
+
+- A file that inline assembly takes in with `.incbin`. After an edit of that file alone, the old program is used. Use `@embedFile`, whose files are recorded.
+- A C header. A backend cannot import one yet: `@cImport` crashes the compiler ([#592](https://github.com/DockYard/zap/issues/592)).
+
 A cached binary is served without resolving its managers again, so traced-heap admission (section 10.5) does not run on such a hit. That is sound only while admission is a pure function of what the key and the record of the binary hold: every manager's backend, the target, the execution model and the compiler's identity. Admission may read nothing else, and neither may leave any of these out.
 
 ### 10.4 Failure modes and diagnostics
@@ -2091,7 +2096,7 @@ codegen.
 
 #### 11.1.1 Third-party manager dependencies
 
-v1.0 third-party managers may not declare Zig-package dependencies. The manager source must be self-contained: `@import("std")`, `@import("builtin")`, and the manager's own files (no `build.zig.zon` `dependencies` table). The `zap_fork_compile_zig_to_object` primitive is a flat C-ABI function; it carries no deps-array field and no size-extensible options struct, so dep support cannot be added under the `size`-field forward-extension convention used elsewhere in this spec (section 2.3 applies to extern structs, not flat C-ABI signatures).
+v1.0 third-party managers may not declare Zig-package dependencies. The manager source must be self-contained: `@import("std")`, `@import("builtin")`, and the manager's own files (no `build.zig.zon` `dependencies` table). Its own files are Zig and ZON files that it imports and files that it embeds with `@embedFile`, but no C headers and nothing that assembly takes in with `.incbin` (section 10.3). The `zap_fork_compile_zig_to_object` primitive is a flat C-ABI function; it carries no deps-array field and no size-extensible options struct, so dep support cannot be added under the `size`-field forward-extension convention used elsewhere in this spec (section 2.3 applies to extern structs, not flat C-ABI signatures).
 
 Within v1.x the flat signature evolves ONLY by appending trailing parameters whose zero value (`null` pointer or `0`-valued enum) preserves the prior behavior exactly — the flat-signature analogue of the section 2.3 forward-extension discipline. `cpu_features_opt` (null ⇒ the triple's default CPU) and `link_libc` (`ZapForkLinkLibc.default = 0` ⇒ the internal libc heuristic) were both added this way. The fork archive (`libzap_compiler.a`) and its callers are always rebuilt in lockstep, so an appended parameter is a source-level extension, never a binary-compatibility hazard; a caller that passes the zero value for every appended parameter observes the original v1.0 semantics.
 
