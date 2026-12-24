@@ -11068,6 +11068,9 @@ const MANIFEST_DAEMON_ENDPOINT_POLL_MS: i32 = 250;
 const manifest_daemon_poll_interval: std.Io.Duration = .fromMilliseconds(25);
 /// How long a client waits for the start lock before it says so.
 const MANIFEST_DAEMON_LOCK_NOTICE_DELAY_MS: i64 = 2 * 1000;
+/// How long a client that shows no progress waits for its build before it says
+/// which daemon it waits for. Most builds are done by then.
+const MANIFEST_DAEMON_BUILD_NOTICE_DELAY_MS: i64 = 60 * 1000;
 /// How long a client waits for a daemon that does nothing which anybody waits
 /// for: until a new one is ready, until another client is done with starting or
 /// stopping it, and until it takes a request up. Then the client builds by
@@ -13727,6 +13730,14 @@ const ManifestDaemonStartFailureReport = struct {
     }
 };
 
+/// The process of the daemon that writes the log at `log_path`, as the system
+/// knows it. Null when there is none, or when it could not sign the log.
+fn manifestDaemonProcess(log_path: []const u8) ?std.posix.pid_t {
+    const log = std.Io.Dir.cwd().openFile(global_io, log_path, .{}) catch return null;
+    defer log.close(global_io);
+    return file_lease.signer(log);
+}
+
 /// What a user reads when zap does without a daemon that does not react, or
 /// that another zap keeps to itself.
 const StuckManifestDaemonReport = struct {
@@ -13738,11 +13749,7 @@ const StuckManifestDaemonReport = struct {
     fn of(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity, log_path: []const u8) !StuckManifestDaemonReport {
         const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
         defer allocator.free(endpoint_path);
-        const daemon = if (try manifestDaemonEndpointIsRead(endpoint_path)) null else signer: {
-            const log = std.Io.Dir.cwd().openFile(global_io, log_path, .{}) catch break :signer null;
-            defer log.close(global_io);
-            break :signer file_lease.signer(log);
-        };
+        const daemon = if (try manifestDaemonEndpointIsRead(endpoint_path)) null else manifestDaemonProcess(log_path);
         return .{ .daemon = daemon, .log_path = log_path };
     }
 
@@ -13765,6 +13772,18 @@ fn reportStuckManifestDaemon(
     const report: StuckManifestDaemonReport = try .of(allocator, invocation_identity, log_path);
     if (progress_node) |node| node.handoffExternalOutput(.clear);
     zap.diagnostics.emitStderrFmt("{f}", .{report});
+}
+
+/// Tells the user which daemon this client waits for, so that somebody can look
+/// at one that hangs. Nobody else can tell that from a long build.
+fn reportLongManifestDaemonBuild(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) !void {
+    const log_path = try manifestDaemonLogPath(allocator, invocation_identity);
+    defer allocator.free(log_path);
+    if (manifestDaemonProcess(log_path)) |pid| {
+        zap.diagnostics.emitStderrFmt("[zap still waits for the incremental daemon: it is process {d}, and its log is {s}]\n", .{ pid, log_path });
+    } else {
+        zap.diagnostics.emitStderrFmt("[zap still waits for the incremental daemon, whose log is {s}]\n", .{log_path});
+    }
 }
 
 fn manifestDaemonFallbackMessage(reason: ManifestDaemonFallbackReason) []const u8 {
@@ -13892,7 +13911,8 @@ fn readManifestDaemonResponseFile(
 
 /// Waits for `daemon`'s response to the request at `request_path`. That takes
 /// as long as the build takes, and longer when the daemon has other work
-/// first. The wait ends without a response in two cases: no response can come
+/// first. After a while, a user who sees no progress is told what this waits
+/// for. The wait ends without a response in two cases: no response can come
 /// any more (`error.DaemonEndpointUnavailable`), or the daemon has left the
 /// request alone for longer than an idle daemon ever needs
 /// (`error.DaemonRequestNotAcknowledged`).
@@ -13908,11 +13928,17 @@ fn waitForManifestDaemonResponse(
     const ack_path = try manifestDaemonRequestAckPath(scratch_allocator, request_path);
     defer scratch_allocator.free(ack_path);
 
+    const started_ms = manifestDaemonNowMs();
+    var user_was_told = progress_poller != null;
     var request_acknowledged = false;
     var idle_since_ms: ?i64 = null;
 
     while (true) {
         if (progress_poller) |poller| try poller.poll();
+        if (!user_was_told and manifestDaemonNowMs() - started_ms >= MANIFEST_DAEMON_BUILD_NOTICE_DELAY_MS) {
+            try reportLongManifestDaemonBuild(scratch_allocator, invocation_identity);
+            user_was_told = true;
+        }
 
         // Looked up before the response: a daemon that has ended, or that is
         // done with the request and has deleted it, writes no response any
@@ -18873,6 +18899,44 @@ test "a user reads once per build that a manifest daemon does not end" {
     _ = try warmManifestDaemonForTest(Scene.launchGatedDaemon);
     try expectStuckManifestDaemonNoticeForTest();
     try VirtualTimeForTest.expectSlept(5_000, 6_000);
+}
+
+test "a client whose build takes long says once which manifest daemon it waits for" {
+    const Scene = ManifestDaemonSceneForTest;
+    const long_build = struct {
+        var request: ManifestDaemonRequestForTest = undefined;
+        var answered = false;
+        var told_after_ms: i64 = 0;
+
+        fn finishAfterAnHour() void {
+            if (told_after_ms == 0 and Scene.notices.items.len > 0) told_after_ms = VirtualTimeForTest.sleptMs();
+            // Each look at the daemon takes ten seconds.
+            const slept_ms = VirtualTimeForTest.slept_ms.fetchAdd(10 * 1000, .seq_cst);
+            if (answered or slept_ms < 60 * 60 * 1000) return;
+            answered = true;
+            request.finish() catch @panic("the request could not be finished");
+        }
+    };
+    long_build.answered = false;
+    long_build.told_after_ms = 0;
+    try Scene.begin(long_build.finishAfterAnHour);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    long_build.request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer long_build.request.deinit();
+    try long_build.request.acknowledge();
+
+    const response = try long_build.request.waitForResponse();
+    defer deinitManifestDaemonResponse(testing.allocator, response);
+    try testing.expectEqualStrings("said the daemon", response.failed);
+    var expected_buffer: [512]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(
+        &expected_buffer,
+        "[zap still waits for the incremental daemon: it is process {d}, and its log is {s}]\n",
+        .{ Scene.last_launched_pid.load(.seq_cst), Scene.log_path },
+    ), Scene.notices.items);
+    try testing.expect(long_build.told_after_ms >= 60_000);
+    try testing.expect(long_build.told_after_ms < 80_000);
 }
 
 test "a build does without a manifest daemon that ends in the middle of it" {
