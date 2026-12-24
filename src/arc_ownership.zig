@@ -4,6 +4,7 @@ const ir = @import("ir.zig");
 const arc_liveness = @import("arc_liveness.zig");
 const types_mod = @import("types.zig");
 const uniqueness_analysis = @import("uniqueness.zig");
+const uniqueness_interprocedural = @import("uniqueness_interprocedural.zig");
 const arc_verifier = @import("arc_verifier.zig");
 
 // ============================================================
@@ -9420,7 +9421,8 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     //   [8] move_value %8 <- %7
     //   [9] call_builtin "List.pop" args=[%8] dest=%9              -- uniqueness holds
     //   [10] move_value %10 <- %9
-    //   [11] call_builtin "List.append" args=[%10, %10] dest=%11   -- uniqueness holds
+    //   [11] list_init %12
+    //   [12] call_builtin "List.append" args=[%10, %12] dest=%11   -- uniqueness holds
     //
     // Phase 1.4: `List.new_filled` is recognised as a fresh allocator
     // (`isFreshAllocatorBuiltin` returns true for `List.new_filled`),
@@ -9448,7 +9450,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     pop_modes[0] = .move;
     const append_args = try arena.alloc(ir.LocalId, 2);
     append_args[0] = 10;
-    append_args[1] = 10;
+    append_args[1] = 12;
     const append_modes = try arena.alloc(ir.ValueMode, 2);
     append_modes[0] = .move;
     append_modes[1] = .borrow;
@@ -9484,6 +9486,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
             .arg_modes = pop_modes,
         } },
         .{ .move_value = .{ .dest = 10, .source = 9 } },
+        .{ .list_init = .{ .dest = 12, .elements = &.{} } },
         .{ .call_builtin = .{
             .dest = 11,
             .name = "List.append",
@@ -9494,7 +9497,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     const blocks = try arena.alloc(ir.Block, 1);
     blocks[0] = .{ .label = 0, .instructions = instrs };
     const local_ownership = try arena.dupe(ir.OwnershipClass, &[_]ir.OwnershipClass{
-        .owned, .owned, .trivial, .trivial, .owned, .owned, .trivial, .owned, .owned, .owned, .owned, .owned,
+        .owned, .owned, .trivial, .trivial, .owned, .owned, .trivial, .owned, .owned, .owned, .owned, .owned, .owned,
     });
     var function = ir.Function{
         .id = 302,
@@ -9506,7 +9509,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
         .body = blocks,
         .is_closure = false,
         .captures = &.{},
-        .local_count = 12,
+        .local_count = 13,
         .param_conventions = &.{},
         .local_ownership = local_ownership,
         .result_convention = .trivial,
@@ -9521,7 +9524,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     try std.testing.expect(uniqueness.isUnique(4));
     try std.testing.expect(uniqueness.isUnique(7));
     try std.testing.expect(uniqueness.isUnique(9));
-    try std.testing.expect(uniqueness.isUnique(11));
+    try std.testing.expect(uniqueness.isUnique(12));
 
     try rewriteUncheckedUniquenessSites(arena, &function, &uniqueness);
 
@@ -10101,7 +10104,9 @@ test "arc_ownership: rewriteUncheckedUniquenessSites materializes copied owner f
         .entry = null,
     };
 
-    var uniqueness = try uniqueness_analysis.analyzeUniqueness(arena, &caller, &program);
+    var facts = try uniqueness_interprocedural.analyzeProgram(arena, &program, null);
+    defer facts.deinit(arena);
+    var uniqueness = try uniqueness_analysis.analyzeUniqueness(arena, &caller, &facts);
     defer uniqueness.deinit(arena);
     try std.testing.expect(uniqueness.isUnique(4));
 

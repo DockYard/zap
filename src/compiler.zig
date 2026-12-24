@@ -10911,12 +10911,10 @@ fn runArcOwnershipAndVerify(
 
 const ArcUniquenessArtifacts = struct {
     post_ownership: zap.arc_liveness.ProgramArcOwnership,
-    signatures: zap.uniqueness_signature.ProgramSignatures,
     program_uniqueness: zap.uniqueness_interprocedural.ProgramUniqueness,
 
     fn deinit(self: *ArcUniquenessArtifacts, alloc: std.mem.Allocator) void {
         self.program_uniqueness.deinit(alloc);
-        self.signatures.deinit(alloc);
         self.post_ownership.deinit();
     }
 };
@@ -11052,87 +11050,31 @@ fn computeArcUniquenessArtifacts(
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!ArcUniquenessArtifacts {
-    // Phase 2.5 + A1: compute the inputs the interprocedural fixpoint
-    // (`uniqueness_interprocedural.analyzeProgramFull`) and the per-
-    // function uniqueness dataflow both need:
-    //
-    //   1. `post_ownership` — per-function ARC ownership recomputed
-    //      against the post-rewrite IR (after
-    //      `rewriteOwnedConsumeBuiltinSites` / `classifyAndNormalize` /
-    //      `rewriteOwnedConsumeSites`). The recompute is necessary so
-    //      `last_use_sites` keys align with the InstructionIds the
-    //      uniqueness dataflow assigns; `classifyAndNormalize` strips
-    //      `local_get`/`retain` pairs which shifts the id space.
-    //
-    //   2. `signatures` — per-callee parameter uniqueness signatures
-    //      (Phase 2.1 PU/CU/AL lattice + per-component return witness).
-    //      Computed against the post-rewrite IR so the witness
-    //      propagation matches the shape the uniqueness dataflow walks.
-    //
-    // Both inputs are produced BEFORE the fixpoint so the fixpoint's
-    // per-iteration intraprocedural pass can synthesize `tuple_pending`
-    // entries for callee tuple-returns and recognise the
-    // `index_get + retain` destructure idiom as a uniqueness-preserving
-    // move at the parent tuple's last-use. Without these in scope, the
-    // fixpoint's intraprocedural pass would observe destructured tuple
-    // components as non-unique and incorrectly demote the receiver
-    // slot of every tail call fed by such a destructure — the cause of
-    // the 28-50% COW rate that fannkuch's `pp_flips = count_flips(pp)
-    // ; {pp, flips} = pp_flips; main_loop(p, pp, ...)` pattern exhibits.
-    //
-    // Architectural note: signatures and ownership are computed
-    // against the same post-classify IR shape the fixpoint sees, and
-    // neither depends on the fixpoint's output. The dependency chain
-    // is therefore:
-    //
-    //   post_ownership  →  signatures  →  interprocedural fixpoint  →
-    //   per-function uniqueness rewrite
-    //
-    // All three are then consumed by `analyzeUniquenessFull` for the
-    // per-function rewrite pass.
+    // The last uses must be those of the IR as it is now, after
+    // `rewriteOwnedConsumeBuiltinSites`, `classifyAndNormalize` and
+    // `rewriteOwnedConsumeSites`: they are looked up by instruction number,
+    // and these passes add and remove instructions.
     progressStage(options, "ARC: computing uniqueness ownership", .{});
     var post_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     errdefer post_ownership.deinit();
 
-    progressStage(options, "ARC: computing uniqueness signatures", .{});
-    var signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    errdefer signatures.deinit(alloc);
-
-    // A1 (interprocedural uniqueness): run the whole-program fixpoint
-    // to compute per-callee per-param unique-on-entry contracts. The
-    // per-function pass then consults the fixpoint when classifying
-    // `param_get`: a slot proven unique-on-entry across every
-    // reachable caller produces a unique dest, propagating into the
-    // function's owned-mutating call sites. This activates uniqueness
-    // on accumulator-recursion patterns (fannkuch-redux, k-nucleotide)
-    // where the receiver is passed through tail-recursive calls.
-    //
-    // Pass `signatures` and `post_ownership` so the fixpoint's
-    // per-iteration intraprocedural pass propagates per-component
-    // uniqueness through tuple destructure (Phase 2.5).
+    // What every function does with its arguments, when its result is unique,
+    // and which parameters are unique at every call.
     progressStage(options, "ARC: interprocedural uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &signatures,
-        &post_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     errdefer program_uniqueness.deinit(alloc);
 
     return .{
         .post_ownership = post_ownership,
-        .signatures = signatures,
         .program_uniqueness = program_uniqueness,
     };
 }
 
-/// Optional uniqueness rewrite. The ownership/signature/fixpoint artifacts are
+/// Optional uniqueness rewrite. The ownership and uniqueness artifacts are
 /// computed by `computeArcUniquenessArtifacts` even when this optimization is
 /// disabled so the verifier surface stays active in Debug.
 fn runOptionalUncheckedUniquenessRewrite(
@@ -11146,12 +11088,10 @@ fn runOptionalUncheckedUniquenessRewrite(
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = uniqueness_artifacts.post_ownership.get(function.id);
-        var uniqueness = zap.uniqueness.analyzeUniquenessFull(
+        var uniqueness = zap.uniqueness.analyzeUniquenessWithOwnership(
             alloc,
             function,
-            program,
             &uniqueness_artifacts.program_uniqueness,
-            &uniqueness_artifacts.signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11213,7 +11153,7 @@ fn runArcOwnershipVerifier(
     options: CompileOptions,
 ) CompileError!void {
     // arc-own-1--02: `verifyFull` re-invokes the per-function uniqueness
-    // analysis (`analyzeUniquenessFull`), which keys
+    // analysis (`analyzeUniquenessWithOwnership`), which keys
     // `ownership.isLastUseAt(local, id)` by positionally-reconstructed
     // InstructionIds. `uniqueness_artifacts.post_ownership` was computed
     // in `computeArcUniquenessArtifacts` BEFORE the optional
@@ -11223,13 +11163,13 @@ fn runArcOwnershipVerifier(
     // the current IR. Recompute ownership fresh against the post-rewrite
     // IR — matching the discipline the post-drop and post-materialize
     // verifiers already follow (`runArcDropInsertionVerifier`,
-    // `runArcVerifier`). `signatures`/`program_uniqueness` are keyed by
-    // (function, slot), not per-instruction id, so a count change does
-    // not invalidate them; only the id-keyed ownership table needs the
+    // `runArcVerifier`). `program_uniqueness` is keyed by function and
+    // parameter, not per-instruction id, so a count change does not
+    // invalidate it; only the id-keyed ownership table needs the
     // recompute. This is also the path the P1J1 audit explicitly left
     // un-asserted because the table was stale here; with the recompute
-    // it is now id-consistent and the consistency assertion inside
-    // `analyzeUniquenessFullEx` (added below) holds.
+    // it is now id-consistent and the consistency assertion in
+    // `uniqueness` holds.
     progressStage(options, "ARC: recomputing ownership for verification", .{});
     var verify_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -11248,7 +11188,6 @@ fn runArcOwnershipVerifier(
             function,
             program,
             &uniqueness_artifacts.program_uniqueness,
-            &uniqueness_artifacts.signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11358,29 +11297,16 @@ fn runArcVerifier(
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!void {
-    // Recompute Phase-2.5 inputs against the post-materialize IR so the
-    // fixpoint and verifier observe the same Phase 2.5 semantics the
-    // Phase 5b rewriter observed. Without this the verifier rejects
-    // unchecked sites the rewriter legitimately produced.
+    // The verifier analyzes the IR as it is now, so the last uses have to be
+    // those of the IR as it is now.
     progressStage(options, "ARC: verifying materialized ownership", .{});
     var post_materialize_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer post_materialize_ownership.deinit();
 
-    progressStage(options, "ARC: verifying materialized signatures", .{});
-    var post_materialize_signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_materialize_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_materialize_signatures.deinit(alloc);
-
     progressStage(options, "ARC: verifying interprocedural uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &post_materialize_signatures,
-        &post_materialize_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_materialize_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer program_uniqueness.deinit(alloc);
@@ -11393,7 +11319,6 @@ fn runArcVerifier(
             function,
             program,
             &program_uniqueness,
-            &post_materialize_signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11465,41 +11390,25 @@ fn runArcScopeExitDropInsertion(
     }
 }
 
-/// Correctness verifier for post-drop IR. It recomputes ownership,
-/// signatures, and uniqueness against the final drop-inserted shape so
-/// verifier diagnostics match the IR that will be lowered.
+/// Correctness verifier for post-drop IR. It recomputes ownership and
+/// uniqueness against the final drop-inserted shape so verifier diagnostics
+/// match the IR that will be lowered.
 fn runArcDropInsertionVerifier(
     alloc: std.mem.Allocator,
     program: *const ir.Program,
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!void {
-    // Recompute Phase-2.5 inputs (post_ownership + signatures) against
-    // the post-drop-insertion IR and pass them into the fixpoint and
-    // the verifier so the post-drop check observes the same Phase 2.5
-    // semantics the Phase 5b rewriter observed. Without this the
-    // verifier rejects unchecked sites that the rewriter legitimately
-    // produced — Phase 2.5 tuple-destructure propagation only fires
-    // when both signatures and ownership are threaded through.
+    // The verifier analyzes the IR as it is now, so the last uses have to be
+    // those of the IR as it is now.
     progressStage(options, "ARC: verifying drop ownership", .{});
     var post_drop_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer post_drop_ownership.deinit();
 
-    progressStage(options, "ARC: verifying drop signatures", .{});
-    var post_drop_signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_drop_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_drop_signatures.deinit(alloc);
-
     progressStage(options, "ARC: verifying drop uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &post_drop_signatures,
-        &post_drop_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_drop_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer program_uniqueness.deinit(alloc);
@@ -11512,7 +11421,6 @@ fn runArcDropInsertionVerifier(
             function,
             program,
             &program_uniqueness,
-            &post_drop_signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
