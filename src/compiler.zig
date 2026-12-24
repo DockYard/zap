@@ -16554,13 +16554,9 @@ test "compileStructByStruct refuses an unknown type in the signature of a protoc
                 "}\n",
         },
     };
-    const struct_order = [_][]const u8{ "First", "Second" };
 
-    var ctx = try collectAllFromUnits(alloc, &source_units, .{
-        .show_progress = false,
-        .struct_order = &struct_order,
-    });
-    _ = compileStructByStruct(alloc, &ctx, &struct_order, .{ .show_progress = false }) catch {};
+    var ctx = try collectAllFromUnits(alloc, &source_units, .{ .show_progress = false });
+    _ = compileStructByStruct(alloc, &ctx, &.{ "First", "Second" }, .{ .show_progress = false }) catch {};
 
     // Once each, however many structs there are.
     const diagnostics = ctx.diag_engine.diagnostics.items;
