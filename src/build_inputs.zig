@@ -887,15 +887,22 @@ pub const Reader = struct {
     fn provenState(reader: *const Reader, maybe_state: ?FileState) ?FileState {
         const began_nanos = reader.began_nanos orelse return null;
         const state = maybe_state orelse return null;
-        const last_change_nanos = @max(state.mtime_nanos, state.ctime_nanos);
-        return if (last_change_nanos + coarsest_file_time_step_nanos < began_nanos) state else null;
+        for ([_]i128{ state.mtime_nanos, state.ctime_nanos }) |time_nanos| {
+            if (time_nanos + longestTimeStep(time_nanos) >= began_nanos) return null;
+        }
+        return state;
     }
 };
 
-/// The steps in which FAT keeps the times of its files, the coarsest there
-/// are. A file can lie on another file system than the caches, whose clock
-/// `Reader.began_nanos` is.
-const coarsest_file_time_step_nanos = 2 * std.time.ns_per_s;
+/// The longest step in which the time of a file can have been taken, as far as
+/// the time itself shows. A file can lie on another file system than the
+/// caches, whose clock `Reader.began_nanos` is. Without parts of a second, that
+/// may be FAT, which keeps every other second. Parts of a second come from the
+/// clock of the system, and Linux moves the one for files every ten
+/// milliseconds or more often. exFAT keeps the time in as long steps.
+fn longestTimeStep(time_nanos: i128) i128 {
+    return if (@mod(time_nanos, std.time.ns_per_s) == 0) 2 * std.time.ns_per_s else 20 * std.time.ns_per_ms;
+}
 
 /// The time by the clock of the file system that holds `directory`. It is not
 /// always the clock of this system, and not as fine.
@@ -1192,6 +1199,27 @@ test "a file system with coarse times does not hide a second save" {
     FileClockForTest.tick(-2);
     FileClockForTest.save(path, "new");
     try build.expectChange(dependency, .file_content_changed, 1);
+}
+
+test "a file with parts of a second in its times proves its content sooner" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    const path = try build.pathTo("app.zap");
+    const Case = struct { saved_nanos: i96, age_nanos: i96, expected_files_hashed: usize };
+    for ([_]Case{
+        // The file system may keep whole seconds only.
+        .{ .saved_nanos = 0, .age_nanos = 500 * std.time.ns_per_ms, .expected_files_hashed = 1 },
+        .{ .saved_nanos = 123_456_789, .age_nanos = 500 * std.time.ns_per_ms, .expected_files_hashed = 0 },
+        // A second save could get the same time from the clock of the system.
+        .{ .saved_nanos = 123_456_789, .age_nanos = 5 * std.time.ns_per_ms, .expected_files_hashed = 1 },
+    }) |case| {
+        FileClockForTest.now_nanos = 2_000 * std.time.ns_per_s + case.saved_nanos;
+        FileClockForTest.save(path, "old");
+        FileClockForTest.now_nanos += case.age_nanos;
+        try build.beginAgain();
+        _ = try build.reader.readFile(path, .unlimited);
+        try build.expectChange((try build.reader.fileDependency(path)).?, null, case.expected_files_hashed);
+    }
 }
 
 test "a file that appears or vanishes has changed" {
