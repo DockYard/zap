@@ -30,6 +30,7 @@ zap=$lane_dir/install/bin/zap
 slot_dir=$build_root/slots
 slot_count=$(nproc)
 spare_slots=8 # see cores_are_idle
+complete_run_slots=6 # see take_slots
 unit=zapjob-$(basename "$lane_dir")-$ZAP_JOB
 scratch=/dev/shm/zapjob-$ZAP_JOB # short, because socket paths have a limit
 
@@ -136,9 +137,14 @@ use_toolchain() {
 # many parts of a long command, say all suites, have a queue of their own
 # (ZAP_LONG_COMMAND), or a short command would wait behind them. No command gets
 # more than half of the slots, so these two never wait for each other either.
+#
+# A part of a long command gives its core back after a minute or two, and a short
+# command can keep several for half an hour. So while a part of a long command
+# waits, the first slots are only for them. Otherwise a complete run, which every
+# landing needs, gets one or two cores of twenty.
 held_slots=()
 take_slots() { # take_slots <count>
-  local collecting queue=commands slot descriptor stamps=() start=$SECONDS turn="" ticket="" usable
+  local collecting queue=commands slot descriptor stamps=() start=$SECONDS turn="" ticket="" usable first
   local announced=${ZAP_LONG_COMMAND:-}
   if [ "$1" -gt $((slot_count / 2)) ]; then
     echo "error: a command gets at most $((slot_count / 2)) of the $slot_count cores" >&2
@@ -151,7 +157,9 @@ take_slots() { # take_slots <count>
     [ ${#held_slots[@]} -lt "$1" ] || sleep 1
     usable=$slot_count
     ! cores_are_idle || usable=$((slot_count + spare_slots))
-    for ((slot = 0; slot < usable && ${#held_slots[@]} < $1; slot++)); do
+    first=0
+    [ "$queue" = collecting ] || flock --nonblock "$slot_dir/collecting" true || first=$complete_run_slots
+    for ((slot = first; slot < usable && ${#held_slots[@]} < $1; slot++)); do
       exec {descriptor}> "$slot_dir/$slot"
       if flock --nonblock "$descriptor"; then
         held_slots+=("$descriptor")
