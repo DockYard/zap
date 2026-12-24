@@ -29,6 +29,7 @@ logs=$lane_dir/logs
 zap=$lane_dir/install/bin/zap
 slot_dir=$build_root/slots
 slot_count=$(nproc)
+spare_slots=8 # see cores_are_idle
 unit=zapjob-$(basename "$lane_dir")-$ZAP_JOB
 scratch=/dev/shm/zapjob-$ZAP_JOB # short, because socket paths have a limit
 
@@ -133,7 +134,7 @@ use_toolchain() {
 # more than half of the slots, so these two never wait for each other either.
 held_slots=()
 take_slots() { # take_slots <count>
-  local collecting queue=commands slot descriptor stamps=() start=$SECONDS turn="" ticket=""
+  local collecting queue=commands slot descriptor stamps=() start=$SECONDS turn="" ticket="" usable
   local announced=${ZAP_LONG_COMMAND:-}
   if [ "$1" -gt $((slot_count / 2)) ]; then
     echo "error: a command gets at most $((slot_count / 2)) of the $slot_count cores" >&2
@@ -144,7 +145,9 @@ take_slots() { # take_slots <count>
   until flock --timeout 20 "$collecting"; do announce_wait "$1"; done
   until [ ${#held_slots[@]} = "$1" ] && enough_memory "$1"; do
     [ ${#held_slots[@]} -lt "$1" ] || sleep 1
-    for ((slot = 0; slot < slot_count && ${#held_slots[@]} < $1; slot++)); do
+    usable=$slot_count
+    ! cores_are_idle || usable=$((slot_count + spare_slots))
+    for ((slot = 0; slot < usable && ${#held_slots[@]} < $1; slot++)); do
       exec {descriptor}> "$slot_dir/$slot"
       if flock --nonblock "$descriptor"; then
         held_slots+=("$descriptor")
@@ -184,6 +187,25 @@ wait_for_turn() { # wait_for_turn <count>: sets `turn` and `ticket` of take_slot
 announce_wait() { # announce_wait <count>: once for each time that slots are taken
   [ -n "$announced" ] || echo "waiting for $1 of the build machine's $slot_count cores, or for memory" >&2
   announced=yes
+}
+
+# A slot that is taken is not always a busy core: a command that needs seven of
+# them holds the first six until the last one is free, and many builds wait for
+# each other. So there are spare slots, which count only while the machine has at
+# least four idle cores, beyond those that what has just started will need.
+sampled_idle=0 sampled_total=0 idle_cores=0
+cores_are_idle() {
+  local user nice system idle iowait irq softirq steal total started
+  read -r _ user nice system idle iowait irq softirq steal _ < /proc/stat
+  idle=$((idle + iowait))
+  total=$((user + nice + system + idle + irq + softirq + steal)) # in 1/100 s, of all cores
+  if [ "$sampled_total" = 0 ] || [ $((total - sampled_total)) -ge $((300 * slot_count)) ]; then
+    [ "$sampled_total" = 0 ] || idle_cores=$((slot_count * (idle - sampled_idle) / (total - sampled_total)))
+    sampled_idle=$idle sampled_total=$total
+  fi
+  [ "$idle_cores" -ge 4 ] || return 1
+  started=$(find "$slot_dir" -name '*.started' -newermt '20 seconds ago' | wc -l)
+  [ $((idle_cores - started)) -ge 4 ]
 }
 
 # Memory can run out before the cores do: a build takes up to 4 GB, a build
@@ -503,12 +525,12 @@ build_toolchain() {
 
 taken_slots() {
   local slot taken=0
-  for ((slot = 0; slot < slot_count; slot++)); do flock --nonblock "$slot_dir/$slot" true || taken=$((taken + 1)); done
+  for ((slot = 0; slot < slot_count + spare_slots; slot++)); do flock --nonblock "$slot_dir/$slot" true || taken=$((taken + 1)); done
   echo "$taken"
 }
 
 show_status() {
-  echo "load $(cut -d' ' -f1-3 /proc/loadavg) on $slot_count cores, $(taken_slots) of them taken; memory $(free -g | awk 'NR==2 {print $7}') GB free; disk $(df -h --output=avail "$build_root" | tail -1 | tr -d ' ') free"
+  echo "load $(cut -d' ' -f1-3 /proc/loadavg) on $slot_count cores, $(taken_slots) of $slot_count to $((slot_count + spare_slots)) slots taken; memory $(free -g | awk 'NR==2 {print $7}') GB free; disk $(df -h --output=avail "$build_root" | tail -1 | tr -d ' ') free"
   echo "running: $(systemctl --user list-units --type=service --no-legend --plain 'zapjob-*' | awk '{print $1}' | grep -vxF "$unit.service" | paste -sd' ' || true)"
   du -sh "$build_root"/lanes/* "$build_root"/toolchains | sed "s#$build_root/##"
 }
