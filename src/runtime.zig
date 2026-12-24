@@ -12801,16 +12801,32 @@ pub const ArcRuntime = struct {
     }
 
     fn typeHasArcChildren(comptime T: type) bool {
+        return typeHasCountedChildren(T, .in_terms_too);
+    }
+
+    fn fieldTypeHasArcChild(comptime FieldType: type) bool {
+        return fieldTypeHasCountedChild(FieldType, .in_terms_too);
+    }
+
+    /// Whether the compiler has to count the references in a value of type `T`.
+    /// It does not count what a `Term` holds yet (#9).
+    fn compilerCountsType(comptime T: type) bool {
+        return typeHasCountedChildren(T, .outside_of_terms);
+    }
+
+    const CountedChildren = enum { in_terms_too, outside_of_terms };
+
+    fn typeHasCountedChildren(comptime T: type, comptime which: CountedChildren) bool {
         if (comptime isProtocolBox(T)) return true;
         // `Term` owns ARC children through its `.list`/`.map` box vtables and
         // its `.tuple` elements, but they are erased — the generic field walk
         // would (wrongly) see only opaque pointers. Force the deep-walk on so
         // the `isTerm` arm in each walker dispatches through the vtable.
-        if (comptime isTerm(T)) return true;
+        if (comptime isTerm(T)) return which == .in_terms_too;
         return switch (@typeInfo(T)) {
             .@"struct" => |s| blk: {
                 inline for (s.fields) |field| {
-                    if (fieldTypeHasArcChild(field.type)) break :blk true;
+                    if (fieldTypeHasCountedChild(field.type, which)) break :blk true;
                 }
                 break :blk false;
             },
@@ -12821,7 +12837,7 @@ pub const ArcRuntime = struct {
             // a nested aggregate) makes the union itself need a deep-walk.
             .@"union" => |u| blk: {
                 inline for (u.fields) |field| {
-                    if (fieldTypeHasArcChild(field.type)) break :blk true;
+                    if (fieldTypeHasCountedChild(field.type, which)) break :blk true;
                 }
                 break :blk false;
             },
@@ -12832,23 +12848,23 @@ pub const ArcRuntime = struct {
             // the subject's single ARC child; without this arm the
             // deep-walkers skip it entirely (leaking the container on box
             // drop and aliasing it on box clone).
-            .optional, .pointer => fieldTypeHasArcChild(T),
+            .optional, .pointer => fieldTypeHasCountedChild(T, which),
             else => false,
         };
     }
 
-    fn fieldTypeHasArcChild(comptime FieldType: type) bool {
+    fn fieldTypeHasCountedChild(comptime FieldType: type, comptime which: CountedChildren) bool {
         if (comptime isProtocolBox(FieldType)) return true;
         // An erased-opaque pointer (`?*const anyopaque`) is not an
         // Arc-managed child — the generic walk cannot release/clone it.
         if (comptime pointerChildIsErasedOpaque(FieldType)) return false;
         return switch (@typeInfo(FieldType)) {
-            .optional => |opt| fieldTypeHasArcChild(opt.child),
+            .optional => |opt| fieldTypeHasCountedChild(opt.child, which),
             .pointer => isArcDispatchPointer(FieldType),
             // A by-value aggregate field (a nested struct, or a
             // `union(enum)` like `Option(<protocol>)`) needs walking when
             // any of its own fields/variants carry an Arc child.
-            .@"struct", .@"union" => typeHasArcChildren(FieldType),
+            .@"struct", .@"union" => typeHasCountedChildren(FieldType, which),
             else => false,
         };
     }
@@ -24224,7 +24240,7 @@ pub inline fn expectUncounted(value: anytype) void {
     if (comptime isZapClosure(Value)) return;
     // A large function has thousands of these values.
     @setEvalBranchQuota(100_000_000);
-    if (comptime ArcRuntime.typeHasArcChildren(Value)) @compileError(
+    if (comptime ArcRuntime.compilerCountsType(Value)) @compileError(
         "the compiler does not count the references in a value of type " ++ @typeName(Value),
     );
 }
