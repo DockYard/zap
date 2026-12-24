@@ -5394,20 +5394,17 @@ fn tryManifestSnapshotHit(
     progress: ?*zap.progress.Reporter,
     progress_node: ?zap.progress.Node,
 ) !?BuildArtifact {
-    var snapshot = build_cache.readSnapshot(scratch_allocator, snapshot_path) catch |err| switch (err) {
-        error.FileNotFound, error.SnapshotVersionMismatch => {
-            const reason = if (err == error.FileNotFound) "snapshot_missing" else "snapshot_of_another_zap";
-            if (progress_node) |node| node.cacheMiss("snapshot", reason);
-            incrementalTrace("manifest-snapshot result=miss reason={s} path={s}", .{ reason, snapshot_path });
-            return null;
-        },
-        else => {
+    var snapshot = build_cache.readSnapshot(scratch_allocator, snapshot_path) catch |err| {
+        const reason = build_cache.whyCacheFileIsUnusable(err) orelse {
             incrementalTrace(
                 "manifest-snapshot result=error reason={s} path={s}",
                 .{ @errorName(err), snapshot_path },
             );
             return err;
-        },
+        };
+        if (progress_node) |node| node.cacheMiss("snapshot", reason);
+        incrementalTrace("manifest-snapshot result=miss reason={s} path={s}", .{ reason, snapshot_path });
+        return null;
     };
     defer snapshot.deinit(scratch_allocator);
 
@@ -5624,24 +5621,16 @@ fn tryReadManifestEvalCache(
     invocation_identity: build_cache.InvocationIdentity,
 ) !?CachedManifestEval {
     return readManifestEvalCache(allocator, build_reader, path, invocation_identity) catch |err| {
-        switch (err) {
-            error.FileNotFound,
-            error.StaleManifestEvalCache,
-            => {
-                incrementalTrace(
-                    "manifest-eval-cache result=miss reason={s} path={s}",
-                    .{ @errorName(err), path },
-                );
-                return null;
-            },
-            else => {
-                incrementalTrace(
-                    "manifest-eval-cache result=error reason={s} path={s}",
-                    .{ @errorName(err), path },
-                );
-                return err;
-            },
-        }
+        const maybe_reason = if (err == error.StaleManifestEvalCache) "stale" else build_cache.whyCacheFileIsUnusable(err);
+        const reason = maybe_reason orelse {
+            incrementalTrace(
+                "manifest-eval-cache result=error reason={s} path={s}",
+                .{ @errorName(err), path },
+            );
+            return err;
+        };
+        incrementalTrace("manifest-eval-cache result=miss reason={s} path={s}", .{ reason, path });
+        return null;
     };
 }
 
@@ -5653,12 +5642,30 @@ fn readManifestEvalCache(
     path: []const u8,
     invocation_identity: build_cache.InvocationIdentity,
 ) !CachedManifestEval {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(global_io, path, allocator, .limited(MAX_MANIFEST_EVAL_CACHE_BYTES));
+    const bytes = try build_cache.readCacheFile(allocator, path, MAX_MANIFEST_EVAL_CACHE_BYTES);
     defer allocator.free(bytes);
 
+    var cache_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer cache_arena.deinit();
+    const manifest_eval = decodeManifestEval(cache_arena.allocator(), bytes, invocation_identity) catch |err| switch (err) {
+        error.OutOfMemory, error.StaleManifestEvalCache => |decode_err| return decode_err,
+        else => return error.DamagedCacheFile,
+    };
+    if (!try build_reader.takeOver(manifest_eval.dependencies)) return error.StaleManifestEvalCache;
+
+    incrementalTrace("manifest-eval-cache result=hit path={s}", .{path});
+    return .{ .arena = cache_arena, .eval = manifest_eval };
+}
+
+/// Reads what `serializeManifestEval` has written.
+fn decodeManifestEval(
+    cache_allocator: std.mem.Allocator,
+    bytes: []const u8,
+    invocation_identity: build_cache.InvocationIdentity,
+) !zap.builder.ManifestEval {
     var reader: std.Io.Reader = .fixed(bytes);
-    if (try reader.takeInt(u32, .little) != MANIFEST_EVAL_CACHE_MAGIC) return error.InvalidManifestEvalCache;
-    if (try reader.takeInt(u16, .little) != MANIFEST_EVAL_CACHE_VERSION) return error.InvalidManifestEvalCache;
+    if (try reader.takeInt(u32, .little) != MANIFEST_EVAL_CACHE_MAGIC) return error.InvalidManifestEval;
+    if (try reader.takeInt(u16, .little) != MANIFEST_EVAL_CACHE_VERSION) return error.InvalidManifestEval;
 
     var stored_identity: build_cache.InvocationIdentity = undefined;
     try reader.readSliceAll(&stored_identity);
@@ -5666,32 +5673,11 @@ fn readManifestEvalCache(
     // format can be another one, ends here and needs no version of its own.
     if (!std.mem.eql(u8, stored_identity[0..], invocation_identity[0..])) return error.StaleManifestEvalCache;
 
-    var cache_arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer cache_arena.deinit();
-    const cache_allocator = cache_arena.allocator();
-
-    const config = plain_value.read(zap.builder.BuildConfig, cache_allocator, &reader) catch |err| switch (err) {
-        error.InvalidPlainValue => return error.InvalidManifestEvalCache,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    const dependencies = build_inputs.readDependencies(cache_allocator, &reader) catch |err| switch (err) {
-        error.InvalidDependency => return error.InvalidManifestEvalCache,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const config = try plain_value.read(zap.builder.BuildConfig, cache_allocator, &reader);
+    const dependencies = try build_inputs.readDependencies(cache_allocator, &reader);
     const result_hash = try reader.takeInt(u64, .little);
-    if (reader.seek != reader.end) return error.InvalidManifestEvalCache;
-
-    if (!try build_reader.takeOver(dependencies)) return error.StaleManifestEvalCache;
-
-    incrementalTrace("manifest-eval-cache result=hit path={s}", .{path});
-    return .{
-        .arena = cache_arena,
-        .eval = .{
-            .config = config,
-            .dependencies = dependencies,
-            .result_hash = result_hash,
-        },
-    };
+    if (reader.seek != reader.end) return error.InvalidManifestEval;
+    return .{ .config = config, .dependencies = dependencies, .result_hash = result_hash };
 }
 
 /// The evaluation of `build_source` for one target: the stored one, if the build
@@ -12553,72 +12539,52 @@ test "manifest eval cache lookup returns null for missing entry" {
     try std.testing.expect((try tryReadManifestEvalCache(allocator, &build_reader, cache_path, identity)) == null);
 }
 
-test "manifest eval cache lookup propagates malformed entry errors" {
+test "a cache file that is cut off or damaged is as good as none" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "default.manifest-eval", .data = "not a manifest eval cache" });
-
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     defer allocator.free(tmp_path);
-    const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
+    const eval_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.manifest-eval" });
+    defer allocator.free(eval_path);
+    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.build-plan" });
+    defer allocator.free(snapshot_path);
 
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-
-    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
-    defer build_reader.deinit();
-    try std.testing.expectError(
-        error.InvalidManifestEvalCache,
-        tryReadManifestEvalCache(allocator, &build_reader, cache_path, identity),
-    );
-}
-
-test "manifest eval cache rejects trailing garbage" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
-    const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
-
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-
-    try writeManifestEvalCache(allocator, cache_path, identity, .{
-        .config = .{
-            .name = "zap_test",
-            .version = "1.2.3",
-            .kind = .bin,
-        },
-        .dependencies = &.{},
+    const identity = testBuildCacheDigest(0x42);
+    const dependencies = [_]build_inputs.Dependency{.{ .env_var = .{ .name = "PATH", .value_hash = 1, .present = true } }};
+    try writeManifestEvalCache(allocator, eval_path, identity, .{
+        .config = .{ .name = "app", .version = "1.2.3", .kind = .bin },
+        .dependencies = &dependencies,
         .result_hash = 0x1234_5678,
     });
-
-    const cache_bytes = try std.Io.Dir.cwd().readFileAlloc(global_io, cache_path, allocator, .limited(MAX_MANIFEST_EVAL_CACHE_BYTES));
-    defer allocator.free(cache_bytes);
-    const corrupt_bytes = try allocator.alloc(u8, cache_bytes.len + 4);
-    defer allocator.free(corrupt_bytes);
-    @memcpy(corrupt_bytes[0..cache_bytes.len], cache_bytes);
-    @memcpy(corrupt_bytes[cache_bytes.len..], "junk");
-
-    try std.Io.Dir.cwd().writeFile(global_io, .{
-        .sub_path = cache_path,
-        .data = corrupt_bytes,
+    try build_cache.writeSnapshotAtomic(allocator, snapshot_path, .{
+        .invocation_identity = identity,
+        .cache_key_hex = "abcd",
+        .cached_artifact_path = ".zap-cache/o/abcd/app",
+        .output_path = "zap-out/bin/app",
+        .kind = .bin,
+        .debug_symbols_required = false,
+        .dependencies = &dependencies,
     });
 
-    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
-    defer build_reader.deinit();
-    var cached = readManifestEvalCache(allocator, &build_reader, cache_path, identity) catch |err| {
-        try std.testing.expectEqual(error.InvalidManifestEvalCache, err);
-        return;
-    };
-    cached.deinit();
-    try std.testing.expect(false);
+    for ([_][]const u8{ eval_path, snapshot_path }) |path| {
+        const whole = try std.Io.Dir.cwd().readFileAlloc(global_io, path, allocator, .unlimited);
+        defer allocator.free(whole);
+        const with_more = try std.mem.concat(allocator, u8, &.{ whole, "junk" });
+        defer allocator.free(with_more);
+        const garbage = "not a cache file, however long somebody looks at it";
+        for (0..whole.len + 2) |index| {
+            const damaged = if (index < whole.len) whole[0..index] else if (index == whole.len) with_more else garbage;
+            try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = path, .data = damaged });
+            var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+            defer build_reader.deinit();
+            const is_usable = if (path.ptr == eval_path.ptr)
+                try tryReadManifestEvalCache(allocator, &build_reader, path, identity) != null
+            else
+                try tryManifestSnapshotHit(allocator, allocator, path, identity, null, null) != null;
+            try std.testing.expect(!is_usable);
+        }
+    }
 }
 
 test "manifest eval cache invalidates when CTFE file dependency changes" {
