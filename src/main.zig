@@ -10059,11 +10059,11 @@ const IncrementalWatchState = struct {
     manifest_result_hash: u64,
     manifest_source_roots: []const zap.discovery.SourceRoot,
     manifest_zap_lib_dir: ?[]const u8,
-    /// Whether a rebuild has succeeded, so the stored hashes and source
-    /// topology describe the program it built.
+    /// Whether the session holds a program (`holdProgram`), so the stored
+    /// hashes and source topology describe it.
     baseline_established: bool = false,
-    /// What the compile-time code of the last successful `rebuild`'s program
-    /// has read. `frontend_state` keeps the results. Owned by `allocator`.
+    /// What the compile-time code of the program that the session holds has
+    /// read. `frontend_state` keeps the results. Owned by `allocator`.
     compile_time_dependencies: []const build_inputs.Dependency = &.{},
     /// Persistent Zap frontend cache. Owns parsed AST and final
     /// expanded/desugared per-struct AST across daemon rebuilds.
@@ -10494,6 +10494,26 @@ const IncrementalWatchState = struct {
             // context. Deep-copied into the persistent allocator.
             .spawn_managers = dupeSpawnManagerRegistrations(allocator, spawn_managers) catch return error.OutOfMemory,
         };
+    }
+
+    /// Makes the program that the backend has just taken in the one that this
+    /// session holds: what the frontend keeps of it, its hashes, and what its
+    /// compile-time code has read. All of that changes here, whether or not the
+    /// program can be stored afterwards.
+    fn holdProgram(
+        self: *IncrementalWatchState,
+        frontend_prepared: *compiler.FrontendIncrementalPrepared,
+        hashes: *const ComputedIncrementalHashes,
+        source_topology_hash: u64,
+        compile_time_inputs: []const build_inputs.Dependency,
+    ) !void {
+        const compile_time_dependencies = try build_inputs.cloneDependencies(self.allocator, compile_time_inputs);
+        errdefer build_inputs.deinitDependencies(self.allocator, compile_time_dependencies);
+        try self.replaceStoredIncrementalHashes(hashes, source_topology_hash);
+        try frontend_prepared.commit();
+        build_inputs.deinitDependencies(self.allocator, self.compile_time_dependencies);
+        self.compile_time_dependencies = compile_time_dependencies;
+        self.baseline_established = true;
     }
 
     fn replaceStoredIncrementalHashes(
@@ -10965,8 +10985,7 @@ const IncrementalWatchState = struct {
             return error.ContextInvalidated;
         }
 
-        try frontend_prepared.commit();
-        try self.replaceStoredIncrementalHashes(&current_hashes, current_source_topology_hash);
+        try self.holdProgram(&frontend_prepared, &current_hashes, current_source_topology_hash, reader.compile_time.items);
         profileLap(&profile_timer, "commit hashes", .{});
 
         if (backend_updated) {
@@ -11018,13 +11037,9 @@ const IncrementalWatchState = struct {
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         profileLap(&profile_timer, "manifest metadata", .{});
 
-        const compile_time_dependencies = try build_inputs.cloneDependencies(self.allocator, reader.compile_time.items);
-        build_inputs.deinitDependencies(self.allocator, self.compile_time_dependencies);
-        self.compile_time_dependencies = compile_time_dependencies;
         const published_artifact_path = self.allocator.dupe(u8, cached_artifact_path) catch return error.OutOfMemory;
         if (self.published_artifact_path) |previous_artifact_path| self.allocator.free(previous_artifact_path);
         self.published_artifact_path = published_artifact_path;
-        self.baseline_established = true;
     }
 
     /// Install the artifact the last successful `rebuild` published into
