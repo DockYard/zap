@@ -9,10 +9,10 @@
 //!
 //! Like every first-party manager backend, this file is intentionally
 //! self-contained — it imports only `std` and `builtin` — because the fork
-//! primitive compiles it with `link_libc = false` and accepts no Zig-package
-//! dependencies (spec §11.1.1). All ABI extern shapes are redeclared locally;
-//! the `comptime` size/offset asserts below tripwire any drift from the
-//! canonical Zig-side definitions in `src/memory/abi.zig`.
+//! primitive accepts no Zig-package dependencies (spec §11.1.1). All ABI extern
+//! shapes are redeclared locally; the `comptime` size/offset asserts below
+//! tripwire any drift from the canonical Zig-side definitions in
+//! `src/memory/abi.zig`.
 //!
 //! ## Capability: TRACED (Axis A = 0b10) — codegen reuses BULK_OR_NEVER
 //!
@@ -130,9 +130,46 @@ const ZapMemoryManagerMetaV1 = extern struct {
     reserved: u32,
 };
 
+/// `ZapInitOptions` at core ABI 1.3 (`src/memory/abi.zig`; spec §4.1). The
+/// root-provider types below mirror spec §4.8. Memory.GC consumes the
+/// provider from P0-09 CP4 on; until then `gcInit` reads none of these
+/// fields. `src/memory/init_options_abi_test.zig` pins the layouts.
 const ZapInitOptions = extern struct {
     size: u32,
     reserved: u32,
+    root_provider: ?*const ZapRootProviderV1,
+    stress_collection_stride: u32,
+    _reserved_tail: u32,
+};
+
+const ZapRootRangeV1 = extern struct {
+    low: usize,
+    high: usize,
+};
+
+const ZapRootSetV1 = extern struct {
+    size: u32,
+    provided: u32,
+    execution_stack: ZapRootRangeV1,
+    image_globals: [*]const ZapRootRangeV1,
+    image_global_count: usize,
+    runtime_roots: [*]const ZapRootRangeV1,
+    runtime_root_count: usize,
+};
+
+const ZapRootRefusal = enum(u32) {
+    foreign_execution_context = 1,
+    stack_pointer_outside_segment = 2,
+    root_class_unavailable = 3,
+    _,
+};
+
+const ZapRootProviderV1 = extern struct {
+    size: u32,
+    version: u16,
+    _reserved: u16,
+    resolve_roots: *const fn (manager_context: *anyopaque, roots: *ZapRootSetV1) callconv(.c) void,
+    refuse: *const fn (manager_context: *anyopaque, reason: ZapRootRefusal) callconv(.c) noreturn,
 };
 
 const ZapCapabilityDescV1 = extern struct {
@@ -159,8 +196,11 @@ comptime {
     if (@sizeOf(ZapMemoryManagerMetaV1) != 32) @compileError(
         "gc: ZapMemoryManagerMetaV1 v1.0 must be exactly 32 bytes",
     );
-    if (@sizeOf(ZapInitOptions) != 8) @compileError(
-        "gc: ZapInitOptions v1.0 must be exactly 8 bytes",
+    if (@offsetOf(ZapInitOptions, "size") != 0 or @offsetOf(ZapInitOptions, "reserved") != 4) @compileError(
+        "gc: ZapInitOptions must keep its v1.0 prefix",
+    );
+    if (@offsetOf(ZapInitOptions, "root_provider") != 8) @compileError(
+        "gc: ZapInitOptions.root_provider must follow the v1.0 prefix",
     );
     // Vtable structs carry pointers; their layout checks are RELATIVE
     // to `PTR` (mirroring `src/memory/abi.zig`). On 64-bit (`PTR == 8`)
@@ -224,8 +264,9 @@ const SECTION_NAME = switch (builtin.target.ofmt) {
     // WebAssembly custom sections are named directly (no segment
     // prefix). The GC backend stays LINKABLE on wasm so a future binary
     // that monomorphises a different manager can still link this object,
-    // but SELECTING the GC on wasm is rejected by the driver's
-    // capability gate (`enforceManagerTargetSupport`): conservative
+    // but SELECTING the GC on wasm is rejected by traced-heap admission
+    // (`admitManagerSelection` in `src/memory/driver.zig`, from the
+    // root-class table in `src/memory/abi.zig`): conservative
     // stack/global scanning is architecturally impossible on wasm's
     // linear-memory model (no raw stack, no register flush), so a
     // TRACED manager there would silently mis-collect.
@@ -334,10 +375,9 @@ const Slab = struct {
 // ---------------------------------------------------------------------------
 
 const GcContext = struct {
-    /// Backing allocator for slabs, large objects, and bookkeeping. The fork
-    /// primitive forbids `c_allocator` (no libc), so we use the page allocator,
-    /// which `mmap`s directly. All reclamation returns pages here, which
-    /// `munmap`s them — so freed memory is genuinely returned to the OS.
+    /// Backing allocator for slabs, large objects, and bookkeeping: the page
+    /// allocator, which `mmap`s directly. All reclamation returns pages here,
+    /// which `munmap`s them — so freed memory is genuinely returned to the OS.
     backing: std.mem.Allocator,
 
     /// Per-size-class slab chains. `slabs[c]` heads the list of slabs serving
@@ -639,19 +679,20 @@ inline fn currentStackPointer() usize {
 //
 // The correct, nesting-independent bottom is the OS thread's stack base — the
 // fixed high end of the thread's mapped stack region, identical no matter which
-// frame queries it. This manager object is compiled `link_libc = false`, but it
-// is linked into a final user binary built with `link_libc = true` (see
-// `src/main.zig`'s `.link_libc = true`), so a libc `extern` declared here
-// resolves at the final link step — exactly as `runtime.zig` declares
-// `extern "c" fn atexit`. The externs and pthread types are redeclared locally
-// per this file's self-contained-manager convention (the same reason the ABI
-// structs above are local).
+// frame queries it. Every Zap binary links libc (`src/zir_backend.zig`
+// `link_libc: bool = true`), so a libc `extern` declared here resolves in the
+// final link — exactly as `runtime.zig` declares `extern "c" fn atexit`. The
+// externs and pthread types are redeclared locally per this file's
+// self-contained-manager convention (the same reason the ABI structs above are
+// local).
 //
-// GC selection is gated to ELF (linux) and Mach-O (darwin) by the driver's
-// `enforceManagerTargetSupport`; both expose a reliable thread-stack-base query
-// below. Any other target (and the rare case where the OS query fails) falls
-// back to `currentStackPointer()`, preserving the prior behaviour rather than
-// regressing — but on the GC-supported targets the OS query is authoritative.
+// GC selection is gated to ELF (linux) and Mach-O (darwin) by traced-heap
+// admission (`admitManagerSelection` in `src/memory/driver.zig`, from the
+// root-class table in `src/memory/abi.zig`); both expose a reliable
+// thread-stack-base query below. Any other target (and the rare case where the
+// OS query fails) falls back to `currentStackPointer()`, preserving the prior
+// behaviour rather than regressing — but on the GC-supported targets the OS
+// query is authoritative.
 // ---------------------------------------------------------------------------
 
 /// Opaque pthread handle. `pthread_t` is `*opaque {}` on every libc this
@@ -807,9 +848,8 @@ fn scanGlobals(ctx: *GcContext) void {
 }
 
 /// The main executable's Mach-O header. The static linker always emits this
-/// symbol for the main executable image (it is not a libc symbol), so it is
-/// available in a `link_libc = false` manager object. We walk its load commands
-/// at collection time to find the writable segments to scan for roots.
+/// symbol for the main executable image. We walk its load commands at
+/// collection time to find the writable segments to scan for roots.
 extern const _mh_execute_header: std.macho.mach_header_64;
 
 /// Mach-O: walk the main executable's load commands and scan every **writable**

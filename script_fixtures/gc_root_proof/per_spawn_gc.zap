@@ -2,7 +2,7 @@
 ## under `Memory.GC` at the spawn site in `main`.
 ##
 ## A traced heap is admitted only where every root class has a provider.
-## Process fibers have no execution-stack provider until P0-09 CP3, and
+## Process fibers have no execution-stack provider until P0-09 CP4, and
 ## WebAssembly and Windows have no root provider at all, so this spawn site is
 ## a located compile error under concurrency on (native) and on `wasm32-wasi`
 ## and `x86_64-windows-gnu`. `script_fixtures/run_gc_root_proof.sh` asserts the

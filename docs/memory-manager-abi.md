@@ -123,6 +123,9 @@ Known v1.x minors:
 | 0           | initial  | Baseline ABI: meta header + core vtable + `REFCOUNT_V1` with two slots (`retain`, `release`).             |
 | 1           | Phase 4.x | Extends `ZapRefcountCapabilityV1` to six slots (adds `retain_sized`, `release_sized`, `allocate_refcounted`, `refcount_sized`) for the side-table refcount path used by generic `Arc(T)`. Purely additive — a v1.0 manager remains valid; a v1.1 consumer reading a v1.0 manager observes `desc.size = 16` for the REFC descriptor and routes generic `Arc(T)` allocations through `core.allocate` instead of `allocate_refcounted`. See section 8 for details. |
 | 2           | concurrency P3-J5 | Extends `ZapRefcountCapabilityV1` to nine slots (adds `detach_region`, `adopt_region`, `free_detached_region`) — the same-model O(1) region-move relocate extension — for a total `desc.size = 72` (64-bit; `9 * PTR`). Purely additive: a v1.1/48-byte manager remains valid, and a v1.2 consumer reading it observes `desc.size = 48`, treats the three relocate slots as absent, and falls back to the cross-model **copy** send. See sections 8, 8.0, and 10.6. |
+| 3           | P0-09    | `ZapInitOptions` carries the runtime's root provider (sections 4.1 and 4.8). A TRACED manager that declares this minor attests that it takes its roots from the provider and frees nothing when a root class is missing. For every other manager the additions are optional. |
+
+The compiler (at build), the runtime (at startup) and the concurrency kernel (when a manager is registered) all refuse a manager that declares a newer minor than they know.
 
 > **Note on the minor-2 relocate extension and `desc.size`.** Every `REFCOUNT_V1`
 > extension is a §2.3 size-field forward extension of one capability vtable, not
@@ -160,7 +163,7 @@ Future versions of a capability are introduced by adding a new descriptor with t
 
 Every extensible structure (`ZapMemoryManagerMetaV1`, `ZapMemoryManagerCoreV1`, `ZapCapabilityDescV1`, and every capability vtable) carries an explicit `size` field. The size field gives the size in bytes of the struct as the manager understood it at compile time.
 
-- A consumer that sees `size > sizeof(its known struct definition)` reads only the prefix it knows and ignores trailing bytes. This permits a manager built against `abi_minor = 1` (which adds new trailing fields) to be loaded by a compiler that only knows `abi_minor = 0`.
+- A consumer that sees `size > sizeof(its known struct definition)` reads only the prefix it knows and ignores trailing bytes. An older manager reads newer options this way, and an older consumer the vtable of a newer capability. It does not make an older compiler load a manager of a newer `abi_minor` (section 2.1).
 - A consumer that sees `size < sizeof(its known struct definition)` zero-fills the missing trailing bytes. The fields added in `abi_minor = 1` and later are *required* to have a sensible zero-meaning (typically "feature absent" or "default behavior").
 - A consumer that sees `size = 0` rejects the structure as invalid.
 
@@ -291,7 +294,7 @@ The Zap compiler rejects the manager with a clear build-time error if any of the
 
 - `meta.magic` does not equal the target-endianness-correct form of `'ZMEM'`.
 - `meta.abi_major` does not equal the compiler's known ABI major (`1` for this spec).
-- `meta.abi_minor > compiler.known_abi_minor` AND `meta.size < sizeof(compiler.known_meta)`: rejected with `zap: manager claims abi_minor <N> but provides metadata smaller than this compiler's known prefix; rebuild manager with a newer ABI minor or upgrade the compiler`. If `meta.size >= sizeof(compiler.known_meta)`, the compiler reads its known prefix and silently ignores any trailing bytes regardless of `abi_minor`. This is the size-field forward-extension contract (section 2.3).
+- `meta.abi_minor` is greater than the newest minor that the compiler knows (section 2.1): rejected with `manager '<name>' declares ABI 1.<N>; this compiler supports ABI 1.0 to 1.<M>`.
 - `meta.size < 32` (the v1.0 base size for the meta header; the compiler refuses partial structures).
 - `meta.core_vtable_offset < meta.size` (the core vtable must follow the header without overlapping it).
 - `meta.core_vtable_offset + sizeof(ZapMemoryManagerCoreV1)` exceeds the section size.
@@ -321,7 +324,7 @@ pub const ZapMemoryManagerMetaV1 = extern struct {
     /// ABI major version. 1 for this spec.
     abi_major: u16,
 
-    /// ABI minor version. 0 for this spec.
+    /// ABI minor version (section 2.1), 0 to 3.
     abi_minor: u16,
 
     /// Size in bytes of this struct as the manager understood it at
@@ -378,20 +381,33 @@ The core vtable is the always-present, mandatory interface for every manager. It
 ### 4.1 Init options
 
 ```zig
-/// Initialization options passed to the manager's init function.
-/// Reserved for forward extension. v1.0 carries no fields; the manager
-/// receives a null pointer if no options are needed. The pointer is
-/// valid only for the duration of the init call.
+/// Initialization options passed to the manager's init function. The
+/// pointer is valid only for the duration of the init call.
 pub const ZapInitOptions = extern struct {
-    /// Size of this struct as the caller built it. v1.0 base size is 8.
+    /// Size of this struct as the caller built it. v1.0 base size is 8;
+    /// core ABI 1.3 size is 24 on 64-bit targets.
     size: u32,
 
     /// Reserved. Must be 0 in v1.x.
     reserved: u32,
+
+    /// Core ABI 1.3: the runtime's root provider (section 4.8). Non-null for
+    /// every init the runtime performs.
+    root_provider: ?*const ZapRootProviderV1,
+
+    /// Core ABI 1.3: collect at every n-th allocation (a tracing-collector
+    /// test seam); 0 keeps the manager's normal policy. It changes when
+    /// collections happen, never what they keep.
+    stress_collection_stride: u32,
+
+    /// Reserved. Must be 0.
+    _reserved_tail: u32,
 };
 ```
 
-**Cross-version `ZapInitOptions` discipline.** If the compiler/runtime is newer than the manager, the runtime may pass options with `size > sizeof(v1.0-options)`. The manager uses `options.size` to detect and ignore trailing fields. If the manager is newer than the compiler, the runtime passes `null` (or a smaller-than-current-manager options); the manager checks `options == null || options.size < sizeof(<known options>)` and proceeds with defaults.
+The runtime passes the core ABI 1.3 options to both of its `init` sites: the manifest manager's context at startup, and every process context the concurrency kernel creates. A manager built against v1.0 reads only `size` and `reserved`. A TRACED manager at core ABI 1.3 creates no heap (its `init` returns null) when `options` is null, smaller than the 1.3 options, or carries no root provider.
+
+**Cross-version `ZapInitOptions` discipline.** If the compiler/runtime is newer than the manager, the runtime may pass options with `size > sizeof(v1.0-options)`. The manager uses `options.size` to detect and ignore trailing fields. A manager that is newer than the runtime is refused (section 2.1). A manager still checks `options == null || options.size < sizeof(<known options>)` before it reads a field, and proceeds with defaults if it can.
 
 ### 4.2 The vtable
 
@@ -621,7 +637,7 @@ A manager that declares `REFCOUNT_V1` will see two distinct allocation populatio
 
 ### 4.6 Lifecycle summary
 
-1. **Process start.** The Zap runtime invokes `core.init(null)` (or with init options for runtime-configurable managers; v1.0 always passes null). The runtime captures the returned context pointer and stores it in the global `zap_memory_manager_context` (see section 10.2).
+1. **Process start.** The Zap runtime invokes `core.init(&options)` with the core ABI 1.3 options carrying its root provider (sections 4.1 and 4.8). The runtime captures the returned context pointer and stores it in the global `zap_memory_manager_context` (see section 10.2).
 2. **User code runs.** All raw allocations and deallocations from compiler-generated code, stdlib, and user code flow through `core.allocate` / `core.deallocate`. Refcounted cells flow through `core.allocate` for creation and `REFCOUNT_V1.retain` / `REFCOUNT_V1.release` for lifecycle, with `release` owning the free path when the count reaches zero.
 3. **User code exits cleanly.** The runtime invokes `core.deinit(ctx)`. The manager releases all owned resources. After `deinit` returns, the runtime does not call any function on this manager again.
 4. **Process aborts.** `deinit` does not run. See 4.4.
@@ -633,6 +649,77 @@ All managers shipped with v1.0 must be thread-safe — that is, `allocate`, `dea
 `init` is called on the thread that invokes the Zap runtime startup. `deinit` is called on the same thread at shutdown. The runtime guarantees that during init and deinit, no other thread will call any function on this manager. Managers may assume single-threaded access to themselves during these phases.
 
 Zig 0.16's `std.heap.ArenaAllocator` is not lock-free, so `Memory.Arena` wraps it with a mutex when called from the multi-threaded allocator path; managers built on lock-free pools may avoid the extra synchronization.
+
+### 4.8 Root provider and execution contexts (core ABI 1.3)
+
+A tracing collector (a manager whose `declared_caps` Axis A is `TRACED`) frees whatever it cannot reach from its roots. It is sound only when every collection scans every **root class** for the heap it collects:
+
+| Class | Provided by | What it is |
+|---|---|---|
+| execution stack | the runtime | The exact mapped segment `[low, high)` of the stack the current execution context runs on. The collector requires `low <= SP < high` and scans `[SP, high)`. |
+| registers | the manager | Every live register value, spilled into the frame the collector scans. |
+| image globals | the runtime | Every writable segment of the main image, discovered once at startup. |
+| runtime roots | the runtime | The raise record of the execution context: a process's, or the image's with concurrency off. |
+| list and map buffers | the runtime | The buffers of lists and maps, which hold references to the values in them. A process's buffers are objects of its heap, so the collector finds what they hold. With concurrency off they come from the C allocator, and no provider exists yet (#508). |
+
+The runtime tells the collector about its classes through a **root provider**, which it passes in `ZapInitOptions.root_provider` (section 4.1) to every `init` it performs:
+
+```zig
+pub const ZapRootRangeV1 = extern struct { low: usize, high: usize };
+
+pub const ZapRootSetV1 = extern struct {
+    size: u32,                               // @sizeOf as the collector built it
+    provided: u32,                           // assigned by the provider; bit @intFromEnum(class): execution_stack 0, registers 1, image_globals 2, runtime_roots 3, list_and_map_buffers 4
+    execution_stack: ZapRootRangeV1,
+    image_globals: [*]const ZapRootRangeV1,  // immutable after startup
+    image_global_count: usize,
+    runtime_roots: [*]const ZapRootRangeV1,  // owner-only memory of the owning context
+    runtime_root_count: usize,
+};
+
+pub const ZapRootRefusal = enum(u32) {
+    foreign_execution_context = 1,
+    stack_pointer_outside_segment = 2,
+    root_class_unavailable = 3,
+    _,                                       // from a manager that knows more reasons
+};
+
+pub const ZapRootProviderV1 = extern struct {
+    size: u32,
+    version: u16,                            // 1
+    _reserved: u16,
+    resolve_roots: *const fn (manager_context: *anyopaque, roots: *ZapRootSetV1) callconv(.c) void,
+    refuse: *const fn (manager_context: *anyopaque, reason: ZapRootRefusal) callconv(.c) noreturn,
+};
+```
+
+**`resolve_roots`** fills the classes the runtime can establish for a collection of `manager_context` on the calling thread, and assigns `provided`: the bits of those classes and no other, whatever the collector left in the set. It allocates nothing and never yields. A class without its bit was not established, and the collector must not sweep. When the calling thread's execution context does not own the heap, `resolve_roots` refuses through `refuse` and does not return.
+
+**`refuse`** ends the offending execution context and never returns, so the heap is never swept after a refusal. A non-root process ends at a classified fault with reason `:gc_roots_unavailable`, and its heap is reclaimed whole at teardown. The image (concurrency off), a root process, a blocking phase and a foreign thread end the image with status 1. A collector calls `refuse` itself with `stack_pointer_outside_segment` or `root_class_unavailable` when its own checks fail. A reason that the runtime does not know is refused like any other.
+
+**Execution contexts.** A heap is collected only by the execution context that owns it:
+
+| Context | Thread | Stack segment | Heap it owns | Runtime roots |
+|---|---|---|---|---|
+| image thread (concurrency off) | the main thread | its OS stack | the image heap | the image raise record |
+| driver (concurrency on, outside a quantum) | the thread that ran startup | its OS stack | the runtime's bootstrap heap | none |
+| core quantum | a core | the process's fiber, `[usable.ptr, top)` | the process's heap | the process's raise record |
+| blocking phase | a blocking-pool thread | the same fiber segment | the process's heap | the process's raise record |
+| none | any other thread | — | nothing | — |
+
+With concurrency on, the kernel publishes the context of every thread in one thread-local (`process.zig` `current_execution`). The scheduler enters a core quantum or a blocking phase around every fiber resume and restores the previous context after it; the driver publishes itself once at startup. The same publication writes `zap_proc_active_arc_context`, so the allocation hot path and the root provider always agree on the heap a thread owns. A fiber's segment is fixed for the process's life: migration and blocking phases change the thread, never the segment.
+
+**Kernel C ABI.** The provider's kernel half is three entries:
+
+| Entry | Contract |
+|---|---|
+| `zap_proc_install_root_provider(provider) -> i32` | Installs the runtime's provider for the runtime cycle, once, after `zap_proc_runtime_init` and before any bind, registration or spawn. Every process heap is then created with init options carrying it. Returns `ok`, `not_initialized`, `root_provider_unsupported` (-9: `size` below v1, or an unknown `version`) or `root_provider_already_installed` (-10). |
+| `zap_proc_publish_driver_execution(segment, bootstrap_binding)` | Publishes the calling thread as the driver: its OS stack segment (empty when no traced manager needed one) and the bootstrap heap's binding. Called once, right after the bootstrap heap is created and before any other allocation. |
+| `zap_proc_execution_roots(manager_context, roots) -> u32` | Fills the execution stack and the runtime roots of a collection of `manager_context` for the calling thread's context. Returns 0 when resolved, or `foreign_execution_context` when the thread executes no published context or its context does not own the heap. |
+
+**Startup discovery.** The image globals and the startup thread's stack segment are discovered once, at startup, through the `runtime_os` seam (`threadStackSegment`, `imageWritableRanges`), and only when the binary carries a traced manager. A failed query is a typed failure, never a substituted stack pointer. A traced manifest manager whose stack segment or image globals could not be discovered, or a binary that registers a traced per-spawn manager whose image globals could not be discovered, stops at startup with a diagnostic, before user code.
+
+**Admission.** A traced selection is admitted only where every class has a provider (`src/memory/abi.zig` `tracedRootSupport`, section 10.5). The kernel publishes every process fiber's segment, but the process-fiber execution stack is admitted only together with a collector that consumes the provider and with the requirement that a traced manager declare core `abi_minor >= 3`. Until then a traced manager is refused with concurrency on. A traced manager also needs an installed root provider before the kernel admits a heap for it.
 
 ---
 
@@ -1518,14 +1605,17 @@ On `CompilationFailed`, the diagnostic buffer is populated with the formatted co
     else with `link_libc = false`. `on`/`off` pin the object's
     `link_libc` exactly — explicit decisions are honored on every
     target, because only the caller knows its final link's libc
-    posture and the object must agree with that link. Zap's manager
-    validation objects pass `default` (the `.o` is build-time evidence
-    only, never linked); Zap's concurrency kernel object passes `on`
-    (the kernel reads `std.c` seams and the final binary always links
-    libc, so an internal-default Linux compile would fail on `std.c`
-    resolution). Note that `off` on a `requiresLibC()`/Windows target
-    will fail to compile any source that touches `std` OS facilities —
-    that contract belongs to the caller, exactly like the final link.
+    posture and the object must agree with that link. Zap passes `on`
+    for both of its objects, because the final binary always links
+    libc. The concurrency kernel object reads `std.c` seams. A manager
+    validation object is never linked itself, but has to accept
+    exactly what the final binary's compile of the same source
+    accepts, a libc `extern` included. With `default`, which leaves
+    libc out on Linux, neither the kernel nor a manager with such an
+    `extern` compiles there. Note that `off` on a
+    `requiresLibC()`/Windows target will fail to compile any source
+    that touches `std` OS facilities — that contract belongs to the
+    caller, exactly like the final link.
 
 The four optional pointers are `?[*:0]const u8` and follow C-string
 conventions: NUL-terminated UTF-8 paths/strings or `null` to request
@@ -1565,6 +1655,8 @@ Multi-process binaries (future) will replace this global with a per-process slot
 ### 10.3 Build cache integration
 
 The compiled `<manager>.o` is content-addressed by `(zig_fork_version, manager_source_hash, target, optimize)`. The compiler caches compiled manager objects in the same on-disk cache as Zap-generated objects; the cache miss happens only on first build or when one of the cache keys changes.
+
+A cached binary is served without resolving its managers again, so traced-heap admission (section 10.5) does not run on such a hit. That is sound only while admission is a pure function of what the key of the binary holds: every manager's backend source, the target, the execution model and the compiler's identity. Admission may read nothing else, and a key must leave none of these out. (The key of a script does not hold the backend source yet, and the key of a project holds only the manifest manager's: issue #133.)
 
 ### 10.4 Failure modes and diagnostics
 
@@ -1668,8 +1760,7 @@ single-manager pipeline into an indexed **manager registry**:
   reference (`*_owned_unchecked`) changes a cell in place in every model.
 
 - **Traced-heap admission (P0-09).** A tracing collector is sound only when
-  every root class (execution stack, registers, image globals, runtime roots)
-  has a provider for the execution context that owns its heap. One canonical
+  every root class (section 4.8) has a provider for the execution context that owns its heap. One canonical
   table, `tracedRootSupport` in `src/memory/abi.zig`, decides which classes
   exist for a target and execution model (`image_thread` with concurrency off,
   `process_fibers` with it on); the kernel, the runtime and the runtime_os
@@ -1681,9 +1772,10 @@ single-manager pipeline into an indexed **manager registry**:
   (`zap_proc_register_manager` returns `manager_root_classes_missing`, and the
   startup that registers stops the image) and the binding mint
   (`createProcessBinding` returns null before the manager's `init` runs).
-  Until the fiber stack segment is published, `process_fibers` has no
-  execution-stack provider on any target, so every TRACED manager is refused
-  with concurrency on.
+  The kernel publishes the stack segment of every running fiber (section 4.8),
+  but no first-party collector reads it yet, so the table gives
+  `process_fibers` no execution-stack provider on any target and every TRACED
+  manager is refused with concurrency on.
 
 - **Monomorphization (the codegen half).** The compiler's spawn-manager pass
   (`monomorphize.collectAndSpecializeSpawnManagers`) recognizes the
@@ -2672,7 +2764,7 @@ These managers are not part of the public ABI surface in the sense that users do
 
 `Memory.Tracking` records, per live allocation, a **captured allocation-site backtrace + the Zap type + size + refcount**, and at `core.deinit` reports each survivor (and at `core.deallocate` each canary / invalid-free / size-mismatch fault) through the **unified diagnostic renderer** — the same visual language as compile errors and the runtime crash printer (`docs/error-system-research-brief.md` Part V). The wiring crosses two layering boundaries and is worth pinning here.
 
-**Why the report is rendered by the runtime, not the manager.** The unified renderer needs the symbolizer (`std.debug.SelfInfo` DWARF), the `.zap-symbols` side-table (mangled→Zap), and the shared visual-format spec — all of which live in `src/runtime.zig`. The Tracking manager (`src/memory/tracking/manager.zig`) is a self-contained object-mode TU (`std` + `builtin` only, `link_libc = false`) and cannot import any of that. So the manager owns the authoritative **live-allocation set** + canary state + attribution, and hands each fault to a runtime-installed **report sink** as a `ZapLeakRecord`; the sink (in `runtime.zig`) symbolizes the backtrace and renders the `domain=leak` diagnostic. This is the "manager emits structured data, a thin runtime reporting layer renders it" split.
+**Why the report is rendered by the runtime, not the manager.** The unified renderer needs the symbolizer (`std.debug.SelfInfo` DWARF), the `.zap-symbols` side-table (mangled→Zap), and the shared visual-format spec — all of which live in `src/runtime.zig`. The Tracking manager (`src/memory/tracking/manager.zig`) is a self-contained TU (`std` + `builtin` only) and cannot import any of that. So the manager owns the authoritative **live-allocation set** + canary state + attribution, and hands each fault to a runtime-installed **report sink** as a `ZapLeakRecord`; the sink (in `runtime.zig`) symbolizes the backtrace and renders the `domain=leak` diagnostic. This is the "manager emits structured data, a thin runtime reporting layer renders it" split.
 
 **The optional leak-attribution interface.** It is NOT a `.zapmem` capability. The channel is private to the runtime↔manager pair compiled into one binary, and under the source-registered build (every user binary; see §10) the runtime imports the active manager module directly and calls these decls by name, gated on `@hasDecl`:
 
@@ -2813,7 +2905,7 @@ Offset  Size  Field               Notes
 ------  ----  ------------------  ------------------------------------------
 0x00    4     magic               'ZMEM' as u32 (target-endianness)
 0x04    2     abi_major           1
-0x06    2     abi_minor           0 or 1 in shipping managers. NOT the REFC
+0x06    2     abi_minor           0 to 3 (see 2.1). NOT the REFC
                                   tier selector — the REFC vtable tier (v1.0/
                                   v1.1/v1.2) is advertised through the REFC
                                   descriptor's desc.size, and v1.2 managers

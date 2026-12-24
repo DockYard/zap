@@ -24,7 +24,8 @@
 #                           $TMPDIR is deleted when it ends
 #   log [NAME]              print a log of the last runs, or list them
 #   mac zap                 build Zap for macOS there, copy it to tmp/mac/
-#   mac kernel              build the kernel tests for macOS there, run them here
+#   mac kernel              build the tests of the kernel and of the runtime's
+#                           OS backend for macOS there, run them here
 #   mac accept [NAME...]    mac zap, then acceptance scripts here with that zap
 #                           (script_mode_acceptance by default)
 #   toolchain               build the Zig fork that .zig-fork-commit names
@@ -254,6 +255,13 @@ case $command in
           log=tmp/mac/kernel/$mode.log
           "tmp/mac/kernel/kernel-$mode" > "$log" 2>&1 || status=1
           echo "macOS kernel $mode: $(grep -E '^([0-9]+ passed|All [0-9]+ tests passed)' "$log" || echo "did not finish, see $log")"
+        done
+        # dyld loads an inserted library before the program, which is then no
+        # longer its first image.
+        for inserted in "" /usr/lib/libz.1.dylib; do
+          log=tmp/mac/kernel/runtime-os${inserted:+-inserted}.log
+          DYLD_INSERT_LIBRARIES=$inserted tmp/mac/kernel/runtime-os > "$log" 2>&1 || status=1
+          echo "macOS runtime_os${inserted:+ with an inserted library}: $(grep -E '^([0-9]+ passed|All [0-9]+ tests passed)' "$log" || echo "did not finish, see $log")"
         done
         exit "$status"
         ;;

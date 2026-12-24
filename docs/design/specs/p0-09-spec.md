@@ -134,6 +134,7 @@ Assumptions:
 | Core and driver OS stacks | No for process heaps (scheduler frames hold PCB pointers). Yes for the bootstrap heap on the driver thread. | `scheduler.zig:3954-3999` | — | Driver execution segment, for the bootstrap heap only |
 | Image writable segments | Yes for the image heap: the gate-off `ImageRaiseRecord.box` (`runtime.zig:1840-1843`). No known process-heap reference. | `gc/manager.zig:801-896` | Mach-O and glibc ELF only, silent otherwise | Image globals, from runtime-provided ranges, mandatory |
 | Thread-locals | None today. The 10 definitions are budgets, counters, static vtable pointers, a binding pointer, a PCB pointer, a scheduler pointer and a dead-letter reason. | `process.zig:190`, `202`, `245`, `693`; `scheduler.zig:2518`; `abi.zig:1883`; `runtime.zig:9860`, `11142-11143`, `23564` | Never scanned | A guard test forbids heap references (§5.5) |
+| List and map buffers | Yes: every element | `runtime.zig` `List.bufferAlloc`, `Map.bufferAlloc` | Gate on: heap tracing, because they are objects of the heap. Gate off: no, they come from the C allocator (#508) | Heap tracing; a root class of its own, so that a build without it is refused |
 | PCB / `ProcessRecord` (kernel memory) | Yes: `raise_record.box` | `process.zig:860`; `scheduler.zig:898-` | Never (T7) | Runtime roots: enumerated ranges, plus a field-classification guard |
 | Mailbox, envelopes, the custody slot (`held_envelope`) | No. Payloads are copied bytes in pool or ledger memory, and flights are kernel Blob/Socket objects. A traced heap never adopts a region (P1-PROG-03a: no REFC means no relocation admission). | `mailbox.zig` (Fragment); `relocation_domain_test.zap:55-60`; `abi.zig:663-670` | — | Classified "no heap reference" |
 | Blocks that the runtime allocates for a process: list and map buffers, iterator cells, boxed values, indirect struct storage | Yes, as objects of the heap: an iterator cell holds the only reference to its list or map | `runtime.zig` `managerAllocate`: every raw allocation goes to the manager of the running process | No in a binary with several managers: iterator cells and the reuse path went to the manifest's manager with the context of the process's own manager (#505) | Heap tracing: the heap that is scanned owns every one of these blocks |
@@ -150,19 +151,20 @@ scanned for that heap in the execution context that owns it. If any class cannot
 does not sweep. The runtime then ends the offending execution context through the refusal policy (Q2). There is
 no narrowed root set and no unbounded non-sweeping mode.
 
-The four root classes, each mandatory:
+The root classes, each mandatory:
 
 | Class | Who provides it | What it is |
 |---|---|---|
 | **Execution stack** | runtime provider | The exact mapped segment `[low, high)` of the stack the current execution context runs on. The collector requires `low <= SP < high` and scans `[SP, high)`. |
 | **Registers** | the manager, inside its collect frame | Every live register value, spilled into the frame being scanned. |
 | **Image globals** | runtime provider | Every writable segment of the main image, discovered once at startup. |
-| **Runtime roots** | runtime provider | Enumerated ranges of runtime memory that can reference the heap: today the owning process's raise record (gate-on) or the image raise record (gate-off). |
+| **Runtime roots** | runtime provider | Enumerated ranges of runtime memory that belong to the owning context and can reference the heap: the process's raise record (gate-on) or the image raise record (gate-off). |
+| **List and map buffers** | runtime provider | The buffers of lists and maps. With the gate on they are objects of the process's heap. With it off they came from the C allocator, where no collector finds what they hold (#508); until that is fixed the class has no provider there and the selection is refused. |
 
 **II. Admission before execution.** A traced manager is selectable for a target and execution model only when
 both of these hold:
 - every class has a provider there (one predicate, §5.1);
-- the manager declares core ABI ≥ 1.2, the root-contract minor.
+- the manager declares core ABI ≥ 1.3, the root-contract minor.
 
 The check runs at four points, all before user code:
 - the build (driver): manifest and per-spawn selections, native and cross, gate on and off;
@@ -251,7 +253,7 @@ returns to the user with the evidence (Q7a). It does not grow into B or C silent
 The canonical table lives in `src/memory/abi.zig`:
 
 ```zig
-pub const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots };
+pub const RootClass = enum(u5) { execution_stack, registers, image_globals, runtime_roots, list_and_map_buffers };
 pub const RootClassSet = std.EnumSet(RootClass);
 pub const ExecutionModel = enum { image_thread, process_fibers }; // gate off / gate on
 pub const traced_root_contract_abi_minor: u16 = 2;
@@ -266,16 +268,21 @@ pub fn tracedRootSupport(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag, abi: 
 | registers | aarch64 or x86_64 (the spill of §4.2) |
 | image_globals | darwin (Mach-O main-image load commands) or linux (`dl_iterate_phdr` over the main object's `PF_W` `PT_LOAD` segments, pending SP-5) |
 | runtime_roots | always |
+| list_and_map_buffers | `process_fibers`: always. `image_thread`: when the buffers come from the manager's heap (#508) |
 
-A TRACED selection is admitted only when all four classes are present **and** the manager's `abi_minor` is at
+A TRACED selection is admitted only when every class is present **and** the manager's `abi_minor` is at
 least `traced_root_contract_abi_minor`.
 - Rejected: windows (no TIB stack bounds, no COFF image walk), wasi (no machine stack), freestanding (no
   thread-stack query, no image walk), every other architecture.
 - The diagnostic (no stdlib manager names; this fixes `driver.zig:566`) reads:
   `<Manager> cannot be selected for <triple> with concurrency <on|off>: no root provider for <classes>; select a
   manager whose reclamation model is not TRACED`.
-- For a manager below ABI 1.2:
-  `<Manager> declares TRACED but not the root-provider contract (core ABI 1.2)`.
+- For a manager below ABI 1.3:
+  `<Manager> declares TRACED but not the root-provider contract (core ABI 1.3)`.
+- The contract is minor 3, not 2 as this document first had it: `docs/memory-manager-abi.md` already gives minor 2
+  another meaning (#145).
+- A manager that declares a newer minor than the compiler, the runtime or the kernel knows is refused, whatever its
+  reclamation model (ABI §2.1).
 
 The attestation uses `abi_minor` and not a descriptor:
 - the driver already reads it statically from `meta` into `ValidatedSection.abi_minor` (`driver.zig:2486-2490`);
@@ -301,13 +308,13 @@ Where the table is used:
 - **Spawn site.** `monomorphize.zig:5146-5155` already reports a resolver failure at `call_expr.span`. A Lane A
   micro-commit carries the driver's diagnostic text into that located error, so the user sees one message.
   - The resolver gains an out-parameter for that text; this is about 15 lines in a spine file.
-- **Runtime startup** (`runtime.zig` `zapMemoryStartup`): a TRACED manifest core with `abi_minor < 2` panics
-  with the ABI-1.2 diagnostic before user code. The comptime class set is always complete on admitted builds,
+- **Runtime startup** (`runtime.zig` `zapMemoryStartup`): a TRACED manifest core with `abi_minor < 3` panics
+  with the ABI-1.3 diagnostic before user code. The comptime class set is always complete on admitted builds,
   so the class check there is defense in depth.
 - **Kernel** (`abi.zig`):
   - `managerModelSoundOnTarget` is deleted.
   - `createProcessBinding` and `zap_proc_register_manager` (`1590-1599`) admit TRACED only with
-    `abi_minor >= 2`, an installed root provider, and the comptime class set for `process_fibers`.
+    `abi_minor >= 3`, an installed root provider, and the comptime class set for `process_fibers`.
   - Registration happens at startup (`runtime.zig` `concurrencyStartupForEntry`), so a stale traced per-spawn
     manager stops the image before user code.
 - **Mirrors.** The table cannot be imported across the self-contained module roots (the manager, the kernel and
@@ -322,7 +329,7 @@ Where the table is used:
   function. It covers every Appendix C.1 triple (mirroring fork `isSupportedTriple`) under both execution models.
   This follows the `target_caps.zig` single-source precedent (`target_caps.zig:405-440`).
 
-### 5.2 Root-provider ABI (core ABI 1.2)
+### 5.2 Root-provider ABI (core ABI 1.3)
 
 `ZapInitOptions` grows in place, as ABI §4.1 already prescribes (`docs/memory-manager-abi.md:394`):
 
@@ -330,7 +337,7 @@ Where the table is used:
 pub const ZapInitOptions = extern struct {
     size: u32,                               // @sizeOf as the caller built it
     reserved: u32,                           // 0
-    root_provider: ?*const ZapRootProviderV1, // 1.2: non-null for every init the runtime performs
+    root_provider: ?*const ZapRootProviderV1, // 1.3: non-null for every init the runtime performs
     stress_collection_stride: u32,           // Q4(a) only: 0 = normal policy
     _reserved_tail: u32,
 };
@@ -339,7 +346,7 @@ pub const ZapRootRangeV1 = extern struct { low: usize, high: usize };
 
 pub const ZapRootSetV1 = extern struct {
     size: u32,
-    provided: u32,                          // RootClassSet bits the provider filled
+    provided: u32,                          // RootClassSet bits the provider filled; it assigns the field
     execution_stack: ZapRootRangeV1,        // exact mapped segment of the executing fiber or thread
     image_globals: [*]const ZapRootRangeV1, // computed once at startup; immutable after
     image_global_count: usize,
@@ -362,6 +369,7 @@ pub const ZapRootRefusal = enum(u32) {
     foreign_execution_context = 1,
     stack_pointer_outside_segment = 2,
     root_class_unavailable = 3,
+    _, // a newer manager's reason; still a refusal
 };
 ```
 
@@ -374,7 +382,7 @@ Which files change:
 - The new test `src/memory/init_options_abi_test.zig` asserts that every mirror keeps `size@0` and `reserved@4`.
 
 Rules:
-- A 1.2 TRACED manager's `init` returns null when `options` is null, too small, or has no provider. The runtime
+- A 1.3 TRACED manager's `init` returns null when `options` is null, too small, or has no provider. The runtime
   then cannot create a traced heap without the contract.
 - There are two init call sites: `runtime.zig:4021` (the manifest or bootstrap context) and `abi.zig:627`
   (process contexts). Both pass options carrying the runtime's provider.
@@ -492,7 +500,7 @@ fn collect(gc: *GcContext) void {
 
 Each part:
 - **`CompleteRootCoverage`** has one private field. Its only constructor is `RootCoverage.complete()`, which
-  returns null unless all four classes are present. `sweep(gc, proof: CompleteRootCoverage)` is the only code that
+  returns null unless every class is present. `sweep(gc, proof: CompleteRootCoverage)` is the only code that
   frees a record. A guard test checks both facts (G9), and G2 runs every one of the 16 coverage subsets.
 - **Inclusive end.**
   - Records gain `requested_size`.
@@ -516,7 +524,7 @@ Each part:
 - **STAT.** The manager serves `ZapStatsCapabilityV1` (ABI §8.8). `heap_byte_count` reads an atomic mirror of
   `live_bytes`, because STAT is read cross-thread by introspection. `Process.heap_bytes()` then becomes evidence of
   reclamation (Z8).
-- **`abi_minor = 2`** in both `meta` and `core`, and `gcInit` requires the provider (§5.2).
+- **`abi_minor = 3`** in both `meta` and `core`, and `gcInit` requires the provider (§5.2).
 - **Refusal** never returns into the manager, so there is no non-sweeping state to bound. The heap is intact at
   refusal, and the refusal policy (Q2a) reclaims it wholesale at teardown.
 
@@ -640,7 +648,7 @@ kernel object never analyzes it.
 | K5 | `P0-09 execution: the previous context is restored after a quantum, a blocking phase and a migration` | RED | Restored |
 | K6 | `P0-09 roots: the provider refuses a manager context the current execution does not own` | RED | Refused |
 | K7 | `P0-09 roots: a process's runtime root ranges cover its raise record` (stash a box, force a collection, take) | RED: box swept | Box intact |
-| K8 | `P0-09 admission: a TRACED core below ABI 1.2 never gets a heap and its registration fails` | RED: spawns | Invalid pid; `manager_root_contract_missing` |
+| K8 | `P0-09 admission: a TRACED core below ABI 1.3 never gets a heap and its registration fails` | RED: spawns | Invalid pid; `manager_root_contract_missing` |
 | K9 | `P0-09 admission: the kernel's class set for process_fibers equals the canonical table` | RED: absent | Green |
 | K10 | `P0-09 raise: currentRaiseRecord resolves through the execution context on a core and on a pool thread` | Guard (P0-01 behavior) | Green after the re-base |
 | K11 | `P0-09 classification: every ProcessControlBlock and ProcessRecord field is classified` | RED | Green |
@@ -655,7 +663,7 @@ kernel object never analyzes it.
 | R3 | `P0-09 allocation: out-of-quantum allocation on a non-driver thread is a kernel invariant fault` (child-process harness; Q5a) | RED: falls back to bootstrap | Fault with the diagnostic |
 | R4 | `P0-09 startup: a traced manifest whose stack or global discovery fails stops before user code` | RED | Diagnostic and exit 1 |
 | D1 | `P0-09 admission: TRACED is refused for every tuple missing a root class` (all C.1 triples × both models) | RED: freestanding and musl accepted; message names managers | Exact class-based diagnostics |
-| D2 | `P0-09 admission: a TRACED manager below ABI 1.2 is refused on the compile path and on the cached-sidecar path` | RED | Refused on both |
+| D2 | `P0-09 admission: a TRACED manager below ABI 1.3 is refused on the compile path and on the cached-sidecar path` | RED | Refused on both |
 | D3 | `P0-09 admission: the native host is evaluated, not skipped` | RED (`driver.zig:554`) | Evaluated |
 | D4 | `traced_root_matrix_test.zig: every mirror agrees with tracedRootSupport` | RED | Green |
 | D5 | `init_options_abi_test.zig: every ZapInitOptions mirror keeps the v1.0 prefix` | RED: absent | Green |
@@ -775,7 +783,7 @@ Agents run these; none goes through `zig build zir-test`. Each cell deletes `~/.
 | CP1a Spike | 2 | SP-1 to SP-6 (§4.3); decision record | `tmp/analysis/p0-09-spike/**` only | no | B (SP-1 to SP-3), C (SP-4 to SP-6) |
 | CP1b Reds | 2.5 | G1-G11, K1-K12, R1-R4, D1-D5, C1-C6, Z1-Z9, the socket-peer suite, S1-S6, the T-G2 guard. Base red counts recorded. Also the `bench/gc-roots/` harness (§10), so the base can be measured with the same code. | `src/memory/gc/manager.zig` (tests), `src/runtime/concurrency/{abi,scheduler,process,adversarial_stress,concurrency}.zig` (tests), `src/runtime/concurrency/gc_root_stress.zig` (new), `build.zig` (kernel-test import), `src/runtime.zig` and `src/runtime_os/posix.zig` (tests), `src/memory/driver.zig` (tests), `src/memory/{traced_root_matrix,init_options_abi}_test.zig` (new), `tools/{gc_sweep_gate,runtime_heap_reference}_guard_test.zig`, `test/gc_root_coverage_test.zap`, `test/concurrency/{gc_process_roots,gc_socket_peer}_test.zap`, `script_fixtures/run_gc_root_proof.sh`, `script_fixtures/gc_root_proof/**`, `bench/gc-roots/**` | no | B (unit, kernel, runtime), C (Zest, fixtures, guards, bench) |
 | CP2 Admission | 2.5 | The canonical table; `admitManagerSelection` replaces `enforceManagerTargetSupport`; `gate_target_support` deleted; `execution_model` in `ResolveOptions` and on every `main.zig` path; the runtime_os caps fields; kernel `createProcessBinding` and `zap_proc_register_manager` admission; `managerModelSoundOnTarget` deleted; runtime startup check; the located spawn-site message; the drift test. Under Q1(a), the `process_fibers` execution-stack entry is false until CP3, so TRACED under gate on is rejected. Greens: D1-D4, K8, K9, S2, S3, S5. | `src/memory/abi.zig`, `src/memory/driver.zig`, `src/main.zig`, `src/runtime_os/{posix,windows,wasi}.zig`, `src/runtime/concurrency/abi.zig`, `src/runtime.zig`, `src/monomorphize.zig` (Lane A micro-commit), `src/concurrency_driver.zig` (mirror export only) | **yes** (monomorphize micro-commit only) | B (+A micro-commit) |
-| CP3 Provider ABI and execution publication | 3.5 | `ZapInitOptions` 1.2 and `ZapRootProviderV1`/`ZapRootSetV1` (canonical and three mirrors); `ExecutionContext` with `enterExecution`/`leaveExecution`; `runQuantum`/`runBlockingPhase`; `blocking_phase_process` deleted and `currentRaiseRecord` re-based; `zap_proc_execution_roots`, `zap_proc_install_root_provider`, `zap_proc_publish_driver_execution`; the runtime `RootProvider` and `ImageExecution`; the startup ordering; the seam's `threadStackSegment`/`imageWritableRanges`; both init sites pass options; the table's fiber entry becomes true. Greens: K1-K7, K10, R1, R2, R4, D5. | `src/memory/abi.zig`, `src/runtime.zig`, `src/runtime_os/{posix,windows,wasi}.zig`, `src/runtime/concurrency/{process,scheduler,abi}.zig`, `docs/memory-manager-abi.md` §4.1 and §4.8 (new) | no | B |
+| CP3 Provider ABI and execution publication | 3.5 | `ZapInitOptions` 1.3 and `ZapRootProviderV1`/`ZapRootSetV1` (canonical and three mirrors); `ExecutionContext` with `enterExecution`/`leaveExecution`; `runQuantum`/`runBlockingPhase`; `blocking_phase_process` deleted and `currentRaiseRecord` re-based; `zap_proc_execution_roots`, `zap_proc_install_root_provider`, `zap_proc_publish_driver_execution`; the runtime `RootProvider` and `ImageExecution`; the startup ordering; the seam's `threadStackSegment`/`imageWritableRanges`; both init sites pass options; the table's fiber entry becomes true. Greens: K1-K7, K10, R1, R2, R4, D5. | `src/memory/abi.zig`, `src/runtime.zig`, `src/runtime_os/{posix,windows,wasi}.zig`, `src/runtime/concurrency/{process,scheduler,abi}.zig`, `docs/memory-manager-abi.md` §4.1 and §4.8 (new) | no | B |
 | CP4 Collector proof | 3 | §5.4 in full: the spill; provider consumption; coverage, proof and sweep; inclusive end; overflow recovery; shared loads; poisoning; STAT; `abi_minor` 2; deletions. Greens: G1-G11, C1-C6, Z1-Z9, the socket peer, S1, K12. | `src/memory/gc/manager.zig`, `lib/memory/gc.zap` (`@doc` roots section) | no | B |
 | CP5 Non-stack roots, guards, owner-only contexts | 1.5 | K11 field classification; T-G2; the `currentManagerContext` discipline (Q5a); CP5 audits recorded with evidence. Greens: K11, T-G2, R3. | `src/runtime/concurrency/{process,scheduler}.zig` (tests), `src/runtime.zig`, `tools/runtime_heap_reference_guard_test.zig` | no | B (+C guard) |
 | CP6 Stress seam and matrix | 3 | The Q4 seam through `ZapInitOptions`; S4 over the per-suite recipe; seed sweeps; Rosetta cells; cross-builds (S6); cache cells; `run_custom_manager_proof.sh` refresh | `src/runtime.zig` (seam read), `src/memory/gc/manager.zig` (stride and quarantine), `script_fixtures/**`, evidence | no | B + C |

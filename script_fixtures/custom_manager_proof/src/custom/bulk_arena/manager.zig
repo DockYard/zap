@@ -40,13 +40,11 @@
 //!
 //! ## Self-contained convention (spec section 11.1.1)
 //!
-//! Compiled by the Zig-fork primitive `zap_fork_compile_zig_to_object`, so it
-//! imports only `std` and `builtin` and redeclares the ABI v1.0 extern struct
-//! shapes locally. The `comptime` size/offset asserts catch drift from the
-//! canonical definitions in `src/memory/abi.zig`. All its storage comes from
-//! `page_allocator`. The driver validates a manager as an object that is
-//! compiled without libc, so the one libc function it uses is declared without
-//! a library name; every Zap binary links libc.
+//! The Zig-fork primitive `zap_fork_compile_zig_to_object` takes no Zig
+//! packages, so this file imports only `std` and `builtin` and redeclares the
+//! ABI v1.0 extern struct shapes locally. The `comptime` size/offset asserts
+//! catch drift from the canonical definitions in `src/memory/abi.zig`. All its
+//! storage comes from `page_allocator`, which maps pages straight from the OS.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -187,8 +185,6 @@ const BulkArenaContext = struct {
 
 var heap_count = std.atomic.Value(usize).init(0);
 
-extern fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
-
 /// `ctx` as one of this manager's contexts. Another manager's context is a
 /// defect of the caller: this manager would use the other one's state as its
 /// own.
@@ -231,7 +227,7 @@ fn bulkArenaInit(options: ?*const ZapInitOptions) callconv(.c) ?*anyopaque {
 /// whole-program-lifetime reclamation that defines BULK_OR_NEVER.
 fn bulkArenaDeinit(ctx: *anyopaque) callconv(.c) void {
     const arena_ctx = ownContext(ctx);
-    if (getenv("BULK_ARENA_REPORT") != null) {
+    if (std.c.getenv("BULK_ARENA_REPORT") != null) {
         std.debug.print("bulk-arena: heap {d}: {d} blocks\n", .{ arena_ctx.heap_number, arena_ctx.allocation_count });
     }
     var maybe_chunk = arena_ctx.head;

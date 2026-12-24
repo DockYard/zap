@@ -96,6 +96,7 @@ const blob_module = @import("blob.zig");
 const observability_module = @import("observability.zig");
 const socket_table = @import("socket_table.zig");
 const socket_io = @import("socket_io.zig");
+const root_provider_abi = @import("root_provider_abi.zig");
 
 /// Process identifier — the generational pid of `pid_table.zig` (plan
 /// Phase 1 item 1.2, locked design decision 4): `{slot, generation,
@@ -224,9 +225,11 @@ pub fn refreshReductionCounter() void {
 /// location beats the Phase-2 ambient `zap_proc_current()` per-allocation
 /// lookup (a call) — measured in `docs/concurrency-bench-results.md` § OQ1;
 /// full register/parameter threading is the J2 monomorphization ceiling. The
-/// runtime seeds this with its bootstrap context (`concurrencyStartupForEntry`)
-/// so out-of-quantum allocations (startup, atexit) resolve a valid heap even
-/// though no process is current. `pub export` for the same cross-object
+/// driver's execution context publishes the runtime's bootstrap binding here
+/// (`publishDriverExecution`, P0-09) so out-of-quantum allocations (startup,
+/// atexit) resolve a valid heap even though no process is current. Written
+/// only by the execution-context publication below, so it always equals
+/// `current_execution.binding`. `pub export` for the same cross-object
 /// linkage reason as `zap_proc_reductions_budget`; unreferenced (and thus
 /// costless) with the concurrency gate OFF — the runtime reads it only under
 /// the comptime gate (plan §3 zero-cost guarantee).
@@ -683,14 +686,124 @@ pub const RaiseRecord = struct {
     }
 };
 
-/// The process whose `Process.blocking` operation this thread is running, or
-/// null. Published by the blocking pool thread for the duration of one
-/// blocking phase (`Scheduler.runBlockingPhase`), next to the manager context
-/// it already publishes: on a pool thread no core is running the process, so
-/// this is how kernel lookups of "the current process" (the raise record)
-/// resolve there. Per-thread by construction — each pool thread runs one
-/// blocking phase at a time.
-pub threadlocal var blocking_phase_process: ?*ProcessControlBlock = null;
+// ---------------------------------------------------------------------------
+// Execution-context publication (P0-09; `docs/memory-manager-abi.md` §4.8)
+//
+// What an OS thread is executing right now. A tracing collector bounds its
+// stack scan by the exact segment of the stack its execution context runs
+// on, and may collect only the heap that context owns; the root provider
+// reads both from here. The kernel resolves "the current process" here too
+// (the raise record), on a core and on a blocking-pool thread alike.
+//
+// One writer per thread: `enterExecution`/`leaveExecution`, which the
+// scheduler calls around every core quantum and every blocking phase, and
+// `publishDriverExecution` on the driver thread at startup. They are also
+// the only writers of `zap_proc_active_arc_context`, which therefore always
+// equals `current_execution.binding` — the allocation hot path keeps reading
+// that one TLS word. The segment and the process are read only on the thread
+// that published them; a PCB's fiber stack is fixed for the process's life,
+// so a migration or a blocking phase changes the thread, never the segment.
+// ---------------------------------------------------------------------------
+
+/// What kind of code an OS thread is executing.
+pub const ExecutionKind = enum(u8) {
+    /// Nothing the kernel published: a foreign thread, a core or pool thread
+    /// between quanta. Such a thread owns no heap.
+    none,
+    /// The driver thread outside any quantum (startup, between quanta,
+    /// atexit), on its OS stack, owning the runtime's bootstrap heap.
+    driver,
+    /// A core running one quantum of a process on the process's fiber.
+    core_quantum,
+    /// A blocking-pool thread running a process's `Process.blocking`
+    /// operation on the process's fiber.
+    blocking_phase,
+};
+
+/// The execution context of one OS thread (see the section comment above).
+pub const ExecutionContext = struct {
+    kind: ExecutionKind,
+    /// The process whose code runs (`core_quantum`, `blocking_phase`), else
+    /// null.
+    process: ?*ProcessControlBlock,
+    /// The manager binding of the heap this context owns (a process's
+    /// `manager.manager_state`, or the runtime's bootstrap binding for the
+    /// driver), else null. Equals `zap_proc_active_arc_context`.
+    binding: ?*anyopaque,
+    /// The exact `[low, high)` segment of the stack this thread runs on: the
+    /// process's fiber usable stack, or the driver's OS thread stack (empty
+    /// when the runtime discovered none).
+    segment: root_provider_abi.ZapRootRangeV1,
+
+    /// A thread that executes nothing the kernel published.
+    pub const none: ExecutionContext = .{
+        .kind = .none,
+        .process = null,
+        .binding = null,
+        .segment = .empty,
+    };
+
+    /// A core running a quantum of `process`.
+    pub fn coreQuantum(process: *ProcessControlBlock) ExecutionContext {
+        return .{
+            .kind = .core_quantum,
+            .process = process,
+            .binding = process.manager.manager_state,
+            .segment = process.fiberSegment(),
+        };
+    }
+
+    /// A blocking-pool thread running `process`'s blocking operation.
+    pub fn blockingPhase(process: *ProcessControlBlock) ExecutionContext {
+        return .{
+            .kind = .blocking_phase,
+            .process = process,
+            .binding = process.manager.manager_state,
+            .segment = process.fiberSegment(),
+        };
+    }
+};
+
+/// The calling thread's execution context.
+pub threadlocal var current_execution: ExecutionContext = ExecutionContext.none;
+
+/// Make `next` the calling thread's execution context and return the one it
+/// replaces, which the caller hands back to `leaveExecution`. Also publishes
+/// `next.binding` as `zap_proc_active_arc_context`.
+pub fn enterExecution(next: ExecutionContext) ExecutionContext {
+    const previous = current_execution;
+    current_execution = next;
+    zap_proc_active_arc_context = next.binding;
+    return previous;
+}
+
+/// Restore the execution context `enterExecution` returned.
+pub fn leaveExecution(previous: ExecutionContext) void {
+    current_execution = previous;
+    zap_proc_active_arc_context = previous.binding;
+}
+
+/// Publish the calling thread as the driver: outside any quantum it runs on
+/// its OS stack `segment` and owns the bootstrap heap bound by
+/// `bootstrap_binding`. Called once, on the thread that runs startup, before
+/// any other allocation; a thread already executing a quantum or a blocking
+/// phase is never the driver (a kernel invariant).
+pub fn publishDriverExecution(segment: root_provider_abi.ZapRootRangeV1, bootstrap_binding: *anyopaque) void {
+    switch (current_execution.kind) {
+        .none, .driver => {},
+        .core_quantum, .blocking_phase => {
+            @branchHint(.cold);
+            @panic("kernel invariant: the driver execution context was published from inside a process quantum or blocking phase");
+        },
+    }
+    current_execution = .{
+        .kind = .driver,
+        .process = null,
+        .binding = bootstrap_binding,
+        .segment = segment,
+    };
+    zap_proc_active_arc_context = bootstrap_binding;
+}
 
 /// The process control block (plan §3). One per process; owned by the
 /// kernel. Field order groups the scheduler-hot fields (state, budget,
@@ -878,6 +991,13 @@ pub const ProcessControlBlock = struct {
     /// which returns its trace buffer to the pool.
     raise_record: RaiseRecord,
 
+    /// The runtime memory of this process that can reference its heap — the
+    /// runtime-roots class of a traced heap (P0-09): today exactly its raise
+    /// record, whose box is referenced only from here between stash and
+    /// take. Computed at `init` (the PCB is pinned from then on), so it is
+    /// immutable for the incarnation and read without synchronization.
+    runtime_root_ranges: [1]root_provider_abi.ZapRootRangeV1,
+
     /// Assemble a PCB IN PLACE — at its final address, which the mailbox
     /// pins from this call on (its empty state references its embedded
     /// stub envelope; `register` already required the same pinning) —
@@ -914,6 +1034,20 @@ pub const ProcessControlBlock = struct {
         process.socket_last_recv_truncated = 0;
         process.socket_last_recv_datagram_len = 0;
         process.raise_record = .empty;
+        process.runtime_root_ranges = .{root_provider_abi.ZapRootRangeV1.ofObject(&process.raise_record)};
+    }
+
+    /// The exact `[low, high)` usable segment of this process's fiber stack:
+    /// the guard region excluded, the initial top included. Fixed for the
+    /// process's life.
+    pub fn fiberSegment(process: *const ProcessControlBlock) root_provider_abi.ZapRootRangeV1 {
+        const usable = process.fiber.stack.usable();
+        return .{ .low = @intFromPtr(usable.ptr), .high = process.fiber.stack.top() };
+    }
+
+    /// The runtime-roots ranges of this process (see `runtime_root_ranges`).
+    pub fn runtimeRootRanges(process: *const ProcessControlBlock) []const root_provider_abi.ZapRootRangeV1 {
+        return &process.runtime_root_ranges;
     }
 
     /// Creation seam (Phase 1.4 spawn path): acquire a pid-table slot

@@ -63,14 +63,10 @@
 //!
 //! ### Why `page_allocator` and not `c_allocator`?
 //!
-//! The fork primitive `zap_fork_compile_zig_to_object` builds this
-//! file with `link_libc = false` (see `~/projects/zig/src/zir_api.zig`'s
-//! `compileToObjectImpl` — the `Compilation.Config.resolve` call pins
-//! `link_libc = false` for object-mode output). `c_allocator` requires
-//! libc; `page_allocator` makes a direct `mmap` syscall on POSIX and
-//! `NtAllocateVirtualMemory` on Windows, neither of which depends on
-//! libc startup. Both `Memory.Arena` and `Memory.ARC` follow
-//! the same convention.
+//! `page_allocator` maps whole pages straight from the OS (`mmap` on
+//! POSIX, `NtAllocateVirtualMemory` on Windows), so the manager depends
+//! on neither the C heap nor libc startup. Both `Memory.Arena` and
+//! `Memory.ARC` follow the same convention.
 
 const std = @import("std");
 const builtin = @import("builtin");

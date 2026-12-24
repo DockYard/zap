@@ -568,7 +568,7 @@ const MonomorphContext = struct {
     /// the specialization as non-raising, codegen drops its `error{ZapRaise}!T`
     /// return ABI, and a caller that catches the raise fails to compile
     /// (`expected T, found error{ZapRaise}`). Single-arity stdlib generics like
-    /// `List.head!` were the trigger: the same-named instance `List_head!__i64`
+    /// `List.head!` were the trigger: the instance `List:head!__i64`
     /// lost the row.
     ///
     /// The owning struct is needed (not just a precomputed key) because a
@@ -711,9 +711,9 @@ const MonomorphContext = struct {
         var prefix_buf: ?[]const u8 = null;
         defer if (prefix_buf) |buf| self.allocator.free(buf);
         const prefix: ?[]const u8 = if (struct_name) |sn| blk: {
-            const joined = try sn.joinedWith(self.allocator, self.interner, ".");
-            prefix_buf = joined;
-            break :blk joined;
+            const packed_prefix = try sn.symbolPrefix(self.allocator, self.interner);
+            prefix_buf = packed_prefix;
+            break :blk packed_prefix;
         } else null;
         return try self.store.raisesRowKeyString(prefix, self.interner.get(method_name_id), arity);
     }
@@ -1448,16 +1448,16 @@ const MonomorphContext = struct {
             for (mod.functions) |*group| {
                 if (group.id != group_id) continue;
                 if (mod.name.parts.len == 0) return null;
-                // The FULL underscore-joined struct name — this is the
-                // defining struct's MODULE identity (`Stage.Map` →
-                // `Stage_Map`), consumed as `@import("<struct_name>")` by
-                // the vtable-instance renderer. The last part alone
-                // (`Map`) names no module for a namespaced struct.
-                const joined_module_name = mod.name.joinedWith(self.allocator, self.interner, "_") catch return null;
+                // The defining struct's packed symbol prefix (`Stage.Map`,
+                // `Probe.Entry__Cell`) — its native module, where its (and
+                // its impls') specialized functions are emitted, consumed
+                // as `@import("<struct_name>")` by the vtable-instance
+                // renderer.
+                const module_name = mod.name.symbolPrefix(self.allocator, self.interner) catch return null;
                 return .{
                     .group = group,
                     .struct_idx = mod_idx,
-                    .struct_name = joined_module_name,
+                    .struct_name = module_name,
                 };
             }
         }
@@ -2465,49 +2465,13 @@ const MonomorphContext = struct {
     }
 
     /// Resolve a named cross-struct call (e.g., List.head) to a function group ID
-    /// by searching all structs in the HIR program.
-    /// True when `mod_name` (a possibly multi-segment struct name such as
-    /// `Zap.CombinatorFactory`) is the struct addressed by `qualifier`, the
-    /// textual `struct_name` carried on a `hir.NamedCall`. A cross-struct
-    /// call's qualifier is produced by the HIR builder's `structNameToString`
-    /// (segments joined with `_`, e.g. `Zap_CombinatorFactory`), but a call
-    /// may also be qualified by the bare last segment or by the canonical
-    /// dotted form. Mirror `HirBuilder.structNameMatchesCallQualifier` so the
-    /// monomorphizer resolves cross-struct calls to multi-segment user structs
-    /// identically to the HIR layer — without this, a generic method addressed
-    /// as `Zap_Foo.method` never matches `mod.name.parts == ["Zap", "Foo"]`
-    /// (whose last segment is `Foo`), so the call is never specialized and the
-    /// caller emits a reference to a function that is never produced.
-    fn structNameMatchesQualifier(self: *const MonomorphContext, mod_name: ast.StructName, qualifier: []const u8) Allocator.Error!bool {
-        if (mod_name.parts.len == 0) return false;
-
-        const last_part = self.interner.get(mod_name.parts[mod_name.parts.len - 1]);
-        if (std.mem.eql(u8, last_part, qualifier)) return true;
-
-        // Single-segment names are fully covered by the last-part check above.
-        if (mod_name.parts.len == 1) return false;
-
-        const underscore_joined = try mod_name.joinedWith(self.allocator, self.interner, "_");
-        defer self.allocator.free(underscore_joined);
-        if (std.mem.eql(u8, underscore_joined, qualifier)) return true;
-
-        const dotted = try mod_name.joinedWith(self.allocator, self.interner, ".");
-        defer self.allocator.free(dotted);
-        if (std.mem.eql(u8, dotted, qualifier)) return true;
-
-        return false;
-    }
-
+    /// by searching the HIR program for the struct whose full name the call
+    /// carries (`hir.NamedCall.struct_name`).
     fn resolveNamedCall(self: *const MonomorphContext, nc: hir.NamedCall, arity: u32) Allocator.Error!?u32 {
         const target_struct = nc.struct_name orelse return null;
         var defaults_covered_group_id: ?u32 = null;
         for (self.program.structs) |mod| {
-            // Check if this struct's name matches the target. The qualifier may
-            // be the bare last segment, the `_`-joined form (the HIR builder's
-            // `structNameToString` output for cross-struct calls), or the
-            // canonical dotted form — match all three for multi-segment user
-            // structs (e.g. `Zap.CombinatorFactory`).
-            if (!try self.structNameMatchesQualifier(mod.name, target_struct)) continue;
+            if (!mod.name.symbolPrefixEquals(self.interner, target_struct)) continue;
             // Search for the function by name and arity: the family of the
             // call's own arity, else one whose trailing parameters the call
             // leaves to their defaults (the resolution the ZIR backend fills
@@ -3513,22 +3477,19 @@ const MonomorphContext = struct {
             });
         }
 
-        // Include source struct name in the mangled specialization name to prevent
-        // name collisions. Without this, List.empty?__i64 and Enum.empty?__i64
-        // produce the same local_name in the calling struct, causing the ZIR builder's
-        // deduplication to remove one — the surviving function then calls itself.
+        // A specialization goes to the struct that calls it, beside those of
+        // other structs' functions, and only one function of each name is
+        // emitted there. So its name holds the full name of the struct that
+        // declares the function. `:` is in no name, and `.` stays out:
+        // `TypeStore.raisesRowKeyString` relies on a function name without it.
         const base_name = self.interner.get(group.name);
-        const source_struct_prefix = blk: {
+        const containing_struct_name: ?ast.StructName = blk: {
             for (self.program.structs) |mod| {
                 for (mod.functions) |*g| {
-                    if (g.id == group.id) {
-                        if (mod.name.parts.len > 0) {
-                            break :blk self.interner.get(mod.name.parts[mod.name.parts.len - 1]);
-                        }
-                    }
+                    if (g.id == group.id and mod.name.parts.len > 0) break :blk mod.name;
                 }
             }
-            break :blk "";
+            break :blk null;
         };
         // A one-clause specialization of a multi-clause overload is named for
         // its clause: two clauses may bind the same type arguments.
@@ -3537,11 +3498,12 @@ const MonomorphContext = struct {
         else
             base_name;
         defer if (cloned_clauses.len < group.clauses.len) self.allocator.free(clause_base_name);
-        const qualified_base = if (source_struct_prefix.len > 0)
-            try std.fmt.allocPrint(self.allocator, "{s}_{s}", .{ source_struct_prefix, clause_base_name })
-        else
-            clause_base_name;
-        defer if (source_struct_prefix.len > 0) self.allocator.free(qualified_base);
+        const qualified_base = if (containing_struct_name) |struct_name| qualified: {
+            const struct_path = try struct_name.joinedWith(self.allocator, self.interner, ":");
+            defer self.allocator.free(struct_path);
+            break :qualified try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ struct_path, clause_base_name });
+        } else clause_base_name;
+        defer if (containing_struct_name != null) self.allocator.free(qualified_base);
 
         const mangled_str = try mangleName(self.allocator, qualified_base, self.store, type_args);
         defer self.allocator.free(mangled_str);
@@ -3556,6 +3518,11 @@ const MonomorphContext = struct {
             .captures = group.captures,
             .clauses = try new_clauses.toOwnedSlice(self.allocator),
             .fallback_parent = group.fallback_parent,
+            .source_name = group.source_name orelse group.name,
+            // The struct declaring the origin group, whichever struct the
+            // derived group is placed in: a cross-struct specialization goes
+            // to its calling struct.
+            .source_struct = group.source_struct orelse containing_struct_name,
         };
     }
 
@@ -5116,7 +5083,7 @@ fn recordManagedSpawnSite(
     const entry_arg = call.args[0].expr;
     const options_arg = call.args[1].expr;
 
-    const entry_group_id = extractSpawnEntryGroup(allocator, program, interner, entry_arg) orelse {
+    const entry_group_id = extractSpawnEntryGroup(program, interner, entry_arg) orelse {
         try errors.append(allocator, .{
             .message = try allocator.dupe(u8, "Process.spawn entry must be a named (or capture-less) zero-parameter function"),
             .span = call_expr.span,
@@ -5199,7 +5166,7 @@ fn spawnEntryClosure(entry_arg: *const hir.Expr) ?hir.ClosureCreate {
 /// wrapper (`fn() { RealStruct.real_fn() }`), whose forwarding call names the
 /// real entry (the wrapper itself is a nested group `specializeSpawnManagers`
 /// cannot see, so the real, findable entry is what the spec must carry).
-fn extractSpawnEntryGroup(allocator: Allocator, program: *const hir.Program, interner: *ast.StringInterner, entry_arg: *const hir.Expr) ?u32 {
+fn extractSpawnEntryGroup(program: *const hir.Program, interner: *const ast.StringInterner, entry_arg: *const hir.Expr) ?u32 {
     const closure = spawnEntryClosure(entry_arg) orelse return null;
     if (findGroupInProgram(program, closure.function_group_id) != null) return closure.function_group_id;
     // Nested eta-wrapper: peer into its forwarding call.
@@ -5208,14 +5175,14 @@ fn extractSpawnEntryGroup(allocator: Allocator, program: *const hir.Program, int
             if (stmt == .function_group and stmt.function_group.id == closure.function_group_id) {
                 const wrapper = stmt.function_group;
                 if (wrapper.clauses.len == 0) return null;
-                return forwardingCallGroup(allocator, program, interner, wrapper.clauses[0].body);
+                return forwardingCallGroup(program, interner, wrapper.clauses[0].body);
             }
         }
     }
     return null;
 }
 
-fn forwardingCallGroup(allocator: Allocator, program: *const hir.Program, interner: *ast.StringInterner, body: *const hir.Block) ?u32 {
+fn forwardingCallGroup(program: *const hir.Program, interner: *const ast.StringInterner, body: *const hir.Block) ?u32 {
     for (body.stmts) |stmt| {
         const expr = switch (stmt) {
             .expr => |e| e,
@@ -5226,7 +5193,7 @@ fn forwardingCallGroup(allocator: Allocator, program: *const hir.Program, intern
             switch (expr.kind.call.target) {
                 .direct => |dc| return dc.function_group_id,
                 .dispatch => |dp| return dp.function_group_id,
-                .named => |nc| return resolveNamedCallGroup(allocator, program, interner, nc),
+                .named => |nc| return resolveNamedCallGroup(program, interner, nc),
                 else => {},
             }
         }
@@ -5234,21 +5201,13 @@ fn forwardingCallGroup(allocator: Allocator, program: *const hir.Program, intern
     return null;
 }
 
-fn resolveNamedCallGroup(allocator: Allocator, program: *const hir.Program, interner: *ast.StringInterner, nc: hir.NamedCall) ?u32 {
+fn resolveNamedCallGroup(program: *const hir.Program, interner: *const ast.StringInterner, nc: hir.NamedCall) ?u32 {
     const struct_name = nc.struct_name orelse return null;
     for (program.structs) |mod| {
-        // `joinedWith` always allocates (single-segment names dup), so both
-        // forms are freeable uniformly. A `NamedCall.struct_name` produced by
-        // the HIR builder carries the SANITIZED module name for dotted
-        // structs (`structNameToString` joins with `_` —
-        // `Concurrency_ArenaServerTest`), while other producers carry the
-        // dotted surface form; accept both, mirroring
-        // `structNameMatchesCallQualifier`.
-        const dotted = mod.name.joinedWith(allocator, interner, ".") catch return null;
-        defer allocator.free(dotted);
-        const sanitized = mod.name.joinedWith(allocator, interner, "_") catch return null;
-        defer allocator.free(sanitized);
-        if (!std.mem.eql(u8, dotted, struct_name) and !std.mem.eql(u8, sanitized, struct_name)) continue;
+        // A `NamedCall.struct_name` is the struct's packed symbol prefix
+        // (the HIR builder's `structNameToString`: `Concurrency.ArenaServerTest`,
+        // `Foo__Bar`), the one struct-name encoding.
+        if (!mod.name.symbolPrefixEquals(interner, struct_name)) continue;
         for (mod.functions) |group| {
             if (std.mem.eql(u8, interner.get(group.name), nc.name)) return group.id;
         }
@@ -6186,103 +6145,85 @@ test "a boxed instantiation no clause admits is skipped, not an error" {
     try std.testing.expectEqual(@as(usize, 0), result.errors.len);
 }
 
-test "structNameMatchesQualifier preserves multi-segment match and no-match semantics" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    const namespace_name = try interner.intern("Zap");
-    const struct_name = try interner.intern("CombinatorFactory");
-
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-
-    const program = hir.Program{
-        .structs = &.{},
-        .top_functions = &.{},
-        .protocols = &.{},
-        .impls = &.{},
-    };
-    var next_group_id: u32 = 1;
-    var ctx = initTestMonomorphContext(std.testing.allocator, &store, &interner, &program, &next_group_id);
-    defer deinitTestMonomorphContext(&ctx);
-
-    const parts = [_]ast.StringId{ namespace_name, struct_name };
-    const qualified_name = ast.StructName{
-        .parts = &parts,
-        .span = .{ .start = 0, .end = 0 },
-    };
-
-    try std.testing.expect(try ctx.structNameMatchesQualifier(qualified_name, "CombinatorFactory"));
-    try std.testing.expect(try ctx.structNameMatchesQualifier(qualified_name, "Zap_CombinatorFactory"));
-    try std.testing.expect(try ctx.structNameMatchesQualifier(qualified_name, "Zap.CombinatorFactory"));
-    try std.testing.expect(!try ctx.structNameMatchesQualifier(qualified_name, "Zap.Other"));
+test "a call runs the generic function of the struct its qualifier names in full" {
+    // The first struct's name ends in the second one's, which the call names
+    // in full. A lookup that took a struct by its last name part specialized
+    // the first struct's function, and the call ran it.
+    inline for (.{ "Pla_in", "Plain" }) |name| {
+        const source = "pub struct Zoo." ++ name ++ " {\n" ++
+            "  pub fn run(_value :: item) -> String { \"other\" }\n" ++
+            "}\n\n" ++
+            "pub struct " ++ name ++ " {\n" ++
+            "  pub fn run(_value :: item) -> String { \"own\" }\n" ++
+            "}\n\n" ++
+            "pub struct Demo {\n" ++
+            "  pub fn demo() -> String { " ++ name ++ ".run(1) }\n" ++
+            "}\n";
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var built = try buildHirForTest(arena.allocator(), source);
+        const result = try monomorphizeForTest(arena.allocator(), &built);
+        try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+        const call = try lastCallOfGroupForTest(built.program, built.interner, "demo");
+        const specialization = for (result.program.structs[2].functions) |*group| {
+            if (group.id == call.kind.call.target.direct.function_group_id) break group;
+        } else return error.TestGroupNotFound;
+        const declaring_struct = try specialization.source_struct.?.toDottedString(arena.allocator(), built.interner);
+        try std.testing.expectEqualStrings(name, declaring_struct);
+    }
 }
 
-test "structNameMatchesQualifier propagates multi-segment allocation failure" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    const namespace_name = try interner.intern("Zap");
-    const struct_name = try interner.intern("CombinatorFactory");
-
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-
-    const program = hir.Program{
-        .structs = &.{},
-        .top_functions = &.{},
-        .protocols = &.{},
-        .impls = &.{},
+test "specializations of two structs' generic functions never share a name" {
+    // One struct calls both functions for the same type, so both
+    // specializations go to that struct. Under one name only one of them is
+    // emitted, and both calls run it.
+    const FunctionOfStruct = struct { struct_name: []const u8, function_name: []const u8 };
+    const pairs = [_][2]FunctionOfStruct{
+        .{ .{ .struct_name = "East.Cache", .function_name = "owner" }, .{ .struct_name = "West.Cache", .function_name = "owner" } },
+        .{ .{ .struct_name = "Zoo.Cache", .function_name = "owner" }, .{ .struct_name = "Cache", .function_name = "owner" } },
+        .{ .{ .struct_name = "Zoo.Pla_in", .function_name = "run" }, .{ .struct_name = "Pla_in", .function_name = "run" } },
+        .{ .{ .struct_name = "Zoo.Pla_in", .function_name = "run" }, .{ .struct_name = "Zoo.Pla", .function_name = "in_run" } },
+        .{ .{ .struct_name = "Zoo_Pla", .function_name = "run" }, .{ .struct_name = "Zoo.Pla", .function_name = "run" } },
     };
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var next_group_id: u32 = 1;
-    var ctx = initTestMonomorphContext(failing_allocator.allocator(), &store, &interner, &program, &next_group_id);
-    defer deinitTestMonomorphContext(&ctx);
+    for (pairs) |pair| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        for (pair) |declared| {
+            try source.print(allocator,
+                \\pub struct {s} {{
+                \\  pub fn {s}(_value :: item) -> String {{ "text" }}
+                \\}}
+                \\
+                \\
+            , .{ declared.struct_name, declared.function_name });
+        }
+        try source.print(allocator,
+            \\pub struct Demo {{
+            \\  pub fn first() -> String {{ {s}.{s}(1) }}
+            \\  pub fn second() -> String {{ {s}.{s}(1) }}
+            \\}}
+            \\
+        , .{ pair[0].struct_name, pair[0].function_name, pair[1].struct_name, pair[1].function_name });
 
-    const parts = [_]ast.StringId{ namespace_name, struct_name };
-    const qualified_name = ast.StructName{
-        .parts = &parts,
-        .span = .{ .start = 0, .end = 0 },
-    };
-
-    try std.testing.expectError(
-        error.OutOfMemory,
-        ctx.structNameMatchesQualifier(qualified_name, "Zap.Other"),
-    );
-}
-
-test "resolveNamedCall propagates qualifier allocation failure" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    const namespace_name = try interner.intern("Zap");
-    const struct_name = try interner.intern("CombinatorFactory");
-
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-
-    const parts = [_]ast.StringId{ namespace_name, struct_name };
-    const structs = [_]hir.Struct{.{
-        .name = .{
-            .parts = &parts,
-            .span = .{ .start = 0, .end = 0 },
-        },
-        .scope_id = 0,
-        .functions = &.{},
-        .types = &.{},
-    }};
-    const program = hir.Program{
-        .structs = &structs,
-        .top_functions = &.{},
-        .protocols = &.{},
-        .impls = &.{},
-    };
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var next_group_id: u32 = 1;
-    var ctx = initTestMonomorphContext(failing_allocator.allocator(), &store, &interner, &program, &next_group_id);
-    defer deinitTestMonomorphContext(&ctx);
-
-    try std.testing.expectError(
-        error.OutOfMemory,
-        ctx.resolveNamedCall(.{ .struct_name = "Zap.Other", .name = "make" }, 0),
-    );
+        var built = try buildHirForTest(allocator, source.items);
+        const result = try monomorphizeForTest(allocator, &built);
+        try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+        var names: [2][]const u8 = undefined;
+        for (&names, [_][]const u8{ "first", "second" }) |*name, caller| {
+            const call = try lastCallOfGroupForTest(built.program, built.interner, caller);
+            name.* = for (result.program.structs[2].functions) |*group| {
+                if (group.id == call.kind.call.target.direct.function_group_id) break built.interner.get(group.name);
+            } else return error.TestGroupNotFound;
+        }
+        if (std.mem.eql(u8, names[0], names[1])) {
+            std.debug.print("{s}.{s} and {s}.{s} are both specialized as {s}\n", .{
+                pair[0].struct_name, pair[0].function_name, pair[1].struct_name, pair[1].function_name, names[0],
+            });
+            return error.TestSharedName;
+        }
+    }
 }
 
 test "cloneGroupWithSubs propagates source-qualified name allocation OOM" {
@@ -7739,6 +7680,42 @@ fn findGroupById(program: *const hir.Program, id: u32) ?*const hir.FunctionGroup
     return null;
 }
 
+test "sidecar-names: a memory-model clone carries its origin group's source name" {
+    // A clone is named `<origin>__mm_<model>` so its symbol is distinct, but
+    // its source identity is the origin's: a crash trace through a worker
+    // spawned under a non-default model must print `worker`, not
+    // `worker__mm_bulk_or_never`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = try TypeStore.init(allocator, &interner);
+
+    const helper = try spawnTestGroup(allocator, &interner, 2, "helper", try emptyBlock(allocator));
+    const entry = try spawnTestGroup(allocator, &interner, 1, "worker", try directCallBody(allocator, 2));
+    const groups = try allocator.alloc(hir.FunctionGroup, 2);
+    groups[0] = entry;
+    groups[1] = helper;
+    const program = hir.Program{ .structs = &.{}, .top_functions = groups };
+
+    var next_group_id: u32 = 3;
+    const plan = SpawnManagerPlan{
+        .manifest_model = .refcounted,
+        .specs = &[_]SpawnManagerSpec{.{ .entry_group_id = 1, .model = .bulk_or_never }},
+    };
+    const result = try specializeSpawnManagers(allocator, &program, &store, &next_group_id, &interner, plan);
+    try std.testing.expectEqual(@as(usize, 1), result.entry_specializations.len);
+
+    const entry_clone = findGroupById(&result.program, result.entry_specializations[0].specialized_group_id).?;
+    try std.testing.expect(std.mem.endsWith(u8, interner.get(entry_clone.name), "__mm_bulk_or_never"));
+    try std.testing.expectEqualStrings("worker", interner.get(entry_clone.source_name orelse return error.TestUnexpectedResult));
+    const helper_clone = findGroupById(&result.program, entry_clone.clauses[0].body.stmts[0].expr.kind.call.target.direct.function_group_id).?;
+    try std.testing.expectEqualStrings("helper", interner.get(helper_clone.source_name orelse return error.TestUnexpectedResult));
+    // An origin group is named by its source.
+    try std.testing.expectEqual(@as(?ast.StringId, null), findGroupById(&result.program, 1).?.source_name);
+}
+
 test "specializeSpawnManagers clones, tags, and redirects a two-function subgraph" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -8167,41 +8144,57 @@ test "collectAndSpecializeSpawnManagers rewires a managed spawn to spawn_process
     try std.testing.expectEqual(@as(i64, 1), arg1.kind.int_lit);
 }
 
-test "resolveNamedCallGroup accepts the HIR builder's sanitized dotted-struct module name" {
-    // The HIR builder's `structNameToString` joins a dotted struct name with
-    // `_` when it stamps `NamedCall.struct_name` — an eta-wrapped QUALIFIED
-    // spawn entry (`&Concurrency.ArenaServerTest.entry/0`) forwards through
-    // exactly such a named call. Resolution must accept that sanitized form
-    // alongside the dotted surface form; matching only the dotted join made
-    // every qualified managed-spawn entry unresolvable.
+test "module-naming: resolveNamedCallGroup names a struct by its packed symbol prefix" {
+    // The HIR builder stamps `NamedCall.struct_name` with the struct's packed
+    // symbol prefix (`structNameToString`: `Concurrency.ArenaServerTest`,
+    // `Foo__Bar`) — an eta-wrapped QUALIFIED spawn entry
+    // (`&Concurrency.ArenaServerTest.entry/0`) forwards through exactly such
+    // a named call. Resolution compares that one encoding: the old
+    // dot-or-underscore matching took `Concurrency_ArenaServerTest` for
+    // `Concurrency.ArenaServerTest` and never found an underscored struct.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var interner = ast.StringInterner.init(allocator);
 
-    const entry_group = try spawnTestGroup(allocator, &interner, 7, "worker_entry", try emptyBlock(allocator));
-    const groups = try allocator.alloc(hir.FunctionGroup, 1);
-    groups[0] = entry_group;
-    const parts = try allocator.alloc(ast.StringId, 2);
-    parts[0] = try interner.intern("Concurrency");
-    parts[1] = try interner.intern("ArenaServerTest");
-    const structs = try allocator.alloc(hir.Struct, 1);
+    const dotted_groups = try allocator.alloc(hir.FunctionGroup, 1);
+    dotted_groups[0] = try spawnTestGroup(allocator, &interner, 7, "worker_entry", try emptyBlock(allocator));
+    const underscored_groups = try allocator.alloc(hir.FunctionGroup, 1);
+    underscored_groups[0] = try spawnTestGroup(allocator, &interner, 8, "worker_entry", try emptyBlock(allocator));
+    const dotted_parts = try allocator.alloc(ast.StringId, 2);
+    dotted_parts[0] = try interner.intern("Concurrency");
+    dotted_parts[1] = try interner.intern("ArenaServerTest");
+    const underscored_parts = try allocator.alloc(ast.StringId, 1);
+    underscored_parts[0] = try interner.intern("Foo_Bar");
+    const structs = try allocator.alloc(hir.Struct, 2);
     structs[0] = .{
-        .name = .{ .parts = parts, .span = zero_span },
+        .name = .{ .parts = dotted_parts, .span = zero_span },
         .scope_id = 0,
-        .functions = groups,
+        .functions = dotted_groups,
+        .types = &.{},
+    };
+    structs[1] = .{
+        .name = .{ .parts = underscored_parts, .span = zero_span },
+        .scope_id = 0,
+        .functions = underscored_groups,
         .types = &.{},
     };
     const program = hir.Program{ .structs = structs, .top_functions = &.{} };
 
-    const sanitized = hir.NamedCall{ .struct_name = "Concurrency_ArenaServerTest", .name = "worker_entry" };
-    try std.testing.expectEqual(@as(?u32, 7), resolveNamedCallGroup(allocator, &program, &interner, sanitized));
-
     const dotted = hir.NamedCall{ .struct_name = "Concurrency.ArenaServerTest", .name = "worker_entry" };
-    try std.testing.expectEqual(@as(?u32, 7), resolveNamedCallGroup(allocator, &program, &interner, dotted));
+    try std.testing.expectEqual(@as(?u32, 7), resolveNamedCallGroup(&program, &interner, dotted));
 
-    const wrong = hir.NamedCall{ .struct_name = "Concurrency_OtherTest", .name = "worker_entry" };
-    try std.testing.expectEqual(@as(?u32, null), resolveNamedCallGroup(allocator, &program, &interner, wrong));
+    const underscored = hir.NamedCall{ .struct_name = "Foo__Bar", .name = "worker_entry" };
+    try std.testing.expectEqual(@as(?u32, 8), resolveNamedCallGroup(&program, &interner, underscored));
+
+    const flattened = hir.NamedCall{ .struct_name = "Concurrency_ArenaServerTest", .name = "worker_entry" };
+    try std.testing.expectEqual(@as(?u32, null), resolveNamedCallGroup(&program, &interner, flattened));
+
+    const unescaped = hir.NamedCall{ .struct_name = "Foo_Bar", .name = "worker_entry" };
+    try std.testing.expectEqual(@as(?u32, null), resolveNamedCallGroup(&program, &interner, unescaped));
+
+    const wrong = hir.NamedCall{ .struct_name = "Concurrency.OtherTest", .name = "worker_entry" };
+    try std.testing.expectEqual(@as(?u32, null), resolveNamedCallGroup(&program, &interner, wrong));
 }
 
 test "collectAndSpecializeSpawnManagers: no managed spawns is a byte-for-byte no-op" {
