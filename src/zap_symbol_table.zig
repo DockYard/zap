@@ -564,7 +564,7 @@ test "Builder.encode + Reader.init round-trip a small table" {
 
 test "Builder round-trips monomorphized parametric function names" {
     // The monomorphizer produces specialization names like
-    // `Demo_unbox__i64` and `Demo_unbox__String` (one per concrete
+    // `Demo:unbox(i64)` and `Demo:unbox(String)` (one per concrete
     // parametric instantiation). Each lands in the symbol-table as a
     // distinct entry whose mangled name carries the per-instantiation
     // suffix and whose Zap-local name reconstructs the source

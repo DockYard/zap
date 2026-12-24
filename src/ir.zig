@@ -6898,7 +6898,7 @@ pub const IrBuilder = struct {
         // FCC Phase 2 — a call whose result ZigType is `.protocol_box`
         // returns an OWNED boxed existential (the callee transfers the box;
         // a function returning `fn(i64) -> i64` lowers it to
-        // `.protocol_box(Callable_…)` and its result convention is owned).
+        // `.protocol_box("Callable({i64},i64)")` and its result convention is owned).
         // Mark the result local as a boxed owner so the caller's binding
         // (`add5 = Maker.make_adder(5)`) gets a scope-exit
         // `.protocol_box_drop`. This is the cross-function counterpart of the
@@ -17099,7 +17099,7 @@ pub const IrBuilder = struct {
         // Each `impl Callable({A}, R) for T` supplies concrete type args
         // via `decl.protocol_type_args`; bind the protocol's formal names
         // (`args`, `result`) to those concrete AST type expressions, then
-        // emit one `<Proto>_<arg0>_<arg1>VTable` struct (deduped by
+        // emit one `Callable({A},R)VTable` struct (deduped by
         // instantiation across impls that share the same args) plus one
         // `<...>VTable_for_<Target>` instance per impl. The mangled
         // instantiation name matches `typeIdMangledName` so the
@@ -20457,11 +20457,10 @@ pub const IrBuilder = struct {
                             if (receiver_zig_type != .protocol_box) break :dispatch_blk;
                             const box_name = receiver_zig_type.protocol_box;
                             // The box name is either the bare protocol name
-                            // (a BARE protocol like `Error`) or a mangled
-                            // per-instantiation name (`Callable({i64},i64)`)
-                            // for a PARAMETRIC protocol. Accept both: an exact
-                            // match, or a mangled name whose `<Proto>_` prefix
-                            // is the call's protocol `mod`. The dispatch's
+                            // (a BARE protocol like `Error`) or the name of an
+                            // instantiation (`Callable({i64},i64)`) of a
+                            // PARAMETRIC protocol. Either has to belong to the
+                            // call's protocol `mod`. The dispatch's
                             // vtable-module key is the box name (so the right
                             // per-instantiation vtable is imported), while the
                             // method slot is looked up on the bare protocol.
@@ -21473,7 +21472,7 @@ pub const IrBuilder = struct {
                     // an existing binding/param is clone-on-shared into an
                     // independent owner; a fresh boxed value moves in. (A
                     // `Map(Atom, fn(i64) -> i64)` value type lowers to
-                    // `.protocol_box(Callable_…)` via the residual-4 type
+                    // `.protocol_box` of the instantiation via the residual-4 type
                     // flow.)
                     if (value_type == .protocol_box) {
                         value = try self.boxedCallableAggregateOwnerLocal(value, entry.value, value_type);
@@ -21874,24 +21873,13 @@ pub const IrBuilder = struct {
     }
 };
 
-/// Convert a Zap function name into a Zig-safe identifier.
-///
-/// Zig identifiers allow `[A-Za-z0-9_]` (plus `?`/`!` in Zap-specific
-/// positions which Zig's parser tolerates in @"..." form here). Operator
-/// chars (`+ - * / < > = ! | & ^ ~ % @ # $ . :`) are not Zig identifier
-/// chars, so any name containing them — `+`, `==`, or composite names like
-/// `Kernel_==__i64` produced by monomorphization — must be rewritten.
-///
-/// Strategy: per-char inline replacement. Each unsafe char becomes
-/// `_<spelled-out>` (e.g., `=` → `_eq`, `+` → `_plus`). Safe chars pass
-/// through verbatim. Returns the input unchanged when no mangling is needed.
 /// Look up the per-impl vtable instance constant name for a
 /// `(protocol_name, target_type_name)` pair (Phase 1.2.5.c). Walks
 /// the program's `protocol_vtable_instance_def` TypeDefs — populated
 /// by `populateProtocolVTables` from `pub impl` declarations — and
 /// returns the matching instance's TypeDef name (e.g.
 /// `"ErrorVTable_for_MyError"` for `impl Error for MyError`, or
-/// `"ErrorVTable_for_Box_i64"` for a parametric impl specialization).
+/// `"ErrorVTable_for_Box(i64)"` for a parametric impl specialization).
 ///
 /// Construction-site lowering (`box_as_protocol` -> ZIR) uses this
 /// to resolve the vtable constant's symbol so it can take the
@@ -22011,12 +21999,25 @@ pub fn findProtocolImplVTable(
     return null;
 }
 
-pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
-    if (name.len == 0) return name;
-    const needs_mangle = for (name) |c| {
-        if (!keepsItsSpellingInSymbols(c)) break true;
-    } else false;
-    if (!needs_mangle) return name;
+/// `function_name` as it is spelled in the function's native symbol: every
+/// character that is in no identifier is spelled out (`==` is `_eq_eq`). The
+/// types that the name of a specialization has behind the declared name
+/// (`push([i64])`, `types.specializedFunctionName`) stay as they are: crash
+/// traces and other tools show them, and no declared name contains their `(`.
+/// Returns `function_name` itself when that is its spelling.
+pub fn mangleSymbolForZig(allocator: std.mem.Allocator, function_name: []const u8) ![]const u8 {
+    const declared_name = types_mod.type_name_spelling.withoutArguments(function_name);
+    var needs_mangle = false;
+    for (declared_name) |c| {
+        switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => {},
+            else => {
+                needs_mangle = true;
+                break;
+            },
+        }
+    }
+    if (!needs_mangle) return function_name;
 
     // Injective encoding (P1-02-A): identifier `_` escapes to `__` so an
     // operator mangle (`+` → `_plus`) can never collide with a literal
@@ -22027,12 +22028,9 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
-    for (name) |c| {
-        if (keepsItsSpellingInSymbols(c)) {
-            try buf.append(allocator, c);
-            continue;
-        }
+    for (declared_name) |c| {
         switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => try buf.append(allocator, c),
             '_' => try buf.appendSlice(allocator, "__"),
             '+' => try buf.appendSlice(allocator, "_plus"),
             '-' => try buf.appendSlice(allocator, "_minus"),
@@ -22051,21 +22049,11 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
             '$' => try buf.appendSlice(allocator, "_dollar"),
             '.' => try buf.appendSlice(allocator, "_dot"),
             ':' => try buf.appendSlice(allocator, "_colon"),
-            else => try buf.print(allocator, "_x{x:0>2}", .{c}),
+            else => try buf.appendSlice(allocator, "_x"),
         }
     }
+    try buf.appendSlice(allocator, function_name[declared_name.len..]);
     return try buf.toOwnedSlice(allocator);
-}
-
-/// Whether a function's native symbol has `byte` as the function's name has it.
-/// The name of a specialization writes its types with brackets, commas and
-/// spaces (`push([i64])`, `types.specializedFunctionName`).
-fn keepsItsSpellingInSymbols(byte: u8) bool {
-    return switch (byte) {
-        'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => true,
-        '(', ')', '[', ']', '{', '}', ',', ' ' => true,
-        else => false,
-    };
 }
 
 /// The components of a function's native symbol.
@@ -27963,6 +27951,61 @@ test "D2: a concrete impl's vtable instance names the module its target's functi
     }
 }
 
+test "two instantiations of a protocol never share a vtable" {
+    // The type arguments of each pair had one name, and so the instantiations.
+    // Only the first one got a vtable type, and both impls filled it.
+    const pairs = [_][2][]const u8{
+        .{ "{[i64]}", "{[String]}" },
+        .{ "{%{Atom => i64}}", "{%{Atom => String}}" },
+        .{ "{{i64, i64}, i64}", "{{i64, i64, i64}}" },
+        .{ "{Foo_Bar}", "{Foo, Bar}" },
+        .{ "{usize}", "{u64}" },
+    };
+    for (pairs) |pair| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const source = try std.fmt.allocPrint(alloc,
+            \\pub protocol Caller(args, result) {{
+            \\  fn call(caller, arguments :: args) -> result
+            \\}}
+            \\pub struct Foo {{ value :: i64 }}
+            \\pub struct Bar {{ value :: i64 }}
+            \\pub struct Foo_Bar {{ value :: i64 }}
+            \\pub struct First {{ value :: i64 }}
+            \\pub struct Second {{ value :: i64 }}
+            \\pub impl Caller({s}, i64) for First {{
+            \\  pub fn call(first :: First, _arguments :: {s}) -> i64 {{ first.value }}
+            \\}}
+            \\pub impl Caller({s}, i64) for Second {{
+            \\  pub fn call(second :: Second, _arguments :: {s}) -> i64 {{ second.value }}
+            \\}}
+            \\
+        , .{ pair[0], pair[0], pair[1], pair[1] });
+
+        var interner: *ast.StringInterner = undefined;
+        var graph: *const scope_mod.ScopeGraph = undefined;
+        const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+        var first_family: []const u8 = "";
+        var second_family: []const u8 = "";
+        for (program.type_defs) |type_def| switch (type_def.kind) {
+            .protocol_vtable_instance_def => |instance| {
+                if (std.mem.eql(u8, instance.target_type_name, "First")) first_family = instance.protocol_name;
+                if (std.mem.eql(u8, instance.target_type_name, "Second")) second_family = instance.protocol_name;
+            },
+            else => {},
+        };
+        if (std.mem.eql(u8, first_family, second_family)) {
+            std.debug.print("Caller({s}, i64) and Caller({s}, i64) are both `{s}`\n", .{ pair[0], pair[1], first_family });
+            return error.TestSharedName;
+        }
+        for ([_][]const u8{ first_family, second_family }) |family| {
+            const vtable = findTypeDefByName(program, try protocolVTableTypeName(alloc, family)) orelse return error.MissingVTable;
+            try std.testing.expect(vtable.kind == .protocol_vtable_def);
+        }
+    }
+}
+
 test "module-naming: dotted and underscored protocols and impl targets get distinct vtables and instances" {
     // A vtable family, a vtable instance and its target are named by the
     // declarations' type names (`Socket.Stream`, `Foo.Bar`), never their
@@ -28245,11 +28288,10 @@ test "IR vtable emission survives Program.clone (deep-copy correctness)" {
 // ============================================================
 
 test "typeIdMangledName lowers protocol_constraint to its protocol bare name" {
-    // The mangler joins per-instantiation argument names with `_`, so
-    // `Option(Error)` must be named after the protocol. Until 1.2.5.b
-    // the `.protocol_constraint` arm fell through to the `T` default,
-    // which produced the wrong joined form `Option_T` and collapsed
-    // every protocol-existential instantiation onto a single name.
+    // The name of an instance has the names of its type arguments in it, so
+    // `Option(Error)` must have the protocol's. Until 1.2.5.b the
+    // `.protocol_constraint` arm fell through to a default, which gave every
+    // instance for a protocol existential one name.
     var interner_local = ast.StringInterner.init(std.testing.allocator);
     defer interner_local.deinit();
     var store = try types_mod.TypeStore.init(std.testing.allocator, &interner_local);
@@ -36419,9 +36461,13 @@ test "P1-02-A: symbol mangling is injective over adversarial operator and unders
         "a:b",     "a_colon", "a_b",      "a__b",   "_",
         "__",      "___",     "x",        "x_y",    "x__y",
     };
+    const specializations = [_][]const u8{
+        "a(i64)",       "a_(i64)",       "a:b(i64)",     "a:b_(i64)",    "a:b([i64])",
+        "a:b(Foo_Bar)", "a:b(Foo__Bar)", "a:b(Foo,Bar)", "a:b(Foo.Bar)", "a:b__Foo(Bar)",
+    };
     var mangled: std.StringHashMapUnmanaged(void) = .empty;
     defer mangled.deinit(alloc);
-    for (corpus) |name| {
+    for (corpus ++ specializations) |name| {
         const form = try mangleSymbolForZig(alloc, name);
         const gop = try mangled.getOrPut(alloc, form);
         if (gop.found_existing) {

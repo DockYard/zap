@@ -568,7 +568,7 @@ const MonomorphContext = struct {
     /// the specialization as non-raising, codegen drops its `error{ZapRaise}!T`
     /// return ABI, and a caller that catches the raise fails to compile
     /// (`expected T, found error{ZapRaise}`). Single-arity stdlib generics like
-    /// `List.head!` were the trigger: the instance `List:head!__i64`
+    /// `List.head!` were the trigger: the instance `List:head!(i64)`
     /// lost the row.
     ///
     /// The owning struct is needed (not just a precomputed key) because a
