@@ -27,6 +27,10 @@
 #       manifest there and T2 a bulk one, and one compilation of the suite takes
 #       minutes.
 #
+# The cells run side by side, each with a copy of the project, and a build uses
+# about one core. `scripts/remote.sh accept` keeps as many free for this script:
+# Cores: 7
+#
 # Usage: script_fixtures/run_two_manager_proof.sh
 # Uses `$ZAP` when set, else `zig-out/bin/zap`.
 set -u
@@ -44,11 +48,6 @@ export ZAP_NO_MANIFEST_DAEMON=1
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-two-manager-proof.XXXXXX")
 trap 'rm -rf "$scratch_dir"' EXIT
 export ZAP_SCRIPT_CACHE_DIR=$scratch_dir/script-cache
-project_dir=$scratch_dir/project
-cp -R script_fixtures/two_manager_proof "$project_dir"
-mkdir -p "$project_dir/lib/custom" "$project_dir/src/custom"
-cp script_fixtures/custom_manager_proof/lib/custom/*.zap "$project_dir/lib/custom/"
-cp -R script_fixtures/custom_manager_proof/src/custom/. "$project_dir/src/custom/"
 
 fail=0
 output=""
@@ -61,6 +60,15 @@ report_failure() {
   echo "  FAIL: $1 ($2, exit $code)"
   printf '%s\n' "$output" | sed 's/\x1b\[[0-9;]*m//g' | tail -n 25 | sed 's/^/    | /'
   fail=1
+}
+
+make_project() {
+  # The project of this proof with the managers of the other one, for one cell.
+  project_dir=$(mktemp -d "$scratch_dir/project.XXXXXX")
+  cp -R script_fixtures/two_manager_proof/. "$project_dir/"
+  mkdir -p "$project_dir/lib/custom" "$project_dir/src/custom"
+  cp script_fixtures/custom_manager_proof/lib/custom/*.zap "$project_dir/lib/custom/"
+  cp -R script_fixtures/custom_manager_proof/src/custom/. "$project_dir/src/custom/"
 }
 
 build_and_run() {
@@ -91,13 +99,11 @@ blocks_of_heap() {
   printf '%s\n' "$output" | sed -n "s/^bulk-arena: heap $1: \([0-9]*\) blocks\$/\1/p"
 }
 
-echo "============================================================"
-echo " Two memory managers in one program"
-echo "============================================================"
-
-for mode in Debug ReleaseFast; do
-  echo
+own_heap_cell() {
+  # own_heap_cell <mode> — T1
+  local mode=$1 expected_blocks child_blocks
   echo "== T1: a Custom.BulkArena child takes its cells from its own heap ($mode) =="
+  make_project
   # Alone, the manager has four heaps in this order: the driver thread's, the
   # root process's and those of the two children.
   build_and_run witness_child Custom.BulkArena "$mode"
@@ -122,9 +128,13 @@ for mode in Debug ReleaseFast; do
     report_failure "the runtime grows its own lists in place" \
       "expected fewer than 100 blocks, the child's heap handed out ${child_blocks:-none}"
   fi
+}
 
-  echo
-  echo "== T2: other managers' children in a Custom.BulkArena program ($mode) =="
+manifest_manager_cell() {
+  # manifest_manager_cell <mode> — T2
+  local mode=$1
+  echo "== T2: other managers' children in a program of a custom manager ($mode) =="
+  make_project
   build_and_run first_party_children Custom.BulkArena "$mode"
   expect_lines "the manifest's manager never gets a child's context" \
     "Memory.ARC child: 104" "Memory.ORC child: 104" "Memory.Tracking child: 104"
@@ -132,20 +142,46 @@ for mode in Debug ReleaseFast; do
   build_and_run first_party_children Custom.TrackingPool "$mode"
   expect_lines "nor does a manifest's manager that frees each block" \
     "Memory.ARC child: 104" "Memory.ORC child: 104" "Memory.Tracking child: 104"
-done
+}
 
-echo
-echo "== T3: values stay as they are under every manifest manager =="
-for program in "Memory.Arena Debug" "Memory.Tracking Debug" "Memory.Tracking ReleaseFast"; do
-  read -r manager mode <<<"$program"
+value_cell() {
+  # value_cell <manifest manager> <mode> — T3
+  local manager=$1 mode=$2
+  echo "== T3: values stay as they are ($manager manifest, $mode) =="
   output=$("$ZAP" test "-Dmemory=$manager" -Druntime-concurrency=on "-Doptimize=$mode" \
     test/concurrency/per_process_value_semantics_test.zap 2>&1 </dev/null)
   code=$?
   if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -qE '^[0-9]+ tests, 0 failures'; then
-    pass "$manager manifest, $mode"
+    pass "the value suite"
   else
-    report_failure "$manager manifest, $mode" "expected exit 0 and no failures"
+    report_failure "the value suite" "expected exit 0 and no failures"
   fi
+}
+
+cells=0
+pids=()
+start_cell() {
+  # start_cell <function> <argument>... — runs beside the others, into a log.
+  ("$@"; exit "$fail") > "$scratch_dir/cell-$cells.log" 2>&1 &
+  pids+=("$!")
+  cells=$((cells + 1))
+}
+
+echo "============================================================"
+echo " Two memory managers in one program"
+echo "============================================================"
+
+for mode in Debug ReleaseFast; do
+  start_cell own_heap_cell "$mode"
+  start_cell manifest_manager_cell "$mode"
+done
+start_cell value_cell Memory.Arena Debug
+start_cell value_cell Memory.Tracking Debug
+start_cell value_cell Memory.Tracking ReleaseFast
+for ((cell = 0; cell < cells; cell++)); do
+  wait "${pids[$cell]}" || fail=1
+  echo
+  cat "$scratch_dir/cell-$cell.log"
 done
 
 echo

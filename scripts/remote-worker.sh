@@ -307,13 +307,15 @@ run_zir_tests() {
     }' "$results"
 }
 
-# The scripts build projects inside the tree, so each gets its own copy.
+# The scripts build projects inside the tree, so each gets its own copy. One that
+# runs several builds side by side says so in a line "# Cores: <number>".
 run_acceptance_script() {
-  local name=$1 start=$SECONDS status=0
+  local name=$1 start=$SECONDS status=0 cores
   private_home
   rsync --archive --exclude-from="$tree/scripts/remote-excludes.txt" "$tree/" "$HOME/tree/"
   cd "$HOME/tree"
-  ZAP=$zap run_logged "accept-$name" 1 timeout --kill-after=5 1800 bash "script_fixtures/run_$name.sh" || status=$?
+  cores=$(sed -n 's/^# Cores: \([0-9][0-9]*\)$/\1/p' "script_fixtures/run_$name.sh")
+  ZAP=$zap run_logged "accept-$name" "${cores:-1}" timeout --kill-after=5 1800 bash "script_fixtures/run_$name.sh" || status=$?
   if [ "$status" = 0 ]; then
     echo "accept $name: ok ($((SECONDS - start)) s)"
   else
