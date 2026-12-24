@@ -12,7 +12,8 @@
 #   sheets      the number of files that a macro finds by a pattern
 #
 #   1) Changes between two builds. The second build used to miss everything
-#      that compile-time code had read (#496).
+#      that compile-time code had read (#496). A directory without sources is
+#      none, and a cache file that is cut off is as good as none.
 #   2) Changes while the program is built (#496). That program has the old
 #      input, and the next build must notice. Builds used to look at their
 #      inputs once more at the end, to say what the program was compiled from,
@@ -20,17 +21,22 @@
 #   3) The same with the daemon, whose session outlives a build and does not
 #      compile again what has not changed. Here the build itself notices: it
 #      looks at the inputs when it gets the daemon's program.
-#   4) A watch session compiles what is saved while it is compiling.
-#   5) Scripts and single test files, which have a cache of their own.
-#   6) to 10) Memory managers, whose backends the Zig compiler reads by itself: of
+#   4) A program that the daemon has compiled and cannot store. The session
+#      goes on with it, and used to forget what macros had read for it.
+#   5) A watch session compiles what is saved while it is compiling.
+#   6) A new directory is no reason for it to run the program again. The first
+#      build makes one itself.
+#   7) Scripts and single test files, which have a cache of their own.
+#   8) to 13) Memory managers, whose backends the Zig compiler reads by itself: of
 #      a project, also one that the target refuses, of a project with a daemon,
 #      in a watch session, and of scripts and single test files. The key of a
 #      project's program used to miss the managers that it spawns with, and the
 #      key of a script held only the name of its manager (#133). A manager that
-#      is saved during a build makes zap build again. A second name for its
-#      file, as a backup with hard links gives it, changes the state of the file
-#      and not its content, so that is no reason to.
-#   11) Two targets whose programs have the same name (#541). Their daemons used
+#      is saved during a build makes zap build again, and so does the
+#      concurrency kernel. A second name for its file, as a backup with hard
+#      links gives it, changes the state of the file and not its content, so
+#      that is no reason to.
+#   14) Two targets whose programs have the same name (#541). Their daemons used
 #      to link in the same directory, so one could keep what the other had
 #      linked for the program of its own target.
 #
@@ -57,7 +63,7 @@ case "$ZAP" in
   /*) ;;
   *) ZAP="$repo_root/$ZAP" ;;
 esac
-export ZAP_LIB_DIR="$repo_root/lib" CACHED_INPUTS_MOOD=calm
+export ZAP_LIB_DIR="$repo_root/lib" CACHED_INPUTS_MOOD=calm ZAP_INCREMENTAL_TRACE=1
 unset ZAP_NO_MANIFEST_DAEMON ZAP_PROFILE ZAP_ZEST_NO_ISOLATE ZAP_ERROR_FORMAT ZAP_LEAKS_FATAL CACHED_INPUTS_ENTRY
 
 TARGET=cached_inputs
@@ -95,11 +101,13 @@ expect_line() {
 }
 
 expect_cached() {
-  # expect_cached <description> — the program ran without being built.
-  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -q '^\[cached\] '; then
+  # expect_cached <description> — the program ran, and by its snapshot nothing
+  # had changed. "[cached]" would not say so: zap prints it also for a program
+  # that the daemon has just compiled.
+  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -q 'manifest-snapshot result=hit '; then
     echo "  PASS: $1"
   else
-    report_failure "$1" "expected exit 0 and a \"[cached]\" line"
+    report_failure "$1" "expected exit 0 and a snapshot that still holds"
   fi
 }
 
@@ -181,6 +189,11 @@ save_note_two_and_add_sheet() {
   add_sheet
 }
 comment_source() { printf '# A comment.\n' >>"$project/lib/cached_inputs/source.zap"; }
+break_lock_file() {
+  cp "$project/zap.lock" "$section_dir/zap.lock"
+  echo "broken" >>"$project/zap.lock"
+}
+restore_lock_file() { cat "$section_dir/zap.lock" >"$project/zap.lock"; }
 
 change_while_stopped() {
   # change_while_stopped <pid> <change> <check> [<argument>...] — makes the
@@ -233,17 +246,25 @@ changes_between_builds() {
   done
   run_project
   expect_cached "a second build without a change uses the program"
+  rm -rf "$project/zap-out"
+  mkdir -p "$project/coverage/html" "$project/lib/empty"
+  run_project
+  expect_cached "directories without sources are no change"
+  cut_cache_files
+  run_project
+  expect_line "a build does without cache files that are cut off" "source: 1"
+  run_project
+  expect_cached "and writes them anew"
 
   CACHED_INPUTS_MOOD=wild run_project
   expect_line "a changed variable of a macro is compiled" "variable: wild"
   run_project
   expect_line "and so is its old value again" "variable: calm"
 
-  cp "$project/zap.lock" "$section_dir/zap.lock"
-  echo "broken" >>"$project/zap.lock"
+  break_lock_file
   run_project
   expect_error "a changed lock file is read" "InvalidLockfile"
-  cat "$section_dir/zap.lock" >"$project/zap.lock"
+  restore_lock_file
   run_project
   expect_cached "the program is used with the old lock file again"
 
@@ -254,6 +275,15 @@ changes_between_builds() {
   expect_line "the program runs with a comment in the manifest" "source: 1"
   CACHED_INPUTS_ENTRY=short run_project
   expect_line "a changed variable of the manifest is used" "short"
+}
+
+cut_cache_files() {
+  # cut_cache_files — as after a crash of the system, or on a full disk.
+  local cache_file
+  for cache_file in "$project/.zap-cache/$TARGET".* "$project"/.zap-cache/o/*/found-inputs; do
+    head -c 20 "$cache_file" >"$section_dir/cut"
+    cat "$section_dir/cut" >"$cache_file"
+  done
 }
 
 finished_frontends() {
@@ -311,7 +341,7 @@ changes_during_a_build() {
 }
 
 # ---------------------------------------------------------------------------
-# 3) and 4): daemons and watch sessions
+# 3) to 6): daemons and watch sessions
 # ---------------------------------------------------------------------------
 
 finished() {
@@ -389,6 +419,38 @@ changes_under_a_daemon() {
   expect_line "and so is its old value again" "variable: calm"
   run_project
   expect_cached "a build without a change uses the program"
+
+  save_version 5
+  run_with_change_under_daemon break_lock_file
+  expect_error "a lock file that is saved while the daemon builds is read" "InvalidLockfile"
+  restore_lock_file
+  save_version 6
+  run_with_change_under_daemon add_source_file
+  expect_error "a source file that is added while it builds is compiled" "struct 'Neighbor' is already defined"
+  rm "$project/lib/neighbor.zap"
+  run_project
+  expect_line "the program runs without that file" "source: 6"
+}
+
+a_program_that_cannot_be_stored() {
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "  SKIP: permissions do not stop root"
+    return
+  fi
+  copy_project cached_inputs_project
+  run_project
+  expect_line "the first program is stored" "file: one"
+  await_idle_daemon
+  # A macro reads another file now, and then the disk is full, so to speak.
+  sed 's/Baked.note()/Baked.other_note()/' "$project/lib/cached_inputs/report.zap" >"$section_dir/edited"
+  cat "$section_dir/edited" >"$project/lib/cached_inputs/report.zap"
+  chmod a-w "$project/.zap-cache/o"
+  run_project
+  chmod u+w "$project/.zap-cache/o"
+  expect_error "a build fails whose program cannot be stored" "daemon build failed: CacheMetadataError"
+  printf changed >"$project/assets/other_note.txt"
+  run_project
+  expect_line "the session knows what macros have read for that program" "file: changed"
 }
 
 start_watch_session() {
@@ -416,6 +478,27 @@ changes_under_a_watch_session() {
   expect_watch_line "a file that a macro has read during that build is read again" "file: two"
   add_sheet
   expect_watch_line "a file that comes to match a pattern is found" "sheets: 2"
+}
+
+new_directories_under_a_watch_session() {
+  # The first build makes a directory itself: zap-out.
+  local runs
+  copy_project cached_inputs_project
+  start_watch_session
+  expect_watch_line "the program runs" "sheets: 1"
+  mkdir -p "$project/coverage" "$project/lib/empty"
+  # Time to look at them.
+  sleep 3
+  save_version 2
+  expect_watch_line "and again when a source is saved" "source: 2"
+  runs=$(grep -c "^source: 1$" "$watch_log")
+  if [ "$runs" -eq 1 ]; then
+    echo "  PASS: but not for new directories"
+  else
+    code=0
+    output=$(grep "^source: \|watch-changed-path" "$watch_log")
+    report_failure "but not for new directories" "it ran $runs times with the first source"
+  fi
 }
 
 change_during_watch_build() {
@@ -461,7 +544,7 @@ expect_in_watch_log() {
 }
 
 # ---------------------------------------------------------------------------
-# 5) scripts and single test files
+# 7) scripts and single test files
 # ---------------------------------------------------------------------------
 
 run_with_note() {
@@ -496,7 +579,7 @@ scripts_and_single_tests() {
 }
 
 # ---------------------------------------------------------------------------
-# 6) to 10): memory managers
+# 8) to 13): memory managers
 # ---------------------------------------------------------------------------
 
 copy_library() {
@@ -511,6 +594,18 @@ copy_library() {
 }
 
 comment_manager() { printf '// A comment.\n' >>"$library/src/memory/arc/manager.zig"; }
+announce_manager() { announce "$library/src/memory/arc/manager.zig" "fn arcInit(" manager; }
+announce_kernel() { announce "$library/src/runtime/concurrency/abi.zig" "export fn zap_proc_runtime_init(" kernel; }
+
+announce() {
+  # announce <file> <function> <name> — the function prints that the file has
+  # changed.
+  awk -v start="$2" -v name="$3" '
+    { print }
+    index($0, start) == 1 { printf "    @import(\"std\").debug.print(\"%s: changed\\n\", .{});\n", name }
+  ' "$1" >"$section_dir/announced"
+  cat "$section_dir/announced" >"$1"
+}
 link_manager() { ln "$library/src/memory/arc/manager.zig" "$section_dir/linked_manager.zig"; }
 
 staged() {
@@ -665,8 +760,19 @@ managers_of_scripts_and_single_tests() {
   linked_manager
 }
 
+saved_managers_under_a_daemon() {
+  copy_project cached_inputs_project
+  copy_library
+  export ZAP_PROFILE=1
+  run_with_change_under_daemon announce_manager
+  expect_line "a memory manager that is saved while a daemon builds is compiled" "manager: changed"
+  comment_source
+  run_with_change_under_daemon announce_kernel
+  expect_line "and so is the concurrency kernel" "kernel: changed"
+}
+
 # ---------------------------------------------------------------------------
-# 11) targets with one program name
+# 14) targets with one program name
 # ---------------------------------------------------------------------------
 
 linking_directories() {
@@ -694,11 +800,14 @@ two_targets_with_one_program_name() {
 start_section changes_between_builds
 start_section changes_during_a_build
 start_section changes_under_a_daemon
+start_section a_program_that_cannot_be_stored
 start_section changes_under_a_watch_session
+start_section new_directories_under_a_watch_session
 start_section scripts_and_single_tests
 start_section managers_of_a_project
 start_section a_manager_that_the_target_refuses
 start_section managers_under_a_daemon
+start_section saved_managers_under_a_daemon
 start_section managers_under_a_watch_session
 start_section managers_of_scripts_and_single_tests
 start_section two_targets_with_one_program_name

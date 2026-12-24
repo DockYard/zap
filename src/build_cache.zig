@@ -13,7 +13,7 @@ const build_inputs = @import("build_inputs.zig");
 const running_executable = @import("running_executable.zig");
 
 const MAGIC: u64 = 0x4e_41_4c_50_42_50_41_5a; // "ZAPBPLAN" little-endian
-const VERSION: u16 = 11;
+const VERSION: u16 = 12;
 
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOOLCHAIN_MANIFEST_BYTES: usize = 128 * 1024 * 1024;
@@ -322,17 +322,17 @@ pub fn recordedKeyHex(
 ) !?[]const u8 {
     const record_path = try foundInputsPath(allocator, directory, known_key_hex);
     defer allocator.free(record_path);
-    const record = std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, record_path, allocator, .limited(MAX_SNAPSHOT_BYTES)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => |read_err| return read_err,
-    };
-    defer allocator.free(record);
-    var record_reader: std.Io.Reader = .fixed(record);
-    const found_inputs = try build_inputs.readDependencies(allocator, &record_reader);
+    const found_inputs = readFoundInputs(allocator, record_path) catch |err|
+        return if (whyCacheFileIsUnusable(err) != null) null else err;
     defer build_inputs.deinitDependencies(allocator, found_inputs);
-    if (record_reader.seek != record_reader.end) return error.InvalidDependency;
     if (!try build_reader.takeOverAtCompileTime(found_inputs)) return null;
     return try keyHex(allocator, known_key_hex, found_inputs);
+}
+
+fn readFoundInputs(allocator: std.mem.Allocator, record_path: []const u8) ![]const build_inputs.Dependency {
+    const record = try readCacheFile(allocator, record_path, MAX_SNAPSHOT_BYTES);
+    defer allocator.free(record);
+    return decodeDependencies(allocator, record);
 }
 
 /// Records in `directory` which inputs the compile has found, and returns the
@@ -601,8 +601,40 @@ pub fn writeFileAtomic(
     try atomic_publication.writeFile(allocator, path, contents, .{ .make_path = true });
 }
 
+/// The bytes of a cache file. See `whyCacheFileIsUnusable` for the errors.
+pub fn readCacheFile(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, path, allocator, .limited(max_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => return error.DamagedCacheFile,
+        else => |read_err| return read_err,
+    };
+}
+
+/// Why a cache file cannot be used, or null when the error is about something
+/// else. A cache only saves work. So a file that is missing, cut off or damaged
+/// does not stop a build, which does the work and writes the file anew.
+pub fn whyCacheFileIsUnusable(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.FileNotFound => "missing",
+        error.DamagedCacheFile => "damaged",
+        error.SnapshotVersionMismatch => "written by another zap",
+        else => null,
+    };
+}
+
+/// Decodes dependencies that are all that `bytes` holds.
+fn decodeDependencies(allocator: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, DamagedCacheFile }![]const build_inputs.Dependency {
+    var reader: std.Io.Reader = .fixed(bytes);
+    const dependencies = build_inputs.readDependencies(allocator, &reader) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDependency => return error.DamagedCacheFile,
+    };
+    if (reader.seek == reader.end) return dependencies;
+    build_inputs.deinitDependencies(allocator, dependencies);
+    return error.DamagedCacheFile;
+}
+
 pub fn readSnapshot(allocator: std.mem.Allocator, path: []const u8) !Snapshot {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, path, allocator, .limited(MAX_SNAPSHOT_BYTES));
+    const bytes = try readCacheFile(allocator, path, MAX_SNAPSHOT_BYTES);
     defer allocator.free(bytes);
     return deserialize(allocator, bytes);
 }
@@ -704,7 +736,7 @@ fn serializeInto(
 
 fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) !Snapshot {
     var reader: Reader = .{ .bytes = bytes };
-    if (try reader.readInt(u64) != MAGIC) return error.InvalidSnapshot;
+    if (try reader.readInt(u64) != MAGIC) return error.DamagedCacheFile;
     // Another version of zap has written it.
     if (try reader.readInt(u16) != VERSION) return error.SnapshotVersionMismatch;
 
@@ -733,7 +765,7 @@ fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) !Snapshot {
             allocator.free(cache_key_hex);
             allocator.free(cached_artifact_path);
             allocator.free(output_path);
-            return error.InvalidSnapshot;
+            return error.DamagedCacheFile;
         },
     };
     const target = reader.readOptionalString(allocator) catch |err| {
@@ -769,12 +801,7 @@ fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) !Snapshot {
     };
     errdefer snapshot.deinit(allocator);
 
-    var dependency_reader: std.Io.Reader = .fixed(bytes[reader.pos..]);
-    snapshot.dependencies = build_inputs.readDependencies(allocator, &dependency_reader) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidDependency => return error.InvalidSnapshot,
-    };
-    if (dependency_reader.seek != dependency_reader.end) return error.InvalidSnapshot;
+    snapshot.dependencies = try decodeDependencies(allocator, bytes[reader.pos..]);
     return snapshot;
 }
 
@@ -784,7 +811,7 @@ const Reader = struct {
 
     fn readInt(self: *Reader, comptime T: type) !T {
         const size = @sizeOf(T);
-        if (self.pos > self.bytes.len or size > self.bytes.len - self.pos) return error.InvalidSnapshot;
+        if (self.pos > self.bytes.len or size > self.bytes.len - self.pos) return error.DamagedCacheFile;
         const value = std.mem.readInt(T, self.bytes[self.pos..][0..size], .little);
         self.pos += size;
         return value;
@@ -794,7 +821,7 @@ const Reader = struct {
         return switch (try self.readInt(u8)) {
             0 => false,
             1 => true,
-            else => error.InvalidSnapshot,
+            else => error.DamagedCacheFile,
         };
     }
 
@@ -804,7 +831,7 @@ const Reader = struct {
 
     fn readString(self: *Reader, allocator: std.mem.Allocator) ![]const u8 {
         const len = try self.readCount();
-        if (self.pos > self.bytes.len or len > self.bytes.len - self.pos) return error.InvalidSnapshot;
+        if (self.pos > self.bytes.len or len > self.bytes.len - self.pos) return error.DamagedCacheFile;
         const out = try allocator.dupe(u8, self.bytes[self.pos..][0..len]);
         self.pos += len;
         return out;
@@ -816,7 +843,7 @@ const Reader = struct {
 
     fn readFixed(self: *Reader, comptime T: type) !T {
         const len = @sizeOf(T);
-        if (self.pos > self.bytes.len or len > self.bytes.len - self.pos) return error.InvalidSnapshot;
+        if (self.pos > self.bytes.len or len > self.bytes.len - self.pos) return error.DamagedCacheFile;
         var out: T = undefined;
         @memcpy(std.mem.asBytes(&out), self.bytes[self.pos..][0..len]);
         self.pos += len;
@@ -875,7 +902,7 @@ fn readPipeline(allocator: std.mem.Allocator, reader: *Reader) !Pipeline {
                     .forward_args = forward_args,
                 } });
             },
-            else => return error.InvalidSnapshot,
+            else => return error.DamagedCacheFile,
         }
     }
 
@@ -1597,7 +1624,7 @@ test "a snapshot reads as it was written" {
                 .content_digest = testDigest(0x11),
                 .state = .{ .size = 12, .inode = 13, .mtime_nanos = 14, .ctime_nanos = 15 },
             } },
-            .{ .directory = .{ .path = "lib", .listing_hash = 22 } },
+            .{ .source_files = .{ .path = "lib", .extent = .tree, .names_hash = 22 } },
             .{ .env_var = .{ .name = "PATH", .present = true, .value_hash = 33 } },
             .{ .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 44 } },
         },
@@ -1629,7 +1656,7 @@ test "a snapshot of another version is told from a damaged one" {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(allocator);
 
-    try std.testing.expectError(error.InvalidSnapshot, deserialize(allocator, "not a snapshot"));
+    try std.testing.expectError(error.DamagedCacheFile, deserialize(allocator, "not a snapshot"));
     try appendInt(allocator, u64, &bytes, MAGIC);
     try appendInt(allocator, u16, &bytes, VERSION - 1);
     try std.testing.expectError(error.SnapshotVersionMismatch, deserialize(allocator, bytes.items));
@@ -1692,10 +1719,16 @@ test "the key of a program covers what its compile has found" {
     defer allocator.free(with_new_note);
     try std.testing.expect(!std.mem.eql(u8, with_note, with_new_note));
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "abcd/" ++ FOUND_INPUTS_FILENAME, .data = "no record" });
-    var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
-    defer build_reader.deinit();
-    try std.testing.expectError(error.InvalidDependency, recordedKeyHex(allocator, &build_reader, root, "abcd"));
+    // A record that is cut off is as good as none. The next build writes it anew.
+    const record_name = "abcd/" ++ FOUND_INPUTS_FILENAME;
+    const record = try tmp_dir.dir.readFileAlloc(std.testing.io, record_name, allocator, .unlimited);
+    defer allocator.free(record);
+    for (0..record.len) |length| {
+        try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = record_name, .data = record[0..length] });
+        var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
+        defer build_reader.deinit();
+        try std.testing.expectEqual(null, try recordedKeyHex(allocator, &build_reader, root, "abcd"));
+    }
 }
 
 test "snapshot deserialization frees owned strings on malformed data" {
@@ -1711,7 +1744,7 @@ test "snapshot deserialization frees owned strings on malformed data" {
     try appendString(allocator, &bytes, "zap-out/bin/app");
     try appendInt(allocator, u8, &bytes, 99);
 
-    try std.testing.expectError(error.InvalidSnapshot, deserialize(allocator, bytes.items));
+    try std.testing.expectError(error.DamagedCacheFile, deserialize(allocator, bytes.items));
 }
 
 fn exerciseDeserializeAllocationFailures(allocator: std.mem.Allocator, bytes: []const u8) !void {
@@ -1737,11 +1770,11 @@ test "snapshot deserialization frees everything when bytes are missing or memory
     });
 
     for (0..bytes.items.len) |length| {
-        try std.testing.expectError(error.InvalidSnapshot, deserialize(allocator, bytes.items[0..length]));
+        try std.testing.expectError(error.DamagedCacheFile, deserialize(allocator, bytes.items[0..length]));
     }
     try std.testing.checkAllAllocationFailures(allocator, exerciseDeserializeAllocationFailures, .{bytes.items});
     try bytes.append(allocator, 0);
-    try std.testing.expectError(error.InvalidSnapshot, deserialize(allocator, bytes.items));
+    try std.testing.expectError(error.DamagedCacheFile, deserialize(allocator, bytes.items));
 }
 
 test "atomic writes replace final file without fixed temp artifact" {
@@ -2317,7 +2350,7 @@ test "snapshot validation propagates allocation failures" {
     defer allocator.free(cached_artifact_path);
 
     for ([_]build_inputs.Dependency{
-        .{ .directory = .{ .path = tmp_path, .listing_hash = 0 } },
+        .{ .source_files = .{ .path = tmp_path, .extent = .tree, .names_hash = 0 } },
         .{ .glob = .{ .pattern = cached_artifact_path, .result_hash = 0 } },
     }) |dependency| {
         const snapshot: Snapshot = .{

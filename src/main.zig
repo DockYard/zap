@@ -5414,20 +5414,17 @@ fn tryManifestSnapshotHit(
     progress: ?*zap.progress.Reporter,
     progress_node: ?zap.progress.Node,
 ) !?BuildArtifact {
-    var snapshot = build_cache.readSnapshot(scratch_allocator, snapshot_path) catch |err| switch (err) {
-        error.FileNotFound, error.SnapshotVersionMismatch => {
-            const reason = if (err == error.FileNotFound) "snapshot_missing" else "snapshot_of_another_zap";
-            if (progress_node) |node| node.cacheMiss("snapshot", reason);
-            incrementalTrace("manifest-snapshot result=miss reason={s} path={s}", .{ reason, snapshot_path });
-            return null;
-        },
-        else => {
+    var snapshot = build_cache.readSnapshot(scratch_allocator, snapshot_path) catch |err| {
+        const reason = build_cache.whyCacheFileIsUnusable(err) orelse {
             incrementalTrace(
                 "manifest-snapshot result=error reason={s} path={s}",
                 .{ @errorName(err), snapshot_path },
             );
             return err;
-        },
+        };
+        if (progress_node) |node| node.cacheMiss("snapshot", reason);
+        incrementalTrace("manifest-snapshot result=miss reason={s} path={s}", .{ reason, snapshot_path });
+        return null;
     };
     defer snapshot.deinit(scratch_allocator);
 
@@ -5644,24 +5641,16 @@ fn tryReadManifestEvalCache(
     invocation_identity: build_cache.InvocationIdentity,
 ) !?CachedManifestEval {
     return readManifestEvalCache(allocator, build_reader, path, invocation_identity) catch |err| {
-        switch (err) {
-            error.FileNotFound,
-            error.StaleManifestEvalCache,
-            => {
-                incrementalTrace(
-                    "manifest-eval-cache result=miss reason={s} path={s}",
-                    .{ @errorName(err), path },
-                );
-                return null;
-            },
-            else => {
-                incrementalTrace(
-                    "manifest-eval-cache result=error reason={s} path={s}",
-                    .{ @errorName(err), path },
-                );
-                return err;
-            },
-        }
+        const maybe_reason = if (err == error.StaleManifestEvalCache) "stale" else build_cache.whyCacheFileIsUnusable(err);
+        const reason = maybe_reason orelse {
+            incrementalTrace(
+                "manifest-eval-cache result=error reason={s} path={s}",
+                .{ @errorName(err), path },
+            );
+            return err;
+        };
+        incrementalTrace("manifest-eval-cache result=miss reason={s} path={s}", .{ reason, path });
+        return null;
     };
 }
 
@@ -5673,12 +5662,30 @@ fn readManifestEvalCache(
     path: []const u8,
     invocation_identity: build_cache.InvocationIdentity,
 ) !CachedManifestEval {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(global_io, path, allocator, .limited(MAX_MANIFEST_EVAL_CACHE_BYTES));
+    const bytes = try build_cache.readCacheFile(allocator, path, MAX_MANIFEST_EVAL_CACHE_BYTES);
     defer allocator.free(bytes);
 
+    var cache_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer cache_arena.deinit();
+    const manifest_eval = decodeManifestEval(cache_arena.allocator(), bytes, invocation_identity) catch |err| switch (err) {
+        error.OutOfMemory, error.StaleManifestEvalCache => |decode_err| return decode_err,
+        else => return error.DamagedCacheFile,
+    };
+    if (!try build_reader.takeOver(manifest_eval.dependencies)) return error.StaleManifestEvalCache;
+
+    incrementalTrace("manifest-eval-cache result=hit path={s}", .{path});
+    return .{ .arena = cache_arena, .eval = manifest_eval };
+}
+
+/// Reads what `serializeManifestEval` has written.
+fn decodeManifestEval(
+    cache_allocator: std.mem.Allocator,
+    bytes: []const u8,
+    invocation_identity: build_cache.InvocationIdentity,
+) !zap.builder.ManifestEval {
     var reader: std.Io.Reader = .fixed(bytes);
-    if (try reader.takeInt(u32, .little) != MANIFEST_EVAL_CACHE_MAGIC) return error.InvalidManifestEvalCache;
-    if (try reader.takeInt(u16, .little) != MANIFEST_EVAL_CACHE_VERSION) return error.InvalidManifestEvalCache;
+    if (try reader.takeInt(u32, .little) != MANIFEST_EVAL_CACHE_MAGIC) return error.InvalidManifestEval;
+    if (try reader.takeInt(u16, .little) != MANIFEST_EVAL_CACHE_VERSION) return error.InvalidManifestEval;
 
     var stored_identity: build_cache.InvocationIdentity = undefined;
     try reader.readSliceAll(&stored_identity);
@@ -5686,32 +5693,11 @@ fn readManifestEvalCache(
     // format can be another one, ends here and needs no version of its own.
     if (!std.mem.eql(u8, stored_identity[0..], invocation_identity[0..])) return error.StaleManifestEvalCache;
 
-    var cache_arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer cache_arena.deinit();
-    const cache_allocator = cache_arena.allocator();
-
-    const config = plain_value.read(zap.builder.BuildConfig, cache_allocator, &reader) catch |err| switch (err) {
-        error.InvalidPlainValue => return error.InvalidManifestEvalCache,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    const dependencies = build_inputs.readDependencies(cache_allocator, &reader) catch |err| switch (err) {
-        error.InvalidDependency => return error.InvalidManifestEvalCache,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const config = try plain_value.read(zap.builder.BuildConfig, cache_allocator, &reader);
+    const dependencies = try build_inputs.readDependencies(cache_allocator, &reader);
     const result_hash = try reader.takeInt(u64, .little);
-    if (reader.seek != reader.end) return error.InvalidManifestEvalCache;
-
-    if (!try build_reader.takeOver(dependencies)) return error.StaleManifestEvalCache;
-
-    incrementalTrace("manifest-eval-cache result=hit path={s}", .{path});
-    return .{
-        .arena = cache_arena,
-        .eval = .{
-            .config = config,
-            .dependencies = dependencies,
-            .result_hash = result_hash,
-        },
-    };
+    if (reader.seek != reader.end) return error.InvalidManifestEval;
+    return .{ .config = config, .dependencies = dependencies, .result_hash = result_hash };
 }
 
 /// The evaluation of `build_source` for one target: the stored one, if the build
@@ -6627,14 +6613,13 @@ fn optionalSourceRootSkipReason(err: anyerror) ?OptionalSourceRootSkipReason {
     };
 }
 
-/// The directories in the one at `root_path`, without the hidden ones, or why
-/// there are none.
+/// The directories in the source root at `root_path`, or why it is none.
 const OptionalSubdirectories = union(enum) {
-    present: []const std.Io.Dir.Entry,
+    present: []const []const u8,
     skipped: OptionalSourceRootSkipReason,
 
     fn list(reader: *build_inputs.Reader, root_path: []const u8) !OptionalSubdirectories {
-        return .{ .present = reader.listDirectory(root_path) catch |err| {
+        return .{ .present = reader.sourceDirectories(root_path) catch |err| {
             if (optionalSourceRootSkipReason(err)) |reason| return .{ .skipped = reason };
             return err;
         } };
@@ -6646,14 +6631,14 @@ fn appendImmediateSubdirectoryRoots(
     source_roots: *std.ArrayListUnmanaged(zap.discovery.SourceRoot),
     root_name: []const u8,
     root_path: []const u8,
-    entries: []const std.Io.Dir.Entry,
+    subdirectories: []const []const u8,
     extent: build_inputs.SourceExtent,
 ) !void {
-    for (entries) |entry| {
-        if (entry.kind != .directory) continue;
-        const subdir = try std.fs.path.join(alloc, &.{ root_path, entry.name });
-        try source_roots.append(alloc, .{ .name = root_name, .path = subdir, .extent = extent });
-    }
+    for (subdirectories) |subdirectory| try source_roots.append(alloc, .{
+        .name = root_name,
+        .path = try std.fs.path.join(alloc, &.{ root_path, subdirectory }),
+        .extent = extent,
+    });
 }
 
 fn appendOptionalSourceRoot(
@@ -6680,9 +6665,9 @@ fn appendOptionalSourceRootWithSubdirs(
     root_path: []const u8,
 ) !?OptionalSourceRootSkipReason {
     switch (try OptionalSubdirectories.list(reader, root_path)) {
-        .present => |entries| {
+        .present => |subdirectories| {
             try source_roots.append(alloc, .{ .name = root_name, .path = root_path });
-            try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, root_path, entries, .directory);
+            try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, root_path, subdirectories, .directory);
         },
         .skipped => |reason| return reason,
     }
@@ -6697,12 +6682,12 @@ fn appendPackageSourceRoots(
     package_dir: []const u8,
 ) !void {
     const lib_dir = try std.fs.path.join(alloc, &.{ package_dir, "lib" });
-    const selected_root, const entries = switch (try OptionalSubdirectories.list(reader, lib_dir)) {
-        .present => |entries| .{ lib_dir, entries },
-        .skipped => .{ package_dir, try reader.listDirectory(package_dir) },
+    const selected_root, const subdirectories = switch (try OptionalSubdirectories.list(reader, lib_dir)) {
+        .present => |subdirectories| .{ lib_dir, subdirectories },
+        .skipped => .{ package_dir, try reader.sourceDirectories(package_dir) },
     };
     try source_roots.append(alloc, .{ .name = root_name, .path = selected_root });
-    try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, selected_root, entries, .tree);
+    try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, selected_root, subdirectories, .tree);
 }
 
 fn appendProjectSourceRoots(
@@ -9929,11 +9914,11 @@ const IncrementalWatchState = struct {
     manifest_result_hash: u64,
     manifest_source_roots: []const zap.discovery.SourceRoot,
     manifest_zap_lib_dir: ?[]const u8,
-    /// Whether a rebuild has succeeded, so the stored hashes and source
-    /// topology describe the program it built.
+    /// Whether the session holds a program (`holdProgram`), so the stored
+    /// hashes and source topology describe it.
     baseline_established: bool = false,
-    /// What the compile-time code of the last successful `rebuild`'s program
-    /// has read. `frontend_state` keeps the results. Owned by `allocator`.
+    /// What the compile-time code of the program that the session holds has
+    /// read. `frontend_state` keeps the results. Owned by `allocator`.
     compile_time_dependencies: []const build_inputs.Dependency = &.{},
     /// Persistent Zap frontend cache. Owns parsed AST and final
     /// expanded/desugared per-struct AST across daemon rebuilds.
@@ -10343,6 +10328,26 @@ const IncrementalWatchState = struct {
             // context. Deep-copied into the persistent allocator.
             .spawn_managers = dupeSpawnManagerRegistrations(allocator, spawn_managers) catch return error.OutOfMemory,
         };
+    }
+
+    /// Makes the program that the backend has just taken in the one that this
+    /// session holds: what the frontend keeps of it, its hashes, and what its
+    /// compile-time code has read. All of that changes here, whether or not the
+    /// program can be stored afterwards.
+    fn holdProgram(
+        self: *IncrementalWatchState,
+        frontend_prepared: *compiler.FrontendIncrementalPrepared,
+        hashes: *const ComputedIncrementalHashes,
+        source_topology_hash: u64,
+        compile_time_inputs: []const build_inputs.Dependency,
+    ) !void {
+        const compile_time_dependencies = try build_inputs.cloneDependencies(self.allocator, compile_time_inputs);
+        errdefer build_inputs.deinitDependencies(self.allocator, compile_time_dependencies);
+        try self.replaceStoredIncrementalHashes(hashes, source_topology_hash);
+        try frontend_prepared.commit();
+        build_inputs.deinitDependencies(self.allocator, self.compile_time_dependencies);
+        self.compile_time_dependencies = compile_time_dependencies;
+        self.baseline_established = true;
     }
 
     fn replaceStoredIncrementalHashes(
@@ -10813,8 +10818,7 @@ const IncrementalWatchState = struct {
         }
         try sessionDependsOnZigReport(&zig_report, .compiled);
 
-        try frontend_prepared.commit();
-        try self.replaceStoredIncrementalHashes(&current_hashes, current_source_topology_hash);
+        try self.holdProgram(&frontend_prepared, &current_hashes, current_source_topology_hash, reader.compile_time.items);
         profileLap(&profile_timer, "commit hashes", .{});
 
         if (backend_updated) {
@@ -10865,13 +10869,9 @@ const IncrementalWatchState = struct {
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         profileLap(&profile_timer, "manifest metadata", .{});
 
-        const compile_time_dependencies = try build_inputs.cloneDependencies(self.allocator, reader.compile_time.items);
-        build_inputs.deinitDependencies(self.allocator, self.compile_time_dependencies);
-        self.compile_time_dependencies = compile_time_dependencies;
         const published_artifact_path = self.allocator.dupe(u8, cached_artifact_path) catch return error.OutOfMemory;
         if (self.published_artifact_path) |previous_artifact_path| self.allocator.free(previous_artifact_path);
         self.published_artifact_path = published_artifact_path;
-        self.baseline_established = true;
     }
 
     /// Makes the program and the session depend on what the Zig compiler has
@@ -12300,72 +12300,52 @@ test "manifest eval cache lookup returns null for missing entry" {
     try std.testing.expect((try tryReadManifestEvalCache(allocator, &build_reader, cache_path, identity)) == null);
 }
 
-test "manifest eval cache lookup propagates malformed entry errors" {
+test "a cache file that is cut off or damaged is as good as none" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "default.manifest-eval", .data = "not a manifest eval cache" });
-
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     defer allocator.free(tmp_path);
-    const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
+    const eval_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.manifest-eval" });
+    defer allocator.free(eval_path);
+    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.build-plan" });
+    defer allocator.free(snapshot_path);
 
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-
-    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
-    defer build_reader.deinit();
-    try std.testing.expectError(
-        error.InvalidManifestEvalCache,
-        tryReadManifestEvalCache(allocator, &build_reader, cache_path, identity),
-    );
-}
-
-test "manifest eval cache rejects trailing garbage" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
-    const cache_path = try std.fs.path.join(allocator, &.{ tmp_path, "default.manifest-eval" });
-    defer allocator.free(cache_path);
-
-    var identity: build_cache.InvocationIdentity = undefined;
-    @memset(&identity, 0x42);
-
-    try writeManifestEvalCache(allocator, cache_path, identity, .{
-        .config = .{
-            .name = "zap_test",
-            .version = "1.2.3",
-            .kind = .bin,
-        },
-        .dependencies = &.{},
+    const identity = testBuildCacheDigest(0x42);
+    const dependencies = [_]build_inputs.Dependency{.{ .env_var = .{ .name = "PATH", .value_hash = 1, .present = true } }};
+    try writeManifestEvalCache(allocator, eval_path, identity, .{
+        .config = .{ .name = "app", .version = "1.2.3", .kind = .bin },
+        .dependencies = &dependencies,
         .result_hash = 0x1234_5678,
     });
-
-    const cache_bytes = try std.Io.Dir.cwd().readFileAlloc(global_io, cache_path, allocator, .limited(MAX_MANIFEST_EVAL_CACHE_BYTES));
-    defer allocator.free(cache_bytes);
-    const corrupt_bytes = try allocator.alloc(u8, cache_bytes.len + 4);
-    defer allocator.free(corrupt_bytes);
-    @memcpy(corrupt_bytes[0..cache_bytes.len], cache_bytes);
-    @memcpy(corrupt_bytes[cache_bytes.len..], "junk");
-
-    try std.Io.Dir.cwd().writeFile(global_io, .{
-        .sub_path = cache_path,
-        .data = corrupt_bytes,
+    try build_cache.writeSnapshotAtomic(allocator, snapshot_path, .{
+        .invocation_identity = identity,
+        .cache_key_hex = "abcd",
+        .cached_artifact_path = ".zap-cache/o/abcd/app",
+        .output_path = "zap-out/bin/app",
+        .kind = .bin,
+        .debug_symbols_required = false,
+        .dependencies = &dependencies,
     });
 
-    var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
-    defer build_reader.deinit();
-    var cached = readManifestEvalCache(allocator, &build_reader, cache_path, identity) catch |err| {
-        try std.testing.expectEqual(error.InvalidManifestEvalCache, err);
-        return;
-    };
-    cached.deinit();
-    try std.testing.expect(false);
+    for ([_][]const u8{ eval_path, snapshot_path }) |path| {
+        const whole = try std.Io.Dir.cwd().readFileAlloc(global_io, path, allocator, .unlimited);
+        defer allocator.free(whole);
+        const with_more = try std.mem.concat(allocator, u8, &.{ whole, "junk" });
+        defer allocator.free(with_more);
+        const garbage = "not a cache file, however long somebody looks at it";
+        for (0..whole.len + 2) |index| {
+            const damaged = if (index < whole.len) whole[0..index] else if (index == whole.len) with_more else garbage;
+            try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = path, .data = damaged });
+            var build_reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+            defer build_reader.deinit();
+            const is_usable = if (path.ptr == eval_path.ptr)
+                try tryReadManifestEvalCache(allocator, &build_reader, path, identity) != null
+            else
+                try tryManifestSnapshotHit(allocator, allocator, path, identity, null, null) != null;
+            try std.testing.expect(!is_usable);
+        }
+    }
 }
 
 test "manifest eval cache invalidates when CTFE file dependency changes" {
@@ -20822,6 +20802,42 @@ test "manifest source roots include project lib test tools and immediate subdire
     }
 }
 
+test "a directory without sources is no change of a project's source roots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(global_io, "lib/list");
+    for ([_][]const u8{ "build.zap", "lib/app.zap", "lib/list/item.zap" }) |name| {
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = name, .data = "" });
+    }
+    const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+
+    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    defer reader.deinit();
+    var roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
+    try appendProjectSourceRoots(allocator, &reader, &roots, project_root);
+    for (roots.items) |root| _ = try reader.sourceFiles(root.path, root.extent);
+
+    // What builds and programs leave.
+    for ([_][]const u8{ "zap-out/bin", "coverage", "lib/tmp", "lib/list/tmp" }) |name| try tmp_dir.dir.createDirPath(global_io, name);
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "lib/tmp/notes.txt", .data = "" });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{}), try reader.touchedSubjects(allocator));
+
+    const Addition = struct { name: []const u8, touched_root: []const u8 };
+    for ([_]Addition{
+        .{ .name = "lib/tmp/new.zap", .touched_root = "lib" },
+        .{ .name = "new.zap", .touched_root = "" },
+    }) |addition| {
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = addition.name, .data = "" });
+        const touched = try reader.touchedSubjects(allocator);
+        try testing.expectEqual(@as(usize, 1), touched.len);
+        try testing.expectEqualStrings(try std.fs.path.resolve(allocator, &.{ project_root, addition.touched_root }), touched[0]);
+        try tmp_dir.dir.deleteFile(global_io, addition.name);
+    }
+}
+
 test "manifest source roots skip absent optional project roots with typed reason" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -20942,7 +20958,7 @@ test "project source roots and source files are collected in name order" {
     var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
     defer reader.deinit();
     var source_roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
-    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path, try reader.listDirectory(root_path), .directory);
+    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path, try reader.sourceDirectories(root_path), .directory);
     var source_root_paths: std.ArrayListUnmanaged([]const u8) = .empty;
     for (source_roots.items) |source_root| try source_root_paths.append(allocator, source_root.path);
     try expectPathsUnder(root_path, &.{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot" }, source_root_paths.items);

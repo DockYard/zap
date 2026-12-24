@@ -8108,7 +8108,7 @@ pub const PersistentCache = struct {
     ) DependencyValidationError!bool {
         for (deps) |dep| {
             switch (dep) {
-                .file, .directory, .real_path, .env_var, .glob => {},
+                .file, .source_files, .real_path, .env_var, .glob => {},
                 .reflected_struct => |rm| {
                     const current_graph = graph orelse return false;
                     const current_interner = interner orelse return false;
