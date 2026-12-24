@@ -1001,6 +1001,8 @@ CP11 cannot claim the performance gate until the W0 baselines are captured (F11)
   with the same functions.
 - **F2.** `structToImportName` and several emitters use 256-byte stack buffers and fall back to the original name on
   overflow (`zir_builder.zig:3238`, `:3332`, `:4223-4226`). This is P1-02-A RESIDUAL-03's long-name fixtures.
+  *Done with the module naming (c54cbf62):* these buffers are gone. A name can have any length, and
+  `test/type_name_test.zap` has a type whose name is longer than a file's name can be.
 - **F3.** The P1-02-A emission barrier reports `DuplicateNativeSymbol` through `std.debug.print`, with no span
   (`zir_builder.zig:6455-6461`). This is P1-02-A RESIDUAL-06.
 - **F4.** HIR builds an `ImplInfo` for every graph impl in every per-struct pass, and `compiler.zig:6899` and `:7162` merge

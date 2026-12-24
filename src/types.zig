@@ -2544,9 +2544,10 @@ pub fn instanceTypeName(
 /// `type_args`: `push([i64])`. No other function has it, since a declared
 /// function has no bracket in its name.
 ///
-/// Unlike the name of a definition it keeps the literal tag of every tuple:
-/// a call in the body can select another clause for `{:ok, i64}` than for
-/// `{:error, i64}`. The caller owns the returned slice.
+/// Unlike the name of a definition it keeps the literal tag of every tuple. The
+/// functions for `{:ok, i64}` and `{:error, i64}` can differ, because a call that
+/// names its struct selects its clause in each specialization. The caller owns
+/// the returned slice.
 pub fn specializedFunctionName(
     allocator: std.mem.Allocator,
     store: *const TypeStore,
@@ -17967,6 +17968,22 @@ test "the name of a definition leaves out what only the checker knows" {
 
     // A bare name is that of the declaration.
     try std.testing.expectEqualStrings("Error", try instanceTypeName(arena.allocator(), types.store, "Error", &.{}));
+}
+
+test "the name of a specialized function shows where its types begin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const types = try TypeNamesForTest.init(&arena);
+
+    const cases = [_]struct { function_name: []const u8, type_name: []const u8, name: []const u8 }{
+        .{ .function_name = "East:Cache:owner", .type_name = "Foo__Bar", .name = "East:Cache:owner(Foo__Bar)" },
+        .{ .function_name = "East:Cache:owner__Foo", .type_name = "Bar", .name = "East:Cache:owner__Foo(Bar)" },
+    };
+    for (cases) |case| {
+        const name = try specializedFunctionName(arena.allocator(), types.store, case.function_name, &.{types.declaration(case.type_name)});
+        try std.testing.expectEqualStrings(case.name, name);
+    }
+    try std.testing.expectEqualStrings("owner", try specializedFunctionName(arena.allocator(), types.store, "owner", &.{}));
 }
 
 /// Every builtin type, every declaration, and 4,000 types made at random of them

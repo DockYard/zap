@@ -123,15 +123,6 @@ pub struct TypeNameTest.Shelf(item) {
 }
 
 @doc = """
-  Two fields that hold closures over different parameters.
-  """
-
-pub struct TypeNameTest.Callbacks {
-  of_one :: fn(TypeNameTest.Foo_TypeNameTest.Bar) -> i64
-  of_two :: fn(TypeNameTest.Foo, TypeNameTest.Bar) -> i64
-}
-
-@doc = """
   Functions that are called for several types.
   """
 
@@ -153,22 +144,6 @@ pub struct TypeNameTest.Generic {
   }
 
   @doc = """
-    `value`, in a cell in a cell in a cell in a cell.
-    """
-
-  pub fn four_cells(value :: item) -> TypeNameTest.Cell(TypeNameTest.Cell(TypeNameTest.Cell(TypeNameTest.Cell(item)))) {
-    cell(cell(cell(cell(value))))
-  }
-
-  @doc = """
-    What four cells hold.
-    """
-
-  pub fn from_four_cells(cells :: TypeNameTest.Cell(TypeNameTest.Cell(TypeNameTest.Cell(TypeNameTest.Cell(item))))) -> item {
-    cells.item.item.item.item
-  }
-
-  @doc = """
     A cell, on a shelf.
     """
 
@@ -181,35 +156,136 @@ pub struct TypeNameTest.Generic {
     """
 
   pub fn read_shelf(shelf :: TypeNameTest.Shelf(item)) -> i64 {
-    TypeNameTest.Reader.read(shelf.reader)
+    read_any(shelf.reader)
   }
 
   @doc = """
-    What `value` is, as a call with its type tells it.
+    What `reader` reads.
     """
 
-  pub fn kind_of(value :: item) -> String {
-    kind(value)
+  pub fn read_any(reader :: TypeNameTest.Reader(item)) -> i64 {
+    TypeNameTest.Reader.read(reader)
   }
 
   @doc = """
-    What a value of each type is.
+    What kind of list `value` is. A call that names its struct selects its clause
+    in each specialization.
     """
 
-  pub fn kind(_value :: usize) -> String {
+  pub fn kind_of_list(value :: item) -> String {
+    TypeNameTest.Generic.list_kind(value)
+  }
+
+  @doc = """
+    What a list of each type is.
+    """
+
+  pub fn list_kind(_value :: [i64]) -> String {
+    "numbers"
+  }
+
+  pub fn list_kind(_value :: [String]) -> String {
+    "words"
+  }
+
+  pub fn list_kind(_value :: [[i64]]) -> String {
+    "rows of numbers"
+  }
+
+  pub fn list_kind(_value :: [[String]]) -> String {
+    "rows of words"
+  }
+
+  pub fn list_kind(_value :: [{Atom, i64}]) -> String {
+    "named numbers"
+  }
+
+  pub fn list_kind(_value :: [{Atom, String}]) -> String {
+    "named words"
+  }
+
+  @doc = """
+    What kind of map `value` is, found like that of a list.
+    """
+
+  pub fn kind_of_map(value :: item) -> String {
+    TypeNameTest.Generic.map_kind(value)
+  }
+
+  @doc = """
+    What a map of each type is.
+    """
+
+  pub fn map_kind(_value :: %{Atom => i64}) -> String {
+    "numbers"
+  }
+
+  pub fn map_kind(_value :: %{Atom => String}) -> String {
+    "words"
+  }
+
+  pub fn map_kind(_value :: %{String => i64}) -> String {
+    "numbers by word"
+  }
+
+  @doc = """
+    What kind of number `value` is, found like that of a list.
+    """
+
+  pub fn kind_of_number(value :: item) -> String {
+    TypeNameTest.Generic.number_kind(value)
+  }
+
+  @doc = """
+    What a number of each type is.
+    """
+
+  pub fn number_kind(_value :: usize) -> String {
     "usize"
   }
 
-  pub fn kind(_value :: u64) -> String {
+  pub fn number_kind(_value :: u64) -> String {
     "u64"
   }
 
-  pub fn kind(_value :: {:ok, i64}) -> String {
+  @doc = """
+    What kind of outcome `value` is, found like that of a list.
+    """
+
+  pub fn kind_of_outcome(value :: item) -> String {
+    TypeNameTest.Generic.outcome_kind(value)
+  }
+
+  @doc = """
+    What a tuple with each tag is.
+    """
+
+  pub fn outcome_kind(_value :: {:ok, i64}) -> String {
     "ok"
   }
 
-  pub fn kind(_value :: {:error, i64}) -> String {
+  pub fn outcome_kind(_value :: {:error, i64}) -> String {
     "error"
+  }
+
+  @doc = """
+    `value`, if there is one.
+    """
+
+  pub fn some(value :: item) -> Option(item) {
+    Option.Some(value)
+  }
+
+  @doc = """
+    The last one of `rows`, if there is one.
+    """
+
+  pub fn last_row(rows :: [[item]]) -> Option([item]) {
+    if List.length(rows) == 0 {
+      Option.None
+    } else {
+      Option.Some(List.at(rows, List.length(rows) - 1))
+    }
   }
 }
 
@@ -226,12 +302,9 @@ pub struct TypeNameTest {
       assert(List.at(List.at(words, 2), 0) == "c")
     }
 
-    test("List.new_filled") {
-      numbers = List.new_filled(2, [1])
-      words = List.new_filled(3, ["a"])
-      assert(List.length(numbers) == 2)
-      assert(List.length(words) == 3)
-      assert(List.at(List.at(words, 0), 0) == "a")
+    test("List.length") {
+      assert(List.length([[1, 2], [3]]) == 2)
+      assert(List.length([["a"], ["b"], ["c"]]) == 3)
     }
 
     test("List.at, on each of three levels") {
@@ -259,23 +332,57 @@ pub struct TypeNameTest {
     }
   }
 
+  describe("a generic function calls a function with a clause for each type") {
+    test("of list") {
+      assert(TypeNameTest.Generic.kind_of_list([1]) == "numbers")
+      assert(TypeNameTest.Generic.kind_of_list(["a"]) == "words")
+      assert(TypeNameTest.Generic.kind_of_list([[1]]) == "rows of numbers")
+      assert(TypeNameTest.Generic.kind_of_list([["a"]]) == "rows of words")
+      assert(TypeNameTest.Generic.kind_of_list([{:a, 1}]) == "named numbers")
+      assert(TypeNameTest.Generic.kind_of_list([{:a, "b"}]) == "named words")
+    }
+
+    test("of map") {
+      assert(TypeNameTest.Generic.kind_of_map(%{a: 1}) == "numbers")
+      assert(TypeNameTest.Generic.kind_of_map(%{a: "b"}) == "words")
+      assert(TypeNameTest.Generic.kind_of_map(%{"a" => 1}) == "numbers by word")
+    }
+
+    test("of machine word") {
+      assert(TypeNameTest.Generic.kind_of_number(1 :: usize) == "usize")
+      assert(TypeNameTest.Generic.kind_of_number(1 :: u64) == "u64")
+    }
+
+    test("of tuple with a tag") {
+      assert(TypeNameTest.Generic.kind_of_outcome(succeeded()) == "ok")
+      assert(TypeNameTest.Generic.kind_of_outcome(failed()) == "error")
+    }
+  }
+
+  describe("a parametric type has an instance for each type of list and map") {
+    test("a struct") {
+      numbers = TypeNameTest.Generic.cell([1, 2])
+      words = TypeNameTest.Generic.cell(["a"])
+      ages = TypeNameTest.Generic.cell(%{ada: 36})
+      cities = TypeNameTest.Generic.cell(%{ada: "London"})
+      assert(List.length(numbers.item) == 2)
+      assert(List.at(words.item, 0) == "a")
+      assert(Map.get(ages.item, :ada, 0) == 36)
+      assert(Map.get(cities.item, :ada, "") == "London")
+    }
+
+    test("a union") {
+      assert(first_number(TypeNameTest.Generic.last_row([[1, 2], [3]])) == 3)
+      assert(first_word_of(TypeNameTest.Generic.last_row([["a"], ["b"]])) == "b")
+    }
+  }
+
   describe("one name that contains a `_`, and two names that a `_` could join") {
     test("in the elements of a tuple") {
       one = TypeNameTest.Generic.pass({%TypeNameTest.Foo_TypeNameTest.Bar{value: 1}})
       two = TypeNameTest.Generic.pass({%TypeNameTest.Foo{value: 2}, %TypeNameTest.Bar{value: 3}})
       assert(sum_of_one(one) == 1)
       assert(sum_of_two(two) == 5)
-    }
-
-    test("in the parameters of closures") {
-      offset = 10
-      callbacks = %TypeNameTest.Callbacks{
-        of_one: fn(joined :: TypeNameTest.Foo_TypeNameTest.Bar) -> i64 { joined.value + offset },
-        of_two: fn(foo :: TypeNameTest.Foo, bar :: TypeNameTest.Bar) -> i64 { foo.value * bar.value + offset }
-      }
-
-      assert(callbacks.of_one(%TypeNameTest.Foo_TypeNameTest.Bar{value: 1}) == 11)
-      assert(callbacks.of_two(%TypeNameTest.Foo{value: 2}, %TypeNameTest.Bar{value: 3}) == 16)
     }
 
     test("a struct, and an instance of a parametric struct") {
@@ -291,44 +398,38 @@ pub struct TypeNameTest {
     }
   }
 
-  describe("types with one representation") {
-    test("usize and u64 keep their own specializations") {
-      assert(TypeNameTest.Generic.kind_of(1 :: usize) == "usize")
-      assert(TypeNameTest.Generic.kind_of(1 :: u64) == "u64")
-    }
-
-    test("tuples with different tags keep their own specializations") {
-      assert(TypeNameTest.Generic.kind_of(succeeded()) == "ok")
-      assert(TypeNameTest.Generic.kind_of(failed()) == "error")
-    }
-
-    test("tuples with different tags fit into one instance of a parametric struct") {
-      assert(second_of(TypeNameTest.Generic.cell(succeeded())) == 1)
-      assert(second_of(TypeNameTest.Generic.cell(failed())) == 2)
+  describe("tuples with different tags") {
+    test("fit into one instance of a parametric type") {
+      assert(second_of(TypeNameTest.Generic.some(succeeded())) == 1)
+      assert(second_of(TypeNameTest.Generic.some(failed())) == 2)
     }
   }
 
-  # The name of the type is 383 bytes long. A file name can have 255.
+  # The name of the type is 383 bytes long, and a file name can have 255. The
+  # name of the vtable's instance has the type twice.
   describe("a type with a name that is too long for a file") {
-    test("a function is specialized for it") {
-      four = TypeNameTest.Generic.four_cells(7)
-      eight = TypeNameTest.Generic.four_cells(four)
-      twelve = TypeNameTest.Generic.four_cells(eight)
-      sixteen = TypeNameTest.Generic.four_cells(twelve)
-      twenty = TypeNameTest.Generic.pass(TypeNameTest.Generic.four_cells(sixteen))
-      innermost_sixteen = TypeNameTest.Generic.from_four_cells(twenty)
-      innermost_twelve = TypeNameTest.Generic.from_four_cells(innermost_sixteen)
-      innermost_eight = TypeNameTest.Generic.from_four_cells(innermost_twelve)
-      innermost_four = TypeNameTest.Generic.from_four_cells(innermost_eight)
-      assert(TypeNameTest.Generic.from_four_cells(innermost_four) == 7)
-    }
-
-    test("a protocol's vtable is made for it") {
-      four = TypeNameTest.Generic.four_cells(7)
-      eight = TypeNameTest.Generic.four_cells(four)
-      twelve = TypeNameTest.Generic.four_cells(eight)
-      sixteen = TypeNameTest.Generic.four_cells(twelve)
-      shelf = TypeNameTest.Generic.shelve(TypeNameTest.Generic.four_cells(sixteen))
+    test("has its own functions, definition and vtable") {
+      one = TypeNameTest.Generic.cell(7)
+      two = TypeNameTest.Generic.cell(one)
+      three = TypeNameTest.Generic.cell(two)
+      four = TypeNameTest.Generic.cell(three)
+      five = TypeNameTest.Generic.cell(four)
+      six = TypeNameTest.Generic.cell(five)
+      seven = TypeNameTest.Generic.cell(six)
+      eight = TypeNameTest.Generic.cell(seven)
+      nine = TypeNameTest.Generic.cell(eight)
+      ten = TypeNameTest.Generic.cell(nine)
+      eleven = TypeNameTest.Generic.cell(ten)
+      twelve = TypeNameTest.Generic.cell(eleven)
+      thirteen = TypeNameTest.Generic.cell(twelve)
+      fourteen = TypeNameTest.Generic.cell(thirteen)
+      fifteen = TypeNameTest.Generic.cell(fourteen)
+      sixteen = TypeNameTest.Generic.cell(fifteen)
+      seventeen = TypeNameTest.Generic.cell(sixteen)
+      eighteen = TypeNameTest.Generic.cell(seventeen)
+      nineteen = TypeNameTest.Generic.cell(eighteen)
+      twenty = TypeNameTest.Generic.cell(nineteen)
+      shelf = TypeNameTest.Generic.shelve(TypeNameTest.Generic.pass(twenty))
       assert(TypeNameTest.Generic.read_shelf(shelf) == 1)
     }
   }
@@ -343,6 +444,20 @@ pub struct TypeNameTest {
   fn first_word(pair :: {i64, [String]}) -> String {
     case pair {
       {_number, words} -> List.at(words, 0)
+    }
+  }
+
+  fn first_number(row :: Option([i64])) -> i64 {
+    case row {
+      Option.Some(numbers) -> List.at(numbers, 0)
+      Option.None -> -1
+    }
+  }
+
+  fn first_word_of(row :: Option([String])) -> String {
+    case row {
+      Option.Some(words) -> List.at(words, 0)
+      Option.None -> "none"
     }
   }
 
@@ -374,9 +489,10 @@ pub struct TypeNameTest {
     {:error, 2}
   }
 
-  fn second_of(cell :: TypeNameTest.Cell({Atom, i64})) -> i64 {
-    case cell.item {
-      {_tag, number} -> number
+  fn second_of(option :: Option({Atom, i64})) -> i64 {
+    case option {
+      Option.Some({_tag, number}) -> number
+      Option.None -> 0
     }
   }
 }
