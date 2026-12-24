@@ -4443,6 +4443,12 @@ fn withRenamedCall(instr: ir.Instruction, new_name: []const u8) ir.Instruction {
 //     `arc_drop_insertion`). Any call we make inside that scope sees
 //     the cell alive without any additional retain.
 //
+// Both hold only if nothing gives that reference away before the call
+// returns. `f(values, values)` can borrow its first argument and consume
+// its second one: without the retain the callee would hold the only
+// reference, and change or free the value that it is still reading through
+// the other parameter. `givesAwayDuringCall` rules that out.
+//
 //   * Source is `.trivial`: the local is non-ARC. There is no
 //     refcount, no retain/release, and `share_value` was never
 //     emitted for it in the first place. The IrBuilder's gating
@@ -4513,7 +4519,9 @@ pub fn elideBorrowedPassThroughShares(
         .allocator = allocator,
         .function = function,
         .index = &index,
+        .names_arena = std.heap.ArenaAllocator.init(allocator),
     };
+    defer rewriter.names_arena.deinit();
 
     for (function.body, 0..) |_, block_index| {
         const block_ptr: *ir.Block = @constCast(&function.body[block_index]);
@@ -4529,6 +4537,9 @@ const BorrowedPassThroughRewriter = struct {
     allocator: std.mem.Allocator,
     function: *ir.Function,
     index: *const ConventionIndex,
+    names_arena: std.heap.ArenaAllocator,
+    /// The names of each value of the function, once a share asks for them.
+    names: ?uniqueness_analysis.ValueNames = null,
 
     fn rewriteStream(
         self: *BorrowedPassThroughRewriter,
@@ -4650,6 +4661,7 @@ const BorrowedPassThroughRewriter = struct {
                     release_idx,
                     arg_local,
                 ))) continue;
+                if (try self.givesAwayDuringCall(stream, rebuilt_children.items, share_idx, retain_idx, i, arg_local)) continue;
 
                 // All four pieces matched: schedule the rewrite.
                 try rewrite_share_to_borrow.put(self.allocator, share_idx, {});
@@ -4685,6 +4697,125 @@ const BorrowedPassThroughRewriter = struct {
         }
 
         return try new_instrs.toOwnedSlice(self.allocator);
+    }
+
+    /// Locals that took a reference of their own while a call was prepared.
+    const TakenReferences = std.AutoHashMapUnmanaged(ir.LocalId, void);
+
+    /// Between the share of `arg_local` and the end of the call that borrows
+    /// it, does something give the source's own reference to the value away?
+    fn givesAwayDuringCall(
+        self: *BorrowedPassThroughRewriter,
+        stream: []const ir.Instruction,
+        rebuilt_children: []const ?ir.Instruction,
+        share_idx: usize,
+        retain_idx: usize,
+        call_idx: usize,
+        arg_local: ir.LocalId,
+    ) error{OutOfMemory}!bool {
+        if (self.names == null) self.names = try .build(self.names_arena.allocator(), self.function, null);
+        const names = &self.names.?;
+        var taken: TakenReferences = .empty;
+        defer taken.deinit(self.allocator);
+        for (share_idx + 1..call_idx + 1) |idx| {
+            if (idx == retain_idx) continue;
+            const instr = rebuilt_children[idx] orelse stream[idx];
+            switch (instr) {
+                .retain => |retained| try taken.put(self.allocator, retained.value, {}),
+                .move_value => |move| if (taken.remove(move.source)) try taken.put(self.allocator, move.dest, {}),
+                .local_set => |move| if (taken.remove(move.value)) try taken.put(self.allocator, move.dest, {}),
+                else => {},
+            }
+            if (try self.givesAway(names, instr, arg_local, &taken)) return true;
+
+            const Nested = struct {
+                rewriter: *BorrowedPassThroughRewriter,
+                names: *const uniqueness_analysis.ValueNames,
+                arg_local: ir.LocalId,
+                gives_away: bool = false,
+                failure: ?error{OutOfMemory} = null,
+
+                fn onStream(nested: *@This(), child: ir.ChildStream) void {
+                    if (nested.failure != null) return;
+                    ir.forEachInstructionInStream(nested.rewriter.allocator, child.stream, nested, onInstruction) catch |err| {
+                        nested.failure = err;
+                    };
+                }
+
+                fn onInstruction(nested: *@This(), inner: *const ir.Instruction) void {
+                    if (nested.gives_away or nested.failure != null) return;
+                    // An arm of a branch may not run, so what it takes and
+                    // gives away is not set off against each other.
+                    var nothing: TakenReferences = .empty;
+                    nested.gives_away = nested.rewriter.givesAway(nested.names, inner.*, nested.arg_local, &nothing) catch |err| {
+                        nested.failure = err;
+                        return;
+                    };
+                }
+            };
+            var nested = Nested{ .rewriter = self, .names = names, .arg_local = arg_local };
+            ir.forEachChildStream(&instr, &nested, Nested.onStream);
+            if (nested.failure) |err| return err;
+            if (nested.gives_away) return true;
+        }
+        return false;
+    }
+
+    /// Does `instr` give away a reference to the value of `arg_local`, other
+    /// than the one that `arg_local` holds and those in `taken`? A reference
+    /// that is given away is no longer in `taken`.
+    fn givesAway(
+        self: *BorrowedPassThroughRewriter,
+        names: *const uniqueness_analysis.ValueNames,
+        instr: ir.Instruction,
+        arg_local: ir.LocalId,
+        taken: *TakenReferences,
+    ) error{OutOfMemory}!bool {
+        switch (instr) {
+            // Other names for the value, and reads.
+            .local_get,
+            .local_set,
+            .move_value,
+            .share_value,
+            .copy_value,
+            .borrow_value,
+            .retain,
+            .field_get,
+            .index_get,
+            .list_get,
+            .list_head,
+            .list_len_check,
+            .list_is_not_empty,
+            .map_get,
+            .map_has_key,
+            .binary_op,
+            .dbg_var,
+            => return false,
+            else => {},
+        }
+        const args = callArgs(instr) orelse if (instr == .call_builtin) instr.call_builtin.args else null;
+        if (args) |call_arguments| {
+            const conventions = lookupCalleeConventionsForCall(self.index, &instr);
+            for (call_arguments, 0..) |argument, slot| {
+                const is_borrowed = if (instr == .call_builtin)
+                    builtinArgIsBorrowOnly(instr.call_builtin.name, slot)
+                else if (conventions) |known|
+                    slot < known.len and known[slot] != .owned
+                else
+                    false;
+                if (is_borrowed or argument == arg_local or taken.remove(argument)) continue;
+                if (names.sameValue(argument, arg_local)) return true;
+            }
+            return false;
+        }
+        var uses: arc_liveness.UseList = .{};
+        defer uses.deinit(self.allocator);
+        try arc_liveness.collectUses(self.allocator, instr, &uses);
+        for (uses.slice()) |used| {
+            if (used == arg_local or taken.remove(used)) continue;
+            if (names.sameValue(used, arg_local)) return true;
+        }
+        return false;
     }
 
     /// Rewrite every child stream via the canonical `ir.mapChildStreams`
@@ -10913,6 +11044,69 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses when share dest has 
     try std.testing.expect(saw_release_1);
     try std.testing.expect(!saw_borrow_dest_1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[1].local_ownership[1]);
+}
+
+test "arc_ownership: elideBorrowedPassThroughShares keeps the retain of a value that is given away before the call returns" {
+    const testing_program = @import("test_uniqueness_program.zig");
+    const newList = testing_program.newList;
+    const moveTo = testing_program.moveTo;
+    const callTo = testing_program.callTo;
+    const share = struct {
+        fn of(dest: ir.LocalId, source: ir.LocalId) [2]ir.Instruction {
+            return .{ .{ .share_value = .{ .dest = dest, .source = source } }, .{ .retain = .{ .value = dest } } };
+        }
+    }.of;
+    const release = struct {
+        fn of(local: ir.LocalId) ir.Instruction {
+            return .{ .release = .{ .value = local } };
+        }
+    }.of;
+    // The tested share makes local 2.
+    const Case = struct { elided: bool, instructions: []const ir.Instruction };
+    const consumed_in_a_branch: ir.Instruction = .{ .guard_block = .{
+        .condition = 9,
+        .body = &.{ moveTo(3, 0), callTo(4, "consumes", &.{3}) },
+    } };
+    const one_of_two = testing_program.eitherOf(6, &.{testing_program.borrowFrom(10, 0)}, 10, &.{testing_program.borrowFrom(11, 1)}, 11);
+    const cases = [_]Case{
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ callTo(5, "borrows", &.{ 2, 9 }), release(2) }) },
+        // The call borrows it twice.
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ callTo(5, "borrows", &.{ 2, 3 }), release(2), release(3) }) },
+        // Something else reads it, or consumes a reference of its own.
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ testing_program.runtimeCall(4, "List.length", &.{3}), release(3), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ callTo(4, "consumes", &.{3}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = true, .instructions = &(.{ newList(0), newList(1) } ++ share(2, 0) ++ .{ callTo(4, "consumes", &.{1}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        // The same call consumes it, or one before it does.
+        .{ .elided = false, .instructions = &(.{ newList(0), testing_program.borrowFrom(1, 0) } ++ share(2, 1) ++ .{ moveTo(3, 0), callTo(5, "consumes_second", &.{ 2, 3 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ moveTo(3, 0), callTo(4, "consumes", &.{3}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ moveTo(3, 0), testing_program.runtimeCall(4, "List.push", &.{ 3, 9 }), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ consumed_in_a_branch, callTo(5, "borrows", &.{ 2, 9 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ moveTo(3, 0), testing_program.listOf(4, &.{3}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ moveTo(3, 0), callTo(4, "not_in_this_program", &.{3}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        // Another reference is taken in the meantime. It is given back before
+        // the value is given away, or it refers to another value: local 6 can
+        // stand for this one and for the list in local 1.
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ testing_program.runtimeCall(4, "List.length", &.{3}), release(3), moveTo(7, 0), callTo(8, "consumes", &.{7}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{ newList(0), newList(1), one_of_two } ++ share(2, 0) ++ share(3, 6) ++ .{ moveTo(7, 0), callTo(8, "consumes", &.{7}), callTo(5, "borrows", &.{ 2, 3 }), release(2), release(3) }) },
+        // This reference moves on before it is given away.
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ moveTo(7, 3), callTo(8, "consumes", &.{7}), callTo(5, "borrows", &.{ 2, 9 }), release(2) }) },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var functions = testing_program.TestProgram.init();
+        defer functions.deinit();
+        try functions.add("borrows", &.{ .borrowed, .borrowed }, &.{});
+        try functions.add("consumes", &.{.owned}, &.{});
+        try functions.add("consumes_second", &.{ .borrowed, .owned }, &.{});
+        try functions.add("caller", &.{}, case.instructions);
+        const program = functions.program();
+        const caller = &functions.functions.items[3];
+        try elideBorrowedPassThroughShares(functions.arena.allocator(), caller, &program);
+        const elided = for (caller.body[0].instructions) |instr| {
+            if (instr == .borrow_value and instr.borrow_value.dest == 2) break true;
+        } else false;
+        try std.testing.expectEqual(case.elided, elided);
+    }
 }
 
 test "arc_ownership: elided borrowed pass-through does not receive stale scope-exit release" {
