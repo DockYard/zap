@@ -3,7 +3,7 @@
 #
 # Until Gap 1 closed, the minimal repro panicked in LLVM bitcode
 # emission (`Builder.toBitcode -> getConstantIndex "attempt to use
-# null value"`) the moment Sema reached the synthetic `Option_Error`
+# null value"`) the moment Sema reached the synthetic `Option(Error)`
 # union specialization whose `Some` variant payload referenced
 # `zap_runtime.ProtocolBox` without an `@import("zap_runtime")` in
 # the per-instantiation synthetic source file.
@@ -17,7 +17,7 @@
 # lowers as the right parametric variant construction rather than
 # a bare `enum_literal`. The `src/ir.zig`
 # `astTypeExprToZigTypeForProtocol` companion mangles parametric
-# AST type names (e.g. `Option(Error)` -> `Option_Error`) so
+# AST type names (e.g. `Option(Error)` -> `Option(Error)`) so
 # vtable adapter return types resolve correctly.
 #
 # Expected output:

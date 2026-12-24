@@ -568,7 +568,7 @@ const MonomorphContext = struct {
     /// the specialization as non-raising, codegen drops its `error{ZapRaise}!T`
     /// return ABI, and a caller that catches the raise fails to compile
     /// (`expected T, found error{ZapRaise}`). Single-arity stdlib generics like
-    /// `List.head!` were the trigger: the instance `List:head!__i64`
+    /// `List.head!` were the trigger: the instance `List:head!(i64)`
     /// lost the row.
     ///
     /// The owning struct is needed (not just a precomputed key) because a
@@ -5525,29 +5525,13 @@ fn hashInstantiation(group_id: u32, type_args: []const TypeId) u64 {
     return hasher.final();
 }
 
-/// Generate a mangled name for a specialized function.
-/// E.g. "length" with type args [String] → "length__String"
+/// The name of the specialization of `base_name` for `type_args`: `length` for
+/// `String` is `length(String)` (`types.specializedFunctionName`).
 fn mangleName(allocator: Allocator, base_name: []const u8, store: *const TypeStore, type_args: []const TypeId) NameMangleError![]u8 {
     for (type_args) |concrete_type| {
         try typeStructureWithinMangleBudget(allocator, store, concrete_type);
     }
-
-    var parts: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer parts.deinit(allocator);
-
-    try parts.appendSlice(allocator, base_name);
-    if (type_args.len > 0) {
-        try parts.appendSlice(allocator, "__");
-    }
-
-    for (type_args, 0..) |concrete_type, i| {
-        if (i > 0) try parts.append(allocator, '_');
-        const type_name = try typeIdToMangledName(allocator, store, concrete_type);
-        defer allocator.free(type_name);
-        try parts.appendSlice(allocator, type_name);
-    }
-
-    return try parts.toOwnedSlice(allocator);
+    return types_mod.specializedFunctionName(allocator, store, base_name, type_args);
 }
 
 fn typeStructureWithinMangleBudget(allocator: Allocator, store: *const TypeStore, root: TypeId) TypeWalkError!void {
@@ -5837,8 +5821,8 @@ test "a boxed instantiation of a type-only impl specializes the one clause its b
     var integer_clause = false;
     for (result.boxed_impl_specs) |spec| {
         for (spec.methods) |method| {
-            if (std.mem.find(u8, method.local_symbol, "kind____clause__1____f64") != null) float_clause = true;
-            if (std.mem.find(u8, method.local_symbol, "kind____clause__0____i64") != null) integer_clause = true;
+            if (std.mem.find(u8, method.local_symbol, "kind____clause__1(f64)__") != null) float_clause = true;
+            if (std.mem.find(u8, method.local_symbol, "kind____clause__0(i64)__") != null) integer_clause = true;
         }
     }
     try std.testing.expect(float_clause);
@@ -6271,64 +6255,6 @@ test "cloneGroupWithSubs propagates source-qualified name allocation OOM" {
         error.OutOfMemory,
         ctx.cloneGroupWithSubs(&functions[0], functions[0].clauses, &subs, &.{}, &type_args, next_group_id, 0),
     );
-}
-
-test "typeIdToMangledName propagates allocation failure instead of T" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        typeIdToMangledName(failing_allocator.allocator(), &store, TypeStore.I64),
-    );
-}
-
-test "typeIdToMangledName includes anonymous union member identities" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var interner = ast.StringInterner.init(alloc);
-    defer interner.deinit();
-
-    var store = try TypeStore.init(alloc, &interner);
-    defer store.deinit();
-
-    const union_members = [_]TypeId{ TypeStore.I64, TypeStore.STRING };
-    const union_type = try store.addType(.{ .union_type = .{ .members = &union_members } });
-
-    const union_name = try typeIdToMangledName(alloc, &store, union_type);
-    try std.testing.expectEqualStrings("Union_i64_String", union_name);
-}
-
-test "typeIdToMangledName includes type variable identities" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var interner = ast.StringInterner.init(alloc);
-    defer interner.deinit();
-    const box_name = try interner.intern("Box");
-
-    var store = try TypeStore.init(alloc, &interner);
-    defer store.deinit();
-
-    const box_decl = try store.addType(.{ .struct_type = .{
-        .name = box_name,
-        .fields = &.{},
-        .type_params = &.{},
-    } });
-    const type_var = try store.freshVar();
-    const applied_args = try alloc.alloc(TypeId, 1);
-    applied_args[0] = type_var;
-    const box_type_var = try store.addType(.{ .applied = .{ .base = box_decl, .args = applied_args } });
-
-    const box_type_var_name = try typeIdToMangledName(alloc, &store, box_type_var);
-    try std.testing.expectEqualStrings("Box_TypeVar0", box_type_var_name);
 }
 
 test "mangleName rejects oversized type arguments before emitting partial names" {
@@ -7143,21 +7069,18 @@ test "monomorphizer specializes generic helper on distinct parametric struct arg
     // `unbox` is specialized once per concrete instantiation of the
     // type variable `t` (the parametric `Box(t)` parameter type
     // unifies through to its inner `t`, which is the binding the
-    // monomorphizer keys off). The mangled clone names contain the
-    // type-arg encoding chosen by `typeIdToMangledName` — `i64` for
-    // i64 and `String` for String — and the calling-struct prefix
-    // (`Demo_`) is what `compileStructByStruct` puts in front of
-    // cross-struct specializations.
+    // monomorphizer keys off), and the clones are named after it:
+    // `Demo:unbox(i64)` and `Demo:unbox(String)`.
     var unbox_specializations: usize = 0;
     var found_i64 = false;
     var found_string = false;
     for (result.program.structs) |demo| {
         for (demo.functions) |group| {
             const name = parser.interner.get(group.name);
-            if (std.mem.indexOf(u8, name, "unbox__") != null) {
+            if (std.mem.indexOf(u8, name, "unbox(") != null) {
                 unbox_specializations += 1;
-                if (std.mem.endsWith(u8, name, "__i64")) found_i64 = true;
-                if (std.mem.endsWith(u8, name, "__String")) found_string = true;
+                if (std.mem.endsWith(u8, name, "unbox(i64)")) found_i64 = true;
+                if (std.mem.endsWith(u8, name, "unbox(String)")) found_string = true;
             }
         }
     }
@@ -7218,7 +7141,7 @@ test "monomorphizer dedupes specializations for identical parametric args" {
     for (result.program.structs) |demo| {
         for (demo.functions) |group| {
             const name = parser.interner.get(group.name);
-            if (std.mem.indexOf(u8, name, "unbox__") != null) unbox_specializations += 1;
+            if (std.mem.indexOf(u8, name, "unbox(") != null) unbox_specializations += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 1), unbox_specializations);
@@ -7530,7 +7453,7 @@ test "monomorphizer substitutes field-access type through cloned body" {
     for (result.program.structs) |demo| {
         for (demo.functions) |group| {
             const name = parser.interner.get(group.name);
-            if (std.mem.indexOf(u8, name, "unbox__") == null) continue;
+            if (std.mem.indexOf(u8, name, "unbox(") == null) continue;
             const clause = group.clauses[0];
             if (clause.return_type == types_mod.TypeStore.I64) int_return_seen = true;
             if (clause.return_type == types_mod.TypeStore.STRING) string_return_seen = true;
@@ -7545,61 +7468,6 @@ test "monomorphizer substitutes field-access type through cloned body" {
     }
     try std.testing.expect(int_return_seen);
     try std.testing.expect(string_return_seen);
-}
-
-test "typeIdToMangledName encodes applied parametric types" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var interner = ast.StringInterner.init(alloc);
-    defer interner.deinit();
-    const box_name = try interner.intern("Box");
-    const pair_name = try interner.intern("Pair");
-
-    var store = try TypeStore.init(alloc, &interner);
-    defer store.deinit();
-
-    const box_decl = try store.addType(.{ .struct_type = .{
-        .name = box_name,
-        .fields = &.{},
-        .type_params = &.{},
-    } });
-    const pair_decl = try store.addType(.{ .struct_type = .{
-        .name = pair_name,
-        .fields = &.{},
-        .type_params = &.{},
-    } });
-
-    const i64_args = try alloc.alloc(TypeId, 1);
-    i64_args[0] = TypeStore.I64;
-    const box_i64 = try store.addType(.{ .applied = .{ .base = box_decl, .args = i64_args } });
-    const box_i64_name = try typeIdToMangledName(alloc, &store, box_i64);
-    try std.testing.expectEqualStrings("Box_i64", box_i64_name);
-
-    const string_args = try alloc.alloc(TypeId, 1);
-    string_args[0] = TypeStore.STRING;
-    const box_string = try store.addType(.{ .applied = .{ .base = box_decl, .args = string_args } });
-    const box_string_name = try typeIdToMangledName(alloc, &store, box_string);
-    try std.testing.expectEqualStrings("Box_String", box_string_name);
-
-    const pair_args = try alloc.alloc(TypeId, 2);
-    pair_args[0] = TypeStore.I64;
-    pair_args[1] = TypeStore.STRING;
-    const pair_i64_string = try store.addType(.{ .applied = .{ .base = pair_decl, .args = pair_args } });
-    const pair_i64_string_name = try typeIdToMangledName(alloc, &store, pair_i64_string);
-    try std.testing.expectEqualStrings("Pair_i64_String", pair_i64_string_name);
-}
-
-/// Convert a TypeId to a short mangled name for function
-/// specialization. Delegates to the canonical `types.typeIdMangledName`
-/// so the monomorphizer's specialization keys and the IR/ZIR
-/// per-instantiation struct/union names stay in lockstep.
-///
-/// The caller owns the returned slice. Allocation failure is propagated
-/// instead of being collapsed to a placeholder type name.
-fn typeIdToMangledName(allocator: Allocator, store: *const TypeStore, type_id: TypeId) TypeMangleError![]u8 {
-    return try types_mod.typeIdMangledName(allocator, store, type_id);
 }
 
 // =============================================================================
