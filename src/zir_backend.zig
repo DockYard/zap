@@ -515,6 +515,7 @@ test "incremental compilations with different outputs do not share their local c
         .global_cache_dir = ".zap-cache",
         .output_path = ".zap-cache/daemon/one.link/app",
         .name = "app",
+        .active_manager_source_path = "",
     };
     const one_shot_cache = try localCacheDirectory(std.testing.allocator, options);
     defer std.testing.allocator.free(one_shot_cache);
@@ -544,6 +545,10 @@ pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) Comp
     defer allocator.free(zig_lib_z);
     const local_cache_z = localCacheDirectory(allocator, options) catch return error.OutOfMemory;
     defer allocator.free(local_cache_z);
+    std.Io.Dir.cwd().createDirPath(std.Options.debug_io, local_cache_z) catch |err| {
+        std.debug.print("Error: could not create {s}: {s}\n", .{ local_cache_z, @errorName(err) });
+        return error.CompilationCreateFailed;
+    };
     const global_cache_z = allocator.dupeZ(u8, options.global_cache_dir) catch return error.OutOfMemory;
     defer allocator.free(global_cache_z);
     const output_z = allocator.dupeZ(u8, options.output_path) catch return error.OutOfMemory;
