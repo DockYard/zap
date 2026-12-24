@@ -915,8 +915,9 @@ pub const CompileOptions = struct {
     /// Structs within the same level have no dependencies on each other
     /// and can be compiled in parallel. Populated by import-driven discovery.
     level_boundaries: ?[]const u32 = null,
-    /// The target that `@target` and `@available_on` are about, as
-    /// `target_triple.resolve` takes it.
+    /// The target that the program is compiled for, which is what `@target` and
+    /// `@available_on` are about. Null for this machine. The name of a
+    /// manifest's target is something else, and so are `script` and `test`.
     ctfe_target: ?[]const u8 = null,
     /// Reads for the compile-time code of the program, so that the build knows
     /// what the program depends on. Without one, nobody keeps that.

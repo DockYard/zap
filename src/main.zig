@@ -8049,14 +8049,6 @@ fn compileAndLink(
     const compile_cpu = config.cpu;
     const optimize_policy = optimizePolicyForBuildConfig(config.optimize);
 
-    // The CTFE/`@target` target is the ACTUAL compilation target —
-    // `config.target` (the override-applied cross triple, null ⇒ native).
-    // `inputs.target_name` is only a cache/identity LABEL (e.g. the literal
-    // `"script"` in script mode), so it must NOT drive `@target`: using it
-    // would leave `@target.os` unresolvable under `zap run`. The native
-    // sentinel `"default"` resolves to the host triple in `target_triple`.
-    const ctfe_target = compile_target orelse "default";
-
     const external_progress_parent = inputs.progress_parent != null;
     const compile_parent_node = if (inputs.progress_parent) |parent_node|
         parent_node
@@ -8397,7 +8389,7 @@ fn compileAndLink(
         .frontend_optimize_mode = optimize_policy.frontend_optimize_mode,
         .struct_order = inputs.struct_order,
         .level_boundaries = inputs.level_boundaries,
-        .ctfe_target = ctfe_target,
+        .ctfe_target = compile_target,
         .io = global_io,
         .declared_caps = resolved_manager.declared_caps,
         .spawn_manager_resolver = spawn_manager_accumulator.resolver(),
@@ -10646,7 +10638,7 @@ const IncrementalWatchState = struct {
             .frontend_optimize_mode = self.frontend_optimize_mode,
             .struct_order = manifest_sources.struct_order,
             .level_boundaries = manifest_sources.level_boundaries,
-            .ctfe_target = target_name,
+            .ctfe_target = config.target,
             .io = global_io,
             // Threading the cached `declared_caps` here is the key
             // Phase 6 plumbing: `compileProjectFrontend` forwards it
