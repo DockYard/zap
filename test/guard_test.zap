@@ -326,6 +326,66 @@ pub struct GuardTest {
     }
   }
 
+  describe("a guard stops at the operand that decides") {
+    # The second operand divides by zero where the first one decides.
+    test("in a function") {
+      assert(share(10, 2) == "large")
+      assert(share(10, 0) == "small")
+      assert(share_or_none(10, 2) == "large or none")
+      assert(share_or_none(10, 0) == "large or none")
+      assert(share_or_none(2, 2) == "small")
+    }
+
+    test("in a local function and in a closure") {
+      fn local_share(total :: i64, parts :: i64) -> String if parts != 0 and total / parts > 1 {
+        "large"
+      }
+
+      fn local_share(_total :: i64, _parts :: i64) -> String {
+        "small"
+      }
+
+      closure = fn(total :: i64, parts :: i64) -> String if parts == 0 or total / parts > 1 {
+        "large or none"
+      }
+
+      assert(local_share(10, 2) == "large")
+      assert(local_share(10, 0) == "small")
+      assert(closure(10, 2) == "large or none")
+      assert(closure(10, 0) == "large or none")
+    }
+
+    test("in the arm of a case") {
+      assert(share_of_pair({10, 2}) == "large")
+      assert(share_of_pair({10, 0}) == "none")
+      assert(share_of_pair({2, 2}) == "small")
+    }
+  }
+
+  fn share(total :: i64, parts :: i64) -> String if parts != 0 and total / parts > 1 {
+    "large"
+  }
+
+  fn share(_total :: i64, _parts :: i64) -> String {
+    "small"
+  }
+
+  fn share_or_none(total :: i64, parts :: i64) -> String if parts == 0 or total / parts > 1 {
+    "large or none"
+  }
+
+  fn share_or_none(_total :: i64, _parts :: i64) -> String {
+    "small"
+  }
+
+  fn share_of_pair(pair :: {i64, i64}) -> String {
+    case pair {
+      {total, parts} if parts != 0 and total / parts > 1 -> "large"
+      {total, parts} if parts == 0 or total / parts > 1 -> "none"
+      _ -> "small"
+    }
+  }
+
   fn own_flag(flag :: Bool, other :: Bool) -> Bool if other or flag {
     flag
   }
