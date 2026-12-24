@@ -9,9 +9,20 @@ pub struct TwoManagerProof {
   pub fn witness_child(_args :: [String]) -> u8 {
     child = Process.spawn(&TwoManagerProof.worker/0, Custom.BulkArena)
     IO.puts("Custom.BulkArena child: #{TwoManagerProof.total_of(child.raw)}")
-    splitting_child = Process.spawn(&TwoManagerProof.splitter/0, Custom.BulkArena)
-    IO.puts("Custom.BulkArena child that splits: #{TwoManagerProof.total_of(splitting_child.raw)}")
+    listing_child = Process.spawn(&TwoManagerProof.lister/0, Custom.BulkArena)
+    _ready = Process.send((Pid.of(listing_child.raw) :: Pid(u64)), Process.self().raw)
+    _pairs = Process.send((Pid.of(listing_child.raw) :: Pid(%{i64 => i64})), TwoManagerProof.pairs(%{0 => 0}, 1, 1000))
+    total = Process.receive_raw(i64)
+    IO.puts("Custom.BulkArena child with lists of the runtime: #{total}")
     0
+  }
+
+  pub fn pairs(kept :: %{i64 => i64}, position :: i64, count :: i64) -> %{i64 => i64} {
+    if position >= count {
+      kept
+    } else {
+      TwoManagerProof.pairs(Map.put(kept, position, position), position + 1, count)
+    }
   }
 
   pub fn first_party_children(_args :: [String]) -> u8 {
@@ -39,11 +50,16 @@ pub struct TwoManagerProof {
     nil
   }
 
-  ## The runtime builds the thousand parts in one list, which only it holds.
-  pub fn splitter() -> Nil {
+  ## The runtime builds each of these lists alone. The map arrives as a message,
+  ## because a loop of `Map.put` copies it at every step here.
+  pub fn lister() -> Nil {
     parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     parts = String.split(String.repeat("part,", 999) <> "part", ",")
-    _sent = Process.send(parent, List.length(parts))
+    pairs = receive %{i64 => i64} { received -> received }
+    keys = Map.keys(pairs)
+    values = Map.values(pairs)
+    different = List.uniq(keys)
+    _sent = Process.send(parent, List.length(parts) + List.length(keys) + List.length(values) + List.length(different))
     nil
   }
 }

@@ -298,7 +298,7 @@ const ZapMemorySection = extern struct {
 
 /// MANDATORY exported symbol `zap_memory_section` (spec §3.2). The runtime
 /// discovers the payload via this exact name; the driver enforces it post-link.
-pub export const zap_memory_section: ZapMemorySection linksection(SECTION_NAME) = .{
+pub const zap_memory_section: ZapMemorySection = .{
     .meta = .{
         .magic = ZMEM_MAGIC,
         .abi_major = 1,
@@ -487,4 +487,11 @@ comptime {
     _ = @as(*const RetainSizedClassFn, retainSizedClass);
     _ = @as(*const ReleaseSizedClassFn, releaseSizedClass);
     _ = @as(*const RefcountSizedClassFn, refcountSizedClass);
+}
+
+// Only the object that the compiler validates carries the symbol: a program
+// with several managers would hold it twice (docs/memory-manager-abi.md
+// section 10.5).
+comptime {
+    if (builtin.output_mode == .Obj) @export(&zap_memory_section, .{ .name = "zap_memory_section", .section = SECTION_NAME, .linkage = .weak });
 }

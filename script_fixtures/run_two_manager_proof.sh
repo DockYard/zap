@@ -14,11 +14,12 @@
 #   T1  a Custom.BulkArena child takes every one of its cells from its own heap:
 #       as many blocks under a Memory.ARC manifest as in a program where
 #       Custom.BulkArena is the only manager (Debug and ReleaseFast)
-#       The runtime's own loops grow one list there: a child that splits a string
-#       into a thousand parts takes a handful of blocks, not one per part
+#       The runtime's own loops grow one list there: a child that takes a
+#       thousand elements from String.split, Map.keys, Map.values and List.uniq
+#       takes a handful of blocks, not one per element
 #   T2  the other way round: Memory.ARC, Memory.ORC and Memory.Tracking children
-#       of a Custom.BulkArena program never reach the manifest's manager with
-#       their contexts (Debug and ReleaseFast)
+#       of a Custom.BulkArena program, and of a Custom.TrackingPool program, never
+#       reach the manifest's manager with their contexts (Debug and ReleaseFast)
 #   T3  test/concurrency/per_process_value_semantics_test.zap passes with a
 #       manifest manager of every memory model. `scripts/remote.sh suites` runs
 #       it with Memory.ARC in Debug, this script with the other two. In
@@ -46,8 +47,8 @@ export ZAP_SCRIPT_CACHE_DIR=$scratch_dir/script-cache
 project_dir=$scratch_dir/project
 cp -R script_fixtures/two_manager_proof "$project_dir"
 mkdir -p "$project_dir/lib/custom" "$project_dir/src/custom"
-cp script_fixtures/custom_manager_proof/lib/custom/bulk_arena.zap "$project_dir/lib/custom/"
-cp -R script_fixtures/custom_manager_proof/src/custom/bulk_arena "$project_dir/src/custom/"
+cp script_fixtures/custom_manager_proof/lib/custom/*.zap "$project_dir/lib/custom/"
+cp -R script_fixtures/custom_manager_proof/src/custom/. "$project_dir/src/custom/"
 
 fail=0
 output=""
@@ -101,11 +102,11 @@ for mode in Debug ReleaseFast; do
   # root process's and those of the two children.
   build_and_run witness_child Custom.BulkArena "$mode"
   expect_lines "the program works with Custom.BulkArena alone" \
-    "Custom.BulkArena child: 104" "Custom.BulkArena child that splits: 1000"
+    "Custom.BulkArena child: 104" "Custom.BulkArena child with lists of the runtime: 4000"
   expected_blocks=$(blocks_of_heap 3)
   build_and_run witness_child Memory.ARC "$mode"
   expect_lines "the children work under a Memory.ARC manifest" \
-    "Custom.BulkArena child: 104" "Custom.BulkArena child that splits: 1000"
+    "Custom.BulkArena child: 104" "Custom.BulkArena child with lists of the runtime: 4000"
   child_blocks=$(blocks_of_heap 1)
   if [ -n "$child_blocks" ] && [ "$child_blocks" = "$expected_blocks" ]; then
     pass "every cell of the child comes from its own manager ($child_blocks blocks)"
@@ -116,9 +117,9 @@ for mode in Debug ReleaseFast; do
 
   child_blocks=$(blocks_of_heap 2)
   if [ -n "$child_blocks" ] && [ "$child_blocks" -lt 100 ]; then
-    pass "the runtime grows the list of the parts in place ($child_blocks blocks)"
+    pass "the runtime grows its own lists in place ($child_blocks blocks)"
   else
-    report_failure "the runtime grows the list of the parts in place" \
+    report_failure "the runtime grows its own lists in place" \
       "expected fewer than 100 blocks, the child's heap handed out ${child_blocks:-none}"
   fi
 
@@ -126,6 +127,10 @@ for mode in Debug ReleaseFast; do
   echo "== T2: other managers' children in a Custom.BulkArena program ($mode) =="
   build_and_run first_party_children Custom.BulkArena "$mode"
   expect_lines "the manifest's manager never gets a child's context" \
+    "Memory.ARC child: 104" "Memory.ORC child: 104" "Memory.Tracking child: 104"
+  # Custom.TrackingPool frees each block, so the runtime also frees in the child.
+  build_and_run first_party_children Custom.TrackingPool "$mode"
+  expect_lines "nor does a manifest's manager that frees each block" \
     "Memory.ARC child: 104" "Memory.ORC child: 104" "Memory.Tracking child: 104"
 done
 
