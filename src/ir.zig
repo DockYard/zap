@@ -16769,7 +16769,7 @@ pub const IrBuilder = struct {
                     if (store_const.lookupTypeName(text)) |builtin| {
                         if (builtin != types_mod.TypeStore.UNKNOWN) break :blk builtin;
                     }
-                    if (store_const.name_to_type.get(name_expr.name)) |tid| break :blk tid;
+                    if (store_const.name_to_type.get(self.declaredTypeName(name_expr.name))) |tid| break :blk tid;
                     return null;
                 };
                 if (name_expr.args.len == 0) return base_id;
@@ -18243,6 +18243,13 @@ pub const IrBuilder = struct {
         return try self.astTypeExprToZigTypeForProtocolBound(type_expr, null);
     }
 
+    /// The name that the type which source calls `name` is declared under.
+    fn declaredTypeName(self: *const IrBuilder, name: ast.StringId) ast.StringId {
+        const graph = self.scope_graph orelse return name;
+        const scope_type_id = graph.resolveTypeByWrittenName(self.interner, name) orelse return name;
+        return graph.types.items[scope_type_id].name;
+    }
+
     /// Bindings from a parametric protocol's formal type-parameter
     /// names to one instantiation's concrete types. The concrete side
     /// is either the impl's AST type-argument expressions (vtable
@@ -18294,7 +18301,7 @@ pub const IrBuilder = struct {
         }
         return switch (type_expr.*) {
             .name => |name_expr| blk: {
-                const text = self.interner.get(name_expr.name);
+                const text = self.interner.get(self.declaredTypeName(name_expr.name));
                 // Primitive name? Map directly. Mirrors
                 // `TypeStore.resolveTypeName` so we don't drift
                 // from the type checker's recognized name set.
@@ -18318,17 +18325,13 @@ pub const IrBuilder = struct {
                 // site, and the vtable family all resolve one name. A
                 // BARE protocol keys on its own name.
                 if (self.scope_graph) |graph| {
-                    for (graph.protocols.items) |proto_entry| {
-                        if (proto_entry.name.parts.len > 0 and
-                            std.mem.eql(u8, self.interner.get(proto_entry.name.parts[proto_entry.name.parts.len - 1]), text))
-                        {
-                            if (name_expr.args.len > 0) {
-                                if (try self.composeMangledAppliedName(name_expr, bindings)) |mangled| {
-                                    break :blk .{ .protocol_box = mangled };
-                                }
+                    if (graph.protocol_name_to_id.contains(name_expr.name)) {
+                        if (name_expr.args.len > 0) {
+                            if (try self.composeMangledAppliedName(name_expr, bindings)) |mangled| {
+                                break :blk .{ .protocol_box = mangled };
                             }
-                            break :blk .{ .protocol_box = try self.allocator.dupe(u8, text) };
                         }
+                        break :blk .{ .protocol_box = try self.allocator.dupe(u8, text) };
                     }
                 }
                 // Parametric application: lower to a per-
@@ -18427,7 +18430,7 @@ pub const IrBuilder = struct {
         name_expr: ast.TypeNameExpr,
         bindings: ?ProtocolFormalBindings,
     ) TypeWalkError!?[]const u8 {
-        const base_text = self.interner.get(name_expr.name);
+        const base_text = self.interner.get(self.declaredTypeName(name_expr.name));
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(self.allocator);
         try buf.appendSlice(self.allocator, base_text);
