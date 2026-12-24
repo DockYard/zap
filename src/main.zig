@@ -18670,14 +18670,14 @@ fn waitStatusForTest(pid: std.posix.pid_t) !u32 {
 
 extern "c" fn waitid(id_type: c_int, id: c_uint, info: *std.c.siginfo_t, options: c_int) c_int;
 
-/// Waits for a child of the test process to end, and leaves its status to the
-/// code under test.
+/// Waits in real time for a child of the test process to end, and leaves its
+/// status to the code under test. After 30 seconds the code under test goes on
+/// with a process that still runs.
 fn awaitChildEndForTest(pid: std.posix.pid_t) void {
-    const process_id_type = 1; // P_PID
-    const ended = 4; // WEXITED
-    const leave_status = if (builtin.os.tag == .linux) 0x01000000 else 0x20; // WNOWAIT
-    var info: std.c.siginfo_t = undefined;
-    while (std.posix.errno(waitid(process_id_type, @intCast(pid), &info, ended | leave_status)) == .INTR) {}
+    for (0..30_000) |_| {
+        if (!(childRunsForTest(pid) catch return)) return;
+        VirtualTimeForTest.yield();
+    }
 }
 
 /// Blocks a forked child until somebody kills it.
@@ -18700,10 +18700,8 @@ fn childRunsForTest(pid: std.posix.pid_t) !bool {
 /// Waits in real time for a child of the test process that has to end by
 /// itself, and returns its wait status.
 fn ownEndStatusForTest(pid: std.posix.pid_t) !u32 {
-    for (0..30_000) |_| {
-        if (!try childRunsForTest(pid)) return waitStatusForTest(pid);
-        VirtualTimeForTest.yield();
-    }
+    awaitChildEndForTest(pid);
+    if (!try childRunsForTest(pid)) return waitStatusForTest(pid);
     std.debug.print("the process still runs after 30 seconds\n", .{});
     return error.TestUnexpectedResult;
 }
@@ -18725,6 +18723,7 @@ const ManifestDaemonSceneForTest = struct {
     var launch_count: std.atomic.Value(u32) = undefined;
     /// Zero when there is none.
     var last_launched_pid: std.atomic.Value(std.posix.pid_t) = undefined;
+    var launched_process_is_stuck: bool = undefined;
     var processes: [8]std.posix.pid_t = undefined;
     var process_count: std.atomic.Value(usize) = undefined;
     /// How the last daemon ended that did not get ready.
@@ -18741,6 +18740,7 @@ const ManifestDaemonSceneForTest = struct {
         gate_is_open = false;
         launch_count = .init(0);
         last_launched_pid = .init(0);
+        launched_process_is_stuck = false;
         process_count = .init(0);
         try std.Io.Dir.cwd().createDirPath(testing.io, MANIFEST_DAEMON_DIR);
         VirtualTimeForTest.begin(during_sleep);
@@ -18812,9 +18812,13 @@ const ManifestDaemonSceneForTest = struct {
         testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
     }
 
-    /// The launched process that never got ready has ended.
+    /// Waits until the launched process has ended. Once that has taken too
+    /// long, the code under test has to do without.
     fn awaitLaunchedProcessEnd() void {
-        awaitChildEndForTest(last_launched_pid.load(.seq_cst));
+        const pid = last_launched_pid.load(.seq_cst);
+        if (launched_process_is_stuck) return;
+        awaitChildEndForTest(pid);
+        launched_process_is_stuck = childRunsForTest(pid) catch false;
     }
 
     fn noteLaunch(pid: std.posix.pid_t) void {
@@ -19320,6 +19324,21 @@ test "a manifest daemon whose files are gone ends" {
     try startManifestDaemonForTest(Scene.launchGatedDaemon);
     try Scene.deleteFiles();
     _ = try ownEndStatusForTest(Scene.last_launched_pid.load(.seq_cst));
+}
+
+test "a manifest daemon ends when another endpoint takes the place of its own" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+
+    // In one step, so there is an endpoint all the time.
+    const other_endpoint_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}.other", .{Scene.endpoint_path}, 0);
+    defer testing.allocator.free(other_endpoint_path);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(other_endpoint_path.ptr, 0o600));
+    try std.Io.Dir.cwd().rename(other_endpoint_path, std.Io.Dir.cwd(), Scene.endpoint_path, testing.io);
+    _ = try ownEndStatusForTest(Scene.last_launched_pid.load(.seq_cst));
+    try testing.expect(try manifestDaemonPathExists(Scene.endpoint_path));
 }
 
 test "a manifest daemon that hangs ends when its endpoint is gone" {
