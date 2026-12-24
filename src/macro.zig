@@ -1948,24 +1948,19 @@ pub const MacroEngine = struct {
     /// The expression that the call of a macro stands for. `elements` are those
     /// of the macro's quote, or the one value that the macro computed, which is
     /// the same for a quote of one element. A single expression is what the
-    /// call means, and a single function is declared and called. Statements get
-    /// a block, where what they introduce has a scope to live in.
+    /// call means, and a single function is declared and called. Anything else
+    /// gets a block, where what its statements introduce has a scope to live in.
     fn expansionToExpr(
         self: *MacroEngine,
         elements: []const ctfe.CtValue,
         meta: ast.NodeMeta,
         span: ast.SourceSpan,
     ) !*const ast.Expr {
-        if (elements.len == 1 and ast_data.declaresFunction(elements[0])) return self.ctValueToMacroExpr(elements[0], span);
+        if (elements.len == 1 and !ast_data.isOnlyStatement(elements[0])) return self.ctValueToMacroExpr(elements[0], span);
 
         const stmts = try self.allocator.alloc(ast.Stmt, elements.len);
         errdefer self.allocator.free(stmts);
         for (elements, stmts) |element, *stmt| stmt.* = try self.ctValueToMacroStmt(element, span);
-        if (stmts.len == 1 and stmts[0] == .expr) {
-            const only = stmts[0].expr;
-            self.allocator.free(stmts);
-            return only;
-        }
         return try self.create(ast.Expr, .{ .block = .{ .meta = meta, .stmts = stmts } });
     }
 

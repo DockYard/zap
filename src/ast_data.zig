@@ -4203,15 +4203,12 @@ fn ctValueToExprBudgeted(
         }
     }
 
-    if (std.mem.eql(u8, form_name, "=") or
-        std.mem.eql(u8, form_name, "import") or
-        std.mem.eql(u8, form_name, "macro"))
-    {
+    if (isOnlyStatement(value)) {
         // An assignment is a STATEMENT: it introduces a binding, and no
         // expression node can carry that binder. Decoding it here could
         // only yield the value side, silently dropping the pattern — so
         // every later read of the bound name resolves to nothing. The same
-        // goes for the names that an import or a macro declaration brings.
+        // goes for what an import, a macro or an attribute declares.
         // Fail closed and let the caller report a located diagnostic;
         // statement positions decode through `ctValueToStmtBudgeted`,
         // which reconstructs the statement intact.
@@ -4362,11 +4359,17 @@ fn isDeclarationOfFunction(args: CtValue) bool {
     return args == .list and args.list.elems.len != 0 and nodeArguments(args.list.elems[0], "->", 2) != null;
 }
 
-/// Whether `value` declares a function.
-pub fn declaresFunction(value: CtValue) bool {
-    if (value != .tuple or value.tuple.elems.len != 3) return false;
-    const form = value.tuple.elems[0];
-    return form == .atom and std.mem.eql(u8, form.atom, "fn") and isDeclarationOfFunction(value.tuple.elems[2]);
+/// Whether `value` is a statement that cannot stand for an expression: an
+/// assignment, an import, a macro, or an attribute with a value.
+pub fn isOnlyStatement(value: CtValue) bool {
+    if (value != .tuple or value.tuple.elems.len != 3 or value.tuple.elems[0] != .atom) return false;
+    const form_name = value.tuple.elems[0].atom;
+    const args = value.tuple.elems[2];
+    // A name alone, `@name`, reads the attribute.
+    if (std.mem.eql(u8, form_name, "@")) return args == .list and args.list.elems.len >= 2;
+    return std.mem.eql(u8, form_name, "=") or
+        std.mem.eql(u8, form_name, "import") or
+        std.mem.eql(u8, form_name, "macro");
 }
 
 /// The options of a function's clause, see `functionDeclToCtValue`.
@@ -4570,7 +4573,7 @@ fn ctValueToStmtBudgeted(
             }
         }
         if (form == .atom) {
-            if (declaresFunction(value)) {
+            if (std.mem.eql(u8, form.atom, "fn") and isDeclarationOfFunction(args_val)) {
                 return .{ .function_decl = try ctValueToFunctionDeclBudgeted(alloc, interner, value, budget) };
             }
             if (std.mem.eql(u8, form.atom, "macro")) {
