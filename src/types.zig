@@ -283,6 +283,8 @@ const ProtocolDispatchResolution = union(enum) {
     concrete: ast.StructName,
     constrained,
     invalid,
+    /// An error is reported for the first argument already.
+    in_error,
 };
 
 pub const TypeGraphError = std.mem.Allocator.Error || error{
@@ -415,6 +417,9 @@ pub const TypeStore = struct {
     /// once the dirty flag is clear). Defaults false; never reset within
     /// a store's lifetime (a store maps 1:1 to one compilation's HIR).
     raises_hir_edges_collected: bool = false,
+    /// Set once `TypeChecker.checkProtocolSignatures` has run. It lives here for
+    /// the reason `validated_default_struct_ids` does.
+    protocol_signatures_checked: bool = false,
     /// Struct TypeIds whose `field :: Type = expr` defaults have
     /// already been validated by `TypeChecker.validateStructFieldDefaults`.
     /// Lives on the TypeStore (not the TypeChecker) because the
@@ -460,6 +465,9 @@ pub const TypeStore = struct {
     pub const USIZE: TypeId = 16;
     pub const ISIZE: TypeId = 17;
     pub const UNKNOWN: TypeId = 18;
+    /// The type of what an error is reported for already. It is equal to every
+    /// type and is no part of another one (`addType`), so that no second error
+    /// follows from the first.
     pub const ERROR: TypeId = 19;
     pub const TERM: TypeId = 20;
     pub const I128: TypeId = 21;
@@ -572,6 +580,7 @@ pub const TypeStore = struct {
     }
 
     pub fn addType(self: *TypeStore, typ: Type) !TypeId {
+        if (hasPartInError(typ)) return ERROR;
         // Structural deduplication (InternPool pattern).
         switch (typ) {
             .type_var, .unknown, .error_type => {},
@@ -599,6 +608,26 @@ pub const TypeStore = struct {
         const id: TypeId = @intCast(self.types.items.len);
         try self.types.append(self.allocator, typ);
         return id;
+    }
+
+    /// Whether one of the types that `typ` is put together from is `ERROR`.
+    fn hasPartInError(typ: Type) bool {
+        return switch (typ) {
+            .list => |list| list.element == ERROR,
+            .map => |map| map.key == ERROR or map.value == ERROR,
+            .tuple => |tuple| includesError(tuple.elements),
+            .union_type => |either| includesError(either.members),
+            .function => |function| function.return_type == ERROR or includesError(function.params),
+            .applied => |applied| applied.base == ERROR or includesError(applied.args),
+            .protocol_constraint => |constraint| includesError(constraint.type_params),
+            // A declared type is named, whatever its fields are.
+            .struct_type, .tagged_union, .opaque_type => false,
+            .int, .float, .bool_type, .string_type, .atom_type, .nil_type, .never, .type_var, .unknown, .error_type, .term_type => false,
+        };
+    }
+
+    fn includesError(types: []const TypeId) bool {
+        return std.mem.indexOfScalar(TypeId, types, ERROR) != null;
     }
 
     /// Parse a canonical `u<bits>`/`i<bits>` type name into its descriptor, or
@@ -1065,6 +1094,7 @@ pub const TypeStore = struct {
         if (ta == .never or tb == .never) return true;
         // Unknown matches anything (for inference)
         if (ta == .unknown or tb == .unknown) return true;
+        if (ta == .error_type or tb == .error_type) return true;
         // `Term` accepts any concrete type — heterogeneous-storage
         // values wrap/unwrap at the codegen boundary, so a position
         // expecting `Term` is satisfied by every concrete type and a
@@ -1534,7 +1564,7 @@ pub const TypeStore = struct {
     /// generic clause over a concrete sibling (the default-type-param
     /// overload shape, Wave 0).
     pub fn callMatchCostWithSubs(self: *const TypeStore, actual: TypeId, expected: TypeId, subs: *SubstitutionMap) TypeGraphError!?u32 {
-        if (expected == UNKNOWN or actual == UNKNOWN or actual == ERROR) return 0;
+        if (expected == UNKNOWN or actual == UNKNOWN or expected == ERROR or actual == ERROR) return 0;
         if (expected == actual) return 0;
         // A match involving a bounded type variable must record its binding
         // -- `typeEquals` accepts a variable/variable pair without one -- so
@@ -1778,8 +1808,9 @@ pub const TypeStore = struct {
         const type_a = self.getType(resolved_a);
         const type_b = self.getType(resolved_b);
 
-        // UNKNOWN unifies with anything
+        // UNKNOWN and ERROR unify with anything
         if (type_a == .unknown or type_b == .unknown) return true;
+        if (type_a == .error_type or type_b == .error_type) return true;
 
         // `Term` unifies with any concrete type without binding the
         // typevar — heterogeneous storage tolerates every value type
@@ -3589,7 +3620,8 @@ pub const TypeChecker = struct {
         if (self.graph.findProtocol(protocol_name) == null) return .not_protocol;
 
         const arg_type = try self.inferExpr(first_arg);
-        if (arg_type == TypeStore.UNKNOWN or arg_type == TypeStore.ERROR) return .invalid;
+        if (arg_type == TypeStore.ERROR) return .in_error;
+        if (arg_type == TypeStore.UNKNOWN) return .invalid;
 
         if (try self.protocolConstraintMatches(arg_type, protocol_name)) {
             return .constrained;
@@ -5086,7 +5118,8 @@ pub const TypeChecker = struct {
     /// `callMatchCost` without the `where` bound judgement: the bindings the
     /// match makes land in the caller-owned `subs`, for the caller to judge.
     fn callMatchCostWithSubs(self: *const TypeChecker, actual: TypeId, expected: TypeId, subs: *SubstitutionMap) TypeGraphError!?u32 {
-        if (expected == TypeStore.UNKNOWN or actual == TypeStore.UNKNOWN or actual == TypeStore.ERROR) return 0;
+        if (expected == TypeStore.UNKNOWN or actual == TypeStore.UNKNOWN or
+            expected == TypeStore.ERROR or actual == TypeStore.ERROR) return 0;
 
         const expected_type = self.store.getType(expected);
         const actual_type = self.store.getType(actual);
@@ -7390,6 +7423,8 @@ pub const TypeChecker = struct {
         // type" message lifted from the implicit construction site.
         try self.validateStructFieldDefaults();
 
+        try self.checkProtocolSignatures();
+
         for (program.structs) |*mod| {
             try self.checkStruct(mod);
         }
@@ -8278,7 +8313,10 @@ pub const TypeChecker = struct {
                         var found_parent = false;
                         for (fields.items) |*pf| {
                             if (pf.name == field.name) {
-                                if (pf.type_id != field_type and pf.type_id != TypeStore.UNKNOWN and field_type != TypeStore.UNKNOWN) {
+                                if (pf.type_id != field_type and
+                                    pf.type_id != TypeStore.UNKNOWN and field_type != TypeStore.UNKNOWN and
+                                    pf.type_id != TypeStore.ERROR and field_type != TypeStore.ERROR)
+                                {
                                     try self.addHardError(
                                         try std.fmt.allocPrint(self.allocator, "field `{s}` type cannot be changed in extends", .{self.interner.get(field.name)}),
                                         field.meta.span,
@@ -9060,12 +9098,6 @@ pub const TypeChecker = struct {
             .priv_function => |func| try self.checkFunctionDecl(func),
             .macro, .priv_macro => |mac| try self.validateMacroBodyDoesNotCallUnderscoreFunctions(mac),
             .struct_decl, .priv_struct_decl => {},
-            .protocol, .priv_protocol => |proto| {
-                for (proto.functions) |signature| {
-                    for (signature.params) |param| try self.checkTypeIsDeclared(proto.type_params, param.type_annotation);
-                    try self.checkTypeIsDeclared(proto.type_params, signature.return_type);
-                }
-            },
             .impl_decl, .priv_impl_decl => |impl_d| {
                 for (impl_d.protocol_type_args) |type_arg| try self.checkTypeIsDeclared(impl_d.type_params, type_arg);
                 const prev_impl = self.current_impl;
@@ -9076,6 +9108,20 @@ pub const TypeChecker = struct {
                 }
             },
             else => {},
+        }
+    }
+
+    /// Report the names in the signatures of protocols that no type has. A
+    /// program is compiled struct by struct, and a protocol belongs to none.
+    fn checkProtocolSignatures(self: *TypeChecker) !void {
+        if (self.store.protocol_signatures_checked) return;
+        self.store.protocol_signatures_checked = true;
+        for (self.graph.protocols.items) |protocol| {
+            const type_params = protocol.decl.type_params;
+            for (protocol.decl.functions) |signature| {
+                for (signature.params) |param| try self.checkTypeIsDeclared(type_params, param.type_annotation);
+                try self.checkTypeIsDeclared(type_params, signature.return_type);
+            }
         }
     }
 
@@ -9304,8 +9350,11 @@ pub const TypeChecker = struct {
         if (clause.raises) |declared_exprs| {
             var declared_row: std.ArrayListUnmanaged(TypeId) = .empty;
             defer declared_row.deinit(self.allocator);
+            // A refused name in the row can be meant for any error of the body.
+            var row_in_error = false;
             for (declared_exprs) |type_expr| {
                 const declared_type = try self.resolveTypeExpr(type_expr);
+                if (declared_type == TypeStore.ERROR) row_in_error = true;
                 if (declared_type == TypeStore.UNKNOWN or declared_type == TypeStore.ERROR) continue;
                 var already_present = false;
                 for (declared_row.items) |existing| {
@@ -9319,7 +9368,7 @@ pub const TypeChecker = struct {
 
             // Subset check: every inferred error must appear in the row.
             for (self.current_raises.items) |inferred_error| {
-                var covered = false;
+                var covered = row_in_error;
                 for (declared_row.items) |declared_type| {
                     if (self.store.typeEquals(declared_type, inferred_error)) {
                         covered = true;
@@ -11166,8 +11215,6 @@ pub const TypeChecker = struct {
         got: TypeId,
         param_origin_span: ?ast.SourceSpan,
     ) !void {
-        // The parameter's own type was refused where it is written.
-        if (expected == TypeStore.ERROR) return;
         const expected_type = self.store.getType(expected);
         const got_type = self.store.getType(got);
         const expected_str = try self.typeToString(expected);
@@ -11435,6 +11482,10 @@ pub const TypeChecker = struct {
                     const binding = self.graph.bindings.items[bid];
                     if (binding.type_id) |prov| {
                         const t = self.store.getType(prov.type_id);
+                        if (t == .error_type) {
+                            for (call.args) |arg| _ = try self.inferExpr(arg);
+                            return TypeStore.ERROR;
+                        }
                         if (t == .function) {
                             for (call.args) |arg| _ = try self.inferExpr(arg);
                             const borrowed = try self.applyCallOwnership(call.args, t.function);
@@ -11598,10 +11649,11 @@ pub const TypeChecker = struct {
 
                         // Only store the inferred signature if it has concrete (non-UNKNOWN)
                         // param types. Recursive calls within the helper body produce UNKNOWN
-                        // args; the actual external call site produces concrete types.
+                        // args; the actual external call site produces concrete types, or
+                        // `ERROR`, which keeps the body from reporting the argument again.
                         var has_concrete = false;
                         for (inferred_params) |ip| {
-                            if (ip != TypeStore.UNKNOWN and ip != TypeStore.ERROR) {
+                            if (ip != TypeStore.UNKNOWN) {
                                 has_concrete = true;
                                 break;
                             }
@@ -11795,6 +11847,10 @@ pub const TypeChecker = struct {
                             try self.reportInvalidProtocolDispatch(written_mod_name, call.args[0]);
                             for (call.args) |arg| _ = try self.inferExpr(arg);
                             return TypeStore.UNKNOWN;
+                        },
+                        .in_error => {
+                            for (call.args) |arg| _ = try self.inferExpr(arg);
+                            return TypeStore.ERROR;
                         },
                     }
                 } else if (self.graph.findProtocol(written_mod_name) != null) {
