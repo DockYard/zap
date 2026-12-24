@@ -662,7 +662,7 @@ pub const CtValue = union(enum) {
 
         while (stack.pop()) |frame| {
             switch (frame) {
-                .bytes => |bytes| hasher.update(bytes),
+                .bytes => |bytes| build_inputs.hashBytes(hasher, bytes),
                 .value => |value_frame| {
                     try budget.visit(value_frame.depth);
                     // Integers hash by NUMERIC VALUE so an `.int` and a
@@ -679,7 +679,7 @@ pub const CtValue = union(enum) {
                                 const wide_const = value_frame.value.wide_int.toConst();
                                 hasher.update(&[_]u8{wide_hash_tag});
                                 hasher.update(&[_]u8{@intFromBool(wide_const.positive)});
-                                hasher.update(std.mem.sliceAsBytes(wide_const.limbs));
+                                build_inputs.hashBytes(hasher, std.mem.sliceAsBytes(wide_const.limbs));
                             }
                             continue;
                         },
@@ -690,15 +690,16 @@ pub const CtValue = union(enum) {
                     switch (value_frame.value) {
                         .int, .wide_int => unreachable,
                         .float => |value| hasher.update(std.mem.asBytes(&value)),
-                        .string => |value| hasher.update(value),
+                        .string => |value| build_inputs.hashBytes(hasher, value),
                         .bool_val => |value| hasher.update(&[_]u8{@intFromBool(value)}),
-                        .atom => |value| hasher.update(value),
+                        .atom => |value| build_inputs.hashBytes(hasher, value),
                         .nil, .void, .consumed => {},
                         .reuse_token => |reuse_token| {
                             hasher.update(std.mem.asBytes(&reuse_token.alloc_id));
                             hasher.update(&[_]u8{@intFromEnum(reuse_token.kind)});
                         },
                         .tuple => |tuple_value| {
+                            hashCount(hasher, tuple_value.elems.len);
                             try budget.ensureChildren(value_frame.depth, tuple_value.elems.len);
                             var index = tuple_value.elems.len;
                             while (index > 0) {
@@ -710,6 +711,7 @@ pub const CtValue = union(enum) {
                             }
                         },
                         .list => |list_value| {
+                            hashCount(hasher, list_value.elems.len);
                             try budget.ensureChildren(value_frame.depth, list_value.elems.len);
                             var index = list_value.elems.len;
                             while (index > 0) {
@@ -721,6 +723,7 @@ pub const CtValue = union(enum) {
                             }
                         },
                         .map => |map_value| {
+                            hashCount(hasher, map_value.entries.len);
                             try budget.ensureChildren(value_frame.depth, try checkedChildCount(map_value.entries.len, 2));
                             var index = map_value.entries.len;
                             while (index > 0) {
@@ -731,7 +734,8 @@ pub const CtValue = union(enum) {
                             }
                         },
                         .struct_val => |struct_value| {
-                            hasher.update(struct_value.type_name);
+                            build_inputs.hashBytes(hasher, struct_value.type_name);
+                            hashCount(hasher, struct_value.fields.len);
                             try budget.ensureChildren(value_frame.depth, struct_value.fields.len);
                             var index = struct_value.fields.len;
                             while (index > 0) {
@@ -742,8 +746,8 @@ pub const CtValue = union(enum) {
                             }
                         },
                         .union_val => |union_value| {
-                            hasher.update(union_value.type_name);
-                            hasher.update(union_value.variant);
+                            build_inputs.hashBytes(hasher, union_value.type_name);
+                            build_inputs.hashBytes(hasher, union_value.variant);
                             try budget.ensureChildren(value_frame.depth, 1);
                             try stack.push(allocator, .{ .value = .{
                                 .value = union_value.payload.*,
@@ -751,10 +755,11 @@ pub const CtValue = union(enum) {
                             } });
                         },
                         .enum_val => |enum_value| {
-                            hasher.update(enum_value.type_name);
-                            hasher.update(enum_value.variant);
+                            build_inputs.hashBytes(hasher, enum_value.type_name);
+                            build_inputs.hashBytes(hasher, enum_value.variant);
                         },
                         .optional => |optional_value| {
+                            hasher.update(&[_]u8{@intFromBool(optional_value.value != null)});
                             if (optional_value.value) |child_value| {
                                 try budget.ensureChildren(value_frame.depth, 1);
                                 try stack.push(allocator, .{ .value = .{
@@ -765,6 +770,7 @@ pub const CtValue = union(enum) {
                         },
                         .closure => |closure_value| {
                             hasher.update(std.mem.asBytes(&closure_value.function_id));
+                            hashCount(hasher, closure_value.captures.len);
                             try budget.ensureChildren(value_frame.depth, closure_value.captures.len);
                             var index = closure_value.captures.len;
                             while (index > 0) {
@@ -781,6 +787,13 @@ pub const CtValue = union(enum) {
         }
     }
 };
+
+/// Adds the number of parts that a value has to its hash, before the parts:
+/// without it, the hash would not hold where the value ends.
+fn hashCount(hasher: *std.hash.Wyhash, count: usize) void {
+    const fixed_size_count: u64 = count;
+    hasher.update(std.mem.asBytes(&fixed_size_count));
+}
 
 fn initCtValueSlots(values: []CtValue) void {
     for (values) |*value| {
@@ -1986,31 +1999,35 @@ pub const Interpreter = struct {
 
         while (stack.pop()) |frame| {
             switch (frame) {
-                .bytes => |bytes| hasher.update(bytes),
+                .bytes => |bytes| build_inputs.hashBytes(hasher, bytes),
                 .value => |value_frame| {
                     try budget.visit(value_frame.depth);
+                    // As in `CtValue.hashInto`, an integer hashes by its
+                    // numeric value, whatever its declared width is.
+                    const small_integer: ?i64 = switch (value_frame.value) {
+                        .int => |value| value,
+                        .wide_int => |wide| wide.toConst().toInt(i64) catch null,
+                        else => null,
+                    };
+                    const tag: std.meta.Tag(ConstValue) = if (small_integer != null) .int else value_frame.value;
+                    hasher.update(&[_]u8{@intFromEnum(tag)});
+                    if (small_integer) |value| {
+                        hasher.update(std.mem.asBytes(&value));
+                        continue;
+                    }
                     switch (value_frame.value) {
-                        .int => |value| hasher.update(std.mem.asBytes(&value)),
-                        // Hash a wide integer by numeric value: a value that
-                        // fits i64 hashes identically to the `.int` of that
-                        // value; a larger one hashes by a distinct tag plus its
-                        // normalized sign and limbs, so interior-bit changes
-                        // land on distinct persistent-cache keys.
+                        .int => unreachable,
                         .wide_int => |wide| {
-                            if (wide.toConst().toInt(i64)) |small| {
-                                hasher.update(std.mem.asBytes(&small));
-                            } else |_| {
-                                hasher.update(&[_]u8{wide_hash_tag});
-                                hasher.update(&[_]u8{@intFromBool(wide.positive)});
-                                hasher.update(std.mem.sliceAsBytes(wide.limbs));
-                            }
+                            hasher.update(&[_]u8{@intFromBool(wide.positive)});
+                            build_inputs.hashBytes(hasher, std.mem.sliceAsBytes(wide.limbs));
                         },
                         .float => |value| hasher.update(std.mem.asBytes(&value)),
-                        .string => |value| hasher.update(value),
+                        .string => |value| build_inputs.hashBytes(hasher, value),
                         .bool_val => |value| hasher.update(&[_]u8{@intFromBool(value)}),
-                        .atom => |value| hasher.update(value),
+                        .atom => |value| build_inputs.hashBytes(hasher, value),
                         .nil, .void => {},
                         .tuple => |elems| {
+                            hashCount(hasher, elems.len);
                             try budget.ensureChildren(value_frame.depth, elems.len);
                             var index = elems.len;
                             while (index > 0) {
@@ -2022,6 +2039,7 @@ pub const Interpreter = struct {
                             }
                         },
                         .list => |elems| {
+                            hashCount(hasher, elems.len);
                             try budget.ensureChildren(value_frame.depth, elems.len);
                             var index = elems.len;
                             while (index > 0) {
@@ -2033,6 +2051,7 @@ pub const Interpreter = struct {
                             }
                         },
                         .map => |entries| {
+                            hashCount(hasher, entries.len);
                             try budget.ensureChildren(value_frame.depth, try checkedChildCount(entries.len, 2));
                             var index = entries.len;
                             while (index > 0) {
@@ -2042,7 +2061,8 @@ pub const Interpreter = struct {
                             }
                         },
                         .struct_val => |struct_value| {
-                            hasher.update(struct_value.type_name);
+                            build_inputs.hashBytes(hasher, struct_value.type_name);
+                            hashCount(hasher, struct_value.fields.len);
                             try budget.ensureChildren(value_frame.depth, struct_value.fields.len);
                             var index = struct_value.fields.len;
                             while (index > 0) {

@@ -695,7 +695,7 @@ pub const Reader = struct {
             const can_be_directory = entry.kind == .sym_link or entry.kind == .unknown;
             if (!isZapFile(name) and !(can_be_directory and extent == .tree)) continue;
             hasher.update(&.{@intFromEnum(entry.kind)});
-            hashName(hasher, name);
+            hashBytes(hasher, name);
             if (entry.kind == .file) try file_names.append(allocator, name);
         }
     }
@@ -1032,14 +1032,16 @@ fn mayBeOneName(name: []const u8, other_name: []const u8) bool {
 
 fn hashNames(names: []const []const u8) u64 {
     var hasher = std.hash.Wyhash.init(0);
-    for (names) |name| hashName(&hasher, name);
+    for (names) |name| hashBytes(&hasher, name);
     return hasher.final();
 }
 
-fn hashName(hasher: *std.hash.Wyhash, name: []const u8) void {
-    const length: u64 = name.len;
+/// Adds `bytes` to a hash, and before them their number: without it, the hash
+/// would not hold where they end.
+pub fn hashBytes(hasher: *std.hash.Wyhash, bytes: []const u8) void {
+    const length: u64 = bytes.len;
     hasher.update(std.mem.asBytes(&length));
-    hasher.update(name);
+    hasher.update(bytes);
 }
 
 // ---------------------------------------------------------------------------
