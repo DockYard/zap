@@ -224,6 +224,34 @@ pub struct ModuleNamingTest.Shade {
   depth :: i64
 }
 
+@doc = """
+  The next types have the names of the kinds of syntax that a macro can take.
+  Only in the signature of a macro do these names mean that.
+  """
+
+pub struct Block {
+  width :: i64 = 1
+}
+
+pub struct Pat {
+  text :: String = "pat"
+}
+
+pub union Ident {
+  Plain :: String,
+  Quoted :: String
+}
+
+pub protocol Decl {
+  fn weight(value) -> i64
+}
+
+pub impl Decl for Block {
+  pub fn weight(block :: Block) -> i64 {
+    block.width * 10
+  }
+}
+
 pub struct ModuleNamingTest {
   use Zest.Case
 
@@ -264,6 +292,70 @@ pub struct ModuleNamingTest {
       assert(List.head(shifted) == 5)
       assert(List.last(shifted) == 7)
     }
+  }
+
+  describe("a type that has the name of a kind of syntax") {
+    test("picks the clause for its own values") {
+      assert(syntax_word("hello") == "text")
+      assert(syntax_word(%Block{}) == "block")
+      assert(syntax_word(%Pat{}) == "pat")
+      assert(syntax_word(Ident.Plain("x")) == "ident")
+    }
+
+    test("is what a function returns and what a list holds") {
+      assert(block_of(3).width == 3)
+      assert(ident_text(ident_of("name")) == "name")
+      assert(List.last([block_of(4), block_of(5)]).width == 5)
+    }
+
+    test("can be a protocol") {
+      assert(weight_of(block_of(6)) == 60)
+    }
+
+    test("is still a kind of syntax for a macro") {
+      assert(syntax_kept(1 + 2) == 3)
+    }
+  }
+
+  pub macro syntax_kept(expression :: Expr) -> Expr {
+    quote {
+      unquote(expression)
+    }
+  }
+
+  fn syntax_word(_block :: Block) -> String {
+    "block"
+  }
+
+  fn syntax_word(_ident :: Ident) -> String {
+    "ident"
+  }
+
+  fn syntax_word(_pat :: Pat) -> String {
+    "pat"
+  }
+
+  fn syntax_word(_text :: String) -> String {
+    "text"
+  }
+
+  fn block_of(width :: i64) -> Block {
+    %Block{width: width}
+  }
+
+  fn ident_of(text :: String) -> Ident {
+    Ident.Quoted(text)
+  }
+
+  fn ident_text(ident :: Ident) -> String {
+    case ident {
+      Ident.Plain(text) -> text
+      Ident.Quoted(text) -> text
+    }
+  }
+
+  fn weight_of(value :: Decl) -> i64 {
+    Decl.weight(value)
   }
 
   describe("a struct whose name ends in the full name of a union") {

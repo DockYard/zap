@@ -19316,8 +19316,142 @@ test "the last word of a type's name is refused wherever a type is written" {
             if (err == error.OutOfMemory) return err;
             wrong += 1;
         };
+        // So is a kind of syntax, which only a macro takes.
+        for ([_][]const u8{ "Expr", "Pat", "Type", "Decl", "Ident", "Block" }) |kind| {
+            const help = try std.fmt.allocPrint(std.testing.allocator, "`{s}` is a kind of syntax, which only a macro takes and returns", .{kind});
+            defer std.testing.allocator.free(help);
+            expectUnknownTypeNameForTest(program, kind, help) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                wrong += 1;
+            };
+        }
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "a type that has the name of a kind of syntax is a type like any other" {
+    const names = [_][]const u8{ "Expr", "Pat", "Type", "Decl", "Ident", "Block" };
+    const declarations = [_][]const u8{
+        \\pub struct NAME {
+        \\  width :: i64 = 1
+        \\}
+        ,
+        \\pub union NAME {
+        \\  Red :: i64,
+        \\  Green
+        \\}
+        ,
+        \\pub protocol NAME {
+        \\  fn width(value) -> i64
+        \\}
+    };
+    for (names) |name| for (declarations) |declaration| {
+        errdefer std.debug.print("with {s} for NAME:\n{s}\n", .{ name, declaration });
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const program = try std.mem.concat(alloc, u8, &.{ declaration,
+            \\
+            \\
+            \\pub struct Probe {
+            \\  pub fn same(value :: NAME) -> NAME { value }
+            \\  pub fn first(_values :: [NAME]) -> i64 { 1 }
+            \\  pub fn run() -> NAME { same("text") }
+            \\}
+            \\
+        });
+        const checker = try typeCheckSourceForTest(alloc, try std.mem.replaceOwned(u8, alloc, program, "NAME", name));
+        try std.testing.expectEqual(@as(usize, 1), checker.errors.items.len);
+        try expectTypeErrorForTest(checker, try std.fmt.allocPrint(alloc, "argument 1 expects `{s}`, got `String`", .{name}));
+    };
+}
+
+test "the help for a name that is no type says what it is" {
+    const cases = [_]struct { code: []const u8, name: []const u8, help: []const u8 }{
+        // The struct of a type that is built in has another name than the type.
+        .{ .name = "Integer", .help = "`Integer` holds only functions, so no value has that type; write one of its types, such as `i64`", .code =
+        \\pub struct Integer {
+        \\  pub fn abs(value :: i64) -> i64 { value }
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn run(_value :: TYPE) -> i64 { 1 }
+        \\}
+        },
+        .{ .name = "Float", .help = "`Float` holds only functions, so no value has that type; write one of its types, such as `f64`", .code =
+        \\pub struct Float {
+        \\  pub fn abs(value :: f64) -> f64 { value }
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn run(_values :: [TYPE]) -> i64 { 1 }
+        \\}
+        },
+        .{ .name = "Shapes.Maker", .help = "`Shapes.Maker` holds only functions, so no value has that type", .code =
+        \\pub struct Probe {
+        \\  pub fn run(_value :: TYPE) -> i64 { 1 }
+        \\}
+        },
+        // What a name names is never the help for the same name.
+        .{ .name = "Shapes.Sized", .help = "`Shapes.Sized` is a protocol", .code =
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { %TYPE{width: 2}.width }
+        \\}
+        },
+        .{ .name = "Shapes.Color", .help = "`Shapes.Color` is a union, not a struct", .code =
+        \\pub struct Probe {
+        \\  pub fn run(box :: Shapes.Box) -> i64 { %TYPE{box | width: 2}.width }
+        \\}
+        },
+        .{ .name = "Sheet", .help = "`Sheet` is an alias of a type, not a struct", .code =
+        \\pub struct Probe {
+        \\  type Sheet = Paper.Card
+        \\
+        \\  pub fn run(card :: Paper.Card) -> i64 { %TYPE{card | width: 2}.width }
+        \\}
+        },
+    };
+    var wrong: usize = 0;
+    for (cases) |case| {
+        expectUnknownTypeNameForTest(case.code, case.name, case.help) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "a list and a map need the types of what they hold" {
+    const cases = [_]struct { written: []const u8, message: []const u8 }{
+        .{ .written = "List", .message = "`List` expects 1 type parameter, got 0" },
+        .{ .written = "List(i64, i64)", .message = "`List` expects 1 type parameter, got 2" },
+        .{ .written = "Map", .message = "`Map` expects 2 type parameters, got 0" },
+        .{ .written = "Map(i64)", .message = "`Map` expects 2 type parameters, got 1" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in {s}\n", .{case.written});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const checker = try typeCheckSourceForTest(alloc, try std.fmt.allocPrint(alloc,
+            \\@native_type = "list"
+            \\pub struct List(member) {{
+            \\  pub fn empty?(list :: [member]) -> Bool {{ :zig.List.isEmpty(list) }}
+            \\}}
+            \\
+            \\@native_type = "map"
+            \\pub struct Map(key, value) {{
+            \\  pub fn size(map :: %{{key => value}}) -> i64 {{ :zig.Map.size(map) }}
+            \\}}
+            \\
+            \\pub struct Probe {{
+            \\  pub fn run(_values :: {s}) -> i64 {{ 1 }}
+            \\}}
+            \\
+        , .{case.written}));
+        try std.testing.expectEqual(@as(usize, 1), checker.errors.items.len);
+        try std.testing.expectEqualStrings(case.message, checker.errors.items[0].message);
+    }
 }
 
 test "a for has the type of the list that it builds" {

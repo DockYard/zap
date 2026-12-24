@@ -4762,6 +4762,64 @@ test "extends and impl need the full name of a struct and of a protocol" {
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
+test "the help for a parent, an impl's target and its protocol says what the name is" {
+    const programs = [_]struct { code: []const u8, kind: []const u8, name: []const u8, help: []const u8 }{
+        .{ .code =
+        \\pub struct Crate extends NAME {
+        \\  height :: i64 = 2
+        \\}
+        , .kind = "type", .name = "Shapes.Sized", .help = "`Shapes.Sized` is a protocol" },
+        .{ .code =
+        \\pub impl Shapes.Sized for NAME {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "type", .name = "Shapes.Sized", .help = "`Shapes.Sized` is a protocol" },
+        .{ .code =
+        \\pub impl NAME for Shapes.Box {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "protocol", .name = "Shapes.Box", .help = "`Shapes.Box` is a struct" },
+        .{ .code =
+        \\pub union Color {
+        \\  Red,
+        \\  Green
+        \\}
+        \\
+        \\pub impl NAME for Shapes.Box {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "protocol", .name = "Color", .help = "`Color` is a union" },
+    };
+    var wrong: usize = 0;
+    for (programs) |program| {
+        expectUnknownNameForTest(program.code, program.kind, program.name, program.help) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "a struct cannot extend a union, which is a type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(),
+        \\pub union Color {
+        \\  Red,
+        \\  Green
+        \\}
+        \\
+        \\pub struct Crate extends Color {
+        \\  height :: i64 = 2
+        \\
+        \\  pub fn sides() -> i64 { 4 }
+        \\}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    try std.testing.expectEqualStrings("extends target must be a struct", collector.errors.items[0].message);
+}
+
 test "a struct extends the struct of its full name" {
     const source =
         \\pub struct Shapes.Box {
