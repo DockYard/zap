@@ -31,7 +31,8 @@
 //! functions can show:
 //!
 //!   * a called function keeps the registers that the ABI says it keeps,
-//!   * the index of a jump by a table is within the table,
+//!   * the index of a jump by a table is within the table, and the table holds
+//!     where the jump leads, not the address of another table,
 //!   * a function has the address of a place inside of a function only from a label
 //!     of its own, not by arithmetic and not from another function,
 //!   * `ret` finds the return address in `x30`, unless the function has just put
@@ -676,15 +677,23 @@ fn decode(function: *Function, index: usize) !Effect {
     if (std.mem.eql(u8, mnemonic, "add")) if (decodeAddition(operands)) |addition| return .{ .addition = addition };
 
     var computation: Computation = .{ .target = target, .named = try function.sourceNamed(mnemonic, instruction.operands) };
+    var reads_vector = false;
     for (operands[1..]) |operand| {
         if (namedRegister(operand)) |register| computation.operands.set(register);
+        if (namesVector(operand)) reads_vector = true;
     }
     // `bfi` and `pacia` change only a part of their target, and so may others
     // that name no other register, like `movk`.
     const is_new = !startsWithAny(mnemonic, &.{ "bf", "pac", "aut" }) and
-        (computation.operands.count() != 0 or isAny(mnemonic, &.{ "mov", "mrs", "cset", "csetm", "adr", "adrp" }));
+        (computation.operands.count() != 0 or reads_vector or isAny(mnemonic, &.{ "mov", "mrs", "cset", "csetm", "adr", "adrp" }));
     if (target != null and !is_new) computation.operands.set(target.?);
     return .{ .computation = computation };
+}
+
+/// Whether `operand` is a register for vectors or floating point, or a lane of
+/// one: `d0`, `v0.s[0]`, `z3.b`.
+fn namesVector(operand: []const u8) bool {
+    return operand.len > 1 and std.mem.findScalar(u8, "vqdshbz", operand[0]) != null and std.ascii.isDigit(operand[1]);
 }
 
 /// Whether it is a jump that names its target.
@@ -2180,6 +2189,33 @@ test "a jump leads to the labels of the table from which its address comes" {
         "adr x9, label\nldrh w10, [x8, x0, lsl #1]\nadd x9, x9, x10, lsl #2",
         "adr x9, base\nadr x7, second\nldrsw x10, [x7, x0, lsl #2]\nadd x9, x9, x10",
     });
+}
+
+test "a register that is filled from a vector keeps nothing of the address it held" {
+    // A `switch` that goes round: `x9` held the target of the last jump, and the
+    // next index is counted in a vector and comes back in `x9`.
+    try expectProblemsInEach(&.{},
+        \\adrp x8, table
+        \\add x8, x8, :lo12:table
+        \\again:
+        \\adr x9, first
+        \\ldrb w10, [x8, x0]
+        \\add x9, x9, x10, lsl #2
+        \\br x9
+        \\first:
+        \\fmov d0, x1
+        \\cnt v0.8b, v0.8b
+        \\addv b0, v0.8b
+    , &.{ "fmov x9, d0", "fmov w9, s0", "umov w9, v0.h[0]", "mov w9, v0.s[0]", "fcvtzs x9, d0", "lastb w9, p0, z0.b" },
+        \\add x0, x9, #1
+        \\b again
+        \\last:
+        \\ret
+        \\.cfi_endproc
+        \\table:
+        \\.byte (first-first)>>2
+        \\.byte (last-first)>>2
+    );
 }
 
 test "a jump to an address of another origin leads to another function" {
