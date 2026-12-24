@@ -5515,15 +5515,15 @@ const ManifestEvalCacheSerializer = struct {
         return self.bytes.items;
     }
 
-    fn writeAll(self: *ManifestEvalCacheSerializer, bytes: []const u8) !void {
+    pub fn writeAll(self: *ManifestEvalCacheSerializer, bytes: []const u8) !void {
         try self.bytes.appendSlice(self.allocator, bytes);
     }
 
-    fn writeByte(self: *ManifestEvalCacheSerializer, byte: u8) !void {
+    pub fn writeByte(self: *ManifestEvalCacheSerializer, byte: u8) !void {
         try self.bytes.append(self.allocator, byte);
     }
 
-    fn writeInt(
+    pub fn writeInt(
         self: *ManifestEvalCacheSerializer,
         comptime Int: type,
         value: Int,

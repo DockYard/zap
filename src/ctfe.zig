@@ -10306,28 +10306,20 @@ test "P4J2: source_graph_structs frees path filter when dependency append fails"
     try testing.expectEqual(@as(usize, 0), interp.dependencies.items.len);
 }
 
-test "P4J2: Interpreter.deinit frees reflected-source live dependency filter slice" {
-    const alloc = testing.allocator;
-
+test "P4J2: the interpreter keeps a copy of a reflected-source dependency, and frees it" {
     const functions = [_]ir.Function{};
     const program = makeTestProgram(&functions);
-    var interp = try Interpreter.init(alloc, &program);
-    var interp_initialized = true;
-    defer if (interp_initialized) interp.deinit();
+    var interp = try Interpreter.init(testing.allocator, &program);
+    defer interp.deinit();
 
-    const paths = try alloc.alloc([]const u8, 2);
-    var paths_transferred = false;
-    errdefer if (!paths_transferred) alloc.free(paths);
-    paths[0] = "lib/config.zap";
-    paths[1] = "lib/runtime.zap";
-
-    try interp.dependencies.append(alloc, .{
-        .reflected_source = .{ .paths = paths, .graph_hash = 0x1234 },
-    });
-    paths_transferred = true;
-
-    interp.deinit();
-    interp_initialized = false;
+    {
+        const paths = try testing.allocator.dupe([]const u8, &.{ "lib/config.zap", "lib/runtime.zap" });
+        defer testing.allocator.free(paths);
+        try interp.recordDependency(.{ .reflected_source = .{ .paths = paths, .graph_hash = 0x1234 } });
+    }
+    try testing.expectEqualDeep(&[_]CtDependency{
+        .{ .reflected_source = .{ .paths = &.{ "lib/config.zap", "lib/runtime.zap" }, .graph_hash = 0x1234 } },
+    }, interp.dependencies.items);
 }
 
 test "P4J2: CTFE extractStructRefName returns owned alias names" {

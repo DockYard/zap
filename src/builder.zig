@@ -4061,10 +4061,13 @@ test "P4J2: discoverMemoryAdapterGraph frees explicit source-file slice on later
         },
     };
 
+    var reader: build_inputs.Reader = .initUnkept(testing.allocator, testing.io);
+    defer reader.deinit();
     try testing.expectError(
         error.ReadError,
         discoverMemoryAdapterGraph(
             testing.allocator,
+            &reader,
             "ThirdParty.ProjectArena",
             &.{},
             source_units,
