@@ -1520,6 +1520,23 @@ test "the source files of a root are those that its extent includes" {
     }
 }
 
+test "a source root has only the directories in which something was found" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var build = try BuildForTest.begin();
+    defer build.end();
+    for ([_][]const u8{ "lib/deep/er", "lib/deeper/still", "lib/empty/still", "lib/templates", "lib/linked", "lib/.tool" }) |name| {
+        try build.tmp_dir.dir.createDirPath(testing.io, name);
+    }
+    for ([_][]const u8{ "lib/deep/er/b.zap", "lib/deep/a.zap", "lib/deeper/still/c.zap", "lib/app.zap", "lib/templates/page.html", "lib/.tool/d.zap" }) |name| {
+        FileClockForTest.save(try build.pathTo(name), "text");
+    }
+    try build.tmp_dir.dir.symLink(testing.io, "../../elsewhere", "lib/linked/package", .{});
+
+    const directories = try build.reader.sourceDirectories(try build.pathTo("lib"));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "deep", "deeper", "linked" }), directories);
+    try testing.expectError(error.FileNotFound, build.reader.sourceDirectories(try build.pathTo("test")));
+}
+
 test "one file is read once however its path is spelled" {
     var build = try BuildForTest.begin();
     defer build.end();
