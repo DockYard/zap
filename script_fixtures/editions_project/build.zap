@@ -1,4 +1,4 @@
-## Build manifest of a project with two editions, for
+## Build manifest of a project with three editions, for
 ## `run_cached_program_inputs_acceptance.sh`.
 ##
 ## `manifest/1` asks other functions which edition to build: one of its own
@@ -14,6 +14,7 @@ pub struct EditionsProject.Builder {
           kind: :bin,
           root: case EditionsProject.Builder.edition() {
             "trial" -> &EditionsProject.trial/1
+            "student" -> &EditionsProject.student/1
             _ -> &EditionsProject.main/1
           },
           paths: ["lib/**/*.zap"]

@@ -803,14 +803,14 @@ try_editions() {
   edit_current_edition full
   run_project
   expect_line "also when that function was edited" "edition: full"
-  sed 's/_ -> Editions.current()/_ -> "trial"/' "$project/build.zap" >"$section_dir/edited"
+  sed 's/_ -> Editions.current()/_ -> "student"/' "$project/build.zap" >"$section_dir/edited"
   cat "$section_dir/edited" >"$project/build.zap"
   run_project
-  expect_line "and when the function in build.zap was that calls it" "edition: trial"
-  run_project -Dedition=full
-  expect_line "an option selects an edition" "edition: full"
-  run_project -Deditio=nfull
-  expect_line "and one with another name and value does not" "edition: trial"
+  expect_line "and when the function in build.zap was that calls it" "edition: student"
+  run_project -Dedition=trial
+  expect_line "an option selects an edition" "edition: trial"
+  run_project -Deditio=ntrial
+  expect_line "and one with another name and value does not" "edition: student"
 }
 
 # ---------------------------------------------------------------------------

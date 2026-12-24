@@ -1,5 +1,5 @@
 @doc = """
-  A program that comes in two editions. The manifest selects one by its entry
+  A program that comes in three editions. The manifest selects one by its entry
   point.
   """
 
@@ -19,6 +19,15 @@ pub struct EditionsProject {
 
   pub fn trial(_args :: [String]) -> u8 {
     IO.puts("edition: trial")
+    0
+  }
+
+  @doc = """
+    The entry point of the student edition.
+    """
+
+  pub fn student(_args :: [String]) -> u8 {
+    IO.puts("edition: student")
     0
   }
 }
