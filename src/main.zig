@@ -13414,8 +13414,29 @@ fn truncateManifestDaemonProgress(progress_path: []const u8) !void {
     progress_file.close(global_io);
 }
 
+/// How much of a daemon's log a client shows at most.
+const max_shown_manifest_daemon_log_bytes = 2 * 1024 * 1024;
+
+/// What a client shows of the daemon's log: all of it, or its end when it is
+/// very long. Null when it cannot be read.
 fn readManifestDaemonLog(allocator: std.mem.Allocator, log_path: []const u8) ?[]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(global_io, log_path, allocator, .limited(2 * 1024 * 1024)) catch null;
+    return readEndOfManifestDaemonLog(allocator, log_path) catch null;
+}
+
+fn readEndOfManifestDaemonLog(allocator: std.mem.Allocator, log_path: []const u8) ![]const u8 {
+    const log = try std.Io.Dir.cwd().openFile(global_io, log_path, .{});
+    defer log.close(global_io);
+    const log_bytes = (try log.stat(global_io)).size;
+    const skipped_bytes = log_bytes -| max_shown_manifest_daemon_log_bytes;
+    const buffer = try allocator.alloc(u8, @intCast(log_bytes - skipped_bytes));
+    defer allocator.free(buffer);
+    const end = buffer[0..try log.readPositionalAll(global_io, buffer, skipped_bytes)];
+    if (skipped_bytes == 0) return allocator.dupe(u8, end);
+
+    // From the start of a line, unless the last line alone is too long.
+    const first_line_end = std.mem.indexOfScalar(u8, end, '\n') orelse end.len;
+    const shown = if (first_line_end + 1 < end.len) end[first_line_end + 1 ..] else end;
+    return std.fmt.allocPrint(allocator, "[this is only the end of {s}]\n{s}", .{ log_path, shown });
 }
 
 fn printManifestDaemonLog(allocator: std.mem.Allocator, log_path: []const u8) void {
@@ -17988,6 +18009,33 @@ test "a manifest daemon's log has no hole after a client has cleared it" {
     const log = try std.Io.Dir.cwd().readFileAlloc(testing.io, Scene.log_path, testing.allocator, .limited(1024));
     defer testing.allocator.free(log);
     try testing.expectEqualStrings("the second request\n", log);
+}
+
+test "a client shows the end of a manifest daemon's log that is very long" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const line = "one more line\n";
+    const message = "the daemon found no room for its files\n";
+    const many_lines = try testing.allocator.alloc(u8, 200_000 * line.len);
+    defer testing.allocator.free(many_lines);
+    for (0..200_000) |index| @memcpy(many_lines[index * line.len ..][0..line.len], line);
+    const long_line = try testing.allocator.alloc(u8, 3 * 1024 * 1024);
+    defer testing.allocator.free(long_line);
+    @memset(long_line, 'x');
+
+    for ([_][]const u8{ line, many_lines, long_line }, [_][]const u8{ line ++ message, line ++ message, "xxx" ++ message }) |before, expected_end| {
+        const text = try std.mem.concat(testing.allocator, u8, &.{ before, message });
+        defer testing.allocator.free(text);
+        try writeFile(Scene.log_path, text);
+        const log = readManifestDaemonLog(testing.allocator, Scene.log_path) orelse return error.TestExpectedLog;
+        defer testing.allocator.free(log);
+        try testing.expect(std.mem.endsWith(u8, log, expected_end));
+        // It says that there is more, and where.
+        const names_the_file = std.mem.indexOf(u8, log, Scene.log_path) != null;
+        try testing.expectEqual(before.len > line.len, names_the_file);
+        if (!names_the_file) try testing.expectEqualStrings(text, log);
+    }
 }
 
 test "a manifest daemon whose files are gone ends" {
