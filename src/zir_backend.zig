@@ -1159,13 +1159,14 @@ pub fn injectPreparedAndUpdate(allocator: std.mem.Allocator, program: ir.Program
 /// the program after the very first selected rebuild.
 ///
 /// To stay correct, this routine reads the prior sidecar (if any),
-/// adopts every entry whose `zap_struct` is NOT in the just-rebuilt
-/// selection (and, for the entry-point case, whose status follows
-/// `include_root`), merges those adopted entries with the rebuild's
-/// freshly-recorded entries, and writes the resulting deterministic
-/// blob back to the sidecar path. The result is byte-identical to
-/// what a full rebuild against the same `ir.Program` would have
-/// emitted.
+/// adopts every entry whose emitting module (`zap_module`) is NOT in
+/// the just-rebuilt selection and, for an entry emitted in the root
+/// module (null `zap_module`: top-level functions and the entry
+/// function), only when `include_root` is false. It merges those
+/// adopted entries with the rebuild's freshly-recorded entries, and
+/// writes the resulting deterministic blob back to the sidecar path.
+/// The result is byte-identical to what a full rebuild against the
+/// same `ir.Program` would have emitted.
 ///
 /// A missing prior sidecar is allowed only when the selected rebuild
 /// plus prior state validates that the output has no Zap-identified
@@ -1248,9 +1249,9 @@ fn mergeAndWriteSelectedSidecar(
     }
 
     // Adopt unchanged-struct entries from the prior sidecar. The merge
-    // helper drops any entry whose `zap_struct` is in `selected_structs`
-    // (and root entries when `include_root`) — those are owned by the
-    // rebuild.
+    // helper drops any entry whose `zap_module` is in `selected_structs`
+    // (and root-module entries when `include_root`) — those are owned by
+    // the rebuild.
     if (prior_bytes_owned) |bytes| {
         try adoptSymbolTableSidecar(&merged_builder, bytes, selected_structs, include_root);
     }
@@ -1714,8 +1715,9 @@ test "P4J2: system Zig lib fallback preserves OutOfMemory" {
 // to never collides with sibling tests or pre-existing repo state.
 
 /// Build a small symbol-table blob with the supplied entries. Each
-/// tuple is `{ mangled, zap_struct, zap_local, zap_arity }` where
-/// `zap_struct == null` encodes the entry-point case.
+/// tuple is `{ mangled, zap_struct, zap_local, zap_arity }`. Its
+/// `zap_module` is what qualifies its mangled name, as in every entry the
+/// ZIR builder records; the root module's names (`main`) have no qualifier.
 fn encodeSymbolTableForTest(
     allocator: std.mem.Allocator,
     entries: []const struct { []const u8, ?[]const u8, []const u8, u32 },
@@ -1723,7 +1725,9 @@ fn encodeSymbolTableForTest(
     var builder = zap_symbol_table.Builder.init(allocator);
     defer builder.deinit();
     for (entries) |entry| {
-        try builder.record(entry[0], entry[1], entry[2], entry[3]);
+        const module_end = std.mem.lastIndexOfScalar(u8, entry[0], '.');
+        const module_name = if (module_end) |end| entry[0][0..end] else null;
+        try builder.record(.{ .mangled = entry[0], .zap_module = module_name, .zap_struct = entry[1], .zap_local = entry[2], .zap_arity = entry[3] });
     }
     return try builder.encode();
 }
@@ -1836,12 +1840,13 @@ test "mergeAndWriteSelectedSidecar carries forward unchanged-struct entries" {
     const sidecar_path = try std.fs.path.join(testing.allocator, &.{ tmp_path, "probe.zap-symbols" });
     defer testing.allocator.free(sidecar_path);
 
-    // Seed a baseline sidecar covering three structs + the entry point.
+    // Seed a baseline sidecar covering three structs + the entry point,
+    // which Beta declares and the root module emits.
     const baseline_blob = try encodeSymbolTableForTest(testing.allocator, &.{
         .{ "Alpha.do__1", "Alpha", "do", 1 },
         .{ "Beta.run__0", "Beta", "run", 0 },
         .{ "Gamma.work__2", "Gamma", "work", 2 },
-        .{ "main", null, "main", 1 },
+        .{ "main", "Beta", "main", 1 },
     });
     defer testing.allocator.free(baseline_blob);
     try std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{ .sub_path = sidecar_path, .data = baseline_blob });
@@ -1875,6 +1880,40 @@ test "mergeAndWriteSelectedSidecar carries forward unchanged-struct entries" {
     try testing.expect(reader.findByMangled("Beta.run__0") != null);
     try testing.expect(reader.findByMangled("Gamma.work__2") != null);
     try testing.expect(reader.findByMangled("main") != null);
+}
+
+test "mergeAndWriteSelectedSidecar replaces the entry function's entry when the root alone is rebuilt" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", testing.allocator);
+    defer testing.allocator.free(tmp_path);
+
+    const sidecar_path = try std.fs.path.join(testing.allocator, &.{ tmp_path, "probe.zap-symbols" });
+    defer testing.allocator.free(sidecar_path);
+
+    const baseline_blob = try encodeSymbolTableForTest(testing.allocator, &.{
+        .{ "Beta.run__0", "Beta", "run", 0 },
+        .{ "main", "Beta", "main", 1 },
+    });
+    defer testing.allocator.free(baseline_blob);
+    try std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{ .sub_path = sidecar_path, .data = baseline_blob });
+
+    const rebuilt_blob = try encodeSymbolTableForTest(testing.allocator, &.{
+        .{ "main", "Beta", "main", 1 },
+    });
+    defer testing.allocator.free(rebuilt_blob);
+
+    try mergeAndWriteSelectedSidecar(testing.allocator, sidecar_path, rebuilt_blob, &.{}, true);
+
+    const merged = try std.Io.Dir.cwd().readFileAlloc(
+        std.Options.debug_io,
+        sidecar_path,
+        testing.allocator,
+        .limited(1 * 1024 * 1024),
+    );
+    defer testing.allocator.free(merged);
+    try testing.expectEqualSlices(u8, baseline_blob, merged);
 }
 
 test "mergeAndWriteSelectedSidecar drops stale entries from selected structs" {

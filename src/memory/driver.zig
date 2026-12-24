@@ -78,21 +78,26 @@ pub const ZapForkResult = enum(c_int) {
 pub const ZapForkLinkLibc = enum(c_int) {
     /// The fork decides: `std.Target.requiresLibC()` targets and all
     /// Windows targets compile with libc, everything else without —
-    /// the historical pre-parameter behavior. Manager validation
-    /// objects pass this (their `.o` is build-time evidence only and
-    /// never linked, so the historical decision remains correct).
+    /// the historical pre-parameter behavior. No Zap object passes this.
     default = 0,
     /// Compile the object with `link_libc = false`.
     off = 1,
-    /// Compile the object with `link_libc = true`. The concurrency
-    /// kernel object passes this: the kernel deliberately reads
+    /// Compile the object with `link_libc = true`, like the final binary,
+    /// which always links libc (`src/zir_backend.zig`
+    /// `link_libc: bool = true`). The concurrency kernel object passes
+    /// this, because the kernel deliberately reads
     /// `std.c.getenv`/`std.c.clock_gettime` (the documented production
-    /// seams) and the final binary always links libc
-    /// (`src/zir_backend.zig` `link_libc: bool = true`), so the kernel
-    /// `.o` must agree — on Linux the fork's internal default would
-    /// otherwise compile it without libc and fail on the `std.c` seams.
+    /// seams), and so do manager validation objects
+    /// (`MANAGER_OBJECT_LINK_LIBC`). On Linux the fork's internal default
+    /// would compile them without libc and fail on each libc `extern`.
     on = 2,
 };
+
+/// The libc posture of a manager validation object. The object itself is
+/// never linked: the final binary compiles the same source, as the
+/// `zap_active_manager` module, with libc. Validation has to accept exactly
+/// what that compile accepts, so it links libc too (#136).
+const MANAGER_OBJECT_LINK_LIBC: ZapForkLinkLibc = .on;
 
 /// Caller's stack-clash protection decision for the fork compile
 /// primitive. Values mirror the fork's `zir_api.StackCheckPolicy`
@@ -304,6 +309,9 @@ pub const ResolveError = error{
     BadMagic,
     /// ABI major mismatch against the compiler's supported major (1).
     AbiMajorMismatch,
+    /// The manager declares a newer ABI minor than the compiler knows
+    /// (`abi.CORE_ABI_MINOR`).
+    AbiMinorUnsupported,
     /// One of the static validation rules in spec section 3.5 failed
     /// (size too small, declared_caps disagreement, reserved field
     /// non-zero, embedded descriptor for undeclared capability, etc.).
@@ -461,6 +469,7 @@ pub fn resolve(
         ResolveError.SectionInvalid,
         ResolveError.BadMagic,
         ResolveError.AbiMajorMismatch,
+        ResolveError.AbiMinorUnsupported,
         ResolveError.ValidationFailed,
         ResolveError.ReservedCapabilityDeclared,
         => null,
@@ -1303,17 +1312,12 @@ fn compileManagerSource(
         cache_dir_z.ptr,
         cache_dir_z.ptr,
         if (cpu_z) |p| p.ptr else null,
-        // Manager validation objects keep the fork's internal libc
-        // decision (`requiresLibC()` targets and Windows link libc):
-        // the `.o` is build-time evidence only — never linked into the
-        // final binary — so the historical decision remains correct and
-        // this call site's behavior is unchanged by the libc parameter.
-        .default,
-        // Stack-clash protection likewise. The manager source that ends
-        // up in the shipped binary is compiled by the user-binary path,
-        // which carries the real policy; this object exists only to
-        // prove the source compiles, and pinning a policy here would
-        // slow validation without protecting anything that runs.
+        MANAGER_OBJECT_LINK_LIBC,
+        // Stack-clash protection stays the fork's decision. The manager
+        // source that ends up in the shipped binary is compiled by the
+        // user-binary path, which carries the real policy; this object
+        // exists only to prove the source compiles, and pinning a policy
+        // here would slow validation without protecting anything that runs.
         .default,
     );
 
@@ -2308,6 +2312,13 @@ fn validateSection(
         );
         return ResolveError.AbiMajorMismatch;
     }
+    if (meta.abi_minor > abi.CORE_ABI_MINOR) {
+        diag.write(
+            "manager '{s}' declares ABI 1.{d}; this compiler supports ABI 1.0 to 1.{d}",
+            .{ manager_name, meta.abi_minor, abi.CORE_ABI_MINOR },
+        );
+        return ResolveError.AbiMinorUnsupported;
+    }
 
     if (meta.size < @sizeOf(abi.ZapMemoryManagerMetaV1)) {
         diag.write(
@@ -3097,10 +3108,6 @@ fn synthesizeNoOpCoff(buffer: []u8) usize {
 /// Mock `ForkCompileFn` used by the ELF integration test. Writes a
 /// NoOp-style ELF object to the requested output path and returns `.Ok`.
 var mock_noop_compile_count: usize = 0;
-/// Records the libc decision the driver threaded into the most recent
-/// mock compile, so tests can assert manager validation objects keep
-/// passing `.default` (unchanged behavior under the libc parameter).
-var mock_noop_last_link_libc: ?ZapForkLinkLibc = null;
 
 fn mockForkCompileNoOp(
     source_path: [*:0]const u8,
@@ -3125,10 +3132,10 @@ fn mockForkCompileNoOp(
     _ = local_cache_dir_opt;
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
+    _ = link_libc;
     _ = stack_check;
 
     mock_noop_compile_count += 1;
-    mock_noop_last_link_libc = link_libc;
 
     var buffer: [4096]u8 = undefined;
     const written = synthesizeNoOpElf(&buffer);
@@ -3604,9 +3611,10 @@ test "coffSymbolPresent extracts the .zapmem section from a synthesized COFF" {
 // P0-09 — traced-heap admission (spec `p0-09-spec.md` §5.1, §7.4 D1/D3).
 //
 // A TRACED selection is admitted only for a tuple and execution model whose
-// every root class has a provider. Until CP3 publishes the fiber segment, no
-// tuple has an execution-stack provider under `process_fibers`, so every
-// TRACED selection with concurrency on is refused (user decision Q1).
+// every root class has a provider. Until CP4 admits the published fiber
+// segment with the collector that consumes it, no tuple has an
+// execution-stack provider under `process_fibers`, so every TRACED selection
+// with concurrency on is refused (user decision Q1).
 // ---------------------------------------------------------------------------
 
 /// `declared_caps` for a fully-declared TRACED manager (`Memory.GC`): the
@@ -3638,25 +3646,26 @@ const AdmissionCase = struct {
 };
 
 /// Every fork-supported triple under both execution models. Process fibers
-/// have no execution-stack provider until CP3, so every `process_fibers` row
-/// names it.
+/// have no execution-stack provider until CP4, so every `process_fibers` row
+/// names it. On the image thread nothing provides the buffers of lists and maps,
+/// which come from the C allocator there (#508).
 const p009_admission_cases = [_]AdmissionCase{
-    .{ .triple = "x86_64-linux-gnu", .execution_model = .image_thread, .missing_classes = "" },
-    .{ .triple = "x86_64-linux-musl", .execution_model = .image_thread, .missing_classes = "" },
-    .{ .triple = "x86_64-linux-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
-    .{ .triple = "aarch64-linux-gnu", .execution_model = .image_thread, .missing_classes = "" },
-    .{ .triple = "aarch64-linux-musl", .execution_model = .image_thread, .missing_classes = "" },
-    .{ .triple = "aarch64-linux-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
-    .{ .triple = "x86_64-macos-none", .execution_model = .image_thread, .missing_classes = "" },
-    .{ .triple = "aarch64-macos-none", .execution_model = .image_thread, .missing_classes = "" },
-    .{ .triple = "x86_64-windows-msvc", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
-    .{ .triple = "x86_64-windows-gnu", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
-    .{ .triple = "aarch64-windows-msvc", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
-    .{ .triple = "aarch64-windows-gnu", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
-    .{ .triple = "x86_64-freestanding-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
-    .{ .triple = "aarch64-freestanding-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
-    .{ .triple = "wasm32-wasi-musl", .execution_model = .image_thread, .missing_classes = "execution_stack, registers, image_globals" },
-    .{ .triple = "wasm32-wasi-none", .execution_model = .image_thread, .missing_classes = "execution_stack, registers, image_globals" },
+    .{ .triple = "x86_64-linux-gnu", .execution_model = .image_thread, .missing_classes = "list_and_map_buffers" },
+    .{ .triple = "x86_64-linux-musl", .execution_model = .image_thread, .missing_classes = "list_and_map_buffers" },
+    .{ .triple = "x86_64-linux-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals, list_and_map_buffers" },
+    .{ .triple = "aarch64-linux-gnu", .execution_model = .image_thread, .missing_classes = "list_and_map_buffers" },
+    .{ .triple = "aarch64-linux-musl", .execution_model = .image_thread, .missing_classes = "list_and_map_buffers" },
+    .{ .triple = "aarch64-linux-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals, list_and_map_buffers" },
+    .{ .triple = "x86_64-macos-none", .execution_model = .image_thread, .missing_classes = "list_and_map_buffers" },
+    .{ .triple = "aarch64-macos-none", .execution_model = .image_thread, .missing_classes = "list_and_map_buffers" },
+    .{ .triple = "x86_64-windows-msvc", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals, list_and_map_buffers" },
+    .{ .triple = "x86_64-windows-gnu", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals, list_and_map_buffers" },
+    .{ .triple = "aarch64-windows-msvc", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals, list_and_map_buffers" },
+    .{ .triple = "aarch64-windows-gnu", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals, list_and_map_buffers" },
+    .{ .triple = "x86_64-freestanding-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals, list_and_map_buffers" },
+    .{ .triple = "aarch64-freestanding-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals, list_and_map_buffers" },
+    .{ .triple = "wasm32-wasi-musl", .execution_model = .image_thread, .missing_classes = "execution_stack, registers, image_globals, list_and_map_buffers" },
+    .{ .triple = "wasm32-wasi-none", .execution_model = .image_thread, .missing_classes = "execution_stack, registers, image_globals, list_and_map_buffers" },
     .{ .triple = "x86_64-linux-gnu", .execution_model = .process_fibers, .missing_classes = "execution_stack" },
     .{ .triple = "x86_64-linux-musl", .execution_model = .process_fibers, .missing_classes = "execution_stack" },
     .{ .triple = "x86_64-linux-none", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
@@ -3766,6 +3775,29 @@ test "P0-09 admission: the native host is evaluated, not skipped" {
     return error.NativeHostAdmissionSkipped;
 }
 
+test "P0-09 admission: Memory.GC with concurrency on is admitted only once its collector attests the root-provider contract" {
+    // The runtime publishes every process fiber's stack segment (CP3), but
+    // Memory.GC's collector consumes it only from core ABI 1.3 (CP4). Until
+    // then a process-fiber GC heap would still bound its stack scan by the
+    // OS thread that created it (T1), so the table must keep refusing
+    // Memory.GC with concurrency on. The table's process-fiber entry, the
+    // ABI 1.3 requirement and Memory.GC's own bump land together: admitting
+    // it while it does not attest the contract fails this cell.
+    const gc_section = @import("gc/manager.zig").zap_memory_section;
+    const host_tuple = admissionTargetTuple(admissionCellOptions(null, .process_fibers)).?;
+    const host_provides_every_class = abi.missingTracedRootClasses(host_tuple.arch, host_tuple.os, host_tuple.abi, .process_fibers).count() == 0;
+    const expect_admitted = host_provides_every_class and abi.tracedRootContractAttested(gc_section.meta.abi_minor);
+
+    var diag_buf = gateDiagBuf();
+    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+    const outcome = admitManagerSelection("Memory.GC", gc_section.meta.declared_caps, admissionCellOptions(null, .process_fibers), &diag);
+    if (expect_admitted) {
+        try outcome;
+    } else {
+        try std.testing.expectError(ResolveError.ManagerSelectionNotAdmitted, outcome);
+    }
+}
+
 test "assertExportsManagerSymbol rejects ELF object lacking the symbol" {
     // Strip the symbol-table sections from the synthesised ELF by
     // rewriting the manager symbol's strtab entry so the lookup fails.
@@ -3787,6 +3819,37 @@ test "assertExportsManagerSymbol rejects ELF object lacking the symbol" {
     const result = assertExportsManagerSymbol("BadName", buffer[0..written], &diag);
     try std.testing.expectError(ResolveError.ValidationFailed, result);
     try std.testing.expect(diag.text().len > 0);
+}
+
+test "P0-09 abi: a manager that declares a newer minor than this compiler knows is refused" {
+    // Spec §2.1: the compiler accepts a manager whose minor is at most its own.
+    // A newer one may rely on fields that this compiler and its runtime do not
+    // have.
+    var section = synthesizePayloadWithCaps(0);
+    const meta: *align(1) abi.ZapMemoryManagerMetaV1 = @ptrCast(&section);
+    const core: *align(1) abi.ZapMemoryManagerCoreV1 = @ptrCast(section[meta.core_vtable_offset..].ptr);
+    var diag_buf: [512]u8 = undefined;
+    for ([_]u16{ 0, 1, 2, 3 }) |known_minor| {
+        meta.abi_minor = known_minor;
+        core.abi_minor = known_minor;
+        var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+        const validated = try validateSection("Custom.Known", &section, @sizeOf(usize), &diag);
+        try std.testing.expectEqual(known_minor, validated.abi_minor);
+    }
+    for ([_]u16{ 4, 99 }) |newer_minor| {
+        meta.abi_minor = newer_minor;
+        core.abi_minor = newer_minor;
+        var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+        if (validateSection("Custom.Newer", &section, @sizeOf(usize), &diag)) |_| {
+            return error.NewerMinorAccepted;
+        } else |_| {}
+        var expected_buf: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(
+            &expected_buf,
+            "manager 'Custom.Newer' declares ABI 1.{d}; this compiler supports ABI 1.0 to 1.3",
+            .{newer_minor},
+        ), diag.text());
+    }
 }
 
 test "validateSection rejects reserved capability bit" {
@@ -4201,9 +4264,7 @@ var captured_target_state: struct {
     local_cache_len: usize = 0,
     global_cache_buf: [256]u8 = undefined,
     global_cache_len: usize = 0,
-    /// The libc decision the driver threaded through — manager
-    /// validation compiles must always pass `.default` (the fork's
-    /// internal heuristic; unchanged behavior).
+    /// The libc decision the driver threaded through.
     link_libc: ?ZapForkLinkLibc = null,
     invoked: bool = false,
 } = .{};
@@ -4356,13 +4417,12 @@ test "resolve threads compile_target through to fork_compile_fn" {
         @as(u16, @intCast(@intFromEnum(std.Target.Abi.gnu))),
         captured_target_state.target.abi_tag,
     );
-    // Manager validation objects must keep the fork's INTERNAL libc
-    // decision (`.default`) — the libc parameter exists for callers
-    // whose object is linked into the final binary (the concurrency
-    // kernel); the validation `.o` is never linked, so its behavior is
-    // unchanged (7.1a call-site audit).
+    // The final binary compiles the same source with libc linked, so the
+    // validation object must too. With the fork's per-target default, which
+    // leaves libc out on Linux, a manager that declares a libc `extern`
+    // (Memory.GC) compiled for macOS only (#136).
     try std.testing.expectEqual(
-        @as(?ZapForkLinkLibc, .default),
+        @as(?ZapForkLinkLibc, .on),
         captured_target_state.link_libc,
     );
 }

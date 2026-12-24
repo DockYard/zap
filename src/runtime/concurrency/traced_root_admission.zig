@@ -25,21 +25,33 @@ pub const RootClass = enum(u5) {
     image_globals,
     /// Enumerated runtime memory that can reference the heap.
     runtime_roots,
+    /// The buffers of lists and maps, as objects of the heap.
+    list_and_map_buffers,
 };
 
 /// A set of root classes.
 pub const RootClassSet = std.EnumSet(RootClass);
 
 /// The root classes a traced process heap has providers for on
-/// `arch`-`os`-`abi`: the canonical `process_fibers` row. No execution
-/// context publishes a running fiber's stack segment yet (P0-09 CP3 lands
-/// it), so no target provides the execution stack.
+/// `arch`-`os`-`abi`: the canonical `process_fibers` row. The kernel
+/// publishes every running fiber's stack segment (P0-09 CP3), but the class
+/// is admitted only with the collector that consumes it (CP4), so no target
+/// provides the execution stack yet.
 pub fn processFiberRootSupport(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag, abi: std.Target.Abi) RootClassSet {
-    var classes = RootClassSet.initOne(.runtime_roots);
+    var classes = RootClassSet.initMany(&.{ .runtime_roots, .list_and_map_buffers });
     if (arch == .aarch64 or arch == .x86_64) classes.insert(.registers);
     if (os.isDarwin() or (os == .linux and (abi == .gnu or abi == .musl))) classes.insert(.image_globals);
     return classes;
 }
+
+/// The registration status (`ZapProcStatus.manager_root_classes_missing`)
+/// the kernel returns for a core that declares TRACED while some root class
+/// has no provider for process fibers. The single source of the value:
+/// `abi.zig`'s status table takes it from here, and
+/// `src/memory/traced_root_matrix_test.zig` pins the runtime's mirror
+/// (`runtime.zig` `TracedRootAdmission.kernel_manager_root_classes_missing`)
+/// to it.
+pub const manager_root_classes_missing_status: i32 = -8;
 
 /// Whether a TRACED manager may own a process heap on `arch`-`os`-`abi`:
 /// every root class has a provider there.

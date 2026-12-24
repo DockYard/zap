@@ -5331,10 +5331,13 @@ test "socket_io/tls: tlsServerHandshake runs under an ABSOLUTE deadline — one 
     // already passed must fail the handshake immediately, never re-arm a fresh
     // budget from "now".
     const passed_deadline_ms = monotonicMillis() - 1;
-    const started_ms = monotonicMillis();
     try testing.expectEqual(Reason.timed_out, tlsServerHandshake(session, config, passed_deadline_ms, null));
-    try testing.expect(monotonicMillis() - started_ms < poll_quantum_ms);
     try testing.expect(!session.handshake_complete);
+
+    // It failed before its first read: the client's bytes still wait.
+    var unread_bytes: [waiting_bytes.len]u8 = undefined;
+    const received = std.posix.system.recv(fdFromBits(pair.a), &unread_bytes, unread_bytes.len, 0);
+    try testing.expectEqual(@as(usize, waiting_bytes.len), @as(usize, @intCast(received)));
 }
 
 test "socket_io: absoluteDeadline turns a relative budget into the absolute instant the handshake and stream deadlines use (non-positive = none, saturating)" {

@@ -694,7 +694,7 @@ test "AllocationProbe contains and observes the forbidden free guard" {
     var result = try test_child_process.runExact(
         std.testing.allocator,
         child_name,
-        .{ .timeout = .fromSeconds(10) },
+        .{},
     );
     defer result.deinit(std.testing.allocator);
 

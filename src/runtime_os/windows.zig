@@ -837,7 +837,27 @@ pub const Backend = struct {
     pub fn alarmSeconds(seconds: u32) void {
         _ = seconds;
     }
+
+    /// The calling thread's exact stack segment (P0-09 root provider). Always
+    /// null here: no thread-stack-segment query is wired (the TIB stack bounds are not read) (`caps.supports_thread_stack_bounds`).
+    pub fn threadStackSegment() ?AbiV1.ZapRootRangeV1 {
+        return null;
+    }
+
+    /// The main image's writable segments (P0-09 root provider). Always null
+    /// here: no COFF/PE image walk is wired (`caps.supports_image_global_ranges`).
+    pub fn imageWritableRanges(buffer: []AbiV1.ZapRootRangeV1) ?[]AbiV1.ZapRootRangeV1 {
+        _ = buffer;
+        return null;
+    }
     // ZAP_RUNTIME_OS_BODY_END windows
+};
+
+// Standalone stub for the root-provider range type the spliced body names.
+// Inside the embedded runtime the body sees `runtime.zig`'s `AbiV1`; the splice
+// never sees this stub (it lives outside the sentinels).
+const AbiV1 = struct {
+    pub const ZapRootRangeV1 = extern struct { low: usize, high: usize };
 };
 
 // Standalone stubs for the crash-handler seam↔runtime contract. The spliced

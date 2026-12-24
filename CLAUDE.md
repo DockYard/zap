@@ -136,11 +136,11 @@ Issues are public and outlive your worktree. Paste the evidence, or link a commi
 
 ## Building and Testing: On the Build Machine
 
-Compile and test only through `scripts/remote.sh`. It copies your worktree, committed or not, to the arm64 Linux build machine, runs the command there and returns its exit status. **Never run `zig build`, `zig test`, `zap build`, `zap run` or `zap test` on the machine you edit on**; it is slower and shared with other work. The only binaries that run here are the macOS ones `scripts/remote.sh mac` builds there.
+Compile and test only through `scripts/remote.sh`. It copies your worktree, committed or not, to the arm64 Linux build machine, runs the command there and returns its exit status. **Never run `zig build`, `zig test`, `zap build`, `zap run` or `zap test` on the machine you edit on**, and no macOS binary that was built on the build machine either; it is the maintainer's own machine, shared with other work. There is one exception: whoever lands a merge that changes the runtime or the kernel runs `scripts/remote.sh mac kernel` once before it, about two minutes. Anything else there needs the maintainer's OK.
 
 - `scripts/remote.sh help` lists every command. If it reports that no build machine is configured, ask the maintainer for the host; never fall back to building here.
 - While you work: `unit FILTER`, `suites FILE...`, `kernel`. Independent commands can run at the same time.
-- Before landing: `test`, `suites`, `accept` and `zir-test`, plus `mac kernel` when the runtime or the kernel changed and `mac accept` when code generation, linking or the build daemon did.
+- Before landing: `test`, `suites`, `accept` and `zir-test`, plus the one `mac kernel` when the runtime or the kernel changed. `mac zap` only builds, on the build machine, and shows that the code compiles for macOS. Write into the issue what no run has shown on macOS.
 - `suites` compares with main's recorded results and fails when a suite newly fails. After landing on main, run `suites --record`.
 - `.zig-fork-commit` names the Zig fork commit this tree builds with. To use a fork change, commit it in the fork, put its full hash in that file, and run `scripts/remote.sh toolchain`. The fork change then lands with the Zap change that needs it.
 - Run `scripts/remote.sh clean` when a worktree is finished.
