@@ -10705,8 +10705,9 @@ const SyntaxSampler = struct {
     bare_metadata: bool = false,
     name_count: u32 = 0,
 
-    /// What to do with the parts that a node can do without.
-    const OptionalParts = enum { left_out, empty, filled };
+    /// What to do with the parts that a node can do without: nothing, or lists
+    /// of no, one or several elements.
+    const OptionalParts = enum { left_out, empty, single, filled };
 
     /// As many as the longest enum in a node has values, `ast.BinaryOp.Op`.
     const choice_count = 16;
@@ -10719,7 +10720,7 @@ const SyntaxSampler = struct {
 
     fn make(self: *SyntaxSampler, comptime T: type) Allocator.Error!T {
         switch (T) {
-            bool => return true,
+            bool => return self.choice % 2 == 0,
             u16 => {
                 self.name_count += 1;
                 return @intCast(self.name_count);
@@ -10752,15 +10753,23 @@ const SyntaxSampler = struct {
                 type_name.name = try self.name("Name");
                 return type_name;
             },
+            // What does not name its ownership has the default one.
+            ast.Param => {
+                var param = try self.makeFields(T);
+                if (!param.ownership_explicit) param.ownership = .shared;
+                return param;
+            },
             ast.TypeFunExpr => {
                 var function = try self.makeFields(T);
-                if (function.params.len == 2) {
-                    // Only a parameter that names its ownership has another one
-                    // than the default.
-                    const owned = function.param_ownerships[0];
-                    function.param_ownerships = try self.allocator.dupe(ast.Ownership, &.{ owned, .shared });
-                    function.param_ownerships_explicit = &.{ true, false };
+                if (!function.return_ownership_explicit) function.return_ownership = .shared;
+                const ownerships = try self.allocator.dupe(ast.Ownership, function.param_ownerships);
+                const explicit = try self.allocator.alloc(bool, ownerships.len);
+                for (ownerships, explicit, 0..) |*ownership, *is_explicit, index| {
+                    is_explicit.* = index % 2 == 0;
+                    if (!is_explicit.*) ownership.* = .shared;
                 }
+                function.param_ownerships = ownerships;
+                function.param_ownerships_explicit = explicit;
                 return function;
             },
             ast.TypeUnquoteExpr => {
@@ -10768,10 +10777,17 @@ const SyntaxSampler = struct {
                 unquoted.expr = try self.unquote();
                 return unquoted;
             },
+            ast.StructExpr => {
+                var literal = try self.makeFields(T);
+                if (literal.type_args.len > 0) literal.type_args_parens_present = true;
+                return literal;
+            },
             ast.StructDecl => {
                 var declaration = try self.makeFields(T);
-                if (declaration.type_param_defaults.len == 2) {
-                    declaration.type_param_defaults = try self.allocator.dupe(?*const ast.TypeExpr, &.{ null, declaration.type_param_defaults[1] });
+                if (declaration.type_param_defaults.len > 1) {
+                    const defaults = try self.allocator.dupe(?*const ast.TypeExpr, declaration.type_param_defaults);
+                    defaults[0] = null;
+                    declaration.type_param_defaults = defaults;
                 }
                 return declaration;
             },
@@ -10783,6 +10799,15 @@ const SyntaxSampler = struct {
                     declaration.name_expr = try self.unquote();
                 }
                 return declaration;
+            },
+            ast.FunctionClause => {
+                var clause = try self.makeFields(T);
+                if (self.in_quote) {
+                    const computed = try self.allocator.create(ast.TypeExpr);
+                    computed.* = .{ .unquote_expr = try self.make(ast.TypeUnquoteExpr) };
+                    clause.return_type = computed;
+                }
+                return clause;
             },
             ast.AnonymousFunctionExpr => {
                 var closure = try self.makeFields(T);
@@ -10852,16 +10877,18 @@ const SyntaxSampler = struct {
         unreachable;
     }
 
-    /// The elements of a list: one of each kind, or two when there is just one.
+    /// The elements of a list: one of each kind, or three when there is just one.
     fn makeSlice(self: *SyntaxSampler, comptime Element: type) Allocator.Error![]const Element {
         const kinds = if (@typeInfo(Element) == .@"union") @typeInfo(Element).@"union".fields.len else 1;
         const length: usize = switch (self.optional_parts) {
-            .filled => @max(kinds, 2),
+            .filled => @max(kinds, 3),
+            .single => 1,
             // A function without a clause cannot be written.
             .left_out, .empty => if (Element == ast.FunctionClause) 1 else 0,
         };
         const elements = try self.allocator.alloc(Element, length);
-        for (elements, 0..) |*element, index| {
+        const first_kind = if (length == 1) self.choice else 0;
+        for (elements, first_kind..) |*element, index| {
             element.* = switch (Element) {
                 ast.Stmt => try self.statement(index),
                 ast.StructItem => try self.structItem(index),
