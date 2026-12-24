@@ -32,8 +32,12 @@
 #
 # A compiler that is to have an input changed under it is stopped (SIGSTOP)
 # once it has read the input, and goes on after the change. If it has finished
-# before it could be stopped, the script says so and fails. The sections run
-# side by side, each with a project of its own.
+# before it could be stopped, the script says so and fails.
+#
+# Up to four sections run side by side, each with a project of its own, and a
+# build uses about one core. `scripts/remote.sh accept` keeps as many free for
+# this script:
+# Cores: 4
 #
 # Usage: script_fixtures/run_cached_program_inputs_acceptance.sh
 #

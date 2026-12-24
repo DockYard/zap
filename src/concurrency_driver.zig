@@ -66,7 +66,7 @@ const KERNEL_CACHE_SCHEMA = "zap.concurrency.kernel.object.cache.v4";
 /// feeds BOTH the cache key (`kernelCacheKeyHex`) and the fork compile
 /// (`compileKernelUnit`) so the key can never drift from the object it
 /// addresses.
-const KERNEL_OBJECT_LINK_LIBC: memory_driver.ZapForkLinkLibc = .on;
+pub const KERNEL_OBJECT_LINK_LIBC: memory_driver.ZapForkLinkLibc = .on;
 
 /// The kernel object's stack-clash posture: ALWAYS probed, in every
 /// optimize mode.
@@ -92,7 +92,7 @@ const KERNEL_OBJECT_LINK_LIBC: memory_driver.ZapForkLinkLibc = .on;
 /// a warm or daemon build would silently link it over a probed source
 /// tree — the protection would appear to be on while the linked bytes
 /// had none.
-const KERNEL_OBJECT_STACK_CHECK: memory_driver.ZapForkStackCheck = .on;
+pub const KERNEL_OBJECT_STACK_CHECK: memory_driver.ZapForkStackCheck = .on;
 
 /// The trace-gate marker line the staging rewrite flips (P6-J6 — the
 /// P2-J1 `RUNTIME_CONCURRENCY_DEFAULT` marker-rewrite pattern applied to

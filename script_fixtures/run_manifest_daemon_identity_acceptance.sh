@@ -53,6 +53,10 @@
 # overflow`, non-zero exit) and wraps in ReleaseSmall (prints
 # `-9223372036854775808`, exit 0).
 #
+# Up to four sections run side by side, and a build uses about one core.
+# `scripts/remote.sh accept` keeps as many free for this script:
+# Cores: 4
+#
 # Usage: script_fixtures/run_manifest_daemon_identity_acceptance.sh
 #
 # Uses `$ZAP` when set, else `zig-out/bin/zap` (freshly built).

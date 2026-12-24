@@ -51,15 +51,22 @@ start_job() { # start_job <time limit of `run`> <lease> <command> [arguments]
     exit 2
   fi
   mkdir "$job_dir/started" 2> /dev/null || return 0 # asked again, because our answer got lost
+  local limits=()
   touch "$job_dir/out" "$job_dir/err" "$job_dir/alive"
-  # Beyond the memory limit, the settings give a command what a login gives it.
-  systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" \
+  # All commands together leave a third of the memory to other projects, and
+  # `run` gets no more cores than it says.
+  systemctl --user set-property --runtime zapjobs.slice MemoryMax=80G
+  [ "$3" != run ] || limits=(-p "CPUQuota=$((100 * $(cores_of_run "${@:4}")))%")
+  # Beyond the limits, the settings give a command what a login gives it.
+  systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" --slice=zapjobs.slice "${limits[@]}" \
     -p MemoryMax=64G -p MemorySwapMax=0 -p OOMPolicy=continue -p KillSignal=SIGKILL \
     -p IgnoreSIGPIPE=no -p LimitNOFILE=500000 -p LimitMEMLOCK=infinity \
     -p "StandardOutput=append:$job_dir/out" -p "StandardError=append:$job_dir/err" \
     -p "ExecStopPost=$BASH $copy/scripts/remote-worker.sh --finish" \
     --setenv="ZAP_REMOTE_TIMEOUT=$1" --setenv="ZAP_REMOTE_LEASE=$2" -- "$BASH" "$copy/scripts/remote-worker.sh" "${@:3}"
 }
+
+cores_of_run() { if [ "${1:-}" = -j ]; then echo "$2"; else echo 1; fi; } # cores_of_run [-j <cores>] <command...>
 
 # systemd runs this once every process of the job is gone, however it ended.
 finish_job() {
@@ -117,23 +124,60 @@ use_toolchain() {
 }
 
 # Each core is a slot, shared by every worktree, so commands queue instead of
-# overloading the machine, which makes tests with a time limit fail. One
-# process at a time collects slots: two that need several could otherwise wait
-# for each other.
+# overloading the machine, which makes tests with a time limit fail.
+#
+# One process at a time collects slots: two that need several could otherwise
+# wait for each other. The many parts of a long command, say all suites, have a
+# queue of their own (ZAP_LONG_COMMAND), or a short command would wait behind
+# them. No command gets more than half of the slots, so these two never wait for
+# each other either.
 held_slots=()
 take_slots() { # take_slots <count>
-  local collecting slot descriptor
-  exec {collecting}> "$slot_dir/collecting"
-  flock "$collecting"
-  while :; do
-    for ((slot = 0; slot < slot_count; slot++)); do
-      [ ${#held_slots[@]} -lt "$1" ] || break 2
+  local collecting queue=commands slot descriptor stamps=() start=$SECONDS
+  local announced=${ZAP_LONG_COMMAND:-}
+  if [ "$1" -gt $((slot_count / 2)) ]; then
+    echo "error: a command gets at most $((slot_count / 2)) of the $slot_count cores" >&2
+    return 2
+  fi
+  [ -z "${ZAP_LONG_COMMAND:-}" ] || queue=collecting
+  exec {collecting}> "$slot_dir/$queue"
+  until flock --timeout 20 "$collecting"; do announce_wait "$1"; done
+  until [ ${#held_slots[@]} = "$1" ] && enough_memory "$1"; do
+    [ ${#held_slots[@]} -lt "$1" ] || sleep 1
+    for ((slot = 0; slot < slot_count && ${#held_slots[@]} < $1; slot++)); do
       exec {descriptor}> "$slot_dir/$slot"
-      if flock --nonblock "$descriptor"; then held_slots+=("$descriptor"); else exec {descriptor}>&-; fi
+      if flock --nonblock "$descriptor"; then
+        held_slots+=("$descriptor")
+        stamps+=("$slot_dir/$slot.started")
+      else
+        exec {descriptor}>&-
+      fi
     done
-    sleep 0.2
+    [ ${#held_slots[@]} = "$1" ] || sleep 0.2
+    [ $((SECONDS - start)) -lt 20 ] || announce_wait "$1"
   done
+  touch "${stamps[@]}"
   exec {collecting}>&-
+}
+
+announce_wait() { # announce_wait <count>: once for each time that slots are taken
+  [ -n "$announced" ] || echo "waiting for $1 of the build machine's $slot_count cores, or for memory" >&2
+  announced=yes
+}
+
+# Memory can run out before the cores do: a build takes up to 4 GB, a build
+# daemon keeps as much for five minutes, and other projects use the machine too.
+# What has just started counts in full, since it takes a while to get there.
+enough_memory() { # enough_memory <slots>
+  local started all_commands
+  started=$(find "$slot_dir" -name '*.started' -newermt '60 seconds ago' | wc -l)
+  all_commands=/sys/fs/cgroup$(dirname "$(sed -n 's/^0:://p' /proc/self/cgroup)")
+  awk -v needed=$((4 * (started + $1))) '
+    $1 == "MemAvailable:" { machine = $2 / 2^20 - 8 }
+    $1 == "anon" || $1 == "shmem" { used += $2 / 2^30 }
+    FILENAME ~ /memory.max$/ { limit = $1 / 2^30 }
+    END { exit !(needed <= machine && needed <= limit - used) }
+  ' /proc/meminfo "$all_commands/memory.stat" "$all_commands/memory.max"
 }
 
 release_slots() {
@@ -148,7 +192,7 @@ run_logged() {
   local log=$logs/$1.log slots=$2 status=0
   shift 2
   mkdir -p "$(dirname "$log")"
-  take_slots "$slots"
+  take_slots "$slots" || return 2
   (release_slots && exec "$@") > "$log" 2>&1 || status=$?
   release_slots
   return "$status"
@@ -207,6 +251,7 @@ run_suites() {
   build_zap || return 1
   if [ ${#suites[@]} -eq 0 ]; then
     all=1
+    export ZAP_LONG_COMMAND=yes
     mapfile -t suites < <(cd "$tree" && find test -name '*_test.zap' | sort)
   fi
 
@@ -292,7 +337,12 @@ run_zir_tests() {
     return 1
   fi
   "$lane_dir/install/bin/zir-tests" --list > "$logs/zir-test/list.log"
+  [ -n "${1:-}" ] || export ZAP_LONG_COMMAND=yes
   count=$(wc -l < "$logs/zir-test/list.log")
+  if [ "$count" = 0 ]; then
+    echo "error: no ZIR test has a name with '$1' in it" >&2
+    return 1
+  fi
   seq "$count" | xargs -P "$slot_count" --process-slot-var=ZAP_ZIR_RUNNER -n 1 bash "$worker" --zir-test
   sort -n -o "$results" "$results"
   grep -vE '^[0-9]+ (passed|skipped)$' "$results" | cut -c1-240 | sed 's/^/  /' || true
@@ -307,13 +357,15 @@ run_zir_tests() {
     }' "$results"
 }
 
-# The scripts build projects inside the tree, so each gets its own copy.
+# The scripts build projects inside the tree, so each gets its own copy. One that
+# runs several builds side by side says so in a line "# Cores: <number>".
 run_acceptance_script() {
-  local name=$1 start=$SECONDS status=0
+  local name=$1 start=$SECONDS status=0 cores
   private_home
   rsync --archive --exclude-from="$tree/scripts/remote-excludes.txt" "$tree/" "$HOME/tree/"
   cd "$HOME/tree"
-  ZAP=$zap run_logged "accept-$name" 1 timeout --kill-after=5 1800 bash "script_fixtures/run_$name.sh" || status=$?
+  cores=$(sed -n 's/^# Cores: \([0-9][0-9]*\)$/\1/p' "script_fixtures/run_$name.sh")
+  ZAP=$zap run_logged "accept-$name" "${cores:-1}" timeout --kill-after=5 1800 bash "script_fixtures/run_$name.sh" || status=$?
   if [ "$status" = 0 ]; then
     echo "accept $name: ok ($((SECONDS - start)) s)"
   else
@@ -325,14 +377,19 @@ run_acceptance_script() {
 }
 
 run_acceptance() {
-  [ $# -gt 0 ] || set -- script_mode_acceptance optimize_propagation_acceptance compile_failure_report_acceptance \
-    manifest_daemon_identity_acceptance cached_program_inputs_acceptance relocation_domain_proof \
-    root_exit_status_proof new_project_acceptance
   build_zap || return 1
+  if [ $# -eq 0 ]; then
+    export ZAP_LONG_COMMAND=yes
+    set -- script_mode_acceptance optimize_propagation_acceptance compile_failure_report_acceptance \
+      manifest_daemon_identity_acceptance cached_program_inputs_acceptance relocation_domain_proof \
+      root_exit_status_proof new_project_acceptance two_manager_proof
+  fi
   printf '%s\n' "$@" | xargs -P "$slot_count" -n 1 bash "$worker" --acceptance-script
 }
 
-run_command() {
+run_command() { # run_command [-j <cores>] <command...>
+  take_slots "$(cores_of_run "$@")"
+  [ "$1" != -j ] || shift 2
   export HOME=$lane_dir/home TMPDIR=$scratch ZAP=$zap PATH="$(dirname "$zig"):$PATH"
   export XDG_CACHE_HOME=$HOME/.cache
   mkdir -p "$HOME"
@@ -417,8 +474,14 @@ build_toolchain() {
   echo "toolchain ${commit:0:12}: ok ($((SECONDS - start)) s)"
 }
 
+taken_slots() {
+  local slot taken=0
+  for ((slot = 0; slot < slot_count; slot++)); do flock --nonblock "$slot_dir/$slot" true || taken=$((taken + 1)); done
+  echo "$taken"
+}
+
 show_status() {
-  echo "load $(cut -d' ' -f1-3 /proc/loadavg) on $slot_count cores; memory $(free -g | awk 'NR==2 {print $7}') GB free; disk $(df -h --output=avail "$build_root" | tail -1 | tr -d ' ') free"
+  echo "load $(cut -d' ' -f1-3 /proc/loadavg) on $slot_count cores, $(taken_slots) of them taken; memory $(free -g | awk 'NR==2 {print $7}') GB free; disk $(df -h --output=avail "$build_root" | tail -1 | tr -d ' ') free"
   echo "running: $(systemctl --user list-units --type=service --no-legend --plain 'zapjob-*' | awk '{print $1}' | grep -vxF "$unit.service" | paste -sd' ' || true)"
   du -sh "$build_root"/lanes/* "$build_root"/toolchains | sed "s#$build_root/##"
 }
@@ -447,6 +510,14 @@ esac
 ) &
 disown
 mkdir -p "$scratch" "$logs" "$slot_dir" "$tree"
+
+# A process that is ended for lack of memory looks like one that crashes.
+report_lack_of_memory() {
+  local ended
+  ended=$(awk '$1 == "oom_kill" { print $2 }' "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.events")
+  [ "$ended" = 0 ] || echo "warning: the build machine ran out of memory and ended processes of this command ($ended); do not blame the code for what failed" >&2
+}
+trap report_lack_of_memory EXIT
 
 # Jobs that ended an hour ago, and those that never got to start.
 (
@@ -494,7 +565,7 @@ case $command in
       unit) run_build_step unit test-unit 2 5400 ${1:+"-Dtest-filter=$1"} ;;
       # The tests that drive an installed zap run many compiles, so they get the
       # ReleaseSafe one: it takes half the time of the Debug one.
-      test) build_zap && run_build_step test test 8 7200 "-Dzap-under-test=$zap" ;;
+      test) build_zap && export ZAP_LONG_COMMAND=yes && run_build_step test test 8 7200 "-Dzap-under-test=$zap" ;;
       zir-test) run_zir_tests "$@" ;;
       accept) run_acceptance "$@" ;;
       run) run_command "$@" ;;
