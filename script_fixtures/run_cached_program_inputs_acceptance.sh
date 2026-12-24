@@ -22,11 +22,15 @@
 #      looks at the inputs when it gets the daemon's program.
 #   4) A watch session compiles what is saved while it is compiling.
 #   5) Scripts and single test files, which have a cache of their own.
-#   6) A memory manager that is saved while a script or a test file is
-#      compiled with it. The Zig compiler reads it, not zap, so zap compiles
-#      again. A second name for the file, as a backup with hard links gives
-#      it, changes its state and not its content, so that is no reason to.
-#   7) Two targets whose programs have the same name (#541). Their daemons used
+#   6) to 10) Memory managers, whose backends the Zig compiler reads by itself: of
+#      a project, also one that the target refuses, of a project with a daemon,
+#      in a watch session, and of scripts and single test files. The key of a
+#      project's program used to miss the managers that it spawns with, and the
+#      key of a script held only the name of its manager (#133). A manager that
+#      is saved during a build makes zap build again. A second name for its
+#      file, as a backup with hard links gives it, changes the state of the file
+#      and not its content, so that is no reason to.
+#   11) Two targets whose programs have the same name (#541). Their daemons used
 #      to link in the same directory, so one could keep what the other had
 #      linked for the program of its own target.
 #
@@ -96,6 +100,37 @@ expect_cached() {
     echo "  PASS: $1"
   else
     report_failure "$1" "expected exit 0 and a \"[cached]\" line"
+  fi
+}
+
+ran_kept_file() { printf '%s\n' "$output" | grep -q '^\[script-cache hit\] '; }
+
+expect_kept() {
+  # expect_kept <description> — the script or test file ran as it was compiled
+  # before.
+  if [ "$code" -eq 0 ] && ran_kept_file; then
+    echo "  PASS: $1"
+  else
+    report_failure "$1" "expected exit 0 and a \"[script-cache hit]\" line"
+  fi
+}
+
+expect_compiled() {
+  # expect_compiled <description> — it was compiled for this run.
+  if [ "$code" -eq 0 ] && ! ran_kept_file; then
+    echo "  PASS: $1"
+  else
+    report_failure "$1" "expected exit 0 and no \"[script-cache hit]\" line"
+  fi
+}
+
+expect_repeated_build() {
+  # expect_repeated_build <description> <file> — zap says that it has built
+  # again because the file was saved during the build.
+  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -qF -- "$2 may have been changed during the build, so zap builds again]"; then
+    echo "  PASS: $1"
+  else
+    report_failure "$1" "expected exit 0 and a line that says so"
   fi
 }
 
@@ -356,15 +391,21 @@ changes_under_a_daemon() {
   expect_cached "a build without a change uses the program"
 }
 
-changes_under_a_watch_session() {
-  local watch_log="$section_dir/watch.log" watch_pid="" frontends_seen
-  copy_project cached_inputs_project
+start_watch_session() {
+  # start_watch_session — runs the program in a watch session, which ends with
+  # the section.
   export ZAP_PROFILE=1
-  trap '[ -z "$watch_pid" ] || kill -KILL "$watch_pid" 2>/dev/null' EXIT
+  watch_log="$section_dir/watch.log"
   : >"$watch_log"
   (cd "$project" && exec "$ZAP" run "$TARGET" --watch) >"$watch_log" 2>&1 &
   watch_pid=$!
+  trap 'kill -KILL "$watch_pid" 2>/dev/null' EXIT
+}
 
+changes_under_a_watch_session() {
+  local frontends_seen
+  copy_project cached_inputs_project
+  start_watch_session
   change_during_watch_build 1 save_version_2
   expect_watch_line "the first build compiles the source that it has read" "source: 1"
   expect_watch_line "a source that was saved during the first build is compiled" "source: 2"
@@ -392,10 +433,16 @@ change_during_watch_build() {
 
 expect_watch_line() {
   # expect_watch_line <description> <line> — the session's program prints the
-  # line. A session that has said nothing for two minutes is waiting.
+  # line.
+  expect_in_watch_log "$1" "$2" --line-regexp
+}
+
+expect_in_watch_log() {
+  # expect_in_watch_log <description> <text> [<grep option>] — the session says
+  # this. One that has said nothing for two minutes is waiting.
   local size=0 new_size quiet_since=$SECONDS
   while kill -0 "$watch_pid" 2>/dev/null; do
-    if grep -qxF -- "$2" "$watch_log"; then
+    if grep -qF ${3:+"$3"} -- "$2" "$watch_log"; then
       echo "  PASS: $1"
       return
     fi
@@ -410,7 +457,7 @@ expect_watch_line() {
   done
   output=$(cat "$watch_log")
   code=1
-  report_failure "$1" "no \"$2\" line"
+  report_failure "$1" "no \"$2\"${3:+ line}"
 }
 
 # ---------------------------------------------------------------------------
@@ -435,11 +482,7 @@ check_file() {
   run_with_note two "$@"
   expect_line "a $kind is compiled again when that file has changed" "file: two"
   run_with_note two "$@"
-  if printf '%s\n' "$output" | grep -q '^\[script-cache hit\] '; then
-    echo "  PASS: a $kind is not compiled again without a change"
-  else
-    report_failure "a $kind is not compiled again without a change" "expected a \"[script-cache hit]\" line"
-  fi
+  expect_kept "a $kind is not compiled again without a change"
   run_with_note one "$@"
   expect_line "a $kind prints the old file when it has changed back" "file: one"
 }
@@ -453,7 +496,7 @@ scripts_and_single_tests() {
 }
 
 # ---------------------------------------------------------------------------
-# 6) memory managers
+# 6) to 10): memory managers
 # ---------------------------------------------------------------------------
 
 copy_library() {
@@ -487,17 +530,117 @@ saved_manager() {
   export ZAP_SCRIPT_CACHE_DIR="$section_dir/cache of a $kind"
   run_with_change_when frontend_has_staged_the_runtime comment_manager has_not_linked "$@"
   expect_line "a $kind runs whose memory manager was saved during its build" "file: one"
-  if printf '%s\n' "$output" | grep -qF "arc/manager.zig was changed during the build, so zap builds again]"; then
-    echo "  PASS: zap has compiled the $kind again with that manager"
-  else
-    report_failure "zap has compiled the $kind again with that manager" "zap does not say so"
-  fi
+  expect_repeated_build "zap has compiled the $kind again with that manager" arc/manager.zig
+  run_with_note one "$@"
+  expect_kept "and keeps it for the next run"
+  comment_manager
+  run_with_note one "$@"
+  expect_compiled "a $kind is compiled again when its memory manager has changed"
   if staged '*/.staging/*'; then
     output=$(ls "$ZAP_SCRIPT_CACHE_DIR/zap/.staging")
-    report_failure "nothing is left of either build of the $kind" "there is something"
+    report_failure "nothing is left of the builds of the $kind" "there is something"
   else
-    echo "  PASS: nothing is left of either build of the $kind"
+    echo "  PASS: nothing is left of the builds of the $kind"
   fi
+}
+
+copy_project_with_manager() {
+  # copy_project_with_manager — a copy of the project that runs a process under
+  # a memory manager of its own. A link leads out of the directory of its
+  # backend.
+  TARGET=spawned_manager
+  copy_project spawned_manager_project
+  backend="$project/src/spawned_manager/labelled"
+  ln -s "$repo_root/src/memory/leak/manager.zig" "$backend/base.zig"
+}
+
+save_label() { printf %s "$1" >"$backend/label.txt"; }
+break_manager() {
+  cp "$backend/manager.zig" "$section_dir/manager.zig"
+  echo "const broken = ;" >>"$backend/manager.zig"
+}
+correct_manager() { cat "$section_dir/manager.zig" >"$backend/manager.zig"; }
+save_label_five() { save_label five; }
+
+managers_of_a_project() {
+  copy_project_with_manager
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "the first build prints the label of its manager" "label: one"
+  run_project
+  expect_cached "a build without a change uses the program"
+  save_label two
+  run_project
+  expect_line "a file that a manager embeds is compiled when it has changed" "label: two"
+  save_label three
+  mv "$backend/label.txt" "$section_dir/label.txt"
+  ln -s "$section_dir/label.txt" "$backend/label.txt"
+  run_project
+  expect_line "a link in its place counts as what it leads to" "label: three"
+  printf four >"$section_dir/label.txt"
+  run_with_change save_label_five
+  expect_line "a manager that is saved during a build is compiled" "label: five"
+  expect_repeated_build "by another build" labelled/label.txt
+  run_project
+  expect_cached "which is the one that counts"
+
+  save_label six
+  run_with_change break_manager
+  expect_error "a build that fails because a manager is saved meanwhile starts again" \
+    "labelled/manager.zig may have been changed during the build, so zap builds again]"
+  correct_manager
+  run_project
+  expect_line "and the next one compiles the corrected manager" "label: six"
+}
+
+a_manager_that_the_target_refuses() {
+  # A kept program runs without anybody asking whether its managers fit the
+  # target, so another manager must not go with it.
+  local backend
+  export ZAP_NO_MANIFEST_DAEMON=1
+  project="$section_dir/project"
+  cp -R "$repo_root/script_fixtures/gc_root_proof/provider_project" "$project"
+  backend="$project/src/custom/provider_probe/manager.zig"
+  build_provider_processes
+  if [ "$code" -eq 0 ]; then
+    echo "  PASS: a program with a manager of its project builds"
+  else
+    report_failure "a program with a manager of its project builds" "expected exit 0"
+  fi
+  sed 's/^const DECLARED_CAPS: u64 = 0x0;/const DECLARED_CAPS: u64 = 0x4;/' "$backend" >"$section_dir/manager.zig"
+  cat "$section_dir/manager.zig" >"$backend"
+  build_provider_processes
+  expect_error "the manager is refused once it wants its roots scanned" "cannot be selected for"
+}
+
+build_provider_processes() {
+  output=$(cd "$project" && "$ZAP" build provider_processes 2>&1)
+  code=$?
+}
+
+managers_under_a_daemon() {
+  copy_project_with_manager
+  run_project
+  expect_line "the first build prints the label of its manager" "label: one"
+  save_label two
+  run_project
+  expect_line "a daemon compiles a manager when it has changed" "label: two"
+  run_project
+  expect_cached "and does not without a change"
+}
+
+managers_under_a_watch_session() {
+  copy_project_with_manager
+  start_watch_session
+  expect_watch_line "the first build prints the label of its manager" "label: one"
+  save_label two
+  expect_watch_line "a watch session compiles a manager when it has changed" "label: two"
+  # The label is not read while the backend does not parse.
+  break_manager
+  expect_in_watch_log "a manager that does not compile is reported where it lies" "labelled/manager.zig:"
+  save_label three
+  correct_manager
+  expect_watch_line "and is compiled once it is corrected" "label: three"
 }
 
 linked_manager() {
@@ -506,14 +649,14 @@ linked_manager() {
   export ZAP_SCRIPT_CACHE_DIR="$section_dir/cache of a linked manager"
   run_with_change_when frontend_has_staged_the_runtime link_manager has_not_linked run cached_inputs_script.zap
   expect_line "a script runs whose memory manager got a second name during its build" "file: one"
-  if [ "$built" = yes ] && ! printf '%s\n' "$output" | grep -qF "was changed during the build"; then
+  if [ "$built" = yes ] && ! printf '%s\n' "$output" | grep -qF "so zap builds again"; then
     echo "  PASS: zap has compiled the script once"
   else
     report_failure "zap has compiled the script once" "the manager got its second name: $built"
   fi
 }
 
-saved_memory_managers() {
+managers_of_scripts_and_single_tests() {
   copy_project cached_inputs_project
   copy_library
   cp "$repo_root"/script_fixtures/cached_inputs_script.zap "$repo_root"/script_fixtures/cached_inputs_test.zap "$project/"
@@ -523,7 +666,7 @@ saved_memory_managers() {
 }
 
 # ---------------------------------------------------------------------------
-# 7) targets with one program name
+# 11) targets with one program name
 # ---------------------------------------------------------------------------
 
 linking_directories() {
@@ -553,7 +696,11 @@ start_section changes_during_a_build
 start_section changes_under_a_daemon
 start_section changes_under_a_watch_session
 start_section scripts_and_single_tests
-start_section saved_memory_managers
+start_section managers_of_a_project
+start_section a_manager_that_the_target_refuses
+start_section managers_under_a_daemon
+start_section managers_under_a_watch_session
+start_section managers_of_scripts_and_single_tests
 start_section two_targets_with_one_program_name
 
 if ! finish_sections; then
