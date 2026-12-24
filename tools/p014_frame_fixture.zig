@@ -9,7 +9,9 @@
 //! the rule on a corpus nothing else describes.
 //!
 //! Nothing imports this: it is compiled standalone by the sweep with
-//! `-fstack-check` and disassembled.
+//! `-fstack-check` and disassembled, and by build.zig, with and without it,
+//! for the stack probing gate, which has to find `p014FrameSmallDeep` and
+//! `p014FrameVeryDeep` when they have no probes.
 
 /// Where the escaped pointer lands. Volatile so the store cannot
 /// be elided or reasoned through.
