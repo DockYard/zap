@@ -1,0 +1,387 @@
+## Where a value may be nil, nil stays nil and a value stays a value: behind a
+## branch that gives a list on one way and nil on another, and in a function that
+## gets one of them as its argument.
+##
+## Nil and an empty list look alike to the backend, which has a list as a pointer
+## that is null for an empty one. `size` tells them apart: it returns -1 for nil
+## and 0 for an empty list.
+
+@doc = """
+  A struct with a list that may be missing.
+  """
+
+pub struct NilBesideValueTest.Shelf {
+  items :: [i64] | nil
+}
+
+@doc = """
+  A struct that holds a list.
+  """
+
+pub struct NilBesideValueTest.Basket {
+  items :: [i64]
+}
+
+pub struct NilBesideValueTest {
+  use Zest.Case
+
+  describe("nil beside a list stays nil") {
+    test("in an if") {
+      assert(size(from_if(0)) == -1)
+      assert(size(from_if(2)) == 3)
+    }
+
+    test("in an if without else") {
+      assert(size(without_else(0)) == -1)
+      assert(size(without_else(2)) == 1)
+    }
+
+    test("in the first arm of a case") {
+      assert(size(from_first_arm(0)) == -1)
+      assert(size(from_first_arm(2)) == 3)
+    }
+
+    test("behind a guard") {
+      assert(size(behind_guard(0)) == -1)
+      assert(size(behind_guard(2)) == 1)
+    }
+
+    test("in a cond") {
+      assert(size(from_cond(0)) == -1)
+      assert(size(from_cond(2)) == 1)
+    }
+
+    test("in a rescue") {
+      assert(size(rescued(0)) == -1)
+      assert(size(rescued(2)) == 2)
+    }
+
+    test("in a branch in a branch") {
+      assert(size(from_inner_branch(0)) == -1)
+      assert(size(from_inner_branch(1)) == 2)
+      assert(size(from_inner_branch(2)) == -1)
+      assert(size(from_inner_branch(3)) == 1)
+    }
+
+    test("under a name of its own") {
+      assert(size(named_nothing(0)) == -1)
+      assert(size(named_nothing(2)) == 1)
+    }
+
+    test("in an argument") {
+      seed = List.length([1])
+      assert(size(if seed > 1 { [seed] } else { nil }) == -1)
+      assert(size(if seed > 0 { [seed] } else { nil }) == 1)
+    }
+
+    test("in a field") {
+      assert(size(shelf(0).items) == -1)
+      assert(size(shelf(2).items) == 1)
+    }
+
+    test("in a closure") {
+      numbers = fn(seed :: i64) -> [i64] | nil {
+        if seed > 1 { [seed] } else { nil }
+      }
+      assert(size(numbers(0)) == -1)
+      assert(size(numbers(2)) == 1)
+    }
+  }
+
+  describe("nil in one arm stays nil beside") {
+    test("a map") {
+      assert(map_size(scores(0)) == -1)
+      assert(map_size(scores(2)) == 1)
+    }
+
+    test("a list of lists") {
+      assert(row_count(rows(0)) == -1)
+      assert(row_count(rows(2)) == 2)
+    }
+
+    test("a struct with a list") {
+      assert(basket_size(basket(0)) == -1)
+      assert(basket_size(basket(2)) == 1)
+    }
+
+    test("a tuple with a list") {
+      assert(pair_size(pair(0)) == -1)
+      assert(pair_size(pair(2)) == 3)
+    }
+
+    test("a string") {
+      assert(text_or(text(0), "none") == "none")
+      assert(text_or(text(2), "none") == "many")
+    }
+
+    test("a number") {
+      assert(number_or(number(0), 7) == 7)
+      assert(number_or(number(2), 7) == 2)
+    }
+  }
+
+  describe("an empty list is not nil") {
+    test("in an arm beside nil") {
+      assert(size(empty_or_nil(0)) == -1)
+      assert(size(empty_or_nil(2)) == 0)
+    }
+
+    test("when a function has passed it on") {
+      assert(size(passed_on(none())) == 0)
+    }
+
+    test("as an argument") {
+      assert(size(none()) == 0)
+      assert(map_size(same_scores(%{})) == 0)
+      assert(row_count(no_rows()) == 0)
+    }
+
+    test("as an argument of a closure") {
+      told = fn(maybe :: [i64] | nil) -> i64 { size(maybe) }
+      assert(told(none()) == 0)
+      assert(told(nil) == -1)
+    }
+  }
+
+  describe("a parameter that may be nil takes") {
+    test("a number") {
+      assert(number_or(7, 1) == 7)
+      assert(number_or(List.length([1, 2]), 1) == 2)
+      assert(number_or(nil, 1) == 1)
+    }
+
+    test("a string") {
+      assert(text_or("given", "none") == "given")
+      assert(text_or("gi" <> "ven", "none") == "given")
+      assert(text_or(nil, "none") == "none")
+    }
+
+    test("a list") {
+      assert(size([1, 2]) == 2)
+      assert(size(nil) == -1)
+    }
+  }
+
+  describe("a branch with nil in it") {
+    test("can have a name and be looked at later") {
+      assert(size_under_name(0) == -1)
+      assert(size_under_name(1) == 0)
+      assert(size_under_name(2) == 1)
+    }
+
+    test("tells its type also when nil comes first") {
+      assert(length_under_name(0) == -1)
+      assert(length_under_name(1) == 0)
+      assert(length_under_name(2) == 1)
+    }
+
+    test("ends a function that calls itself until it gets nil") {
+      assert(List.length(walk([1], 3)) == 4)
+    }
+
+    test("is right in each round of a loop") {
+      assert(missing_rounds(6, 0) == 3)
+    }
+  }
+
+  fn size(maybe :: [i64] | nil) -> i64 {
+    case maybe {
+      nil -> -1
+      items -> List.length(items)
+    }
+  }
+
+  fn from_if(seed :: i64) -> [i64] | nil {
+    if seed > 0 { [seed, 2, 3] } else { nil }
+  }
+
+  fn without_else(seed :: i64) -> [i64] | nil {
+    if seed > 0 {
+      [seed]
+    }
+  }
+
+  fn from_first_arm(seed :: i64) -> [i64] | nil {
+    case seed {
+      0 -> nil
+      _ -> [seed, 2, 3]
+    }
+  }
+
+  fn behind_guard(seed :: i64) -> [i64] | nil {
+    case seed {
+      number if number > 1 -> [number]
+      _ -> nil
+    }
+  }
+
+  fn from_cond(seed :: i64) -> [i64] | nil {
+    cond {
+      seed > 1 -> [seed]
+      true -> nil
+    }
+  }
+
+  fn checked(seed :: i64) -> [i64] {
+    if seed < 1 { raise "too small" } else { [seed, 2] }
+  }
+
+  fn rescued(seed :: i64) -> [i64] | nil {
+    try {
+      checked(seed)
+    } rescue {
+      _ -> nil
+    }
+  }
+
+  fn from_inner_branch(seed :: i64) -> [i64] | nil {
+    if seed > 2 {
+      [seed]
+    } else {
+      case seed {
+        1 -> [1, 2]
+        2 -> nil
+        _ -> nil
+      }
+    }
+  }
+
+  fn named_nothing(seed :: i64) -> [i64] | nil {
+    nothing = nil
+    if seed > 1 { [seed] } else { nothing }
+  }
+
+  fn shelf(seed :: i64) -> NilBesideValueTest.Shelf {
+    %NilBesideValueTest.Shelf{items: (if seed > 1 { [seed] } else { nil })}
+  }
+
+  fn map_size(maybe :: %{i64 => i64} | nil) -> i64 {
+    case maybe {
+      nil -> -1
+      map -> Map.size(map)
+    }
+  }
+
+  fn scores(seed :: i64) -> %{i64 => i64} | nil {
+    if seed > 1 { %{seed => 2} } else { nil }
+  }
+
+  fn same_scores(scores :: %{i64 => i64}) -> %{i64 => i64} {
+    scores
+  }
+
+  fn row_count(maybe :: [[i64]] | nil) -> i64 {
+    case maybe {
+      nil -> -1
+      found -> List.length(found)
+    }
+  }
+
+  fn rows(seed :: i64) -> [[i64]] | nil {
+    if seed > 1 { [[seed], [3]] } else { nil }
+  }
+
+  fn no_rows() -> [[i64]] {
+    []
+  }
+
+  fn basket_size(maybe :: NilBesideValueTest.Basket | nil) -> i64 {
+    case maybe {
+      nil -> -1
+      found -> List.length(found.items)
+    }
+  }
+
+  fn basket(seed :: i64) -> NilBesideValueTest.Basket | nil {
+    if seed > 1 { %NilBesideValueTest.Basket{items: [seed]} } else { nil }
+  }
+
+  fn pair_size(maybe :: {[i64], i64} | nil) -> i64 {
+    case maybe {
+      nil -> -1
+      {items, count} -> List.length(items) + count
+    }
+  }
+
+  fn pair(seed :: i64) -> {[i64], i64} | nil {
+    if seed > 1 { {[seed], 2} } else { nil }
+  }
+
+  fn text_or(maybe :: String | nil, other :: String) -> String {
+    case maybe {
+      nil -> other
+      found -> found
+    }
+  }
+
+  fn text(seed :: i64) -> String | nil {
+    if seed > 1 { "many" } else { nil }
+  }
+
+  fn number_or(maybe :: i64 | nil, other :: i64) -> i64 {
+    case maybe {
+      nil -> other
+      number -> number
+    }
+  }
+
+  fn number(seed :: i64) -> i64 | nil {
+    if seed > 1 { seed } else { nil }
+  }
+
+  fn none() -> [i64] {
+    []
+  }
+
+  fn empty_or_nil(seed :: i64) -> [i64] | nil {
+    if seed > 1 { none() } else { nil }
+  }
+
+  fn passed_on(items :: [i64]) -> [i64] | nil {
+    items
+  }
+
+  fn size_under_name(seed :: i64) -> i64 {
+    maybe = case seed {
+      0 -> nil
+      1 -> none()
+      _ -> [seed]
+    }
+    size(maybe)
+  }
+
+  fn length_under_name(seed :: i64) -> i64 {
+    maybe = case seed {
+      0 -> nil
+      1 -> none()
+      _ -> [seed]
+    }
+    case maybe {
+      nil -> -1
+      items -> List.length(items)
+    }
+  }
+
+  fn grown(items :: [i64], times :: i64) -> [i64] | nil {
+    if times > 0 { List.push(items, times) } else { nil }
+  }
+
+  fn walk(items :: [i64], times :: i64) -> [i64] {
+    case grown(items, times) {
+      nil -> items
+      longer -> walk(longer, times - 1)
+    }
+  }
+
+  fn missing_rounds(times :: i64, missing :: i64) -> i64 {
+    if times == 0 {
+      missing
+    } else {
+      maybe = if Integer.remainder(times, 2) == 0 { [times] } else { nil }
+      case maybe {
+        nil -> missing_rounds(times - 1, missing + 1)
+        _items -> missing_rounds(times - 1, missing)
+      }
+    }
+  }
+}
