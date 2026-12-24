@@ -1304,9 +1304,9 @@ pub const ScopeGraph = struct {
     /// What a name is meant to name, for the message about one that does not.
     pub const NamedKind = enum { type, protocol };
 
-    /// What to say about `name`, which names no `kind`: that it is a struct
-    /// without values, the full names that end in its last word, or null. The
-    /// caller owns the text.
+    /// What to say about `name`, which names no `kind`: what it names instead,
+    /// the full names that end in its last word, or null. The caller owns the
+    /// text.
     pub fn unknownNameHelp(
         self: *const ScopeGraph,
         allocator: std.mem.Allocator,
@@ -1314,14 +1314,13 @@ pub const ScopeGraph = struct {
         kind: NamedKind,
         name: []const u8,
     ) std.mem.Allocator.Error!?[]const u8 {
+        if (self.whatIsNamed(interner, kind, name)) |what| return try std.fmt.allocPrint(allocator, "`{s}` {s}", .{ name, what });
+
         const last_word = name[if (std.mem.lastIndexOfScalar(u8, name, '.')) |last_dot| last_dot + 1 else 0..];
         var full_names: std.ArrayListUnmanaged(ast.StringId) = .empty;
         defer full_names.deinit(allocator);
         if (kind == .type) {
             for (self.structs.items) |entry| {
-                if (entry.name.dottedEquals(interner, name)) {
-                    return try std.fmt.allocPrint(allocator, "`{s}` holds only functions, so no value has that type", .{name});
-                }
                 if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));
             }
             for (self.types.items) |entry| {
@@ -1335,7 +1334,10 @@ pub const ScopeGraph = struct {
         for (self.protocols.items) |entry| {
             if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));
         }
-        if (full_names.items.len == 0) return null;
+        if (full_names.items.len == 0) {
+            if (kind != .type or ast.MacroSpliceKind.fromSyntaxName(name) == null) return null;
+            return try std.fmt.allocPrint(allocator, "`{s}` is a kind of syntax, which only a macro takes and returns", .{name});
+        }
 
         var text: std.ArrayListUnmanaged(u8) = .empty;
         errdefer text.deinit(allocator);
@@ -1346,6 +1348,36 @@ pub const ScopeGraph = struct {
         }
         try text.append(allocator, '?');
         return try text.toOwnedSlice(allocator);
+    }
+
+    /// What `name`, which names no `kind`, is instead, or null when nothing has
+    /// that name.
+    fn whatIsNamed(self: *const ScopeGraph, interner: *const ast.StringInterner, kind: NamedKind, name: []const u8) ?[]const u8 {
+        for (self.protocols.items) |entry| {
+            if (entry.name.dottedEquals(interner, name)) return "is a protocol";
+        }
+        const name_id = interner.lookupExisting(name) orelse return null;
+        if (self.resolveTypeByWrittenName(interner, name_id)) |type_id| {
+            return switch (self.types.items[type_id].kind) {
+                .struct_type => "is a struct",
+                .union_type => if (kind == .protocol) "is a union" else "is a union, not a struct",
+                .type_alias => if (kind == .protocol) "is an alias of a type" else "is an alias of a type, not a struct",
+                .opaque_type => if (kind == .protocol) "is an opaque type" else "is an opaque type, not a struct",
+            };
+        }
+        if (!self.isStructOfFunctions(interner, name)) return null;
+        return if (kind == .protocol) "is a struct" else "holds only functions, so no value has that type";
+    }
+
+    /// Whether `name` is the full name of a struct that is no type, since it has
+    /// no fields.
+    pub fn isStructOfFunctions(self: *const ScopeGraph, interner: *const ast.StringInterner, name: []const u8) bool {
+        const name_id = interner.lookupExisting(name) orelse return false;
+        if (self.resolveTypeByWrittenName(interner, name_id) != null) return false;
+        for (self.structs.items) |entry| {
+            if (entry.name.dottedEquals(interner, name)) return true;
+        }
+        return false;
     }
 
     fn endsInWord(interner: *const ast.StringInterner, name: ast.StructName, word: []const u8) bool {

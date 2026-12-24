@@ -1633,8 +1633,9 @@ pub const Collector = struct {
         for (program.structs) |*mod| {
             const parent_name = mod.parent orelse continue;
             const parent_sid = self.graph.findStructScope(parent_name) orelse {
-                // A nested struct has no functions to copy.
-                if ((try self.graph.parentStruct(self.allocator, @constCast(self.interner), mod)) == null) {
+                // A nested struct has no functions to copy, and that a type which
+                // is no struct has none either, `resolveNestedStructExtends` says.
+                if ((try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), parent_name)) == null) {
                     try self.reportUnknownName(.type, parent_name, mod.meta.span);
                 }
                 continue;

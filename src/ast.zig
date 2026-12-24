@@ -797,9 +797,9 @@ pub const MacroSpliceKind = enum {
         return null;
     }
 
-    /// Only syntax categories are macro-only type names. Literal
-    /// annotations (`Atom`, `Integer`, `String`, `List`) are ordinary Zap
-    /// type names whose literal-value validation happens in the macro
+    /// Only syntax categories mean something in the signature of a macro
+    /// alone. Literal annotations (`Atom`, `Integer`, `String`, `List`) are
+    /// ordinary Zap names whose literal-value validation happens in the macro
     /// engine.
     pub fn fromSyntaxName(name: []const u8) ?MacroSpliceKind {
         if (std.mem.eql(u8, name, "Expr")) return .expr;

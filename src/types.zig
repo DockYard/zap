@@ -593,7 +593,7 @@ pub const TypeStore = struct {
             .int => |int_type| {
                 var name_buffer: [8]u8 = undefined;
                 const name = canonicalIntegerName(&name_buffer, int_type);
-                if (self.resolveBuiltinOrMetaTypeName(name)) |builtin_id| return builtin_id;
+                if (self.resolveBuiltinTypeName(name)) |builtin_id| return builtin_id;
                 if (self.interner.lookupExisting(name)) |name_id| {
                     if (self.name_to_type.get(name_id)) |existing_id| return existing_id;
                 }
@@ -978,12 +978,13 @@ pub const TypeStore = struct {
     }
 
     /// Resolve a type name string to a TypeId
-    /// Resolve the fixed builtin, macro-category, and `any` type names -- every
-    /// name whose identity is independent of the store's contents. Const and
-    /// allocation-free, so it is shared by the publishing `resolveTypeName` and
-    /// the read-only `lookupTypeName`. Returns null for a canonical
-    /// arbitrary-width spelling, which both callers then handle differently.
-    fn resolveBuiltinOrMetaTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
+    /// Resolve the fixed builtin type names and `any`, the name for a value of
+    /// every type -- every name whose identity is independent of the store's
+    /// contents. Const and allocation-free, so it is shared by the publishing
+    /// `resolveTypeName` and the read-only `lookupTypeName`. Returns null for a
+    /// canonical arbitrary-width spelling, which both callers then handle
+    /// differently.
+    fn resolveBuiltinTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
         _ = self;
         // `Term` is the surface name for the dynamic-value type that
         // arises when a compile-time map literal mixes value types
@@ -1015,11 +1016,6 @@ pub const TypeStore = struct {
         if (std.mem.eql(u8, name, "f16")) return F16;
         if (std.mem.eql(u8, name, "usize")) return USIZE;
         if (std.mem.eql(u8, name, "isize")) return ISIZE;
-        // Macro syntax categories — see `ast.MacroSpliceKind`.
-        // Literal macro annotations use ordinary Zap type names
-        // (`Atom`, `Integer`, `String`, `List`), so only syntax-only
-        // categories are erased to UNKNOWN here.
-        if (ast.MacroSpliceKind.fromSyntaxName(name) != null) return UNKNOWN;
         if (std.mem.eql(u8, name, "any")) return UNKNOWN;
         return null;
     }
@@ -1029,7 +1025,7 @@ pub const TypeStore = struct {
     /// spellings resolve first, so `i64`/`u8`/... keep their declared ids and
     /// only genuinely new widths are published.
     pub fn resolveTypeName(self: *TypeStore, name: []const u8) error{OutOfMemory}!?TypeId {
-        if (self.resolveBuiltinOrMetaTypeName(name)) |type_id| return type_id;
+        if (self.resolveBuiltinTypeName(name)) |type_id| return type_id;
         if (parseCanonicalIntegerTypeName(name)) |int_type| {
             return try self.resolveIntegerTypeName(int_type, name);
         }
@@ -1041,7 +1037,7 @@ pub const TypeStore = struct {
     /// except a canonical width that has not yet been published resolves to
     /// null instead of being published.
     pub fn lookupTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
-        if (self.resolveBuiltinOrMetaTypeName(name)) |type_id| return type_id;
+        if (self.resolveBuiltinTypeName(name)) |type_id| return type_id;
         if (parseCanonicalIntegerTypeName(name)) |_| {
             const name_id = self.interner.lookupExisting(name) orelse return null;
             return self.name_to_type.get(name_id);
@@ -3770,11 +3766,20 @@ pub const TypeChecker = struct {
     /// Report that no type is called `name`, written at `span`. `help` is for a
     /// name that no declared name ends in.
     fn reportUnknownTypeName(self: *TypeChecker, name: []const u8, span: ast.SourceSpan, help: ?[]const u8) !void {
+        var name_help = (try self.graph.unknownNameHelp(self.allocator, @constCast(self.interner), .type, name)) orelse help;
+        if (self.graph.isStructOfFunctions(self.interner, name)) {
+            // The numbers have types with other names than the struct that holds
+            // the functions for them.
+            for ([_]TypeId{ TypeStore.I64, TypeStore.F64 }) |number_type| {
+                if (!std.mem.eql(u8, self.store.typeToStructName(number_type, self.interner) orelse continue, name)) continue;
+                name_help = try std.fmt.allocPrint(self.allocator, "{s}; write one of its types, such as `{s}`", .{ name_help.?, try self.typeToString(number_type) });
+            }
+        }
         try self.addHardError(
             try std.fmt.allocPrint(self.allocator, "I cannot find a type named `{s}`", .{name}),
             span,
             "not found",
-            (try self.graph.unknownNameHelp(self.allocator, @constCast(self.interner), .type, name)) orelse help,
+            name_help,
         );
     }
 
@@ -12394,13 +12399,17 @@ pub const TypeChecker = struct {
                     const value_t = try self.callableConstraintFromFunctionTypeId(try self.resolveTypeExpr(tn.args[1]));
                     return try self.store.addType(.{ .map = .{ .key = key_t, .value = value_t } });
                 }
-                if (tn.args.len > 0 and self.isNativeTypeName(.list, tn.name) and tn.args.len == 1) {
+                if (self.isNativeTypeName(.list, tn.name)) {
+                    if (tn.args.len != 1) {
+                        try self.reportParametricArityMismatch(name, 1, tn.args.len, type_expr.getMeta().span);
+                        return TypeStore.ERROR;
+                    }
                     const elem_t = try self.callableConstraintFromFunctionTypeId(try self.resolveTypeExpr(tn.args[0]));
                     return try self.store.addType(.{ .list = .{ .element = elem_t } });
                 }
 
-                const resolved_builtin_or_meta = try self.store.resolveTypeName(name);
-                if (resolved_builtin_or_meta) |tid| {
+                const resolved_builtin = try self.store.resolveTypeName(name);
+                if (resolved_builtin) |tid| {
                     if (tid != TypeStore.UNKNOWN) {
                         if (tn.args.len > 0) {
                             // Generic type application
@@ -12465,7 +12474,7 @@ pub const TypeChecker = struct {
                     }
                     return tid;
                 }
-                if (resolved_builtin_or_meta) |tid| {
+                if (resolved_builtin) |tid| {
                     return tid;
                 }
 
