@@ -41,6 +41,11 @@
 #      every such build then failed with CompilerExecutableCanonicalizationFailed.
 #   7) A cross build outlives it as well: it starts Clang's assembler from the
 #      zap that is running, not from what is at its path by then.
+#   8) A build without the daemon publishes and runs its own program, whatever
+#      else is built meanwhile (#113). It used to link in place at zap-out/bin,
+#      publish what was there, and run what was there after that. When another
+#      mode was built in between, that was the other mode's program, and it
+#      stayed in the cache as this one's.
 #
 # The discriminator is emitted code (CD-21): the runtime's integer-overflow
 # policy switches on Zig's `builtin.mode` of the compiled program, so an
@@ -537,6 +542,40 @@ a_cross_build_while_zap_is_installed_again() {
   fi
 }
 
+two_modes_at_once_without_a_daemon() {
+  interrupted_project=$(new_project interrupted)
+  installed="$interrupted_project/zap-out/bin/$TARGET"
+  debug_pid=""
+  trap '[ -z "$debug_pid" ] || kill -KILL "$debug_pid" 2>/dev/null' EXIT
+  (cd "$interrupted_project" && exec env ZAP_NO_MANIFEST_DAEMON=1 "$ZAP" run "$TARGET" -Doptimize=Debug) \
+    >"$section_dir/debug.log" 2>&1 &
+  debug_pid=$!
+  # The Debug build is stopped as soon as its program is there. Once the
+  # backend works on it, that has to be noticed at once.
+  until [ -d "$interrupted_project/.zap-cache/zap_trusted" ] || ! kill -0 "$debug_pid" 2>/dev/null; do
+    sleep 0.05
+  done
+  until [ -s "$installed" ] || ! kill -0 "$debug_pid" 2>/dev/null; do :; done
+  kill -STOP "$debug_pid" 2>/dev/null
+  ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$interrupted_project" run "$TARGET" -Doptimize=ReleaseSmall
+  expect_wrapped "a ReleaseSmall run in the middle of a Debug one runs its own program"
+  kill -CONT "$debug_pid" 2>/dev/null
+  wait "$debug_pid"
+  code=$?
+  debug_pid=""
+  output=$(cat "$section_dir/debug.log")
+  expect_trapped "the Debug run goes on with its own program"
+  ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$interrupted_project" run "$TARGET" -Doptimize=Debug
+  expect_trapped "and that is what it has published"
+  output=$(ls -A "$interrupted_project/.zap-cache/staging" 2>&1)
+  code=$?
+  if [ -z "$output" ]; then
+    echo "  PASS: nothing is left of what the builds have linked"
+  else
+    report_failure "nothing is left of what the builds have linked" "expected an empty directory"
+  fi
+}
+
 start_section one_project_opted_out_of_the_daemon
 start_section one_project_with_two_optimize_modes
 start_section a_watch_session_beside_another_build
@@ -544,6 +583,7 @@ start_section two_builds_at_once
 start_section a_daemon_that_cannot_start
 start_section zap_installed_again
 start_section a_cross_build_while_zap_is_installed_again
+start_section two_modes_at_once_without_a_daemon
 
 if ! finish_sections; then
   echo "manifest-daemon identity acceptance: FAIL"

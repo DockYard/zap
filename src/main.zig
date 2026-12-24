@@ -514,7 +514,7 @@ fn cmdRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 
     // Normal run: build, run, exit with the binary's exit code
-    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact.path, parsed.run_args, global_env_map) catch |err| {
+    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact.run_path, parsed.run_args, global_env_map) catch |err| {
         std.debug.print("Error running program: {}\n", .{err});
         std.process.exit(1);
     };
@@ -642,32 +642,67 @@ const KeptScriptArtifact = struct {
     }
 };
 
+var staging_sequence: std.atomic.Value(u64) = .init(0);
+
+/// A name that nobody else gives to anything.
+fn uniqueStagingName(alloc: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    // Monotonic clock + a process-private atomic sequence + the PID
+    // keep concurrent runs and back-to-back invocations from sharing
+    // a staging directory without pulling in a CSPRNG.
+    const ts = std.Io.Timestamp.now(global_io, .awake);
+    const seq = staging_sequence.fetchAdd(1, .monotonic);
+    const pid = std.c.getpid();
+    return std.fmt.allocPrint(alloc, "{d}-{d}-{d}", .{ pid, ts.nanoseconds, seq });
+}
+
+/// Creates a directory in `staging_root` that belongs to one build alone. The
+/// build links there, and publishes its program into the cache only when it is
+/// complete.
+fn makeStagingDir(alloc: std.mem.Allocator, staging_root: []const u8) ![]const u8 {
+    const unique = try uniqueStagingName(alloc);
+    defer alloc.free(unique);
+    const dir = try std.fs.path.join(alloc, &.{ staging_root, unique });
+    errdefer alloc.free(dir);
+    try std.Io.Dir.cwd().createDirPath(global_io, dir);
+    return dir;
+}
+
 /// A private, process-unique STAGING directory under the same cache
 /// root, used to compile a fresh artifact before it is atomically
 /// published into its content-key directory. Concurrent runs that
 /// race on the same content key each stage in their own directory and
 /// then atomically rename the finished binary into place, so no run
 /// ever observes a half-written executable.
-var script_stage_seq: std.atomic.Value(u64) = .init(0);
-
 fn makeScriptStagingDir(alloc: std.mem.Allocator) ![]const u8 {
     const root = try resolveScriptCacheRoot(alloc);
-    // Monotonic clock + a process-private atomic sequence + the PID
-    // keep concurrent runs and back-to-back invocations from sharing
-    // a staging directory without pulling in a CSPRNG.
-    const ts = std.Io.Timestamp.now(global_io, .awake);
-    const seq = script_stage_seq.fetchAdd(1, .monotonic);
-    const pid = std.c.getpid();
-    const unique = try std.fmt.allocPrint(alloc, "{d}-{d}-{d}", .{ pid, ts.nanoseconds, seq });
     // Staging lives under `zap/.staging` — a SIBLING of
     // `zap/scripts`, NOT inside it — so the content-key directory
     // namespace under `zap/scripts/<key>` stays pristine (a staging
     // entry there would be indistinguishable from a key dir). It is
     // still under the same cache root, so publishing into
     // `zap/scripts/<key>` is a same-filesystem atomic rename.
-    const dir = try std.fs.path.join(alloc, &.{ root, "zap", ".staging", unique });
-    try std.Io.Dir.cwd().createDirPath(global_io, dir);
-    return dir;
+    return makeStagingDir(alloc, try std.fs.path.join(alloc, &.{ root, "zap", ".staging" }));
+}
+
+test "every build gets a staging directory of its own" {
+    const allocator = std.testing.allocator;
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const staging_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(staging_root);
+
+    const first = try makeStagingDir(allocator, staging_root);
+    defer allocator.free(first);
+    const second = try makeStagingDir(allocator, staging_root);
+    defer allocator.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    for ([_][]const u8{ first, second }) |staging_dir| {
+        try std.testing.expectEqualStrings(staging_root, std.fs.path.dirname(staging_dir).?);
+        try std.testing.expectEqual(CachedArtifactAccessResult.present, try cachedArtifactAccess(staging_dir));
+    }
 }
 
 /// Enforce the single-file script contract on the parsed script. D1:
@@ -966,7 +1001,7 @@ pub const DebugInfoPolicyResolution = struct {
     /// False for the release-mode defaults and the explicit
     /// `-Ddebug-info=split` override — both compile WITH DWARF
     /// (`in_binary = .full`) so dsymutil can extract a sibling, and
-    /// then `stripDarwinDebugMapOrExit` removes the debug-map from
+    /// then `stripDarwinDebugMap` removes the debug-map from
     /// the published binary so the shipped artifact matches the
     /// split-debug contract (stripped main + sibling .dSYM).
     /// `-Ddebug-info=none` resolves to false here too: there is no
@@ -1042,8 +1077,8 @@ pub fn resolveDebugInfoPolicy(
     // never reaches the binary and dsymutil produces an empty dSYM —
     // the spec-defined split shape never materializes. The compile-
     // then-strip sequence is implemented by
-    // `generateDarwinDebugSymbolsOrExit` (dsymutil pass) followed by
-    // `stripDarwinDebugMapOrExit` (Mach-O post-link `strip -S`),
+    // `generateDarwinDebugSymbols` (dsymutil pass) followed by
+    // `stripDarwinDebugMap` (Mach-O post-link `strip -S`),
     // driven by `want_split_debug` on the resolved policy.
     const in_binary: zir_backend.DebugInfoPolicy = blk: {
         if (override) |ov| {
@@ -2433,14 +2468,14 @@ fn runPipelineArtifactAndExit(
     // to opt out and run the binary directly (a single un-supervised process).
     const isolate = std.c.getenv("ZAP_ZEST_NO_ISOLATE") == null;
     const exit_code = if (isolate)
-        superviseTestRun(allocator, artifact.path, run_args, global_env_map) catch |err| {
+        superviseTestRun(allocator, artifact.run_path, run_args, global_env_map) catch |err| {
             switch (mode) {
                 .tests => std.debug.print("Error running tests: {}\n", .{err}),
             }
             std.process.exit(1);
         }
     else
-        compiler.runBinaryWithEnv(allocator, global_io, artifact.path, run_args, global_env_map) catch |err| {
+        compiler.runBinaryWithEnv(allocator, global_io, artifact.run_path, run_args, global_env_map) catch |err| {
             switch (mode) {
                 .tests => std.debug.print("Error running tests: {}\n", .{err}),
             }
@@ -2823,12 +2858,12 @@ fn cmdTest(allocator: std.mem.Allocator, args: []const []const u8) !void {
     // pipeline path).
     std.debug.print("Running tests\n", .{});
     const exit_code = if (std.c.getenv("ZAP_ZEST_NO_ISOLATE") == null)
-        superviseTestRun(allocator, artifact.path, test_run_args.items, global_env_map) catch |err| {
+        superviseTestRun(allocator, artifact.run_path, test_run_args.items, global_env_map) catch |err| {
             std.debug.print("Error running tests: {}\n", .{err});
             std.process.exit(1);
         }
     else
-        compiler.runBinary(allocator, global_io, artifact.path, test_run_args.items) catch |err| {
+        compiler.runBinary(allocator, global_io, artifact.run_path, test_run_args.items) catch |err| {
             std.debug.print("Error running tests: {}\n", .{err});
             std.process.exit(1);
         };
@@ -2873,7 +2908,7 @@ fn cmdDoc(allocator: std.mem.Allocator, args: []const []const u8) !void {
         std.process.exit(1);
     }
 
-    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact.path, parsed.run_args, global_env_map) catch |err| {
+    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact.run_path, parsed.run_args, global_env_map) catch |err| {
         std.debug.print("Error running doc generator: {}\n", .{err});
         std.process.exit(1);
     };
@@ -3769,7 +3804,11 @@ fn resolveZapLibDir(allocator: std.mem.Allocator, flag: ?[]const u8, project_roo
 // ---------------------------------------------------------------------------
 
 const BuildArtifact = struct {
+    /// Where the user finds the program. Any other build may replace it there.
     path: []const u8,
+    /// Where zap runs it from: the cache entry of a manifest build, which has
+    /// this program and no other. Owned like `path`.
+    run_path: []const u8,
     kind: zap.builder.BuildConfig.Kind,
     /// The effective cross-compile target the artifact was built for
     /// (post-override `config.target`): `null` ⇒ native host build, a
@@ -3786,21 +3825,19 @@ const BuildArtifact = struct {
     /// pipeline override survives every build path.
     pipeline: ?zap.builder.BuildConfig.Pipeline = null,
 
-    /// Free both owned allocations (`path` and, when non-null,
-    /// `target`). Use this everywhere the whole artifact is discarded
-    /// so the `target` dup can never be leaked by a site that only
-    /// remembered to free `path`. When only `path` ownership is
-    /// transferred out (watch mode moves it into `output_path`), free
-    /// `target` directly with `freeTargetOnly` instead.
+    /// Free every owned allocation. Use this everywhere the whole artifact is
+    /// discarded so no dup can be leaked by a site that only remembered to free
+    /// `path`. When only `path` ownership is transferred out (watch mode moves
+    /// it into `output_path`), use `freeAllButPath` instead.
     fn deinit(self: BuildArtifact, gpa: std.mem.Allocator) void {
         gpa.free(self.path);
-        if (self.target) |t| gpa.free(t);
-        if (self.pipeline) |pipeline| freeBuildPipeline(gpa, pipeline);
+        self.freeAllButPath(gpa);
     }
 
-    /// Free metadata dups, for the watch-mode site that moves `path`
+    /// Free the other dups, for the watch-mode site that moves `path`
     /// ownership into a longer-lived `output_path` variable.
-    fn freeTargetOnly(self: BuildArtifact, gpa: std.mem.Allocator) void {
+    fn freeAllButPath(self: BuildArtifact, gpa: std.mem.Allocator) void {
+        gpa.free(self.run_path);
         if (self.target) |t| gpa.free(t);
         if (self.pipeline) |pipeline| freeBuildPipeline(gpa, pipeline);
     }
@@ -3904,12 +3941,15 @@ const ScopedProgressNode = struct {
 fn makeBuildArtifact(
     allocator: std.mem.Allocator,
     path: []const u8,
+    run_path: []const u8,
     kind: zap.builder.BuildConfig.Kind,
     target: ?[]const u8,
     pipeline: ?zap.builder.BuildConfig.Pipeline,
 ) !BuildArtifact {
     const path_copy = try allocator.dupe(u8, path);
     errdefer allocator.free(path_copy);
+    const run_path_copy = try allocator.dupe(u8, run_path);
+    errdefer allocator.free(run_path_copy);
 
     const target_copy = if (target) |target_value|
         try allocator.dupe(u8, target_value)
@@ -3922,6 +3962,7 @@ fn makeBuildArtifact(
 
     return .{
         .path = path_copy,
+        .run_path = run_path_copy,
         .kind = kind,
         .target = target_copy,
         .pipeline = pipeline_copy,
@@ -4265,17 +4306,51 @@ fn copyFileCwd(source_path: []const u8, destination_path: []const u8) !void {
     ));
 }
 
+/// Make the tree at `destination_path` a copy of the one at `source_path`.
+/// Other builds may do that at the same time, with trees of their own. Trees
+/// come and go as a whole there, so in the end one of the copies is in place,
+/// and it is complete.
 fn copyTreeCwd(
     allocator: std.mem.Allocator,
     source_path: []const u8,
     destination_path: []const u8,
 ) !void {
-    switch (try cachedArtifactAccess(destination_path)) {
-        .present => try std.Io.Dir.cwd().deleteTree(global_io, destination_path),
-        .missing => {},
-    }
-    try std.Io.Dir.cwd().createDirPath(global_io, destination_path);
+    const unique = try uniqueStagingName(allocator);
+    defer allocator.free(unique);
+    const copy_path = try std.fmt.allocPrint(allocator, "{s}.{s}.new", .{ destination_path, unique });
+    defer allocator.free(copy_path);
+    const replaced_path = try std.fmt.allocPrint(allocator, "{s}.{s}.old", .{ destination_path, unique });
+    defer allocator.free(replaced_path);
 
+    const cwd = std.Io.Dir.cwd();
+    errdefer cwd.deleteTree(global_io, copy_path) catch {};
+    try copyTreeToNewDirectory(allocator, source_path, copy_path);
+    for (0..max_tree_replacements) |_| {
+        cwd.rename(copy_path, cwd, destination_path, global_io) catch |err| {
+            if (err != error.DirNotEmpty) return err;
+            // A directory only takes the place of an empty one.
+            cwd.rename(destination_path, cwd, replaced_path, global_io) catch |move_err| {
+                // Another build has moved it away just now.
+                if (move_err != error.FileNotFound) return move_err;
+            };
+            try cwd.deleteTree(global_io, replaced_path);
+            continue;
+        };
+        return;
+    }
+    return error.TreeReplacedTooOften;
+}
+
+/// How often `copyTreeCwd` finds yet another tree in the place of the last one
+/// before it gives up. Each time another build has been faster.
+const max_tree_replacements = 100;
+
+fn copyTreeToNewDirectory(
+    allocator: std.mem.Allocator,
+    source_path: []const u8,
+    destination_path: []const u8,
+) !void {
+    try std.Io.Dir.cwd().createDirPath(global_io, destination_path);
     var source_dir = try std.Io.Dir.cwd().openDir(global_io, source_path, .{ .iterate = true });
     defer source_dir.close(global_io);
     var destination_dir = try std.Io.Dir.cwd().openDir(global_io, destination_path, .{});
@@ -4301,6 +4376,63 @@ fn copyTreeCwd(
     }
 }
 
+test "builds that copy a tree to the same place at the same time do not disturb each other" {
+    const allocator = std.testing.allocator;
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const file_names = [_][]const u8{ "Contents/Info.plist", "Contents/Resources/DWARF/app", "Contents/Resources/Relocations/app.yml" };
+    const Build = struct {
+        source_path: []const u8,
+        destination_path: []const u8,
+        outcome: anyerror!void = {},
+
+        fn copyOften(build: *@This()) void {
+            build.outcome = for (0..100) |_| {
+                copyTreeCwd(std.testing.allocator, build.source_path, build.destination_path) catch |err| break err;
+            } else {};
+        }
+    };
+    const destination_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out", "app.dSYM" });
+    defer allocator.free(destination_path);
+    try tmp_dir.dir.createDirPath(global_io, "zap-out");
+    var builds: [3]Build = undefined;
+    for (&builds, [_][]const u8{ "debug", "safe", "small" }) |*build, mode| {
+        for (file_names) |file_name| {
+            const source_file = try std.fs.path.join(allocator, &.{ mode, file_name });
+            defer allocator.free(source_file);
+            try tmp_dir.dir.createDirPath(global_io, std.fs.path.dirname(source_file).?);
+            try tmp_dir.dir.writeFile(global_io, .{ .sub_path = source_file, .data = mode });
+        }
+        build.* = .{ .source_path = try std.fs.path.join(allocator, &.{ tmp_path, mode }), .destination_path = destination_path };
+    }
+    defer for (builds) |build| allocator.free(build.source_path);
+
+    var threads: [builds.len]std.Thread = undefined;
+    for (&threads, &builds) |*thread, *build| thread.* = try std.Thread.spawn(.{}, Build.copyOften, .{build});
+    for (threads) |thread| thread.join();
+    for (builds) |build| try build.outcome;
+
+    // One of the copies is there, and all of it.
+    var first_mode_buffer: [16]u8 = undefined;
+    const first_mode = try tmp_dir.dir.readFile(global_io, "zap-out/app.dSYM/" ++ file_names[0], &first_mode_buffer);
+    for (file_names[1..]) |file_name| {
+        const installed_file = try std.fs.path.join(allocator, &.{ destination_path, file_name });
+        defer allocator.free(installed_file);
+        try expectFileContents(allocator, installed_file, first_mode);
+    }
+    // And nothing else.
+    var output_dir = try tmp_dir.dir.openDir(global_io, "zap-out", .{ .iterate = true });
+    defer output_dir.close(global_io);
+    var entries = output_dir.iterate();
+    while (try entries.next(global_io)) |entry| try std.testing.expectEqualStrings("app.dSYM", entry.name);
+}
+
 /// Make the `<artifact>.zap-symbols` sidecar at `destination_artifact_path`
 /// the one at `source_artifact_path`. The program's crash reporter loads
 /// `<its own path>.zap-symbols`, so a sidecar travels with its binary. A
@@ -4323,6 +4455,31 @@ fn mirrorSymbolTableSidecar(
     }
 }
 
+/// The debug database that the linker writes beside a program for Windows.
+fn debugDatabasePath(alloc: std.mem.Allocator, artifact_path: []const u8) error{OutOfMemory}![]const u8 {
+    const extension = std.fs.path.extension(artifact_path);
+    return std.fmt.allocPrint(alloc, "{s}.pdb", .{artifact_path[0 .. artifact_path.len - extension.len]});
+}
+
+/// Copy the artifact with the files that belong to it, whatever its target:
+/// its symbol table sidecar, and its debug database if the linker wrote one.
+fn copyArtifactWithCompanions(
+    allocator: std.mem.Allocator,
+    source_artifact_path: []const u8,
+    destination_artifact_path: []const u8,
+) !void {
+    try copyFileCwd(source_artifact_path, destination_artifact_path);
+    try mirrorSymbolTableSidecar(allocator, source_artifact_path, destination_artifact_path);
+    const source_database_path = try debugDatabasePath(allocator, source_artifact_path);
+    defer allocator.free(source_database_path);
+    const destination_database_path = try debugDatabasePath(allocator, destination_artifact_path);
+    defer allocator.free(destination_database_path);
+    switch (try cachedArtifactAccess(source_database_path)) {
+        .present => try copyFileCwd(source_database_path, destination_database_path),
+        .missing => {},
+    }
+}
+
 /// Install the identity-keyed cached artifact at `cached_artifact_path`,
 /// its symbol table sidecar, and its debug-symbol bundle when
 /// `debug_symbols_required`, at the installed path `output_path`.
@@ -4333,8 +4490,7 @@ fn installCachedManifestArtifact(
     debug_symbols_required: bool,
 ) !void {
     if (!std.mem.eql(u8, cached_artifact_path, output_path)) {
-        try copyFileCwd(cached_artifact_path, output_path);
-        try mirrorSymbolTableSidecar(allocator, cached_artifact_path, output_path);
+        try copyArtifactWithCompanions(allocator, cached_artifact_path, output_path);
     }
     if (debug_symbols_required) {
         const cached_dsym_path = try debugSymbolBundlePath(allocator, cached_artifact_path);
@@ -4345,25 +4501,24 @@ fn installCachedManifestArtifact(
     }
 }
 
-/// Publish the artifact linked at `output_path`, its symbol table sidecar,
+/// Publish the artifact linked at `link_path`, its symbol table sidecar,
 /// and its debug-symbol bundle when `config` needs one, into the
 /// identity-keyed cache entry `cached_artifact_path`.
 fn publishManifestArtifactToCache(
     allocator: std.mem.Allocator,
     config: zap.builder.BuildConfig,
-    output_path: []const u8,
+    link_path: []const u8,
     cached_artifact_path: []const u8,
 ) !void {
-    if (!std.mem.eql(u8, output_path, cached_artifact_path)) {
-        try copyFileCwd(output_path, cached_artifact_path);
-        try mirrorSymbolTableSidecar(allocator, output_path, cached_artifact_path);
+    if (!std.mem.eql(u8, link_path, cached_artifact_path)) {
+        try copyArtifactWithCompanions(allocator, link_path, cached_artifact_path);
     }
     if (needsDarwinDebugSymbols(config)) {
-        const output_dsym_path = try debugSymbolBundlePath(allocator, output_path);
-        defer allocator.free(output_dsym_path);
+        const linked_dsym_path = try debugSymbolBundlePath(allocator, link_path);
+        defer allocator.free(linked_dsym_path);
         const cached_dsym_path = try debugSymbolBundlePath(allocator, cached_artifact_path);
         defer allocator.free(cached_dsym_path);
-        try copyTreeCwd(allocator, output_dsym_path, cached_dsym_path);
+        try copyTreeCwd(allocator, linked_dsym_path, cached_dsym_path);
     }
 }
 
@@ -4473,6 +4628,30 @@ test "manifest artifact publish and install remove a stale sidecar when the sour
     try std.testing.expectEqual(CachedArtifactAccessResult.missing, try symbolTableSidecarFileAccess(paths.installed_sidecar));
 }
 
+test "manifest artifact publish then install carry the debug database of a Windows program" {
+    const allocator = std.testing.allocator;
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try ManifestSidecarTestPaths.init(allocator, tmp_dir);
+    defer paths.deinit(allocator);
+
+    // The linker leaves out the extension of the program, if it has one.
+    try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = paths.link_artifact, .data = "binary" });
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "link/app.pdb", .data = "database" });
+    const database_of_an_exe = try debugDatabasePath(allocator, "zap-out/bin/app.exe");
+    defer allocator.free(database_of_an_exe);
+    try std.testing.expectEqualStrings("zap-out/bin/app.pdb", database_of_an_exe);
+
+    try publishManifestArtifactToCache(allocator, manifestSymbolTableSidecarTestConfig(), paths.link_artifact, paths.cached_artifact);
+    try installCachedManifestArtifact(allocator, paths.cached_artifact, paths.installed_artifact, false);
+    const installed_database = try debugDatabasePath(allocator, paths.installed_artifact);
+    defer allocator.free(installed_database);
+    try expectFileContents(allocator, installed_database, "database");
+}
+
 const DarwinDebugSymbolError = error{
     OutOfMemory,
     DsymutilFailed,
@@ -4530,18 +4709,20 @@ fn generateDarwinDebugSymbols(
     }
 }
 
-fn generateDarwinDebugSymbolsOrExit(
+/// Extract the debug symbols that `config` needs beside the artifact. When
+/// this fails, the user has read why.
+fn generateRequiredDarwinDebugSymbols(
     alloc: std.mem.Allocator,
     config: zap.builder.BuildConfig,
     artifact_path: []const u8,
     progress: ?*zap.progress.Reporter,
-) void {
+) DarwinDebugSymbolError!void {
     if (!needsDarwinDebugSymbols(config)) return;
     generateDarwinDebugSymbols(alloc, artifact_path, progress) catch |err| {
         if (err == error.OutOfMemory) {
             std.debug.print("Error: out of memory generating debug symbols for {s}\n", .{artifact_path});
         }
-        std.process.exit(1);
+        return err;
     };
     // Phase 0 Gap D: when the user asked for `-Ddebug-info=split`,
     // the Mach-O contract is "stripped main binary + sibling .dSYM".
@@ -4550,7 +4731,13 @@ fn generateDarwinDebugSymbolsOrExit(
     // the dSYM exists, strip those bytes so the published binary
     // matches the documented split shape.
     if (needsDarwinDebugMapStripAfterDsymutil(config)) {
-        stripDarwinDebugMapOrExit(alloc, artifact_path, progress);
+        stripDarwinDebugMap(alloc, artifact_path, progress) catch |err| {
+            std.debug.print(
+                "Error: post-dsymutil strip failed for split artifact {s}: {s}\n",
+                .{ artifact_path, @errorName(err) },
+            );
+            return err;
+        };
     }
 }
 
@@ -4588,20 +4775,6 @@ fn stripDarwinDebugMap(
         printProcessOutput(result.stdout, result.stderr);
         return error.DebugSymbolPublishFailed;
     }
-}
-
-fn stripDarwinDebugMapOrExit(
-    alloc: std.mem.Allocator,
-    artifact_path: []const u8,
-    progress: ?*zap.progress.Reporter,
-) void {
-    stripDarwinDebugMap(alloc, artifact_path, progress) catch |err| {
-        std.debug.print(
-            "Error: post-dsymutil strip failed for split artifact {s}: {s}\n",
-            .{ artifact_path, @errorName(err) },
-        );
-        std.process.exit(1);
-    };
 }
 
 fn cleanupRedundantStagedDebugSymbols(staged_dsym_path: []const u8) DarwinDebugSymbolError!void {
@@ -5292,20 +5465,16 @@ fn tryManifestSnapshotHit(
     } else {
         std.debug.print("[cached] {s}\n", .{snapshot.output_path});
     }
-    const path = try artifact_allocator.dupe(u8, snapshot.output_path);
-    errdefer artifact_allocator.free(path);
-    const target = if (snapshot.target) |target_path| blk: {
-        break :blk try artifact_allocator.dupe(u8, target_path);
-    } else null;
-    errdefer if (target) |target_value| artifact_allocator.free(target_value);
-    const pipeline = try configPipelineFromBuildCache(artifact_allocator, snapshot.pipeline);
-    errdefer if (pipeline) |pipeline_value| freeBuildPipeline(artifact_allocator, pipeline_value);
-    return .{
-        .path = path,
-        .kind = configKindFromBuildCache(snapshot.kind),
-        .target = target,
-        .pipeline = pipeline,
-    };
+    const pipeline = try configPipelineFromBuildCache(scratch_allocator, snapshot.pipeline);
+    defer if (pipeline) |pipeline_value| freeBuildPipeline(scratch_allocator, pipeline_value);
+    return try makeBuildArtifact(
+        artifact_allocator,
+        snapshot.output_path,
+        snapshot.cached_artifact_path,
+        configKindFromBuildCache(snapshot.kind),
+        snapshot.target,
+        pipeline,
+    );
 }
 
 test "manifest snapshot hit propagates snapshot read allocation failures" {
@@ -5342,6 +5511,46 @@ test "manifest snapshot hit propagates snapshot read allocation failures" {
         ),
     );
     try std.testing.expect(failing_allocator.has_induced_failure);
+}
+
+test "a cached program is installed for the user and run from its cache entry" {
+    const allocator = std.testing.allocator;
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
+    defer allocator.free(cached_artifact_path);
+    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
+    defer allocator.free(output_path);
+    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/target.build-plan" });
+    defer allocator.free(snapshot_path);
+
+    try tmp_dir.dir.createDirPath(global_io, ".zap-cache/o/abcd");
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "this program" });
+    // Another build has installed its program there, and can do so again at any
+    // moment.
+    try tmp_dir.dir.createDirPath(global_io, "zap-out/bin");
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "zap-out/bin/app", .data = "another program" });
+    const invocation_identity = testBuildCacheDigest(1);
+    try build_cache.writeSnapshotAtomic(allocator, snapshot_path, .{
+        .invocation_identity = invocation_identity,
+        .cache_key_hex = "abcd",
+        .cached_artifact_path = cached_artifact_path,
+        .output_path = output_path,
+        .kind = .bin,
+        .debug_symbols_required = false,
+    });
+
+    const artifact = (try tryManifestSnapshotHit(allocator, allocator, snapshot_path, invocation_identity, null, null)) orelse
+        return error.TestExpectedHit;
+    defer artifact.deinit(allocator);
+    try std.testing.expectEqualStrings(output_path, artifact.path);
+    try expectFileContents(allocator, output_path, "this program");
+    try std.testing.expectEqualStrings(cached_artifact_path, artifact.run_path);
 }
 
 test "manifest snapshot hit propagates cached artifact installation failures" {
@@ -7543,6 +7752,9 @@ fn buildTargetOnce(
     return artifact;
 }
 
+/// Where each manifest build has a directory of its own to link in.
+const manifest_staging_root = ".zap-cache/staging";
+
 /// How and where build artifacts and compilation caches are written.
 /// The manifest path keeps the historical cwd-relative `zap-out/` +
 /// `.zap-cache/` layout for installed artifacts and cache storage. The
@@ -7846,6 +8058,13 @@ fn prepareRequiredOutputCacheDirs(
 ) !void {
     var creator = CwdRequiredDirCreator{};
     try prepareRequiredOutputCacheDirsWithCreator(&creator, backend_cache_dir, out_dir);
+}
+
+/// Ends a build that has linked a program and cannot publish it, and removes
+/// what it has linked. The user has read why.
+fn endFailedPublication(staging_dir: ?[]const u8) noreturn {
+    if (staging_dir) |dir| std.Io.Dir.cwd().deleteTree(global_io, dir) catch {};
+    std.process.exit(1);
 }
 
 /// `out_failure_attribution`, when non-null, receives the declaration being
@@ -8175,7 +8394,7 @@ fn compileAndLink(
                 std.debug.print("[cached] {s}\n", .{output_path});
             }
             compile_parent_succeeded = true;
-            return try makeBuildArtifact(allocator, output_path, config.kind, compile_target, config.pipeline);
+            return try makeBuildArtifact(allocator, output_path, cached_path, config.kind, compile_target, config.pipeline);
         }
         artifact_cache_node.cacheMiss("artifact", recorded_artifact_path orelse output_filename);
         artifact_cache_node.succeed();
@@ -8324,6 +8543,19 @@ fn compileAndLink(
         .obj => 2,
     };
     const has_generated_executable_startup_prologue = hasGeneratedExecutableStartupPrologue(config.kind);
+    // Other builds of the project can link or install the same program at any
+    // moment, in another mode or for another client. So a manifest build links
+    // in a directory of its own, publishes what is there, and installs a copy
+    // of the cache entry. A script's whole output directory is its own.
+    const staging_dir: ?[]const u8 = if (inputs.manifest_cache != null)
+        makeStagingDir(alloc, manifest_staging_root) catch |err| {
+            std.debug.print("Error: could not create a directory to link in under {s}: {s}\n", .{ manifest_staging_root, @errorName(err) });
+            std.process.exit(1);
+        }
+    else
+        null;
+    errdefer if (staging_dir) |dir| std.Io.Dir.cwd().deleteTree(global_io, dir) catch {};
+    const link_path = if (staging_dir) |dir| try std.fs.path.join(alloc, &.{ dir, output_filename }) else output_path;
     var backend_node = ScopedProgressNode.start(progress, compile_parent_node, "ZIR/backend/link");
     defer backend_node.deinit();
     var backend_failure_attribution: ?zap.diagnostics.DeclarationAttribution = null;
@@ -8331,7 +8563,7 @@ fn compileAndLink(
         .zig_lib_dir = zig_lib_dir,
         .cache_dir = backend_cache_dir,
         .global_cache_dir = backend_cache_dir,
-        .output_path = output_path,
+        .output_path = link_path,
         .name = output_name,
         .runtime_source = compiler.getRuntimeSourceForRuntimeControls(
             resolved_manager.declared_caps,
@@ -8428,24 +8660,31 @@ fn compileAndLink(
     if (needsDarwinDebugSymbols(config)) {
         var debug_symbols_node = ScopedProgressNode.start(progress, compile_parent_node, "Debug symbols");
         defer debug_symbols_node.deinit();
-        generateDarwinDebugSymbolsOrExit(alloc, config, output_path, progress);
+        generateRequiredDarwinDebugSymbols(alloc, config, link_path, progress) catch endFailedPublication(staging_dir);
         debug_symbols_node.succeed();
     }
     // Script builds pass no `manifest_cache`: their caller publishes the
     // artifact under a key of its own, and there is no snapshot of them.
+    var run_path: []const u8 = output_path;
     if (inputs.manifest_cache) |manifest_cache| {
         var publish_node = ScopedProgressNode.start(progress, compile_parent_node, "Artifact publish");
         defer publish_node.deinit();
         const cache_key_hex = build_cache.recordProgramKeyHex(alloc, inputs.reader, artifacts_dir, known_key_hex) catch |err| {
             std.debug.print("Error: could not record the compile-time inputs in {s}: {s}\n", .{ artifacts_dir, @errorName(err) });
-            std.process.exit(1);
+            endFailedPublication(staging_dir);
         };
         const cached_path = try build_cache.artifactPath(alloc, backend_cache_dir, cache_key_hex, output_filename);
         publish_node.updateCurrentItem(cached_path, "Cache: publishing content-addressed artifact", .{});
-        publishManifestArtifactToCache(alloc, config, output_path, cached_path) catch |err| {
+        publishManifestArtifactToCache(alloc, config, link_path, cached_path) catch |err| {
             std.debug.print("Error: could not publish manifest artifact cache entry: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
+            endFailedPublication(staging_dir);
         };
+        installCachedManifestArtifact(alloc, cached_path, output_path, needsDarwinDebugSymbols(config)) catch |err| {
+            std.debug.print("Error: could not install {s}: {s}\n", .{ output_path, @errorName(err) });
+            endFailedPublication(staging_dir);
+        };
+        run_path = cached_path;
+        if (staging_dir) |dir| try cleanupRequiredPublishedArtifactStaging("manifest", dir);
         publish_node.succeed();
 
         var snapshot_node = ScopedProgressNode.start(progress, compile_parent_node, "Snapshot write");
@@ -8459,7 +8698,7 @@ fn compileAndLink(
     }
 
     // Return a durable copy of the output path
-    const artifact = try makeBuildArtifact(allocator, output_path, config.kind, compile_target, config.pipeline);
+    const artifact = try makeBuildArtifact(allocator, output_path, run_path, config.kind, compile_target, config.pipeline);
     compile_parent_succeeded = true;
     return artifact;
 }
@@ -10746,7 +10985,7 @@ const IncrementalWatchState = struct {
         profileLap(&profile_timer, "commit hashes", .{});
 
         if (backend_updated) {
-            generateDarwinDebugSymbolsOrExit(alloc, config, self.link_output_path, progress);
+            generateRequiredDarwinDebugSymbols(alloc, config, self.link_output_path, progress) catch std.process.exit(1);
         }
         profileLap(&profile_timer, "debug symbols", .{});
 
@@ -10806,9 +11045,8 @@ const IncrementalWatchState = struct {
     /// Install the artifact the last successful `rebuild` published into
     /// the identity-keyed artifact cache at the installed path
     /// `output_path`, exactly as a foreground build installs a cache hit.
-    /// The interactive watch session runs that installed copy. A manifest
-    /// daemon never installs: its client does, after validating the
-    /// snapshot against its own build identity.
+    /// A manifest daemon never installs: its client does, after validating
+    /// the snapshot against its own build identity.
     fn installPublishedArtifact(self: *const IncrementalWatchState) !void {
         const published_artifact_path = self.published_artifact_path orelse return error.ArtifactNotPublished;
         try installCachedManifestArtifact(
@@ -10820,12 +11058,12 @@ const IncrementalWatchState = struct {
     }
 };
 
+/// Runs the program that `state` has published, from its cache entry: another
+/// build may have replaced the installed one.
 fn runWatchBuiltArtifact(
     allocator: std.mem.Allocator,
     target_name: []const u8,
-    artifact_path: []const u8,
-    artifact_kind: zap.builder.BuildConfig.Kind,
-    artifact_target: ?[]const u8,
+    state: *const IncrementalWatchState,
     run_mode: WatchRunMode,
     run_args: []const []const u8,
 ) void {
@@ -10834,25 +11072,25 @@ fn runWatchBuiltArtifact(
         .program, .tests => {},
     }
 
-    if (artifact_kind != .bin) {
-        std.debug.print("Error: target :{s} is {s}, not runnable\n", .{ target_name, @tagName(artifact_kind) });
+    if (state.kind != .bin) {
+        std.debug.print("Error: target :{s} is {s}, not runnable\n", .{ target_name, @tagName(state.kind) });
         return;
     }
 
-    if (!targetIsHostRunnable(artifact_target)) {
-        if (artifact_target) |target| {
+    if (!targetIsHostRunnable(state.target)) {
+        if (state.target) |target| {
             switch (run_mode) {
                 .tests => std.debug.print(
                     "Error: cannot run tests — they were cross-compiled for '{s}', " ++
                         "a foreign architecture/OS this host cannot execute.\n" ++
                         "  The test binary was written to {s}; run it on a matching target " ++
                         "(or drop -Dtarget= to test natively).\n",
-                    .{ target, artifact_path },
+                    .{ target, state.output_path },
                 ),
                 .program => std.debug.print(
                     "Cross-compiled for '{s}': binary written to {s}\n" ++
                         "  (not executed - it targets a foreign architecture/OS this host cannot run)\n",
-                    .{ target, artifact_path },
+                    .{ target, state.output_path },
                 ),
                 .none => unreachable,
             }
@@ -10864,7 +11102,7 @@ fn runWatchBuiltArtifact(
         std.debug.print("Running tests\n", .{});
     }
 
-    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, artifact_path, run_args, global_env_map) catch |err| {
+    const exit_code = compiler.runBinaryWithEnv(allocator, global_io, state.published_artifact_path.?, run_args, global_env_map) catch |err| {
         switch (run_mode) {
             .tests => std.debug.print("Error running tests: {}\n", .{err}),
             .program => std.debug.print("Error running program: {}\n", .{err}),
@@ -10904,15 +11142,7 @@ fn runWatchPipelineArtifact(
                     return;
                 };
                 defer allocator.free(run_args);
-                runWatchBuiltArtifact(
-                    allocator,
-                    target_name,
-                    state.output_path,
-                    state.kind,
-                    state.target,
-                    run_mode,
-                    run_args,
-                );
+                runWatchBuiltArtifact(allocator, target_name, state, run_mode, run_args);
                 ran = true;
             },
         }
@@ -10939,15 +11169,7 @@ fn runWatchArtifact(
         return;
     }
 
-    runWatchBuiltArtifact(
-        allocator,
-        target_name,
-        state.output_path,
-        state.kind,
-        state.target,
-        run_mode,
-        run_args,
-    );
+    runWatchBuiltArtifact(allocator, target_name, state, run_mode, run_args);
 }
 
 const WatchPathKind = enum {
@@ -11052,7 +11274,7 @@ fn watchPathFingerprintContentEqual(
 const MANIFEST_DAEMON_DIR = ".zap-cache/daemon";
 const MANIFEST_DAEMON_REQUEST_MAGIC: u32 = 0x5a_44_52_31; // "ZDR1"
 const MANIFEST_DAEMON_RESPONSE_MAGIC: u32 = 0x5a_44_53_31; // "ZDS1"
-const MANIFEST_DAEMON_PROTOCOL_VERSION: u16 = 5;
+const MANIFEST_DAEMON_PROTOCOL_VERSION: u16 = 6;
 const MANIFEST_DAEMON_REQUEST_HEADER_LEN: usize = 7;
 const manifest_daemon_endpoint_suffix = ".fifo";
 const manifest_daemon_start_lock_suffix = ".start-lock";
@@ -11074,8 +11296,9 @@ const MANIFEST_DAEMON_BUILD_NOTICE_DELAY_MS: i64 = 60 * 1000;
 /// How long a client waits for a daemon that does nothing which anybody waits
 /// for: until a new one is ready, until another client is done with starting or
 /// stopping it, and until it takes a request up. Then the client builds by
-/// itself, so a machine on which this is too short loses time and not the
-/// build. An overloaded machine needs seconds to load a new daemon.
+/// itself, and links apart from everybody else who does the same. So a machine
+/// on which this is too short loses time and not the build. An overloaded
+/// machine needs seconds to load a new daemon.
 const MANIFEST_DAEMON_PATIENCE_MS: i64 = 30 * 1000;
 /// How long a client waits for the end of a daemon that it has told to end.
 /// Only one that the system does not let run needs longer.
@@ -12105,6 +12328,7 @@ test "manifest daemon response reader rejects trailing bytes" {
     try serialized.writer.writeByte(0);
     try writeDaemonOptionalString(&serialized.writer, "native-target");
     try writeDaemonString(&serialized.writer, "zig-out/bin/app");
+    try writeDaemonString(&serialized.writer, ".zap-cache/artifacts/abcd/app");
     try writeDaemonPipeline(&serialized.writer, @as(?zap.builder.BuildConfig.Pipeline, pipeline));
     try serialized.writer.writeAll("trailing");
 
@@ -12795,6 +13019,7 @@ fn writeManifestDaemonOkResponse(writer: *std.Io.Writer, state: *const Increment
     });
     try writeDaemonOptionalString(writer, state.target);
     try writeDaemonString(writer, state.output_path);
+    try writeDaemonString(writer, state.published_artifact_path orelse return error.ArtifactNotPublished);
     try writeDaemonPipeline(writer, state.manifest_config.pipeline);
 }
 
@@ -12832,11 +13057,15 @@ fn readManifestDaemonResponsePayload(
             const path = try readDaemonString(allocator, reader);
             errdefer allocator.free(path);
 
+            const run_path = try readDaemonString(allocator, reader);
+            errdefer allocator.free(run_path);
+
             const pipeline = try readDaemonPipeline(allocator, reader);
             errdefer if (pipeline) |pipeline_value| freeBuildPipeline(allocator, pipeline_value);
 
             break :blk .{ .ok = .{
                 .path = path,
+                .run_path = run_path,
                 .kind = kind,
                 .target = target,
                 .pipeline = pipeline,
@@ -14841,10 +15070,10 @@ fn installAndRunWatchArtifact(
 /// change until a stop signal (`watch_session_stop_signals`) arrives.
 ///
 /// The session links into its own directory (`watchSessionLinkDirectoryPath`),
-/// publishes every build into the identity-keyed artifact cache, and installs
-/// `zap-out/` from there before running it, like a foreground build. On a
-/// stop signal it destroys its Zig context, removes the directory, and then
-/// ends the process by that signal, so the parent sees how it ended.
+/// publishes every build into the identity-keyed artifact cache, installs
+/// `zap-out/` from there and runs what it has published, like a foreground
+/// build. On a stop signal it destroys its Zig context, removes the directory,
+/// and then ends the process by that signal, so the parent sees how it ended.
 fn watchAndRebuild(
     allocator: std.mem.Allocator,
     project_root: []const u8,
@@ -15031,8 +15260,8 @@ fn watchBuildTask(
         return .{ .failed = true };
     };
     // `path` ownership transfers into `WatchBuildResult.output_path`;
-    // free just the `target` dup so it isn't leaked per rebuild.
-    artifact.freeTargetOnly(allocator);
+    // free the other dups so they aren't leaked per rebuild.
+    artifact.freeAllButPath(allocator);
     return .{ .output_path = artifact.path };
 }
 
