@@ -917,6 +917,12 @@ pub fn typeFromParts(
             }
             return arm_types.common();
         },
+        .try_rescue => |try_rescue| {
+            var arm_types: ArmTypes = .{};
+            try arm_types.addTail(store, try_rescue.body, context);
+            for (try_rescue.arms) |arm| try arm_types.addTail(store, arm.body, context);
+            return arm_types.common();
+        },
         .field_get => |read| return try store.structFieldType(try context.typeOfPart(read.object), read.field),
         .tuple_index_get => |read| {
             const tuple = store.getType(try context.typeOfPart(read.object));

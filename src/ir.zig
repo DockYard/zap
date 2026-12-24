@@ -21042,7 +21042,13 @@ pub const IrBuilder = struct {
                     },
                 });
             },
-            .try_rescue => |tr| try self.lowerTryRescue(tr, dest),
+            .try_rescue => |try_rescue| {
+                // Around the call of a generic function the type from before it
+                // was specialized says nothing.
+                var typed = try_rescue;
+                typed.result_type_id = try self.usableContextType(try_rescue.result_type_id) orelse tracked_hir_type;
+                try self.lowerTryRescue(typed, dest);
+            },
             .field_get => |fg| {
                 // Check for enum variant access (object is nil_lit placeholder with enum type)
                 if (fg.object.kind == .nil_lit and self.type_store != null) {
