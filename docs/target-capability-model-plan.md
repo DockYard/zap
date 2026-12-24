@@ -163,11 +163,10 @@ new attribute-semantics pass; it does **not** learn any Zap struct/function name
   (`src/compiler.zig:280`) carries `ctfe_target: ?[]const u8` (`:304`), set on the **main project
   build path** from `inputs.target_name` (`src/main.zig:5637`, where `target_name` is
   `inputs.target_name` at `:5356`, ultimately the `buildTarget(..., target, …)` argument
-  `parsed.target orelse "default"`). It is fed to `ctfeCompileOptionsHash →
-  ctfe.hashCompileOptions(ctfe_target, ...)` (`src/ctfe.zig:710`) for cache-keying. So a
-  `@target`-dependent CTFE result is **already correctly cache-keyed per target**
-  (`CTFE_SCHEMA_VERSION`-versioned), and the value carried is the **requested** target. It is used
-  only for hashing today — not yet surfaced as a value.
+  `parsed.target orelse "default"`). When this plan was written, it was only used to key a store of
+  evaluated functions, and not yet surfaced as a value. That store is gone (#583). A
+  `@target`-dependent CTFE result is part of the program or of the evaluated manifest, and the keys
+  of both hold the requested target.
 - **Native ("default"/`""`) must be resolved to the host triple.** On a native build `ctfe_target`
   is `"default"`/`""` (and `CompileOptions.target` at `zir_backend.zig:313` is null = native), so
   Phase 1 must resolve that to the actual host triple via `builtin.target` *before* mapping to atoms
@@ -337,7 +336,8 @@ that internally guards a `:zig.` call with `@target` therefore compiles cleanly 
 - **CTFE / comptime.** `@target` is a new IR/CtValue intrinsic: the frontend lowers `@target.os` to a
   `const_atom` whose value is the resolved target's os tag (threaded from `CompileOptions.ctfe_target`
   via `parseTargetTriple` into the `Interpreter`). The existing `if_expr`/`case_block` execution folds
-  the branch. Cache-keying is already correct (`hashCompileOptions` includes the target).
+  the branch. Cache-keying is already correct (the key of a program and that of an evaluated manifest
+  hold the requested target).
 - **The attribute system.** `@available_on` is parsed by the existing `parseAttributeDecl` (valued/
   call form), stored on the existing `scope.Attribute` list, and evaluated by the existing CTFE
   attribute evaluator — no new parser surface beyond accepting the attribute name; the

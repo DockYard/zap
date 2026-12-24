@@ -130,8 +130,8 @@ Not threats here:
 - **I7 (typed irrefutability).** A tuple pattern is irrefutable only against an exact tuple type of the same arity.
 - **I8 (generic mechanics, no fallback).** The helpers are generic Zig runtime mechanics with no Zap struct names. The
   compiler names no stdlib type. `match_type` is deleted, not kept beside the new op.
-- **I9 (CTFE agreement).** CTFE evaluates the check with I1 semantics. Its memo hash covers the arity, the basis and the
-  proof.
+- **I9 (CTFE agreement).** CTFE evaluates the check with I1 semantics. It keeps results only within one evaluation, under
+  the function's id (#583), so no key has to cover the arity, the basis and the proof.
 - **I10 (Term isolation).** Only the two runtime helpers in §4.4 read `Term.tuple` for pattern matching. P0-15 retargets
   exactly those two.
 
@@ -345,7 +345,7 @@ pass.
 | `uniqueness.zig`, `uniqueness_fixpoint.zig`, `lambda_sets.zig`, `arc_param_convention.zig` | `index_get` reads | The proof field only |
 | `perceus.zig` | scrutinee/type inference from `match_type` (`:1290-1388`); arity `max(index) + 1` (`:1462-1464`) | Arity comes from `tuple_shape_check.arity` (exact). Delete the `match_type` type-info path; rewrite or remove its tests, which exercise a path with no producer |
 | `contification_rewrite.zig` | clones `index_get` (`:175`), max-local (`:349`), bails on unknown ops (`:217`) | Clone every field, remapping `dest`, `object` and `proof` and keeping `coerce_term_to`. `tuple_shape_check` stays unsupported (bail). Bail when a cloned `index_get`'s proof lies outside the cloned suffix |
-| `ctfe.zig` | eval `:3135`, `:3457`; hash `:2163`, `:2395` | §4.8 |
+| `ctfe.zig` | eval `:3135`, `:3457` | §4.8 |
 | `compiler.zig` | IR dump `:11343`; verifier wiring | Print the proof; the two verifier calls |
 
 There is **no IR-level inliner** (the `analysis_pipeline.zig` phases 1-7 and `compiler.zig` were checked). Inlining
@@ -368,7 +368,6 @@ directional-compatibility decision (C3). Generic, type-variable scrutinees are `
 - `tuple_shape_check` evaluates I1 over `CtValue`: true for `.tuple` with exactly `arity` elements, false for everything
   else, including `.nil`.
 - `index_get` evaluation keeps its bounds check (`:4142-4157`).
-- `hashInstruction` hashes `arity`, `basis` and `proof` (and `index_get.proof`).
 - `matchesZigType` loses its `match_type` caller and is deleted if nothing else uses it.
 
 ### 4.9 Fork decision (DEC-P0-06-FORK-SEMA)
@@ -495,7 +494,7 @@ reds use a test-local dominance walker; CP5 swaps the walker for the verifier ca
 | U7 | `ir.zig`: `"P0-06 a monomorphized impossible arity falls through without extraction"` | RED | green |
 | U8 | `contification_rewrite.zig`: `"P0-06 contification clones index_get with every field"` | RED (`coerce_term_to` dropped) | green |
 | U9 | `ctfe.zig`: `"P0-06 CTFE evaluates a tuple-pattern clause by exact shape"` | RED ("no matching clause") | green |
-| U10 | `ctfe.zig`: `"P0-06 CTFE function identity distinguishes tuple shape arity"` | RED (hash collision) | green |
+| U10 | not needed: the hash of a function's instructions is gone (#583) | | |
 | U11 | `perceus.zig`: `"P0-06 perceus reads exact tuple arity from the shape proof"` (only element 0 of a 3-tuple is read) | RED (infers 1) | 3 |
 | U12 | `types.zig`: `"P0-06 tuple pattern arity differs from an exact tuple scrutinee type"` (message + span) | RED | diagnostic |
 | U13 | `types.zig`: `"P0-06 tuple pattern over an exact non-tuple type is a diagnostic"` | RED | diagnostic |
@@ -550,7 +549,7 @@ reds use a test-local dominance walker; CP5 swaps the walker for the verifier ca
 - **Concurrency gate:** off and on for TS/TC and A1 (the runtimes differ; receive arms desugar to `case`).
 - **Cache:** cold_direct for every cell. warm_direct is TS/TC rerun after rebuilding `zap`, which catches stale-artifact
   reuse. snapshot_hit and daemon_incremental are omitted: P0-06 adds no cache key, compiler identity invalidates the IR
-  shape change, and the CTFE memo key is U10's.
+  shape change, and CTFE keeps results only within one evaluation, under the function's id.
 - **Scheduler shape:** omitted (no scheduler interaction).
 - **Sanitizer:** guarded as in §5.6; TSan omitted (no concurrent semantics change); production control is ReleaseFast ARC.
 - **Fault injection:** omitted, because the new paths allocate nothing and the assert path is the existing `match_fail`.
