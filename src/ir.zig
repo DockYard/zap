@@ -24902,6 +24902,133 @@ test "IR repeated unique parameter references reuse canonical param local" {
     try std.testing.expect(saw_target);
 }
 
+test "IR a closure reads each captured value once, at its entry, and only borrows it" {
+    // A captured value belongs to the closure's environment, which outlives
+    // every call. Like a parameter it is read once, and every reference is an
+    // alias of that one local, so that the ownership passes give the alias
+    // what its use needs: a borrow, or a copy of its own.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn use(h :: Handle) -> Handle { h }
+        \\
+        \\  pub fn run(h :: Handle, number :: i64) -> Handle {
+        \\    kept = h
+        \\    reader = fn(more :: i64) -> Handle {
+        \\      case more > number {
+        \\        true -> Test.use(kept)
+        \\        false -> kept
+        \\      }
+        \\    }
+        \\    reader(1)
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const closure = for (program.functions) |*function| {
+        if (function.captures.len > 0) break function;
+    } else return error.MissingClosure;
+    try std.testing.expectEqual(@as(usize, 2), closure.captures.len);
+
+    const Reads = struct {
+        capture_reads: [2]usize = .{ 0, 0 },
+        capture_locals: [2]LocalId = .{ 0, 0 },
+        alias_counts: [2]usize = .{ 0, 0 },
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            switch (instruction.*) {
+                .capture_get => |capture_get| {
+                    self.capture_reads[capture_get.index] += 1;
+                    self.capture_locals[capture_get.index] = capture_get.dest;
+                },
+                .local_get => |local_get| for (self.capture_locals, 0..) |capture_local, index| {
+                    if (self.capture_reads[index] > 0 and local_get.source == capture_local) self.alias_counts[index] += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    var reads = Reads{};
+    try forEachInstruction(alloc, closure, &reads, Reads.visit);
+
+    try std.testing.expectEqual([2]usize{ 1, 1 }, reads.capture_reads);
+    var borrowed: usize = 0;
+    var trivial: usize = 0;
+    for (closure.captures, reads.capture_locals, reads.alias_counts) |capture, capture_local, alias_count| {
+        switch (closure.local_ownership[capture_local]) {
+            .borrowed => {
+                borrowed += 1;
+                try std.testing.expectEqual(@as(usize, 2), alias_count);
+            },
+            .trivial => {
+                trivial += 1;
+                try std.testing.expectEqual(ZigType.i64, capture.type_expr);
+                try std.testing.expectEqual(@as(usize, 1), alias_count);
+            },
+            .owned => return error.CapturedValueOwnedByTheCall,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), borrowed);
+    try std.testing.expectEqual(@as(usize, 1), trivial);
+}
+
+test "IR a self-call that passes a closure over this frame's values is no tail call" {
+    // The closure's environment holds `kept`, which this frame releases when
+    // it ends. A tail call ends the frame before the callee runs.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn over_handle(callback :: fn(i64) -> Handle, _h :: Handle, 0 :: i64) -> Handle {
+        \\    callback(1)
+        \\  }
+        \\
+        \\  pub fn over_handle(_callback :: fn(i64) -> Handle, h :: Handle, times :: i64) -> Handle {
+        \\    kept = h
+        \\    over_handle(fn(_number :: i64) -> Handle { kept }, h, times - 1)
+        \\  }
+        \\
+        \\  pub fn over_number(callback :: fn(i64) -> i64, 0 :: i64) -> i64 {
+        \\    callback(1)
+        \\  }
+        \\
+        \\  pub fn over_number(_callback :: fn(i64) -> i64, times :: i64) -> i64 {
+        \\    over_number(fn(number :: i64) -> i64 { number + times }, times - 1)
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var checked: usize = 0;
+    for (program.functions) |*function| {
+        if (std.mem.indexOf(u8, function.name, "over__handle") != null and function.captures.len == 0) {
+            try std.testing.expect(!bodyContainsTailCall(function.body));
+            checked += 1;
+        } else if (std.mem.indexOf(u8, function.name, "over__number") != null and function.captures.len == 0) {
+            // Its environment holds a number and nothing of the frame's.
+            try std.testing.expect(bodyContainsTailCall(function.body));
+            checked += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), checked);
+}
+
 test "IR local_get of non-ARC source does NOT emit retain" {
     // Counter-test: scalar locals (e.g. i64) must not generate an extra
     // retain after `.local_get`. Phase 6 retain emission is gated on

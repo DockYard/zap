@@ -1649,6 +1649,41 @@ test "arc_verifier: rejects release of trivial local (V2)" {
     try testing.expectError(error.ArcInvariantViolation, result);
 }
 
+test "arc_verifier: rejects a captured value that the call owns (V12)" {
+    // V12: the environment owns a captured value for every call of the
+    // closure. An `.owned` local for it is released at each exit of the body,
+    // once per call.
+    const allocator = testing.allocator;
+    const instrs = [_]ir.Instruction{
+        .{ .capture_get = .{ .dest = 0, .index = 0 } },
+    };
+    const classes = [_]struct { class: ir.OwnershipClass, accepted: bool }{
+        .{ .class = .owned, .accepted = false },
+        .{ .class = .borrowed, .accepted = true },
+        .{ .class = .trivial, .accepted = true },
+    };
+    for (classes) |expected| {
+        var guard = SuppressDiagnostics.init();
+        defer guard.deinit();
+        var function = try buildTestFunction(
+            allocator,
+            "test_v12",
+            &instrs,
+            &.{expected.class},
+            &.{},
+            .trivial,
+        );
+        defer freeTestFunction(allocator, &function);
+
+        const result = verifyFunctionStandalone(allocator, &function);
+        if (expected.accepted) {
+            try result;
+        } else {
+            try testing.expectError(error.ArcInvariantViolation, result);
+        }
+    }
+}
+
 test "arc_verifier: rejects release of borrowed-convention parameter (V4)" {
     var guard = SuppressDiagnostics.init();
     defer guard.deinit();

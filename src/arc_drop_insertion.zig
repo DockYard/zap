@@ -4548,6 +4548,112 @@ test "arc-drop-verify--02: protocol_box_drop is NOT relocated above an if_expr t
     try std.testing.expect(drop_index.? > if_index.?);
 }
 
+test "arc_drop_insertion: a closure's body releases no captured value" {
+    // The closure's environment owns `kept` for all its calls. The body uses
+    // it in every way that needs an owner -- it returns it, and hands it to a
+    // function -- and each of those has to take a copy.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn use(h :: Handle) -> Handle { h }
+        \\
+        \\  pub fn run(h :: Handle) -> Handle {
+        \\    kept = h
+        \\    reader = fn(again :: Bool) -> Handle {
+        \\      case again {
+        \\        true -> Test.use(kept)
+        \\        false -> kept
+        \\      }
+        \\    }
+        \\    reader(true)
+        \\  }
+        \\}
+    ;
+    var suite = try DropTestSuite.init(std.testing.allocator, source);
+    defer suite.deinit();
+
+    const closure = for (suite.ir_program.functions, 0..) |_, index| {
+        const function: *ir.Function = @constCast(&suite.ir_program.functions[index]);
+        if (function.captures.len > 0) break function;
+    } else return error.MissingClosure;
+
+    const arc_ownership = @import("arc_ownership.zig");
+    {
+        var ownership = try arc_liveness.computeArcOwnership(std.testing.allocator, closure, suite.typeStore(), arc_liveness.defaultArcManagedTypeId);
+        defer ownership.deinit(std.testing.allocator);
+        try arc_ownership.classifyAndNormalize(suite.irAllocator(), closure, &ownership, suite.typeStore());
+    }
+    {
+        var ownership = try arc_liveness.computeArcOwnership(std.testing.allocator, closure, suite.typeStore(), arc_liveness.defaultArcManagedTypeId);
+        defer ownership.deinit(std.testing.allocator);
+        try insertScopeExitDrops(suite.irAllocator(), closure, &ownership);
+    }
+
+    const Captures = struct {
+        locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+        copies: usize = 0,
+        failed: bool = false,
+
+        fn visit(self: *@This(), instr: *const ir.Instruction) void {
+            switch (instr.*) {
+                .capture_get => |capture_get| self.locals.put(std.testing.allocator, capture_get.dest, {}) catch {
+                    self.failed = true;
+                },
+                .copy_value => |copy_value| {
+                    if (self.locals.contains(copy_value.source)) self.copies += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    var captures = Captures{};
+    defer captures.locals.deinit(std.testing.allocator);
+    try ir.forEachInstruction(std.testing.allocator, closure, &captures, Captures.visit);
+    try std.testing.expect(!captures.failed);
+    try std.testing.expect(captures.locals.count() > 0);
+    // The returned capture is a copy of the environment's value.
+    try std.testing.expect(captures.copies > 0);
+
+    var released = try collectReleaseLocals(std.testing.allocator, closure);
+    defer released.deinit(std.testing.allocator);
+    var captured = captures.locals.keyIterator();
+    while (captured.next()) |local| try std.testing.expect(!released.contains(local.*));
+}
+
+test "arc_drop_insertion: a captured box is dropped after the last use of the closure that reads it" {
+    // `make_closure` puts the box into the closure's environment without
+    // taking it over. The body reads the box whenever the closure is called,
+    // so under an individual-no-refcount manager the drop belongs after the
+    // last use of the closure, not after the closure is made.
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    // Locals: 0 = the box, 1 = the closure, 2 = the closure under its name,
+    // 3 and 4 = the results of two calls that take the closure.
+    const stream = try arena.alloc(ir.Instruction, 7);
+    stream[0] = .{ .make_closure = .{ .dest = 1, .function = 7, .captures = &.{0} } };
+    stream[1] = .{ .local_set = .{ .dest = 2, .value = 1 } };
+    stream[2] = .{ .call_direct = .{ .dest = 3, .function = 8, .args = &.{2}, .arg_modes = &.{.share} } };
+    stream[3] = .{ .call_direct = .{ .dest = 4, .function = 8, .args = &.{2}, .arg_modes = &.{.share} } };
+    stream[4] = .{ .const_int = .{ .dest = 5, .value = 0 } };
+    stream[5] = .{ .release = .{ .value = 0, .kind = .protocol_box_drop, .protocol_name = "Labelled" } };
+    stream[6] = .{ .ret = .{ .value = 5 } };
+
+    const final_stream = (try relocateDropsInTopLevelStream(arena, stream)) orelse stream;
+    var last_call: usize = 0;
+    var drop_index: ?usize = null;
+    for (final_stream, 0..) |instr, index| {
+        switch (instr) {
+            .call_direct => last_call = index,
+            .release => drop_index = index,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(last_call + 1, drop_index orelse return error.MissingDrop);
+}
+
 test "arc-drop-verify--02: protocol_box_drop IS still relocated to a top-level last use when no branch uses the box" {
     // The fix must PRESERVE the optimization where it is safe. With a
     // straight-line region (and no nested use of the box), the box drop is
