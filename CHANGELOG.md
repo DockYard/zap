@@ -90,11 +90,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.cache/zap/zig-lib` and `~/.cache/zap/embedded-zig-lib`, about 290 MB
   each. zap does not delete those, because an older zap may still compile from
   them. Delete them by hand once no such zap is left.
+- A function that gives nil on one way has to say so in its result. With
+  `-> [i64]`, the body `case seed { 0 -> nil  _ -> [seed] }` is an error now.
+  Write `-> [i64] | nil`; the function returned an empty list for nil. (#608)
 
 ### Fixed
 
 - `Option(user-struct)` values miscompiled (or crashed the compiler) in
   gate-on builds; option specialization payloads are now importable across
   struct boundaries.
+- Lists, maps and strings stay as they are while a program can still use them,
+  and are released when it no longer can. Some were changed or freed too early,
+  and others stayed for good:
+  - a value whose last use stands in one arm of an `if` or a `case`, or that an
+    arm makes (#550, #566);
+  - a list in a tuple, in a union, or in a value that may be nil (#549, #567,
+    #484);
+  - the value of a `try` when nothing is raised (#630);
+  - what a closure captured, when the closure leaves the arm in which it was
+    made, and a closure that another closure returns (#565, #618).
+- Nil stays nil beside a value. An `if` or a `case` that gives a list on one way
+  and nil on another gave an empty list for nil, and an empty list that was
+  passed to a parameter `[i64] | nil` arrived as nil. (#608, #115)
+- A number or a string can be passed to a parameter `i64 | nil` or
+  `String | nil`. (#115)
+- The clauses of a function can bind a list and a number in the same place.
+  (#593)
+- A union without payloads can be a field, the element of a tuple, and a value
+  that may be nil, and a protocol can have a method with a tuple in its
+  signature. (#481, #73)
 
 [Unreleased]: https://github.com/DockYard/zap/commits/main
