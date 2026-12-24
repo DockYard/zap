@@ -35,6 +35,12 @@
 #      of its own. The daemon used to look its binary up again whenever it set
 #      up its session, for example after a source file was added, and on Linux
 #      every such build then failed with CompilerExecutableCanonicalizationFailed.
+#      A cross build goes on as well: it starts Clang's assembler from the zap
+#      that is running, not from what is at its path by then.
+#   8) A project directory that is copied works like a fresh one, also when it
+#      is copied over another project whose daemon runs (#112). The copied pid
+#      file used to name the daemon of the original, which then got the signal,
+#      and every build of the copy failed.
 #
 # The discriminator is emitted code (CD-21): the runtime's integer-overflow
 # policy switches on Zig's `builtin.mode` of the compiled program, so an
@@ -143,6 +149,17 @@ expect_no_daemon() {
     echo "  FAIL: $description (daemon pids: ${pids:-none}; daemon files: ${leftovers:-none})"
     fail=1
   fi
+}
+
+wait_for_daemon() {
+  # wait_for_daemon <project dir> — waits (up to 60 s) until a daemon runs in
+  # the project.
+  local attempt
+  for attempt in $(seq 1 600); do
+    [ -n "$(project_daemons "$1")" ] && return 0
+    sleep 0.1
+  done
+  return 1
 }
 
 WATCH_READY_LINE="[watching for changes...]"
@@ -265,6 +282,29 @@ else
   expect_installed_symbols_match_cache \
     "a daemon-served Debug build installs its own symbol table sidecar" "$shared_project"
 fi
+
+echo "== 8) a project directory that is copied works like a fresh one =="
+original_daemons=$(running_daemons_in "$shared_project")
+copied_project="$scratch_dir/copied"
+project_dirs+=("$copied_project")
+cp -a "$shared_project" "$copied_project"
+run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
+expect_wrapped "the copy runs"
+wait_for_daemon "$copied_project"
+cp -a "$shared_project/." "$copied_project/"
+printf '# A comment.\n' >>"$copied_project/lib/optimize_probe.zap"
+run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
+expect_wrapped "a project that was copied over it runs"
+printf '# Another comment.\n' >>"$copied_project/lib/optimize_probe.zap"
+run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
+expect_wrapped "and runs once more after a change"
+output=$(running_daemons_in "$shared_project")
+if [ -n "$output" ] && [ "$output" = "$original_daemons" ]; then
+  echo "  PASS: the daemons of the original still run"
+else
+  report_failure "the daemons of the original still run" "expected ${original_daemons:-some}"
+fi
+stop_project_daemons "$copied_project"
 
 echo "== 3) stopping the daemons leaves nothing behind =="
 shutdown_project_daemons "$shared_project"
@@ -471,6 +511,33 @@ else
   report_failure "a daemon of its own built it" "only process ${first_daemon:-number missing} runs"
 fi
 stop_project_daemons "$replaced_project"
+
+# The first build for a target makes the objects that every program starts
+# with, some of them from assembly. The build is stopped before that, and zap
+# is installed again.
+cross_project=$(new_project cross)
+project_dirs+=("$cross_project")
+(cd "$cross_project" && exec env -u ZAP_LIB_DIR ZAP_NO_MANIFEST_DAEMON=1 \
+  "$installation/bin/zap" build "$TARGET" -Dtarget=aarch64-linux-gnu) >"$scratch_dir/cross.log" 2>&1 &
+cross_pid=$!
+until [ -d "$cross_project/.zap-cache/toolchain" ] || ! kill -0 "$cross_pid" 2>/dev/null; do
+  sleep 0.05
+done
+kill -STOP "$cross_pid" 2>/dev/null
+backend_has_started=no
+[ -d "$cross_project/.zap-cache/zap_trusted" ] && backend_has_started=yes
+install_again "$scratch_dir/other_zap"
+kill -CONT "$cross_pid" 2>/dev/null
+wait "$cross_pid"
+code=$?
+output=$(cat "$scratch_dir/cross.log")
+if [ "$backend_has_started" = yes ]; then
+  report_failure "zap is installed again before the cross build needs it" "it was too late"
+elif [ "$code" -eq 0 ] && [ -f "$cross_project/zap-out/bin/$TARGET" ]; then
+  echo "  PASS: a cross build goes on when zap is installed again"
+else
+  report_failure "a cross build goes on when zap is installed again" "expected exit 0 and a program"
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "manifest-daemon identity acceptance: FAIL"
