@@ -6989,6 +6989,88 @@ test "closure: captured values are there for every call, whatever the memory man
     try expectOutputWithEveryManager("closure_captures.zap", source, expected);
 }
 
+test "closure: a closure that a closure returns is given back, whatever the memory manager" {
+    // The result of calling a closure had no owner, so each of these left one
+    // behind (`memory leak:` under Memory.Tracking).
+    const source =
+        \\pub protocol Labelled {
+        \\  fn label(labelled) -> String
+        \\}
+        \\
+        \\pub struct Person {
+        \\  name :: String
+        \\}
+        \\
+        \\pub impl Labelled for Person {
+        \\  pub fn label(person :: Person) -> String {
+        \\    person.name
+        \\  }
+        \\}
+        \\
+        \\pub struct Action {
+        \\  run :: fn(i64) -> i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn many(callback :: fn(i64) -> i64, times :: i64) -> i64 {
+        \\    if times == 0 { 0 } else { callback(times) + many(callback, times - 1) }
+        \\  }
+        \\
+        \\  pub fn called(seed :: i64) -> i64 {
+        \\    items = [seed, 2]
+        \\    make = fn(a :: i64) -> fn(i64) -> i64 {
+        \\      fn(b :: i64) -> i64 { a + b + List.at(items, 0) }
+        \\    }
+        \\    add = make(1)
+        \\    add(1) + add(2) + make(3)(4)
+        \\  }
+        \\
+        \\  pub fn passed_on(seed :: i64) -> i64 {
+        \\    make = fn(a :: i64) -> fn(i64) -> i64 {
+        \\      fn(b :: i64) -> i64 { a + b + seed }
+        \\    }
+        \\    many(make(2), 3) + many(make(0), 1)
+        \\  }
+        \\
+        \\  pub fn kept(seed :: i64) -> i64 {
+        \\    make = fn(a :: i64) -> fn(i64) -> i64 {
+        \\      fn(b :: i64) -> i64 { a + b + seed }
+        \\    }
+        \\    all = [make(1), make(2)]
+        \\    action = %Action{run: make(3)}
+        \\    List.at(all, 0)(1) + List.at(all, 1)(1) + action.run(1)
+        \\  }
+        \\
+        \\  pub fn unused(seed :: i64) -> i64 {
+        \\    make = fn(a :: i64) -> fn(i64) -> i64 {
+        \\      fn(b :: i64) -> i64 { a + b + seed }
+        \\    }
+        \\    _add = make(1)
+        \\    seed
+        \\  }
+        \\
+        \\  pub fn labelled(seed :: i64) -> String {
+        \\    name = "name #{seed}"
+        \\    make = fn(_a :: i64) -> Labelled {
+        \\      %Person{name: name}
+        \\    }
+        \\    Labelled.label(make(1))
+        \\  }
+        \\}
+        \\
+        \\fn main(_args :: [String]) -> u8 {
+        \\  IO.puts("called #{Probe.called(1)} passed on #{Probe.passed_on(1)} kept #{Probe.kept(1)} unused #{Probe.unused(1)}")
+        \\  IO.puts("labelled #{Probe.labelled(1)}")
+        \\  0
+        \\}
+    ;
+    try expectOutputWithEveryManager(
+        "closure_from_closure.zap",
+        source,
+        "called 15 passed on 17 kept 12 unused 1\nlabelled name 1\n",
+    );
+}
+
 test "values: a second owner of a value has its own list in it, whatever the memory manager" {
     // `List.push` changes a list in place that has one owner. A list in a tuple,
     // a union or a struct has as many as that, and Memory.Tracking, which counts
