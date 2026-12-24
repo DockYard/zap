@@ -1775,6 +1775,32 @@ test "a build does not know what the Zig compiler has read when it was saved mea
     }
 }
 
+test "a build that is repeated knows what the Zig compiler has read, whatever the times of the files are" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    const label_path = try build.pathTo("label.txt");
+    // As from an archive that was packed further east.
+    FileClockForTest.tick(6 * std.time.s_per_hour);
+    FileClockForTest.save(label_path, "old");
+    FileClockForTest.tick(-6 * std.time.s_per_hour);
+    try build.beginAgain();
+    var report: ZigReport = .{ .reader = &build.reader };
+    ZigReport.receive(&report, label_path.ptr, label_path.len);
+    try testing.expectEqualStrings(label_path, (try report.findings(.compiled)).uncertain);
+
+    try build.reader.restart(build.root);
+    report = .{ .reader = &build.reader };
+    ZigReport.receive(&report, label_path.ptr, label_path.len);
+    try testing.expect(try report.findings(.compiled) == .certain);
+
+    // Not when it is saved while the build is repeated.
+    try build.reader.restart(build.root);
+    FileClockForTest.save(label_path, "old");
+    report = .{ .reader = &build.reader };
+    ZigReport.receive(&report, label_path.ptr, label_path.len);
+    try testing.expectEqualStrings(label_path, (try report.findings(.compiled)).uncertain);
+}
+
 test "a build depends on what the Zig compiler could not compile" {
     var build = try BuildForTest.begin();
     defer build.end();
@@ -1953,6 +1979,37 @@ test "a build takes over the result of an earlier evaluation with all that it de
     try build.tmp_dir.dir.deleteFile(testing.io, "more.txt");
     try build.beginAgain();
     try testing.expect(try build.reader.takeOver(dependencies));
+}
+
+test "what a build cannot look at any more is not as it was" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    const dir = build.tmp_dir.dir;
+    const label_path = try build.pathTo("label.txt");
+    const link_path = try build.pathTo("link");
+    FileClockForTest.save(label_path, "old");
+    try dir.symLink(testing.io, "label.txt", "link", .{});
+    try dir.createDirPath(testing.io, "lib");
+    _ = try build.reader.readFile(label_path, .unlimited);
+    _ = try build.reader.realPath(link_path);
+    _ = try build.reader.sourceFiles(try build.pathTo("lib"), .tree);
+    const dependencies = try cloneDependencies(testing.allocator, build.reader.dependencies.items);
+    defer deinitDependencies(testing.allocator, dependencies);
+    try testing.expectEqual(@as(usize, 3), dependencies.len);
+    for (dependencies) |dependency| try build.expectChange(dependency, null, if (dependency == .file) 1 else 0);
+
+    // Links that lead to themselves.
+    for ([_][]const u8{ "label.txt", "link" }) |name| {
+        try dir.deleteFile(testing.io, name);
+        try dir.symLink(testing.io, name, name, .{});
+    }
+    try dir.deleteDir(testing.io, "lib");
+    try dir.symLink(testing.io, "lib", "lib", .{});
+    for (dependencies) |dependency| {
+        try build.expectChange(dependency, .unreadable, 0);
+        try build.beginAgain();
+        try testing.expect(!try build.reader.takeOver(&.{dependency}));
+    }
 }
 
 const dependencies_for_test = [_]Dependency{

@@ -41,6 +41,12 @@
 #   14) Two targets whose programs have the same name (#541). Their daemons used
 #      to link in the same directory, so one could keep what the other had
 #      linked for the program of its own target.
+#   15) A copy of a project or of a library, made with the cache of the original.
+#      The records in the cache name the files of the original by their full
+#      paths, so they say nothing about the copy.
+#   16) Files that zap cannot rely on: one with a time in the future, whose
+#      time never says when it was saved, and one that the manager does not
+#      need any more and that nobody can read.
 #
 # A compiler that is to have an input changed under it is stopped (SIGSTOP)
 # once it has read the input, and goes on after the change. If it has finished
@@ -815,6 +821,129 @@ two_targets_with_one_program_name() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# 15) copies
+# ---------------------------------------------------------------------------
+
+go_to_copy() {
+  # go_to_copy <directory> — copies the directory with all caches, and goes on
+  # with the project in the copy.
+  local copy="$section_dir/copy"
+  rm -rf "$copy"
+  # The socket of a daemon cannot be copied everywhere.
+  cp -a "$1" "$copy" 2>/dev/null
+  project="$copy${project#"$1"}"
+}
+
+copies_of_a_project() {
+  copy_project_with_manager
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "the original prints the label of its manager" "label: one"
+  copied_project "a copy"
+  unset ZAP_NO_MANIFEST_DAEMON
+  project="$section_dir/project"
+  run_project
+  expect_line "the original runs with a daemon" "label: one"
+  copied_project "a copy with a daemon"
+}
+
+copied_project() {
+  # copied_project <name> — a copy of the project is built with a manager that
+  # has changed in it.
+  go_to_copy "$project"
+  backend="$project/src/spawned_manager/labelled"
+  save_label two
+  run_project
+  expect_line "$1 is built with its own manager" "label: two"
+  run_project
+  expect_cached "and its program is used while nothing changes"
+}
+
+copies_of_a_library() {
+  # The project and its library lie beside each other.
+  local original="$section_dir/original" outer_dir="$section_dir"
+  mkdir "$original"
+  section_dir="$original"
+  copy_library
+  copy_project cached_inputs_project
+  section_dir="$outer_dir"
+  cp "$repo_root/script_fixtures/cached_inputs_script.zap" "$project/"
+  export ZAP_NO_MANIFEST_DAEMON=1 ZAP_LIB_DIR=../zap/lib ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
+  run_project
+  expect_line "a project is built with a library beside it" "source: 1"
+  run_with_note one run cached_inputs_script.zap
+  expect_line "and so is a script" "file: one"
+
+  go_to_copy "$original"
+  library="$section_dir/copy/zap"
+  announce_kernel
+  run_project
+  expect_line "a copy of both is built with the kernel in it" "kernel: changed"
+  run_with_note one run cached_inputs_script.zap
+  expect_line "and so is a script" "kernel: changed"
+  unset ZAP_NO_MANIFEST_DAEMON
+  run_project
+  expect_line "and with a daemon" "kernel: changed"
+}
+
+a_project_with_the_library_in_it() {
+  # What a Zap checkout is.
+  local fixture="$repo_root/script_fixtures/cached_inputs_project"
+  copy_library
+  project="$library"
+  cp -R "$fixture/assets" "$fixture/dep" "$repo_root/script_fixtures/cached_inputs_script.zap" "$project/"
+  cp -R "$fixture/lib" "$project/tools"
+  sed 's#"lib/#"tools/#' "$fixture/build.zap" >"$project/build.zap"
+  export ZAP_NO_MANIFEST_DAEMON=1 ZAP_LIB_DIR=lib ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
+  run_with_note one run cached_inputs_script.zap
+  expect_line "a script is built with the library in the working directory" "file: one"
+  unset ZAP_LIB_DIR
+  run_project
+  expect_line "a project is built with the library in it" "source: 1"
+
+  go_to_copy "$library"
+  library="$project"
+  announce_kernel
+  run_project
+  expect_line "a copy is built with the kernel in it" "kernel: changed"
+}
+
+# ---------------------------------------------------------------------------
+# 16) files that zap cannot rely on
+# ---------------------------------------------------------------------------
+
+files_with_a_time_in_the_future() {
+  copy_project_with_manager
+  # Only the program is compiled from the label, not the object by which zap
+  # validates the manager.
+  touch -t 203701010000 "$backend/label.txt"
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "a project is built whose manager has a file from the future" "label: one"
+  run_project
+  expect_cached "and its program is used while nothing changes"
+  unset ZAP_NO_MANIFEST_DAEMON
+  comment_backend
+  run_project
+  expect_line "a daemon builds it as well" "label: one"
+}
+
+comment_backend() { printf '// A comment.\n' >>"$backend/manager.zig"; }
+
+files_that_nobody_can_read() {
+  copy_project_with_manager
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "the first build prints the label of its manager" "label: one"
+  sed 's/@embedFile("label.txt")/"none"/' "$backend/manager.zig" >"$section_dir/manager.zig"
+  cat "$section_dir/manager.zig" >"$backend/manager.zig"
+  rm "$backend/label.txt"
+  ln -s label.txt "$backend/label.txt"
+  run_project
+  expect_line "a manager is built without a file that it no longer needs" "label: none"
+}
+
 start_section changes_between_builds
 start_section changes_during_a_build
 start_section changes_under_a_daemon
@@ -829,6 +958,11 @@ start_section saved_managers_under_a_daemon
 start_section managers_under_a_watch_session
 start_section managers_of_scripts_and_single_tests
 start_section two_targets_with_one_program_name
+start_section copies_of_a_project
+start_section copies_of_a_library
+start_section a_project_with_the_library_in_it
+start_section files_with_a_time_in_the_future
+start_section files_that_nobody_can_read
 
 if ! finish_sections; then
   echo "cached program inputs acceptance: FAIL"
