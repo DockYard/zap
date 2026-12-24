@@ -397,8 +397,10 @@ a_daemon_that_cannot_start() {
   if [ "$(id -u)" -eq 0 ]; then
     echo "  SKIP: permissions do not stop root"
   else
-    # The daemon can create no files, so it ends before it is ready.
+    # The daemon can create no files, so it ends before it is ready. Only a
+    # build that needs the daemon waits for it, and hears of that.
     chmod a-w "$blocked_project/.zap-cache/daemon"
+    echo "# changed" >>"$blocked_project/lib/optimize_probe.zap"
     run_in_project "$blocked_project" build "$TARGET"
     chmod u+w "$blocked_project/.zap-cache/daemon"
     if [ "$code" -ne 0 ] && printf '%s\n' "$output" | grep -q 'incremental daemon ended with exit code 2' &&
