@@ -20804,9 +20804,10 @@ test "manifest source roots include project lib test tools and immediate subdire
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.createDirPath(global_io, "lib/list");
-    try tmp_dir.dir.createDirPath(global_io, "test/support");
-    try tmp_dir.dir.createDirPath(global_io, "tools/zap");
+    for ([_][]const u8{ "lib/list/first.zap", "lib/templates/page.html", "test/support/first.zap", "tools/zap/first.zap" }) |sub_path| {
+        try tmp_dir.dir.createDirPath(global_io, std.fs.path.dirname(sub_path).?);
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = sub_path, .data = "" });
+    }
 
     const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     defer allocator.free(project_root);
@@ -20836,6 +20837,9 @@ test "manifest source roots include project lib test tools and immediate subdire
     try expectSourceRoot(roots.items, "project", tools_dir);
     try expectSourceRoot(roots.items, "project", tools_subdir);
     try expectSourceRoot(roots.items, "project", project_root);
+    // A directory without sources may go away, and nobody has to notice.
+    const templates_dir = try std.fs.path.join(allocator, &.{ project_root, "lib", "templates" });
+    try testing.expectError(error.ExpectedSourceRootMissing, expectSourceRoot(roots.items, "project", templates_dir));
 
     // The scan for protocols and impls enters what holds sources only. In the
     // project's directory that is not so, and the others are reached already.
@@ -21125,10 +21129,12 @@ test "manifest source roots include path deps, local overrides, and stdlib roots
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.createDirPath(global_io, "lib");
-    try tmp_dir.dir.createDirPath(global_io, "deps/math/lib/extra");
-    try tmp_dir.dir.createDirPath(global_io, "override/logging/src");
-    try tmp_dir.dir.createDirPath(global_io, "stdlib/zap");
+    for ([_][]const u8{ "lib", "deps/math/lib/extra", "override/logging/src", "stdlib/zap" }) |sub_path| {
+        try tmp_dir.dir.createDirPath(global_io, sub_path);
+    }
+    for ([_][]const u8{ "deps/math/lib/extra/first.zap", "override/logging/src/first.zap" }) |sub_path| {
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = sub_path, .data = "" });
+    }
 
     const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
     defer allocator.free(project_root);
