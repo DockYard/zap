@@ -52,15 +52,19 @@ start_job() { # start_job <time limit of `run`> <lease> <command> [arguments]
     exit 2
   fi
   mkdir "$job_dir/started" 2> /dev/null || return 0 # asked again, because our answer got lost
-  local limits=()
+  local limits=(-p MemoryMax=64G) cores
   touch "$job_dir/out" "$job_dir/err" "$job_dir/alive"
-  # All commands together leave a third of the memory to other projects, and
-  # `run` gets no more cores than it says.
+  # All commands together leave a third of the memory to other projects. `run`
+  # gets no more cores than it says, and memory for them: a program under test
+  # that never stops allocating must not take everybody else's.
   systemctl --user set-property --runtime zapjobs.slice MemoryMax=80G
-  [ "$3" != run ] || limits=(-p "CPUQuota=$((100 * $(cores_of_run "${@:4}")))%")
+  if [ "$3" = run ]; then
+    cores=$(cores_of_run "${@:4}")
+    limits=(-p "CPUQuota=$((100 * cores))%" -p "MemoryMax=$((4 + 8 * cores))G")
+  fi
   # Beyond the limits, the settings give a command what a login gives it.
   systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" --slice=zapjobs.slice "${limits[@]}" \
-    -p MemoryMax=64G -p MemorySwapMax=0 -p OOMPolicy=continue -p KillSignal=SIGKILL \
+    -p MemorySwapMax=0 -p OOMPolicy=continue -p KillSignal=SIGKILL \
     -p IgnoreSIGPIPE=no -p LimitNOFILE=500000 -p LimitMEMLOCK=infinity \
     -p "StandardOutput=append:$job_dir/out" -p "StandardError=append:$job_dir/err" \
     -p "ExecStopPost=$BASH $copy/scripts/remote-worker.sh --finish" \
@@ -560,11 +564,19 @@ esac
 disown
 mkdir -p "$scratch" "$logs" "$slot_dir" "$tree"
 
-# A process that is ended for lack of memory looks like one that crashes.
+# A process that is ended for lack of memory looks like one that crashes. The
+# events of a group count `oom` for its own limit only.
 report_lack_of_memory() {
-  local ended
-  ended=$(awk '$1 == "oom_kill" { print $2 }' "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.events")
-  [ "$ended" = 0 ] || echo "warning: the build machine ran out of memory and ended processes of this command ($ended); do not blame the code for what failed" >&2
+  local group ended
+  group=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+  ended=$(awk '$1 == "oom_kill" { print $2 }' "$group/memory.events")
+  if [ "$ended" = 0 ]; then
+    return
+  elif grep -qx 'oom 0' "$group/memory.events"; then
+    echo "warning: the build machine ran out of memory and ended processes of this command ($ended); do not blame the code for what failed" >&2
+  else
+    echo "warning: this command took more than its $(awk '{ print $1 / 2^30 }' "$group/memory.max") GB of memory, so processes of it were ended ($ended)" >&2
+  fi
 }
 trap report_lack_of_memory EXIT
 
