@@ -14,7 +14,7 @@
 //
 // Pipeline placement: after `arc_drop_insertion.insertScopeExitDrops`
 // and before the post-drop verifier in `compiler.zig`.
-// `arc_liveness`'s `live_before_ret` tables become stale post-
+// `arc_liveness`'s `owned_at_ret` tables become stale post-
 // insertion; that's fine because no consumer downstream needs
 // them.
 //

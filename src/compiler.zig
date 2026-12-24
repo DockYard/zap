@@ -857,12 +857,9 @@ fn traceIncrementalGraphStep(
 pub const CompileResult = struct {
     ir_program: ir.Program,
     analysis_context: ?zap.escape_lattice.AnalysisContext = null,
-    /// Per-function ARC ownership tables computed during IR lowering
-    /// (Phase 4 of the k-nucleotide RSS gap implementation plan). The
-    /// table is consumed by the ZIR backend so per-function lowering
-    /// can populate `arc_returned_locals` from each function's
-    /// `return_source_locals` set without re-running the analysis.
-    /// Empty when the IR program contains no ARC-managed locals.
+    /// The ARC ownership table of each function, whose
+    /// `arc_managed_locals` tells the ZIR backend which locals hold
+    /// counted values.
     arc_ownership: ?zap.arc_liveness.ProgramArcOwnership = null,
     /// Function ids whose current emitted ZIR should be considered dirty by
     /// the persistent Zig backend. The frontend still uses its broader
@@ -5376,8 +5373,8 @@ const Pipeline = struct {
         // pairs into move/(no-release) for owned-convention call
         // sites, which mutates the per-stream liveness shape that
         // `arc_drop_insertion` consumes. Recompute the ownership
-        // analysis on the post-rewrite IR so `live_before_ret`,
-        // `last_use_map`, and `owned_at_ret` reflect the actual
+        // analysis on the post-rewrite IR so `last_use_map` and
+        // `owned_at_ret` reflect the actual
         // shape drop insertion sees. Without the recompute the drop
         // pass would emit destroys for sources that are now moved
         // through a call (double-free).
@@ -5386,14 +5383,9 @@ const Pipeline = struct {
         ownership = zap.arc_liveness.runProgramArcOwnership(self.alloc, &program, type_store) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
-        // Phase 6 of the ARC ownership initiative: insert scope-exit
-        // `release` IR instructions before every ret-equivalent
-        // terminator, using the per-terminator live-before-ret sets
-        // recorded by the ownership analyzer. The existing
-        // `isReleaseSuppressed` filter in `ZirDriver` (consulting
-        // `arc_returned_locals` and `arc_share_skipped`) handles
-        // elision automatically at ZIR
-        // emission time.
+        // Insert the `release` IR instructions that give back what each
+        // function still owns where it is left and where the ways through
+        // a branch meet.
         //
         // This whole-program path retains drop-insertion in place
         // because it processes the entire program in one pass — there

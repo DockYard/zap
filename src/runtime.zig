@@ -1190,7 +1190,7 @@ pub const instrument_map: bool = blk: {
 // Every `retainAny` / `releaseAny` / `headerRetain` / `headerRelease`
 // dispatcher historically unconditionally bumped a global `u64`
 // counter (`arc_retains_total`, `arc_releases_total`,
-// `arc_consumes_total`, `arc_return_elisions_total`). The store costs
+// `arc_consumes_total`). The store costs
 // one memory write per ARC op — at ~600 M ops in the binarytrees
 // benchmark this adds ~0.5-1.0s of measured overhead under no observer.
 //
@@ -10806,10 +10806,7 @@ pub inline fn ensureMemoryStartup() void {
 // Pure measurement infrastructure: every ARC retain / release path
 // in the runtime increments one of these counters, and every pool
 // tracks its own per-thread high-water-mark of simultaneously-live
-// cells. The Phase 4-5 ownership pass will later populate
-// `arc_consumes_total` and `arc_return_elisions_total`; for now they
-// stay zero so callers (tests, stat dumps, future passes) have stable
-// hooks to drop into.
+// cells.
 //
 // Setting `ZAP_ARC_STATS=1` in the environment causes the program to
 // dump these counters on exit through an `atexit` hook. The dump
@@ -10826,7 +10823,6 @@ pub inline fn ensureMemoryStartup() void {
 pub var arc_retains_total: u64 = 0;
 pub var arc_releases_total: u64 = 0;
 pub var arc_consumes_total: u64 = 0;
-pub var arc_return_elisions_total: u64 = 0;
 /// Same-model O(1) region-move sends DELIVERED (plan items 6.1/6.1a): the
 /// sender detached the cell's backing and the kernel enqueued it by pointer —
 /// zero payload bytes copied. Together with `region_move_adopts_total` this is
@@ -10956,11 +10952,10 @@ pub var list_cons_shared_total: u64 = 0;
 /// build doesn't link.
 pub fn dumpArcStats(write_line: *const fn ([]const u8) void) void {
     var line_buf: [256]u8 = undefined;
-    if (std.fmt.bufPrint(&line_buf, "[zap-arc-stats] retains_total={d} releases_total={d} consumes_total={d} return_elisions_total={d}\n", .{
+    if (std.fmt.bufPrint(&line_buf, "[zap-arc-stats] retains_total={d} releases_total={d} consumes_total={d}\n", .{
         arc_retains_total,
         arc_releases_total,
         arc_consumes_total,
-        arc_return_elisions_total,
     })) |line| {
         write_line(line);
     } else |_| {}
@@ -12167,25 +12162,6 @@ pub const ArcRuntime = struct {
     /// is one boolean compare-branch on every consume after the first.
     pub fn noteConsume() void {
         incrementRuntimeStatCounter(&arc_consumes_total);
-    }
-
-    /// Increment the runtime `arc_return_elisions_total` counter.
-    /// Emitted from the function-epilogue drop emission when a local's
-    /// release is suppressed because it is the source of the function's
-    /// `ret` instruction (Phase 5 wires the emission). Defined here in
-    /// Phase 3 alongside `noteConsume` so phase 5 only has to emit the
-    /// call site, not introduce the runtime symbol.
-    ///
-    /// Also ensures the `ZAP_ARC_STATS=1` atexit hook is registered so
-    /// programs whose ARC-managed types use bump allocation — and
-    /// therefore never run the per-pool atexit-registration path — still
-    /// emit the counter dump on exit when the env var is set. The
-    /// `ensureArcStatsAtexit` guard is idempotent so the cost is one
-    /// boolean compare-branch on every elision after the first; mirrors
-    /// the `noteConsume` symmetry so a return-elision-only workload
-    /// (one that never fires a consume site) still dumps stats.
-    pub fn noteReturnElision() void {
-        incrementRuntimeStatCounter(&arc_return_elisions_total);
     }
 
     /// Phase 4.c — record the Zap type + allocation-site backtrace for a

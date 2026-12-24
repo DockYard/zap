@@ -10997,15 +10997,9 @@ test "arc_ownership: elided borrowed pass-through does not receive stale scope-e
     try elideBorrowedPassThroughShares(arena, &functions[1], &program);
     try std.testing.expectEqual(ir.OwnershipClass.borrowed, functions[1].local_ownership[1]);
 
-    var ownership: arc_liveness.ArcOwnership = .{};
+    var type_store: types_mod.TypeStore = undefined;
+    var ownership = try arc_liveness.computeArcOwnership(std.testing.allocator, &functions[1], &type_store, arc_liveness.defaultArcManagedTypeId);
     defer ownership.deinit(std.testing.allocator);
-    var live_set: arc_liveness.ArcLocalSet = .empty;
-    errdefer live_set.deinit(std.testing.allocator);
-    try live_set.put(std.testing.allocator, 1, {});
-    // Post-elision stream ids: param_get=0, borrow_value=1,
-    // call_named=2, ret=3.
-    try ownership.live_before_ret.putNoClobber(std.testing.allocator, 3, live_set);
-
     try arc_drop_insertion.insertScopeExitDrops(arena, &functions[1], &ownership);
 
     var releases_of_borrow_dest: usize = 0;

@@ -279,12 +279,9 @@ pub const CompileOptions = struct {
     cpu: ?[]const u8 = null,
     /// Analysis results from the escape/region/ARC pipeline.
     analysis_context: ?*const @import("escape_lattice.zig").AnalysisContext = null,
-    /// Per-function ARC ownership tables produced by Phase 4 of the
-    /// k-nucleotide RSS gap implementation plan. The ZIR backend
-    /// reads each function's `return_source_locals` so it can mark
-    /// those locals in `arc_returned_locals` when lowering the
-    /// matching `share_value`/`ret` pair, suppressing the function's
-    /// scope-exit release on the returned local.
+    /// The ARC ownership table of each function, whose
+    /// `arc_managed_locals` tells the driver which locals hold counted
+    /// values.
     arc_ownership: ?*const @import("arc_liveness.zig").ProgramArcOwnership = null,
     /// Memory Manager ABI v1.0 capability bitmask declared by the
     /// active manager (`docs/memory-manager-abi.md` section 7). Read

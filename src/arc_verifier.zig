@@ -4358,10 +4358,6 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///        staged source text (P0-08 — the IR carries the ownership
 ///        decision, the adapter is its single lowering point).
 ///
-///   `.release` IR handler also emits `noteReturnElision` (a counter
-///   bump), but that is not a forbidden ARC runtime call — pure
-///   bookkeeping, no refcount effect.
-///
 /// Total expected: 6 — the permanent floor. Every retain / release
 /// / reset / reuse_alloc runtime call now passes through exactly one
 /// of the six canonical dispatch points above. The phase 2/3 IR-

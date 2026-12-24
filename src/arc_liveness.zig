@@ -4,6 +4,10 @@ const types_mod = @import("types.zig");
 const hir_mod = @import("hir.zig");
 const scope_mod = @import("scope.zig");
 const ast = @import("ast.zig");
+const local_liveness = @import("local_liveness.zig");
+
+const LocalLiveness = local_liveness.LocalLiveness;
+const LocalSet = local_liveness.LocalSet;
 
 // ============================================================
 // ARC last-use ownership analysis (Phase 2 of the k-nucleotide RSS gap plan)
@@ -175,19 +179,19 @@ pub const InstructionId = u32;
 /// Output of `computeArcOwnership`. The pass populates these maps and
 /// returns them; nothing else mutates them. Phases 4-5 will read from
 /// the maps; the pass itself is read-only with respect to the IR.
-/// Set of ARC-managed locals, materialised as a hash-map. Used as the
-/// value type of `ArcOwnership.live_before_ret` so per-terminator live
-/// sets are O(1)-queryable by `LocalId` without any bit-index round-trip.
+/// A set of ARC-managed locals, as the tables of `ArcOwnership` hold them.
 pub const ArcLocalSet = std.AutoHashMapUnmanaged(ir.LocalId, void);
 
 pub const ArcOwnership = struct {
     /// Locals whose `share_value` to a call-arg slot is a last-use
     /// transfer (consume site). Indexed by share_value instruction id.
+    /// Stays empty: an argument that a callee takes over is given to it by
+    /// `arc_ownership.rewriteOwnedConsumeSites`.
     consume_share_sites: std.AutoHashMapUnmanaged(InstructionId, void) = .empty,
 
-    /// Locals that are the immediate source of a `ret` instruction.
-    /// At function-epilogue drop emission, locals in this set are
-    /// excluded from the drop list (Phase 5 wires this).
+    /// Returned locals whose reference goes to the caller. A returned local
+    /// that is not among them is another name for a value that is owned
+    /// outside the function; drop insertion retains it for the caller.
     return_source_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
 
     /// Set of every ARC-managed local in the function — every local
@@ -244,93 +248,41 @@ pub const ArcOwnership = struct {
     /// set.
     last_use_sites: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
-    /// For each ret-equivalent terminator instruction id, the set of
-    /// ARC-managed local ids that are live immediately before that
-    /// terminator. A future drop-insertion pass (Phase 6 of the
-    /// k-nucleotide RSS gap plan) uses this to know which locals
-    /// need scope-exit `release` instructions inserted at each
-    /// termination point. Per-terminator (rather than per-function)
-    /// because branches can have distinct live sets — the locals
-    /// alive immediately before `ret x` in one arm may differ from
-    /// those alive before `ret y` in another arm.
+    /// What the function still owns where it is left, by the id of the
+    /// instruction that leaves it (`isReturnEquivalentTerminator`) and
+    /// without what that instruction gives away itself: the returned value,
+    /// or the arguments of a tail call. It is released before the
+    /// instruction. An exit that has nothing to release has no entry.
     ///
-    /// Ret-equivalent terminators recorded here:
-    ///   - `.ret`
-    ///   - `.cond_return`
-    ///   - `.tail_call` (the callee returns directly to the caller's
-    ///      caller, so the tail_call instruction is functionally a
-    ///      return; the live-before set captures locals that need
-    ///      to be released before the tail jump)
-    ///   - `.switch_return` (each arm body may end with an implicit
-    ///     return; the live-before set at the parent terminator's id
-    ///     captures the union of arm uses plus anything else still
-    ///     live at the switch)
-    ///   - `.union_switch_return` (every case ends in its own
-    ///     terminator, recorded where it stands; the parent's set is
-    ///     the union of the cases' uses)
+    /// This is not what is live there. A local whose last use only borrowed
+    /// it is dead and still owns its reference.
     ///
-    /// Pure side-table: this map is read by future passes; the
-    /// dataflow that populates it does not mutate the IR.
-    live_before_ret: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
-
-    /// Phase E.5 Gap 7 — the forward "defined-and-still-owns-+1"
-    /// snapshot at every ret-equivalent terminator. Complements
-    /// `live_before_ret`: liveness answers "which locals are read
-    /// after this point" while ownership answers "which locals own
-    /// +1 at this point". The two diverge for owned-by-construction
-    /// bindings whose last use is a `share_value` — the share
-    /// retains rather than consumes, so the source is dead per
-    /// liveness yet still owns its +1. Without this table,
-    /// `arc_drop_insertion` never sees those locals and they leak.
-    ///
-    /// Forward dataflow:
-    ///   - Define an ARC-managed-owned local D (any defining
-    ///     instruction whose `function.local_ownership[D]` is
-    ///     `.owned`): set bit D.
-    ///   - `release{value=L}`: clear bit L (cell now released; any
-    ///     subsequent use is undefined behavior).
-    ///   - `move_value{dest, source}`: clear `source`, set `dest`
-    ///     (ownership transfers; source dead after this point).
-    ///   - `tail_call` arg local L: clear bit L (callee inherits
-    ///     ownership through the tail jump). Other tail_call locals
-    ///     are unchanged.
-    ///   - At nested-region boundaries (`if_expr`, `case_block`,
-    ///     `switch_*`, `optional_dispatch`, `try_call_named`,
-    ///     `guard_block`): each sub-stream sees the parent's `owns`
-    ///     as its starting set; the post-region `owns` becomes the
-    ///     intersection of arm-end `owns` sets (a local owns +1 at
-    ///     the join only if every arm leaves it owning +1).
-    ///
-    /// Snapshot at every ret-equivalent terminator records the
-    /// owns-set just before the terminator executes.
+    /// Which locals own one follows from the instructions, from the start of
+    /// the function on (`forwardOwnsStream`):
+    ///   - The instruction that defines a local of class `.owned` gives it a
+    ///     reference.
+    ///   - `release` ends it, `move_value` hands it to another local, and a
+    ///     consuming use (a tail call, an `.owned` slot of a callee, an
+    ///     aggregate, the return) gives it away.
+    ///   - Every arm of a branch starts with what is owned before it. Behind
+    ///     the branch that is owned which every way through it still owns.
+    ///     What a way owns beyond that is in `owned_at_arm_end` or
+    ///     `owned_at_case_break`.
     owned_at_ret: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
 
-    /// Owned locals at an implicit return edge inside a multi-arm
-    /// return terminator. A `switch_return` arm body need not contain
-    /// a real `.ret`; the parent terminator records the return value. A parent-level `owned_at_ret`
-    /// snapshot is therefore only a fallback seed and must not be
-    /// released before the selected arm executes. This table gives
-    /// drop insertion the arm-local state after the arm body has run
-    /// so releases can be appended at the implicit return edge.
+    /// Owned locals that a way through a branch releases where it ends,
+    /// so that all ways own the same behind the branch: what the arm made
+    /// for itself, and what another arm gives away. Keyed by
+    /// `armEndKey`.
     ///
-    /// Keyed by `returnArmKey(parent_id, arm_index, is_default)`.
-    owned_at_return_arm: std.AutoHashMapUnmanaged(u64, ArcLocalSet) = .empty,
+    /// An arm of a `switch_return` that reaches its end returns from the
+    /// function there and releases all it still owns without its return value.
+    owned_at_arm_end: std.AutoHashMapUnmanaged(u64, ArcLocalSet) = .empty,
 
-    /// Owned locals that must be released immediately before a
-    /// branch-local `.case_break`. `case_break` is not a function
-    /// return: its value flows into the enclosing `case_block.dest`.
-    /// Any other owned locals created inside the branch do not exist
-    /// in the parent Zig scope, so they must be destroyed inside the
-    /// branch rather than carried into the parent `owned_at_ret`.
+    /// The same for a way that ends with a `.case_break`, by its id. The
+    /// value of the `case_break` flows into the enclosing `case_block.dest`
+    /// and is not among them.
     owned_at_case_break: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
-
-    /// Locals produced by `param_get` after the corresponding
-    /// `.owned` parameter slot has already been consumed. These are
-    /// non-owning aliases to the slot's storage, used only for
-    /// bounded reads in the same expression path. They must not be
-    /// released at scope exit even though their local ownership class
-    /// remains `.owned` in the original IR metadata.
-    non_owning_param_refetches: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
 
     /// Total number of instruction records the analyzer flattened for
     /// this function — i.e. the count of every instruction (top-level
@@ -353,27 +305,21 @@ pub const ArcOwnership = struct {
         self.arc_managed_locals.deinit(allocator);
         self.last_use_map.deinit(allocator);
         self.last_use_sites.deinit(allocator);
-        var live_iter = self.live_before_ret.valueIterator();
-        while (live_iter.next()) |set_ptr| {
-            set_ptr.deinit(allocator);
-        }
-        self.live_before_ret.deinit(allocator);
         var owned_iter = self.owned_at_ret.valueIterator();
         while (owned_iter.next()) |set_ptr| {
             set_ptr.deinit(allocator);
         }
         self.owned_at_ret.deinit(allocator);
-        var return_arm_iter = self.owned_at_return_arm.valueIterator();
-        while (return_arm_iter.next()) |set_ptr| {
+        var arm_end_iter = self.owned_at_arm_end.valueIterator();
+        while (arm_end_iter.next()) |set_ptr| {
             set_ptr.deinit(allocator);
         }
-        self.owned_at_return_arm.deinit(allocator);
+        self.owned_at_arm_end.deinit(allocator);
         var case_break_iter = self.owned_at_case_break.valueIterator();
         while (case_break_iter.next()) |set_ptr| {
             set_ptr.deinit(allocator);
         }
         self.owned_at_case_break.deinit(allocator);
-        self.non_owning_param_refetches.deinit(allocator);
     }
 
     /// Pack a `(LocalId, InstructionId)` pair into a `u64` key for
@@ -384,11 +330,10 @@ pub const ArcOwnership = struct {
         return (@as(u64, @intCast(local)) << 32) | @as(u64, @intCast(id));
     }
 
-    /// Pack a multi-arm return terminator id and arm selector into a
-    /// stable key for `owned_at_return_arm`.
-    pub fn returnArmKey(parent_id: InstructionId, arm_index: u32, is_default: bool) u64 {
-        const arm_part = (@as(u64, arm_index) << 1) | @intFromBool(is_default);
-        return (@as(u64, parent_id) << 32) | arm_part;
+    /// The key of `owned_at_arm_end`: a branch and the position of one of its
+    /// child streams in the order of `ir.forEachChildStream`.
+    pub fn armEndKey(branch_id: InstructionId, child_index: u32) u64 {
+        return (@as(u64, branch_id) << 32) | child_index;
     }
 
     /// Path-sensitive last-use predicate. Returns true iff `local` was
@@ -578,7 +523,7 @@ pub fn computeArcOwnership(
 /// Without this, a `move_value` produced by `arc_ownership.rewrite
 /// OwnedConsumeSites` for an `.owned`-convention call site sets the
 /// dest's owns bit (the dest is `.owned` in `local_ownership`) but
-/// nothing clears it after the call — `live_before_ret` then carries
+/// nothing clears it after the call — `owned_at_ret` then carries
 /// the local through to ret, and `arc_drop_insertion` emits a stale
 /// `release` that double-decrements a cell the callee already
 /// consumed via its own scope-exit drop.
@@ -599,7 +544,6 @@ pub fn computeArcOwnershipWithProgram(
         .pointer_to_id = .empty,
         .arc_locals = .empty,
         .local_to_arc_index = .empty,
-        .live_after = .empty,
     };
     defer analyzer.deinit();
 
@@ -631,12 +575,10 @@ pub fn computeArcOwnershipWithProgram(
         return ownership;
     }
 
-    analyzer.ownership_in_progress = &ownership;
-    try analyzer.computeLiveAfter();
-    analyzer.ownership_in_progress = null;
+    try analyzer.computeLiveness();
     try analyzer.classifyLastUses(&ownership);
+    try analyzer.recordReturnSources(&ownership);
     try analyzer.recordNonArcAggregateLastUses(&ownership);
-    try analyzer.propagateReturnSourcesThroughAggregates(&ownership);
     try analyzer.computeOwnedAtRet(&ownership);
 
     if (std.debug.runtime_safety) {
@@ -664,7 +606,7 @@ const Analyzer = struct {
     /// Sites`: that pass converts the caller's `share_value` into
     /// `move_value` and drops the post-call release so the callee's
     /// scope-exit drop is the sole decrement; without the matching
-    /// owns-bit clear here, `live_before_ret` would still carry the
+    /// owns-bit clear here, `owned_at_ret` would still carry the
     /// consumed local and `arc_drop_insertion` would re-emit the very
     /// release the rewrite was trying to elide. Left null when the
     /// caller doesn't have a program in hand (analyzer tests build
@@ -682,19 +624,12 @@ const Analyzer = struct {
     arc_locals: std.ArrayListUnmanaged(ir.LocalId),
 
     /// Reverse map: `LocalId` → index into `arc_locals` (the bit
-    /// position used in `LiveSet`).
+    /// position used in a `LocalSet`).
     local_to_arc_index: std.AutoHashMapUnmanaged(ir.LocalId, u32),
 
-    /// Per-instruction live-after sets, indexed by `InstructionId`.
-    live_after: std.ArrayListUnmanaged(LiveSet),
-
-    /// When non-null, the dataflow walk snapshots the live-before set
-    /// at every ret-equivalent terminator into
-    /// `ownership_in_progress.live_before_ret`. Set immediately before
-    /// `computeLiveAfter` runs and cleared after, so the analyzer's
-    /// other passes don't accidentally observe a half-initialised
-    /// ownership table.
-    ownership_in_progress: ?*ArcOwnership = null,
+    /// Which of the ARC-managed locals is read after each instruction
+    /// (`computeLiveness`).
+    liveness: ?LocalLiveness = null,
 
     /// Phase 4 (dense Map) — alias group bookkeeping for `.owned`
     /// parameter slots.
@@ -726,8 +661,7 @@ const Analyzer = struct {
     /// terminator's `owned_at_ret`.
     ///
     /// We deliberately do NOT alter the `seen → arc_locals` mapping,
-    /// because liveness reconstruction (`snapshotLiveBeforeRet`,
-    /// `snapshotOwnedAtRet`) maps each bit back to a single LocalId
+    /// because `recordLocals` maps each bit back to a single LocalId
     /// via `arc_locals[bit]`. Sharing one bit across aliases would
     /// silently swap LocalIds at the reconstruction seam, returning
     /// (e.g.) the case[1] alias for a case[0] terminator — wrong.
@@ -763,10 +697,7 @@ const Analyzer = struct {
         self.param_alias_group_slices.deinit(self.allocator);
         self.param_alias_group.deinit(self.allocator);
         self.owned_param_slot_by_local.deinit(self.allocator);
-        for (self.live_after.items) |*set| {
-            set.deinit(self.allocator);
-        }
-        self.live_after.deinit(self.allocator);
+        if (self.liveness) |*liveness| liveness.deinit();
     }
 
     // ----------------------------------------------------------
@@ -1132,306 +1063,16 @@ const Analyzer = struct {
     }
 
     // ----------------------------------------------------------
-    // Step 3: compute per-instruction `live_after` sets.
-    //
-    // Backward dataflow on the structural region tree.
-    //
-    // For a stream `[I_0, I_1, ..., I_{n-1}]`:
-    //   live_after[I_{n-1}] = stream_live_after  (the set live at the
-    //                          point immediately after the stream
-    //                          finishes executing — supplied by the
-    //                          enclosing context)
-    //   live_after[I_k]     = live_before[I_{k+1}]  for k < n-1
-    //   live_before[I]      = (live_after[I] \ defs(I)) ∪ uses(I)
-    //
-    // For instructions with sub-streams, the sub-streams' enclosing
-    // `stream_live_after` is computed as the union of the live-after
-    // sets that the parent instruction would have once its result is
-    // bound (i.e. the parent instruction's own live-after) — minus
-    // any locals defined by the sub-stream's terminator within the
-    // parent instruction. The simplest correct formulation: each
-    // sub-stream's `stream_live_after` equals the parent
-    // instruction's `live_after`, plus any uses by the parent that
-    // are not satisfied by other sub-streams. For if/case/switch
-    // shapes where the parent's live-after captures all post-merge
-    // uses of the result, this is conservative-correct.
-    //
-    // For terminator instructions (`ret`, `tail_call`, `match_fail`,
-    // `match_error_return`, `branch`, `cond_branch`, `jump`,
-    // `cond_return`, `case_break`, `switch_tag`, `switch_return`,
-    // `union_switch_return`) the live-after set is empty because
-    // control leaves the current stream.
+    // Step 3: which ARC-managed locals are read later?
     // ----------------------------------------------------------
 
-    fn computeLiveAfter(self: *Analyzer) !void {
-        const arc_count: u32 = @intCast(self.arc_locals.items.len);
-        try self.live_after.resize(self.allocator, self.records.items.len);
-        for (self.live_after.items) |*set| set.* = try LiveSet.init(self.allocator, arc_count);
-
-        // We compute by walking each stream backwards; for nested
-        // streams we recurse from the parent. Strategy: a single
-        // recursive pass over the region tree starting at the
-        // function body, returning each stream's `live_in` so the
-        // parent can chain.
-        for (self.function.body) |block| {
-            // The function body's terminator is the function exit;
-            // there is no continuation, so live-after at the end of
-            // each top-level block is empty.
-            var stream_live_after = try LiveSet.init(self.allocator, arc_count);
-            defer stream_live_after.deinit(self.allocator);
-            _ = try self.processStream(block.instructions, &stream_live_after);
-        }
-    }
-
-    /// Process one stream backwards. Writes `live_after[id]` for each
-    /// instruction in the stream. Returns the stream's `live_in` (the
-    /// set of ARC locals live just *before* the stream begins).
-    /// `stream_live_after` is the live set immediately after the
-    /// stream's last instruction finishes (i.e. control hands back to
-    /// the enclosing context).
-    fn processStream(
-        self: *Analyzer,
-        stream: []const ir.Instruction,
-        stream_live_after: *const LiveSet,
-    ) error{OutOfMemory}!LiveSet {
-        if (stream.len == 0) {
-            return try stream_live_after.clone(self.allocator);
-        }
-
-        // Walk backward: track `cur_live` = live-after of the *next*
-        // instruction we process (i.e. becomes live-before for the
-        // current instruction).
-        var cur_live = try stream_live_after.clone(self.allocator);
-        // We must not free cur_live at function exit — it becomes the
-        // returned live_in. Use defer to free only if early-returned.
-
-        var k: usize = stream.len;
-        while (k > 0) {
-            k -= 1;
-            const instr = &stream[k];
-            const id = self.idForStreamInstruction(stream, k);
-
-            // The live-after set for this instruction is what we
-            // currently track as cur_live (since cur_live was the
-            // live-before of the next instruction).
-            // Special case: terminators — the instruction ends control
-            // flow, so its actual live_after is the empty set.
-            if (isTerminator(instr.*)) {
-                // For a terminator, live_after = ∅ regardless of what
-                // followed it in the source array (anything after a
-                // terminator is dead code). However, certain
-                // "block-result" terminators (`ret`, `tail_call`)
-                // have their argument become "live up to the
-                // terminator." That's covered by the use computation
-                // below.
-                self.live_after.items[id].clear();
-            } else {
-                self.live_after.items[id].copyFrom(&cur_live);
-            }
-
-            // For instructions with sub-streams, recurse INTO the
-            // sub-streams using the *correct* enclosing live-after.
-            // The enclosing live-after for each sub-stream is this
-            // instruction's live_after (i.e. what's live at the
-            // join point after the sub-stream finishes).
-            try self.recurseChildren(instr, id, &self.live_after.items[id]);
-
-            // Compute uses/defs and update cur_live = live_before.
-            //   live_before = (live_after \ defs) ∪ uses
-            var next_live = try self.live_after.items[id].clone(self.allocator);
-            try self.applyDefs(instr.*, &next_live);
-            try self.applyUses(instr.*, &next_live);
-
-            // Side-table snapshot: at every ret-equivalent terminator,
-            // record the live-before set into
-            // `ownership.live_before_ret`. The drop-insertion pass
-            // (Phase 6 of the k-nucleotide RSS gap plan) consults
-            // this map to know which ARC-managed locals need a
-            // scope-exit `release` inserted immediately before the
-            // terminator. The snapshot is materialised as a
-            // `LocalId`-keyed `ArcLocalSet` so consumers don't need
-            // to know about the analyzer's internal bitset
-            // representation.
-            if (isReturnEquivalentTerminator(instr.*)) {
-                if (self.ownership_in_progress) |ownership| {
-                    try self.snapshotLiveBeforeRet(ownership, id, &next_live);
-                }
-            }
-
-            cur_live.deinit(self.allocator);
-            cur_live = next_live;
-        }
-
-        return cur_live;
-    }
-
-    /// Materialise the in-progress bitset `live_before` into a
-    /// `LocalId`-keyed `ArcLocalSet` and store it under `id` in
-    /// `ownership.live_before_ret`. Each bit set in `live_before`
-    /// corresponds to one ARC-managed local; the bit's index maps
-    /// back to the local via `arc_locals[idx]`. The resulting set
-    /// is owned by the ownership table and freed by `deinit`.
-    fn snapshotLiveBeforeRet(
-        self: *Analyzer,
-        ownership: *ArcOwnership,
-        id: InstructionId,
-        live_before: *const LiveSet,
-    ) error{OutOfMemory}!void {
-        var local_set: ArcLocalSet = .empty;
-        errdefer local_set.deinit(self.allocator);
-        var bit_index: u32 = 0;
-        const bit_count: u32 = @intCast(self.arc_locals.items.len);
-        while (bit_index < bit_count) : (bit_index += 1) {
-            if (live_before.contains(bit_index)) {
-                const local_id = self.arc_locals.items[bit_index];
-                try local_set.put(self.allocator, local_id, {});
-            }
-        }
-        // Per-instruction-id snapshot: a given terminator id appears
-        // in exactly one stream walk, so this `put` is the only
-        // insertion for that key. Use `putNoClobber` to surface
-        // mistakes if that invariant is ever violated.
-        try ownership.live_before_ret.putNoClobber(self.allocator, id, local_set);
-    }
-
-    fn recurseChildren(
-        self: *Analyzer,
-        instr: *const ir.Instruction,
-        parent_id: InstructionId,
-        parent_live_after: *const LiveSet,
-    ) error{OutOfMemory}!void {
-        _ = parent_id;
-        switch (instr.*) {
-            .if_expr => |ie| {
-                // Each arm's enclosing live-after is the parent's
-                // live-after plus the parent's own *uses* that come
-                // after the arm chooses a result. Because the arm's
-                // result becomes the if_expr's dest local — which is
-                // *defined* by the if_expr — the dest itself isn't
-                // live coming out of the arm. Conservatively use the
-                // parent's live-after as the arm's join-point set.
-                const arm_live_after = parent_live_after;
-                var then_in = try self.processStream(ie.then_instrs, arm_live_after);
-                defer then_in.deinit(self.allocator);
-                var else_in = try self.processStream(ie.else_instrs, arm_live_after);
-                defer else_in.deinit(self.allocator);
-                // Uses of the if_expr itself include the condition
-                // plus the merged uses from each arm (handled in
-                // applyUses for the if_expr; we just need the
-                // sub-streams to be correctly populated here).
-            },
-            .case_block => |cb| {
-                const arm_live_after = parent_live_after;
-                // Control flows pre_instrs -> (one of) the arms / default, so the
-                // live-AFTER pre_instrs is the UNION of every arm's (and the
-                // default's) live-IN — NOT the case_block's external live-after.
-                // A local DEFINED in pre_instrs (a tuple-destructure binding such
-                // as the `value`/`next_state` of `{:cont, value, next_state}`) and
-                // USED only inside an arm is therefore live OUT of pre_instrs and
-                // must NOT be released there; its release lands at its real
-                // last-use inside the arm. Without threading the arms' live-in
-                // back, an OWNED pre_instrs binding (a boxed `Callable` element
-                // cloned by `List.next`/`ownElement`) is wrongly treated as dead
-                // at pre_instrs end and gets a spurious early `.protocol_box_drop`
-                // (a use-after-free under `Memory.Tracking`, masked under refcount
-                // ARC) plus a duplicate per-arm release. Trivial/borrow bindings
-                // (i64/String elements) schedule no release and are unaffected.
-                var arms_live_in = try LiveSet.init(self.allocator, @intCast(self.arc_locals.items.len));
-                defer arms_live_in.deinit(self.allocator);
-                for (cb.arms) |arm| {
-                    var cond_in = try self.processStream(arm.cond_instrs, arm_live_after);
-                    defer cond_in.deinit(self.allocator);
-                    var body_in = try self.processStream(arm.body_instrs, arm_live_after);
-                    defer body_in.deinit(self.allocator);
-                    arms_live_in.unionWith(&cond_in);
-                    arms_live_in.unionWith(&body_in);
-                }
-                var def_in = try self.processStream(cb.default_instrs, arm_live_after);
-                defer def_in.deinit(self.allocator);
-                arms_live_in.unionWith(&def_in);
-                var pre_in = try self.processStream(cb.pre_instrs, &arms_live_in);
-                defer pre_in.deinit(self.allocator);
-            },
-            .switch_literal => |sl| {
-                const arm_live_after = parent_live_after;
-                for (sl.cases) |case| {
-                    var body_in = try self.processStream(case.body_instrs, arm_live_after);
-                    defer body_in.deinit(self.allocator);
-                }
-                var def_in = try self.processStream(sl.default_instrs, arm_live_after);
-                defer def_in.deinit(self.allocator);
-            },
-            .switch_return => |sr| {
-                // Each case body in switch_return ends in a return,
-                // so the enclosing live-after for each case body is
-                // empty (control leaves the function).
-                var empty = try LiveSet.init(self.allocator, @intCast(self.arc_locals.items.len));
-                defer empty.deinit(self.allocator);
-                for (sr.cases) |case| {
-                    var body_in = try self.processStream(case.body_instrs, &empty);
-                    defer body_in.deinit(self.allocator);
-                }
-                var def_in = try self.processStream(sr.default_instrs, &empty);
-                defer def_in.deinit(self.allocator);
-            },
-            .union_switch => |us| {
-                const arm_live_after = parent_live_after;
-                for (us.cases) |case| {
-                    var body_in = try self.processStream(case.body_instrs, arm_live_after);
-                    defer body_in.deinit(self.allocator);
-                }
-                // The catch-all `_` prong (`else_instrs`) yields the
-                // union_switch's value to the same merge as a case-arm
-                // body, so its enclosing live-after is the parent's —
-                // identical to a `cases` arm. Without processing it, the
-                // backward dataflow leaves every else-prong instruction's
-                // live-after at its empty initialization, so
-                // `classifyLastUses` flags EVERY ARC use inside the
-                // catch-all as a last use (false `move_value`/consume
-                // authorization → use-after-free) and emits no scope-exit
-                // drops for ARC locals that die there (leak). See audit
-                // finding arc-liveness--01.
-                if (us.has_else) {
-                    var else_in = try self.processStream(us.else_instrs, arm_live_after);
-                    defer else_in.deinit(self.allocator);
-                }
-            },
-            .union_switch_return => |usr| {
-                var empty = try LiveSet.init(self.allocator, @intCast(self.arc_locals.items.len));
-                defer empty.deinit(self.allocator);
-                for (usr.cases) |case| {
-                    var body_in = try self.processStream(case.body_instrs, &empty);
-                    defer body_in.deinit(self.allocator);
-                }
-            },
-            .try_call_named => |tc| {
-                const arm_live_after = parent_live_after;
-                var handler_in = try self.processStream(tc.handler_instrs, arm_live_after);
-                defer handler_in.deinit(self.allocator);
-                var success_in = try self.processStream(tc.success_instrs, arm_live_after);
-                defer success_in.deinit(self.allocator);
-            },
-            .guard_block => |gb| {
-                var body_in = try self.processStream(gb.body, parent_live_after);
-                defer body_in.deinit(self.allocator);
-            },
-            .optional_dispatch => |od| {
-                // Each branch is a decision tree over its clauses that
-                // ends in a terminator -- a clause's `ret` or
-                // `tail_call`, or the clause no-match -- so control
-                // leaves the function from inside the branch, exactly
-                // as from a `union_switch_return` case. The enclosing
-                // `live_after` for both branches is therefore the empty
-                // set: nothing is live past the dispatch.
-                var empty = try LiveSet.init(self.allocator, @intCast(self.arc_locals.items.len));
-                defer empty.deinit(self.allocator);
-                var nil_in = try self.processStream(od.nil_instrs, &empty);
-                defer nil_in.deinit(self.allocator);
-                var struct_in = try self.processStream(od.struct_instrs, &empty);
-                defer struct_in.deinit(self.allocator);
-            },
-            else => {},
-        }
+    fn computeLiveness(self: *Analyzer) !void {
+        self.liveness = try LocalLiveness.compute(
+            self.allocator,
+            self.function,
+            &self.local_to_arc_index,
+            &self.pointer_to_id,
+        );
     }
 
     /// Find the InstructionId for `stream[k]`. O(1) via the
@@ -1445,22 +1086,6 @@ const Analyzer = struct {
         return self.pointer_to_id.get(target_ptr).?;
     }
 
-    fn applyDefs(self: *Analyzer, instr: ir.Instruction, set: *LiveSet) !void {
-        const dest_locals = collectDefs(instr);
-        for (dest_locals.slice()) |dest| {
-            if (self.local_to_arc_index.get(dest)) |idx| set.unset(idx);
-        }
-    }
-
-    fn applyUses(self: *Analyzer, instr: ir.Instruction, set: *LiveSet) !void {
-        var buf = UseList{};
-        defer buf.deinit(self.allocator);
-        try collectUses(self.allocator, instr, &buf);
-        for (buf.slice()) |use| {
-            if (self.local_to_arc_index.get(use)) |idx| set.set(idx);
-        }
-    }
-
     // ----------------------------------------------------------
     // Step 4 + 5: walk forward, classify last uses.
     // ----------------------------------------------------------
@@ -1468,18 +1093,11 @@ const Analyzer = struct {
     fn classifyLastUses(self: *Analyzer, ownership: *ArcOwnership) !void {
         for (self.records.items, 0..) |rec, idx| {
             const id: InstructionId = @intCast(idx);
-            const live_after = &self.live_after.items[id];
-
-            // Compute live_before by inverting the dataflow step.
-            //   live_before = (live_after \ defs) ∪ uses
-            // We just need to know: which ARC-uses of this instr are
-            // last uses (∈ live_before, ∉ live_after).
             var buf = UseList{};
             defer buf.deinit(self.allocator);
             try collectUses(self.allocator, rec.instr.*, &buf);
             for (buf.slice()) |use_local| {
-                const arc_idx = self.local_to_arc_index.get(use_local) orelse continue;
-                if (!live_after.contains(arc_idx)) {
+                if (self.liveness.?.isLastUse(id, use_local)) {
                     // Last use of `use_local` at this instruction.
                     // For duplicate-arg calls (e.g. `f(x, x)`), the
                     // *same* local appears multiple times in the use
@@ -1513,7 +1131,6 @@ const Analyzer = struct {
                         ArcOwnership.lastUseKey(use_local, id),
                         {},
                     );
-                    try self.applySpecialization(rec.instr.*, id, use_local, ownership);
                 }
             }
         }
@@ -1522,46 +1139,40 @@ const Analyzer = struct {
     fn recordNonArcAggregateLastUses(self: *Analyzer, ownership: *ArcOwnership) !void {
         var aggregate_to_index: std.AutoHashMapUnmanaged(ir.LocalId, u32) = .empty;
         defer aggregate_to_index.deinit(self.allocator);
-        var aggregate_locals: std.ArrayListUnmanaged(ir.LocalId) = .empty;
-        defer aggregate_locals.deinit(self.allocator);
 
-        try self.collectNonArcAggregateLastUseCandidates(
-            ownership,
-            &aggregate_to_index,
-            &aggregate_locals,
-        );
-        if (aggregate_locals.items.len == 0) return;
+        try self.collectNonArcAggregateLastUseCandidates(ownership, &aggregate_to_index);
+        if (aggregate_to_index.count() == 0) return;
 
-        var tracker = NonArcAggregateLiveness{
-            .analyzer = self,
-            .local_to_index = &aggregate_to_index,
-            .tracked_locals = aggregate_locals.items,
-            .live_after = .empty,
-        };
-        defer tracker.deinit();
-        try tracker.compute();
-        try tracker.recordLastUses(ownership);
+        var liveness = try LocalLiveness.compute(self.allocator, self.function, &aggregate_to_index, &self.pointer_to_id);
+        defer liveness.deinit();
+        for (self.records.items, 0..) |rec, idx| {
+            const id: InstructionId = @intCast(idx);
+            var uses = UseList{};
+            defer uses.deinit(self.allocator);
+            try collectUses(self.allocator, rec.instr.*, &uses);
+            for (uses.slice()) |local| {
+                if (!liveness.isLastUse(id, local)) continue;
+                try ownership.last_use_sites.put(self.allocator, ArcOwnership.lastUseKey(local, id), {});
+            }
+        }
     }
 
     fn collectNonArcAggregateLastUseCandidates(
         self: *Analyzer,
         ownership: *const ArcOwnership,
         aggregate_to_index: *std.AutoHashMapUnmanaged(ir.LocalId, u32),
-        aggregate_locals: *std.ArrayListUnmanaged(ir.LocalId),
     ) error{OutOfMemory}!void {
         for (self.records.items) |rec| {
             switch (rec.instr.*) {
                 .index_get => |index_get| try self.addNonArcAggregateLastUseCandidate(
                     ownership,
                     aggregate_to_index,
-                    aggregate_locals,
                     index_get.object,
                     index_get.dest,
                 ),
                 .field_get => |field_get| try self.addNonArcAggregateLastUseCandidate(
                     ownership,
                     aggregate_to_index,
-                    aggregate_locals,
                     field_get.object,
                     field_get.dest,
                 ),
@@ -1574,366 +1185,37 @@ const Analyzer = struct {
         self: *Analyzer,
         ownership: *const ArcOwnership,
         aggregate_to_index: *std.AutoHashMapUnmanaged(ir.LocalId, u32),
-        aggregate_locals: *std.ArrayListUnmanaged(ir.LocalId),
         object: ir.LocalId,
         dest: ir.LocalId,
     ) error{OutOfMemory}!void {
         if (ownership.arc_managed_locals.contains(object)) return;
         if (!ownership.arc_managed_locals.contains(dest)) return;
         if (aggregate_to_index.contains(object)) return;
-
-        const index: u32 = @intCast(aggregate_locals.items.len);
-        try aggregate_to_index.put(self.allocator, object, index);
-        try aggregate_locals.append(self.allocator, object);
+        try aggregate_to_index.put(self.allocator, object, aggregate_to_index.count());
     }
 
-    const NonArcAggregateLiveness = struct {
-        analyzer: *Analyzer,
-        local_to_index: *const std.AutoHashMapUnmanaged(ir.LocalId, u32),
-        tracked_locals: []const ir.LocalId,
-        live_after: std.ArrayListUnmanaged(LiveSet),
-
-        fn deinit(self: *NonArcAggregateLiveness) void {
-            for (self.live_after.items) |*set| {
-                set.deinit(self.analyzer.allocator);
-            }
-            self.live_after.deinit(self.analyzer.allocator);
-        }
-
-        fn compute(self: *NonArcAggregateLiveness) error{OutOfMemory}!void {
-            const bit_count: u32 = @intCast(self.tracked_locals.len);
-            try self.live_after.resize(self.analyzer.allocator, self.analyzer.records.items.len);
-            for (self.live_after.items) |*set| {
-                set.* = try LiveSet.init(self.analyzer.allocator, bit_count);
-            }
-
-            for (self.analyzer.function.body) |block| {
-                var stream_live_after = try LiveSet.init(self.analyzer.allocator, bit_count);
-                defer stream_live_after.deinit(self.analyzer.allocator);
-                var stream_live_before = try self.processStream(block.instructions, &stream_live_after);
-                defer stream_live_before.deinit(self.analyzer.allocator);
-            }
-        }
-
-        fn recordLastUses(
-            self: *NonArcAggregateLiveness,
-            ownership: *ArcOwnership,
-        ) error{OutOfMemory}!void {
-            for (self.analyzer.records.items, 0..) |rec, idx| {
-                const id: InstructionId = @intCast(idx);
-                var uses = UseList{};
-                defer uses.deinit(self.analyzer.allocator);
-                try collectUses(self.analyzer.allocator, rec.instr.*, &uses);
-                for (uses.slice()) |local| {
-                    const bit_index = self.local_to_index.get(local) orelse continue;
-                    if (self.live_after.items[id].contains(bit_index)) continue;
-                    try ownership.last_use_sites.put(
-                        self.analyzer.allocator,
-                        ArcOwnership.lastUseKey(local, id),
-                        {},
-                    );
-                }
-            }
-        }
-
-        fn processStream(
-            self: *NonArcAggregateLiveness,
-            stream: []const ir.Instruction,
-            stream_live_after: *const LiveSet,
-        ) error{OutOfMemory}!LiveSet {
-            if (stream.len == 0) {
-                return try stream_live_after.clone(self.analyzer.allocator);
-            }
-
-            var current_live = try stream_live_after.clone(self.analyzer.allocator);
-            var instruction_index: usize = stream.len;
-            while (instruction_index > 0) {
-                instruction_index -= 1;
-                const instr = &stream[instruction_index];
-                const id = self.analyzer.idForStreamInstruction(stream, instruction_index);
-
-                if (isTerminator(instr.*)) {
-                    self.live_after.items[id].clear();
-                } else {
-                    self.live_after.items[id].copyFrom(&current_live);
-                }
-
-                try self.recurseChildren(instr, &self.live_after.items[id]);
-
-                var next_live = try self.live_after.items[id].clone(self.analyzer.allocator);
-                self.applyDefs(instr.*, &next_live);
-                try self.applyUses(instr.*, &next_live);
-
-                current_live.deinit(self.analyzer.allocator);
-                current_live = next_live;
-            }
-
-            return current_live;
-        }
-
-        fn recurseChildren(
-            self: *NonArcAggregateLiveness,
-            instr: *const ir.Instruction,
-            parent_live_after: *const LiveSet,
-        ) error{OutOfMemory}!void {
-            switch (instr.*) {
-                .if_expr => |if_expr| {
-                    var then_in = try self.processStream(if_expr.then_instrs, parent_live_after);
-                    defer then_in.deinit(self.analyzer.allocator);
-                    var else_in = try self.processStream(if_expr.else_instrs, parent_live_after);
-                    defer else_in.deinit(self.analyzer.allocator);
-                },
-                .case_block => |case_block| {
-                    var pre_in = try self.processStream(case_block.pre_instrs, parent_live_after);
-                    defer pre_in.deinit(self.analyzer.allocator);
-                    for (case_block.arms) |arm| {
-                        var cond_in = try self.processStream(arm.cond_instrs, parent_live_after);
-                        defer cond_in.deinit(self.analyzer.allocator);
-                        var body_in = try self.processStream(arm.body_instrs, parent_live_after);
-                        defer body_in.deinit(self.analyzer.allocator);
-                    }
-                    var default_in = try self.processStream(case_block.default_instrs, parent_live_after);
-                    defer default_in.deinit(self.analyzer.allocator);
-                },
-                .switch_literal => |switch_literal| {
-                    for (switch_literal.cases) |case| {
-                        var body_in = try self.processStream(case.body_instrs, parent_live_after);
-                        defer body_in.deinit(self.analyzer.allocator);
-                    }
-                    var default_in = try self.processStream(switch_literal.default_instrs, parent_live_after);
-                    defer default_in.deinit(self.analyzer.allocator);
-                },
+    /// Records the returned locals whose reference goes to the caller. A name
+    /// for a value that is owned outside the function -- a `.borrowed` param,
+    /// or a value that the closure captured -- has none to give.
+    fn recordReturnSources(self: *Analyzer, ownership: *ArcOwnership) !void {
+        for (self.records.items) |rec| {
+            switch (rec.instr.*) {
+                .ret => |ret| try self.recordReturnSource(ret.value, ownership),
+                .cond_return => |cond_return| try self.recordReturnSource(cond_return.value, ownership),
                 .switch_return => |switch_return| {
-                    var empty = try LiveSet.init(self.analyzer.allocator, @intCast(self.tracked_locals.len));
-                    defer empty.deinit(self.analyzer.allocator);
-                    for (switch_return.cases) |case| {
-                        var body_in = try self.processStream(case.body_instrs, &empty);
-                        defer body_in.deinit(self.analyzer.allocator);
-                    }
-                    var default_in = try self.processStream(switch_return.default_instrs, &empty);
-                    defer default_in.deinit(self.analyzer.allocator);
-                },
-                .union_switch => |union_switch| {
-                    for (union_switch.cases) |case| {
-                        var body_in = try self.processStream(case.body_instrs, parent_live_after);
-                        defer body_in.deinit(self.analyzer.allocator);
-                    }
-                    // The catch-all `_` prong yields to the same merge as a
-                    // case arm (parent live-after). Processing it keeps
-                    // non-ARC-aggregate last-use records correct for tuples
-                    // whose components are read inside the catch-all body.
-                    if (union_switch.has_else) {
-                        var else_in = try self.processStream(union_switch.else_instrs, parent_live_after);
-                        defer else_in.deinit(self.analyzer.allocator);
-                    }
-                },
-                .union_switch_return => |union_switch_return| {
-                    var empty = try LiveSet.init(self.analyzer.allocator, @intCast(self.tracked_locals.len));
-                    defer empty.deinit(self.analyzer.allocator);
-                    for (union_switch_return.cases) |case| {
-                        var body_in = try self.processStream(case.body_instrs, &empty);
-                        defer body_in.deinit(self.analyzer.allocator);
-                    }
-                },
-                .try_call_named => |try_call_named| {
-                    var handler_in = try self.processStream(try_call_named.handler_instrs, parent_live_after);
-                    defer handler_in.deinit(self.analyzer.allocator);
-                    var success_in = try self.processStream(try_call_named.success_instrs, parent_live_after);
-                    defer success_in.deinit(self.analyzer.allocator);
-                },
-                .guard_block => |guard_block| {
-                    var body_in = try self.processStream(guard_block.body, parent_live_after);
-                    defer body_in.deinit(self.analyzer.allocator);
-                },
-                .optional_dispatch => |optional_dispatch| {
-                    var empty = try LiveSet.init(self.analyzer.allocator, @intCast(self.tracked_locals.len));
-                    defer empty.deinit(self.analyzer.allocator);
-                    var nil_in = try self.processStream(optional_dispatch.nil_instrs, &empty);
-                    defer nil_in.deinit(self.analyzer.allocator);
-                    var struct_in = try self.processStream(optional_dispatch.struct_instrs, &empty);
-                    defer struct_in.deinit(self.analyzer.allocator);
+                    for (switch_return.cases) |case| try self.recordReturnSource(case.return_value, ownership);
+                    try self.recordReturnSource(switch_return.default_result, ownership);
                 },
                 else => {},
             }
         }
-
-        fn applyDefs(self: *NonArcAggregateLiveness, instr: ir.Instruction, set: *LiveSet) void {
-            const defs = collectDefs(instr);
-            for (defs.slice()) |local| {
-                if (self.local_to_index.get(local)) |bit_index| set.unset(bit_index);
-            }
-        }
-
-        fn applyUses(self: *NonArcAggregateLiveness, instr: ir.Instruction, set: *LiveSet) error{OutOfMemory}!void {
-            var uses = UseList{};
-            defer uses.deinit(self.analyzer.allocator);
-            try collectUses(self.analyzer.allocator, instr, &uses);
-            for (uses.slice()) |local| {
-                if (self.local_to_index.get(local)) |bit_index| set.set(bit_index);
-            }
-        }
-    };
-
-    fn applySpecialization(
-        self: *Analyzer,
-        instr: ir.Instruction,
-        id: InstructionId,
-        last_use_local: ir.LocalId,
-        ownership: *ArcOwnership,
-    ) !void {
-        // `id` was the share_value's instruction id, used to populate
-        // `consume_share_sites` when consume mode was active. The
-        // borrow-by-default ABI never inserts into that table, so the
-        // parameter is unused here. Discard it explicitly to keep the
-        // signature stable for future per-callee borrow / consume
-        // metadata work.
-        _ = id;
-        switch (instr) {
-            .share_value => |sv| {
-                if (sv.source == last_use_local) {
-                    // ============================================
-                    // Consume mode is currently disabled at every
-                    // call site. See the borrow / consume audit
-                    // below for the design reasoning.
-                    // ============================================
-                    //
-                    // Consume mode (Phase 4) was designed to skip the
-                    // share_value's retain when a local is at its
-                    // last use, transferring ownership of the cell
-                    // into the callee's argument slot. That mode is
-                    // sound only when the *callee* either releases
-                    // the input internally or transfers the
-                    // ownership unit into its return value — i.e.
-                    // the callee participates in a "consuming"
-                    // calling convention.
-                    //
-                    // An audit of every runtime builtin in
-                    // `src/runtime.zig` (Map.put, Map.delete,
-                    // Map.get, Map.merge, Map.has_key, Map.size,
-                    // Map.iter, List.append, List.cons, List.head,
-                    // String.*, List.*, etc.) shows that
-                    // *no* current runtime function consumes its
-                    // input. Every runtime builtin borrows: the
-                    // caller's ownership unit is observed but never
-                    // released, and the function's return value is
-                    // a freshly-allocated cell with refcount 1.
-                    //
-                    // User-defined Zap functions are also borrowing
-                    // by default: the IR's `param_get` retains the
-                    // parameter cell at function entry, and the
-                    // matching scope-exit release fires on the
-                    // parameter local. Without an annotation that
-                    // says "this callee consumes", marking the
-                    // caller's share as `.consume` skips the retain
-                    // but leaves the caller's (now-stale) post-call
-                    // release in place, netting -1 on the cell's
-                    // refcount and either leaking (when the cell is
-                    // still reachable through other paths) or
-                    // double-freeing (when pool reuse kicks in at
-                    // scale).
-                    //
-                    // The proper fix is per-callee borrow / consume
-                    // calling-convention metadata: each runtime
-                    // function and each user-defined Zap function
-                    // declares whether each ARC-managed argument is
-                    // borrowed or consumed, and `arc_liveness`
-                    // consults that metadata when deciding whether
-                    // to upgrade a last-use share to consume mode.
-                    // That work is the next phase of the ARC
-                    // ownership project; until it lands, the safe
-                    // ABI is "every share retains, every scope-exit
-                    // release fires", which exactly matches the
-                    // pre-Phase-4 design.
-                    //
-                    // Disabling `consume_share_sites` here is the
-                    // correct semantic regardless of whether the
-                    // share's source is fresh or aliased: even a
-                    // share of a freshly-defined owner local is
-                    // unsafe to consume into a borrowing callee,
-                    // because the borrowing callee never balances
-                    // the missing retain. The earlier alias-only
-                    // gate was therefore necessary but insufficient.
-                    //
-                    // Note: `return_source_locals` (Phase 5) and
-                    // `live_before_ret` (Phase 6 prep) remain fully
-                    // populated below. Those tables describe
-                    // dataflow at function-exit terminators, not
-                    // ownership transfer at calls, and are sound
-                    // independently of any per-callee calling
-                    // convention.
-                    return;
-                }
-            },
-            .ret => |r| {
-                if (r.value) |v| {
-                    if (v == last_use_local and self.canElideReturnSource(v)) {
-                        try ownership.return_source_locals.put(self.allocator, last_use_local, {});
-                    }
-                }
-            },
-            .cond_return => |cr| {
-                if (cr.value) |v| {
-                    if (v == last_use_local and self.canElideReturnSource(v)) {
-                        try ownership.return_source_locals.put(self.allocator, last_use_local, {});
-                    }
-                }
-            },
-            .switch_return => |sr| {
-                // Each arm of a switch_return contributes a return
-                // value at the function-exit boundary. Mirror the
-                // single-`.ret` discipline: when `last_use_local`
-                // matches an arm's return value (and elision is
-                // safe), record it in `return_source_locals` so the
-                // matching `dropsForTerminator` release is suppressed
-                // and `shouldRetainReturnValue` skips the
-                // retain-on-ret — ownership transfers from the
-                // arm-local destination directly to the caller's
-                // return slot without a refcount round-trip. Without
-                // these cases the arm-local return value's retain
-                // fires inside the arm body while the (no-op) release
-                // fires at the parent level on an unset slot — a +1
-                // leak per return that scales catastrophically for
-                // recursive constructors like binarytrees' `make`.
-                for (sr.cases) |case| {
-                    if (case.return_value) |v| {
-                        if (v == last_use_local and self.canElideReturnSource(v)) {
-                            try ownership.return_source_locals.put(self.allocator, last_use_local, {});
-                        }
-                    }
-                }
-                if (sr.default_result) |v| {
-                    if (v == last_use_local and self.canElideReturnSource(v)) {
-                        try ownership.return_source_locals.put(self.allocator, last_use_local, {});
-                    }
-                }
-            },
-            else => {},
-        }
     }
 
-    /// Phase E.5 Gap 4: gate return-source elision against the
-    /// returned local's underlying ownership convention. A borrowed
-    /// param flowing directly into ret cannot elide the matching
-    /// retain — the param owns no +1, so eliding the retain leaves
-    /// the caller with a borrow that will under-flow the post-call
-    /// release. The proper transfer requires a `copy_value` to
-    /// promote the borrow to an owner; eliding the destroy on that
-    /// owner is wrong because it materialised a fresh +1.
-    ///
-    /// Returns `true` when `local` is safe to add to
-    /// `return_source_locals`, `false` when it must NOT be (the
-    /// retain-on-ret discipline must fire, the destroy is genuine).
-    ///
-    /// Today the rejection case is "this local is a non-owning alias
-    /// of a value that is owned outside the function": a borrowed param,
-    /// or a value that the closure captured. Canonical lowering emits one
-    /// `param_get` / `capture_get` per such value and later reads flow
-    /// through alias instructions, so checking only the returned local's
-    /// defining instruction would miss `local_get` / `local_set` chains.
-    /// When per-callee borrow / consume metadata lands (Phase H+), more
-    /// rejections may apply.
-    fn canElideReturnSource(self: *const Analyzer, local: ir.LocalId) bool {
-        return !self.localAliasesOuterValue(local);
+    fn recordReturnSource(self: *Analyzer, returned: ?ir.LocalId, ownership: *ArcOwnership) !void {
+        const local = returned orelse return;
+        if (!self.local_to_arc_index.contains(local)) return;
+        if (self.localAliasesOuterValue(local)) return;
+        try ownership.return_source_locals.put(self.allocator, local, {});
     }
 
     fn localAliasesOuterValue(self: *const Analyzer, local: ir.LocalId) bool {
@@ -1986,627 +1268,281 @@ const Analyzer = struct {
         return null;
     }
 
-    /// Phase-5 prep: when a `ret v` returns a local that is itself
-    /// the dest of an aggregating control-flow construct (if_expr,
-    /// case_block, switch_literal, switch_return, union_switch), the
-    /// *underlying* arm-result locals are
-    /// also return sources. The drop-list filter at function
-    /// epilogue must exclude them, otherwise it would release a
-    /// value whose ownership has flowed to the caller's return slot.
-    ///
-    /// Walk the records once: for each instruction whose dest is in
-    /// `return_source_locals`, add each ARC-managed arm-result
-    /// local to the set. Iterate to fixpoint to handle nested
-    /// aggregates (an arm result may itself be the dest of another
-    /// aggregate).
-    fn propagateReturnSourcesThroughAggregates(
-        self: *Analyzer,
-        ownership: *ArcOwnership,
-    ) !void {
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (self.records.items) |rec| {
-                const dest = aggregateDest(rec.instr.*) orelse continue;
-                if (!ownership.return_source_locals.contains(dest)) continue;
-                const ArmReturnSourcePropagator = struct {
-                    analyzer: *Analyzer,
-                    ownership: *ArcOwnership,
-                    changed: *bool,
-                    err: ?std.mem.Allocator.Error = null,
-                    fn visit(ctx: *@This(), arm_local: ir.LocalId) void {
-                        if (ctx.err != null) return;
-                        if (!ctx.analyzer.local_to_arc_index.contains(arm_local)) return;
-                        if (ctx.ownership.return_source_locals.contains(arm_local)) return;
-                        // Phase E.5 Gap 4: refuse to elide when an arm
-                        // result is a borrowed-param dest. The whole
-                        // aggregate's return-source elision must back off
-                        // (the verifier and drop-insertion treat the
-                        // aggregate dest as a return source, but the arm
-                        // local's own retain-on-ret must fire).
-                        if (!ctx.analyzer.canElideReturnSource(arm_local)) return;
-                        ctx.ownership.return_source_locals.put(ctx.analyzer.allocator, arm_local, {}) catch |err| {
-                            ctx.err = err;
-                            return;
-                        };
-                        ctx.changed.* = true;
-                    }
-                };
-                var propagator = ArmReturnSourcePropagator{
-                    .analyzer = self,
-                    .ownership = ownership,
-                    .changed = &changed,
-                };
-                forEachArmResult(rec.instr.*, &propagator, ArmReturnSourcePropagator.visit);
-                if (propagator.err) |err| return err;
-            }
-        }
-    }
-
     // ----------------------------------------------------------
-    // Step 5b (Phase E.5 Gap 7): forward "defined-and-still-owned"
-    // dataflow. Liveness answers "which locals are read after this
-    // point" — a `share_value`'s source is dead per liveness once
-    // the share has fired. But share_value RETAINS rather than
-    // CONSUMES, so the source still owns its +1. The drop-insertion
-    // pass must release that source at scope exit; the existing
-    // `live_before_ret` table doesn't surface it.
+    // Step 5b: follow which locals own a reference, from where they get
+    // it until they give it away or it is released. What a function still
+    // owns where it is left, it releases there (`owned_at_ret`). Where
+    // the ways through a branch meet, each of them releases what it owns
+    // beyond the others (`owned_at_arm_end`, `owned_at_case_break`). So
+    // every reference is given back exactly once on every way.
     //
-    // Forward dataflow over the structural region tree records, at
-    // every ret-equivalent terminator, the set of ARC-managed-owned
-    // locals that have been DEFINED on the path to the terminator
-    // and not yet RELEASED / MOVED-OUT / TAIL-CALL-CONSUMED. Joins
-    // (sub-region exits) take the intersection so the table records
-    // only locals owning +1 along EVERY path leading to the
-    // terminator.
+    // Liveness does not tell this: a local whose last use only borrowed it
+    // is dead there and still owns its reference.
     // ----------------------------------------------------------
 
-    fn computeOwnedAtRet(self: *Analyzer, ownership: *ArcOwnership) !void {
-        if (self.arc_locals.items.len == 0) return;
-        const arc_count: u32 = @intCast(self.arc_locals.items.len);
-        var owns = try LiveSet.init(self.allocator, arc_count);
-        defer owns.deinit(self.allocator);
-        var consumed_owned_param_slots = try LiveSet.init(self.allocator, @intCast(self.function.param_conventions.len));
-        defer consumed_owned_param_slots.deinit(self.allocator);
+    /// What a function owns at one place.
+    const Owners = struct {
+        /// The ARC-managed locals that hold a reference.
+        locals: LocalSet,
+        /// The `.owned` parameter slots whose reference is given away.
+        consumed_slots: LocalSet,
 
-        for (self.function.body) |block| {
-            _ = try self.forwardOwnsStream(block.instructions, &owns, &consumed_owned_param_slots, ownership);
-        }
-    }
-
-    /// Process one stream forward, mutating `owns` in place to track
-    /// which ARC-managed-owned locals own +1 at the current program
-    /// point. Snapshots the set at every ret-equivalent terminator
-    /// into `ownership.owned_at_ret`. Returns nothing — the post-
-    /// stream `owns` value is left in `*owns` so the caller can
-    /// continue its own forward walk.
-    fn forwardOwnsStream(
-        self: *Analyzer,
-        stream: []const ir.Instruction,
-        owns: *LiveSet,
-        consumed_owned_param_slots: *LiveSet,
-        ownership: *ArcOwnership,
-    ) error{OutOfMemory}!void {
-        for (stream, 0..) |*instr, k| {
-            const id = self.idForStreamInstruction(stream, k);
-
-            // Recurse into nested regions FIRST. Each sub-stream sees
-            // the parent's `owns` as its starting set; the post-region
-            // `owns` becomes the intersection of arm-end `owns` sets.
-            try self.forwardOwnsChildren(instr, id, owns, consumed_owned_param_slots, ownership);
-
-            // Apply the instruction's effect on `owns`.
-            try self.applyOwnsEffect(instr.*, owns, consumed_owned_param_slots, ownership);
-
-            // Snapshot at ret-equivalent terminators. Note that for
-            // multi-arm terminators (switch_return, union_switch_return)
-            // each arm is recursed into via `forwardOwnsChildren` and
-            // the snapshots for an arm's own terminators are taken
-            // inside it. The parent terminator's snapshot still records
-            // the `owns` at the join point, which `arc_drop_insertion`
-            // uses as a fallback when a `switch_return` arm has no
-            // explicit terminator (its implicit ret at the arm's tail).
-            if (isReturnEquivalentTerminator(instr.*)) {
-                try self.snapshotOwnedAtRet(ownership, id, owns);
-            }
-        }
-    }
-
-    /// Recurse forward into every sub-stream of `instr`, accumulating
-    /// the post-region `owns` as the intersection of arm-end states.
-    /// Ordering MUST mirror the analyzer's flatten traversal so the
-    /// InstructionId numbering used by `idForStreamInstruction` (and
-    /// hence the `live_before_ret` lookup downstream) lines up.
-    fn forwardOwnsChildren(
-        self: *Analyzer,
-        instr: *const ir.Instruction,
-        id: InstructionId,
-        owns: *LiveSet,
-        consumed_owned_param_slots: *LiveSet,
-        ownership: *ArcOwnership,
-    ) error{OutOfMemory}!void {
-        switch (instr.*) {
-            .if_expr => |x| {
-                var then_owns = try owns.clone(self.allocator);
-                defer then_owns.deinit(self.allocator);
-                var then_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer then_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(x.then_instrs, &then_owns, &then_consumed, ownership);
-                var else_owns = try owns.clone(self.allocator);
-                defer else_owns.deinit(self.allocator);
-                var else_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer else_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(x.else_instrs, &else_owns, &else_consumed, ownership);
-                // Join at the merge: a local owns +1 after the if iff
-                // it owns +1 in BOTH arms. Intersection.
-                owns.copyFrom(&then_owns);
-                owns.intersectWith(&else_owns);
-                consumed_owned_param_slots.copyFrom(&then_consumed);
-                consumed_owned_param_slots.unionWith(&else_consumed);
-            },
-            .case_block => |cb| {
-                try self.forwardOwnsCaseBlock(cb, owns, consumed_owned_param_slots, ownership);
-            },
-            .switch_literal => |sl| {
-                var has_join: bool = false;
-                var join: LiveSet = try LiveSet.init(self.allocator, owns.bit_count);
-                defer join.deinit(self.allocator);
-                var consumed_join = try LiveSet.init(self.allocator, consumed_owned_param_slots.bit_count);
-                defer consumed_join.deinit(self.allocator);
-                var entry_owns = try owns.clone(self.allocator);
-                defer entry_owns.deinit(self.allocator);
-                for (sl.cases) |case| {
-                    var arm_owns = try owns.clone(self.allocator);
-                    defer arm_owns.deinit(self.allocator);
-                    var arm_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                    defer arm_consumed.deinit(self.allocator);
-                    try self.forwardOwnsStream(case.body_instrs, &arm_owns, &arm_consumed, ownership);
-                    self.applyAggregateResultTransfer(case.result, sl.dest, &arm_owns);
-                    self.normalizeAggregateExitOwns(&arm_owns, &entry_owns, sl.dest);
-                    if (!has_join) {
-                        join.copyFrom(&arm_owns);
-                        consumed_join.copyFrom(&arm_consumed);
-                        has_join = true;
-                    } else {
-                        join.intersectWith(&arm_owns);
-                        consumed_join.unionWith(&arm_consumed);
-                    }
-                }
-                var def_owns = try owns.clone(self.allocator);
-                defer def_owns.deinit(self.allocator);
-                var def_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer def_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(sl.default_instrs, &def_owns, &def_consumed, ownership);
-                self.applyAggregateResultTransfer(sl.default_result, sl.dest, &def_owns);
-                self.normalizeAggregateExitOwns(&def_owns, &entry_owns, sl.dest);
-                if (!has_join) {
-                    join.copyFrom(&def_owns);
-                    consumed_join.copyFrom(&def_consumed);
-                    has_join = true;
-                } else {
-                    join.intersectWith(&def_owns);
-                    consumed_join.unionWith(&def_consumed);
-                }
-                if (has_join) {
-                    owns.copyFrom(&join);
-                    consumed_owned_param_slots.copyFrom(&consumed_join);
-                }
-            },
-            .switch_return => |sr| {
-                // switch_return is itself a terminator: each arm body
-                // ends with an implicit ret on the arm's return_value.
-                // We propagate owns into each arm but the parent join
-                // is unreachable (control leaves the function).
-                for (sr.cases, 0..) |case, arm_index| {
-                    var arm_owns = try owns.clone(self.allocator);
-                    defer arm_owns.deinit(self.allocator);
-                    var arm_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                    defer arm_consumed.deinit(self.allocator);
-                    try self.forwardOwnsStream(case.body_instrs, &arm_owns, &arm_consumed, ownership);
-                    if (streamFallsThrough(case.body_instrs)) {
-                        try self.snapshotOwnedAtReturnArm(
-                            ownership,
-                            id,
-                            @intCast(arm_index),
-                            false,
-                            &arm_owns,
-                        );
-                    }
-                }
-                var def_owns = try owns.clone(self.allocator);
-                defer def_owns.deinit(self.allocator);
-                var def_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer def_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(sr.default_instrs, &def_owns, &def_consumed, ownership);
-                if (streamFallsThrough(sr.default_instrs)) {
-                    try self.snapshotOwnedAtReturnArm(
-                        ownership,
-                        id,
-                        @intCast(sr.cases.len),
-                        true,
-                        &def_owns,
-                    );
-                }
-            },
-            .union_switch => |us| {
-                var has_join: bool = false;
-                var join: LiveSet = try LiveSet.init(self.allocator, owns.bit_count);
-                defer join.deinit(self.allocator);
-                var consumed_join = try LiveSet.init(self.allocator, consumed_owned_param_slots.bit_count);
-                defer consumed_join.deinit(self.allocator);
-                var entry_owns = try owns.clone(self.allocator);
-                defer entry_owns.deinit(self.allocator);
-                for (us.cases) |case| {
-                    var arm_owns = try owns.clone(self.allocator);
-                    defer arm_owns.deinit(self.allocator);
-                    var arm_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                    defer arm_consumed.deinit(self.allocator);
-                    try self.forwardOwnsStream(case.body_instrs, &arm_owns, &arm_consumed, ownership);
-                    self.normalizeAggregateExitOwns(&arm_owns, &entry_owns, us.dest);
-                    if (!has_join) {
-                        join.copyFrom(&arm_owns);
-                        consumed_join.copyFrom(&arm_consumed);
-                        has_join = true;
-                    } else {
-                        join.intersectWith(&arm_owns);
-                        consumed_join.unionWith(&arm_consumed);
-                    }
-                }
-                // The catch-all `_` prong joins the post-switch `owns`
-                // exactly like a case arm: its `else_result` transfers into
-                // `us.dest`, and its arm-end `owns` intersects into the
-                // join. Omitting it left the join missing the else path's
-                // ownership, so a local owned only on the catch-all path
-                // either leaked (never released) or was double-released
-                // (released against a join that excluded it). See audit
-                // finding arc-liveness--01 / arc-own-2--01.
-                if (us.has_else) {
-                    var else_owns = try owns.clone(self.allocator);
-                    defer else_owns.deinit(self.allocator);
-                    var else_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                    defer else_consumed.deinit(self.allocator);
-                    try self.forwardOwnsStream(us.else_instrs, &else_owns, &else_consumed, ownership);
-                    self.applyAggregateResultTransfer(us.else_result, us.dest, &else_owns);
-                    self.normalizeAggregateExitOwns(&else_owns, &entry_owns, us.dest);
-                    if (!has_join) {
-                        join.copyFrom(&else_owns);
-                        consumed_join.copyFrom(&else_consumed);
-                        has_join = true;
-                    } else {
-                        join.intersectWith(&else_owns);
-                        consumed_join.unionWith(&else_consumed);
-                    }
-                }
-                if (has_join) {
-                    owns.copyFrom(&join);
-                    consumed_owned_param_slots.copyFrom(&consumed_join);
-                }
-            },
-            .union_switch_return => |usr| {
-                // Every case ends in its own terminator, which snapshots
-                // the case's `owns` where it stands.
-                for (usr.cases) |case| {
-                    var arm_owns = try owns.clone(self.allocator);
-                    defer arm_owns.deinit(self.allocator);
-                    var arm_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                    defer arm_consumed.deinit(self.allocator);
-                    try self.forwardOwnsStream(case.body_instrs, &arm_owns, &arm_consumed, ownership);
-                }
-            },
-            .try_call_named => |tc| {
-                // The call consumes its `.owned` argument slots before
-                // either path runs: the `__try` variant owns them whether
-                // or not a clause matches (its no-match exit releases
-                // them).
-                self.applyCallConsumeEffect(null, tc.name, tc.args, owns, consumed_owned_param_slots);
-                // Order mirrors the analyzer flatten traversal: handler_instrs first,
-                // then success_instrs.
-                var handler_owns = try owns.clone(self.allocator);
-                defer handler_owns.deinit(self.allocator);
-                var handler_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer handler_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(tc.handler_instrs, &handler_owns, &handler_consumed, ownership);
-                var success_owns = try owns.clone(self.allocator);
-                defer success_owns.deinit(self.allocator);
-                var success_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer success_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(tc.success_instrs, &success_owns, &success_consumed, ownership);
-                // Both paths can reach the rest of the enclosing
-                // stream after the try_call_named (depending on
-                // whether the called function returned ok or err).
-                // Take the intersection.
-                owns.copyFrom(&handler_owns);
-                owns.intersectWith(&success_owns);
-                consumed_owned_param_slots.copyFrom(&handler_consumed);
-                consumed_owned_param_slots.unionWith(&success_consumed);
-            },
-            .guard_block => |gb| {
-                // The guard_block's body executes only when the guard
-                // condition holds. We must clone `owns` before the body
-                // walks it so the body's ownership mutations do not
-                // leak into the parent stream when the guard fails or
-                // when the body terminates without falling through.
-                //
-                // - If the body falls through to its end, the
-                //   post-guard_block `owns` is the intersection of
-                //   parent_owns (guard-failed path) and body_owns
-                //   (guard-succeeded path).
-                // - If the body terminates (case_break/jump/branch/
-                //   ret/tail_call), the body never reaches the merge,
-                //   so the parent's `owns` is unchanged. Any owns the
-                //   body acquired (e.g. `list_tail dest=N`) belong
-                //   solely to the body's terminating path and must not
-                //   leak past the guard_block into the surrounding
-                //   stream's owned_at_ret snapshot.
-                var body_owns = try owns.clone(self.allocator);
-                defer body_owns.deinit(self.allocator);
-                var body_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer body_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(gb.body, &body_owns, &body_consumed, ownership);
-                if (streamFallsThrough(gb.body)) {
-                    owns.intersectWith(&body_owns);
-                    consumed_owned_param_slots.unionWith(&body_consumed);
-                }
-            },
-            .optional_dispatch => |od| {
-                var nil_owns = try owns.clone(self.allocator);
-                defer nil_owns.deinit(self.allocator);
-                var nil_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer nil_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(od.nil_instrs, &nil_owns, &nil_consumed, ownership);
-                var struct_owns = try owns.clone(self.allocator);
-                defer struct_owns.deinit(self.allocator);
-                var struct_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                defer struct_consumed.deinit(self.allocator);
-                try self.forwardOwnsStream(od.struct_instrs, &struct_owns, &struct_consumed, ownership);
-                owns.copyFrom(&nil_owns);
-                owns.intersectWith(&struct_owns);
-                consumed_owned_param_slots.copyFrom(&nil_consumed);
-                consumed_owned_param_slots.unionWith(&struct_consumed);
-            },
-            else => {},
-        }
-    }
-
-    fn forwardOwnsCaseBlock(
-        self: *Analyzer,
-        cb: ir.CaseBlock,
-        owns: *LiveSet,
-        consumed_owned_param_slots: *LiveSet,
-        ownership: *ArcOwnership,
-    ) error{OutOfMemory}!void {
-        var entry_owns = try owns.clone(self.allocator);
-        defer entry_owns.deinit(self.allocator);
-
-        var join = try AggregateJoin.init(self.allocator, owns.bit_count, consumed_owned_param_slots.bit_count);
-        defer join.deinit(self.allocator);
-
-        var fallthrough_owns = try owns.clone(self.allocator);
-        defer fallthrough_owns.deinit(self.allocator);
-        var fallthrough_consumed = try consumed_owned_param_slots.clone(self.allocator);
-        defer fallthrough_consumed.deinit(self.allocator);
-        const pre_falls_through = try self.forwardCaseExitStream(
-            cb.pre_instrs,
-            &fallthrough_owns,
-            &fallthrough_consumed,
-            &entry_owns,
-            cb.dest,
-            ownership,
-            &join,
-        );
-
-        if (pre_falls_through) {
-            for (cb.arms) |arm| {
-                var arm_owns = try fallthrough_owns.clone(self.allocator);
-                defer arm_owns.deinit(self.allocator);
-                var arm_consumed = try fallthrough_consumed.clone(self.allocator);
-                defer arm_consumed.deinit(self.allocator);
-                const cond_falls_through = try self.forwardCaseExitStream(
-                    arm.cond_instrs,
-                    &arm_owns,
-                    &arm_consumed,
-                    &entry_owns,
-                    cb.dest,
-                    ownership,
-                    &join,
-                );
-                if (!cond_falls_through) continue;
-                const body_falls_through = try self.forwardCaseExitStream(
-                    arm.body_instrs,
-                    &arm_owns,
-                    &arm_consumed,
-                    &entry_owns,
-                    cb.dest,
-                    ownership,
-                    &join,
-                );
-                if (body_falls_through) {
-                    self.applyAggregateResultTransfer(arm.result, cb.dest, &arm_owns);
-                    self.normalizeAggregateExitOwns(&arm_owns, &entry_owns, cb.dest);
-                    join.add(&arm_owns, &arm_consumed);
-                }
-            }
-
-            if (cb.default_instrs.len > 0 or cb.default_result != null) {
-                var default_owns = try fallthrough_owns.clone(self.allocator);
-                defer default_owns.deinit(self.allocator);
-                var default_consumed = try fallthrough_consumed.clone(self.allocator);
-                defer default_consumed.deinit(self.allocator);
-                const default_falls_through = try self.forwardCaseExitStream(
-                    cb.default_instrs,
-                    &default_owns,
-                    &default_consumed,
-                    &entry_owns,
-                    cb.dest,
-                    ownership,
-                    &join,
-                );
-                if (default_falls_through) {
-                    self.applyAggregateResultTransfer(cb.default_result, cb.dest, &default_owns);
-                    self.normalizeAggregateExitOwns(&default_owns, &entry_owns, cb.dest);
-                    join.add(&default_owns, &default_consumed);
-                }
-            }
+        fn clone(self: *const Owners, allocator: std.mem.Allocator) error{OutOfMemory}!Owners {
+            var locals = try self.locals.clone(allocator);
+            errdefer locals.deinit(allocator);
+            return .{ .locals = locals, .consumed_slots = try self.consumed_slots.clone(allocator) };
         }
 
-        if (join.has_value) {
-            owns.copyFrom(&join.owns);
-            consumed_owned_param_slots.copyFrom(&join.consumed);
-        } else if (pre_falls_through) {
-            owns.copyFrom(&fallthrough_owns);
-            consumed_owned_param_slots.copyFrom(&fallthrough_consumed);
-        }
-    }
-
-    fn forwardCaseExitStream(
-        self: *Analyzer,
-        stream: []const ir.Instruction,
-        owns: *LiveSet,
-        consumed_owned_param_slots: *LiveSet,
-        entry_owns: *const LiveSet,
-        aggregate_dest: ir.LocalId,
-        ownership: *ArcOwnership,
-        join: *AggregateJoin,
-    ) error{OutOfMemory}!bool {
-        for (stream, 0..) |*instr, k| {
-            const id = self.idForStreamInstruction(stream, k);
-            switch (instr.*) {
-                .guard_block => |gb| {
-                    var body_owns = try owns.clone(self.allocator);
-                    defer body_owns.deinit(self.allocator);
-                    var body_consumed = try consumed_owned_param_slots.clone(self.allocator);
-                    defer body_consumed.deinit(self.allocator);
-                    const body_falls_through = try self.forwardCaseExitStream(
-                        gb.body,
-                        &body_owns,
-                        &body_consumed,
-                        entry_owns,
-                        aggregate_dest,
-                        ownership,
-                        join,
-                    );
-                    if (body_falls_through) {
-                        owns.intersectWith(&body_owns);
-                        consumed_owned_param_slots.unionWith(&body_consumed);
-                    }
-                    continue;
-                },
-                .case_break => |case_break| {
-                    try self.snapshotOwnedAtCaseBreak(
-                        ownership,
-                        id,
-                        owns,
-                        entry_owns,
-                        case_break.value,
-                    );
-                    self.applyAggregateResultTransfer(case_break.value, aggregate_dest, owns);
-                    self.normalizeAggregateExitOwns(owns, entry_owns, aggregate_dest);
-                    join.add(owns, consumed_owned_param_slots);
-                    return false;
-                },
-                else => {},
-            }
-
-            try self.forwardOwnsChildren(instr, id, owns, consumed_owned_param_slots, ownership);
-            try self.applyOwnsEffect(instr.*, owns, consumed_owned_param_slots, ownership);
-            if (isReturnEquivalentTerminator(instr.*)) {
-                try self.snapshotOwnedAtRet(ownership, id, owns);
-            }
-            if (isTerminator(instr.*)) return false;
-        }
-
-        return true;
-    }
-
-    const AggregateJoin = struct {
-        owns: LiveSet,
-        consumed: LiveSet,
-        has_value: bool = false,
-
-        fn init(
-            allocator: std.mem.Allocator,
-            owns_bit_count: u32,
-            consumed_bit_count: u32,
-        ) error{OutOfMemory}!AggregateJoin {
-            return .{
-                .owns = try LiveSet.init(allocator, owns_bit_count),
-                .consumed = try LiveSet.init(allocator, consumed_bit_count),
-            };
-        }
-
-        fn deinit(self: *AggregateJoin, allocator: std.mem.Allocator) void {
-            self.owns.deinit(allocator);
-            self.consumed.deinit(allocator);
-        }
-
-        fn add(self: *AggregateJoin, owns: *const LiveSet, consumed: *const LiveSet) void {
-            if (!self.has_value) {
-                self.owns.copyFrom(owns);
-                self.consumed.copyFrom(consumed);
-                self.has_value = true;
-            } else {
-                self.owns.intersectWith(owns);
-                self.consumed.unionWith(consumed);
-            }
+        fn deinit(self: *Owners, allocator: std.mem.Allocator) void {
+            self.locals.deinit(allocator);
+            self.consumed_slots.deinit(allocator);
         }
     };
 
-    fn applyAggregateResultTransfer(
-        self: *Analyzer,
-        maybe_result: ?ir.LocalId,
-        aggregate_dest: ir.LocalId,
-        owns: *LiveSet,
-    ) void {
-        const result = maybe_result orelse return;
-        self.clearOwnsForLocalAndAliases(result, owns, null);
-        const local_ownership = self.function.local_ownership;
-        if (aggregate_dest >= local_ownership.len) return;
-        if (local_ownership[aggregate_dest] != .owned) return;
-        if (self.local_to_arc_index.get(aggregate_dest)) |idx| owns.set(idx);
-    }
+    /// The ways through a branch that meet behind it.
+    const BranchJoin = struct {
+        ways: std.ArrayListUnmanaged(Way) = .empty,
 
-    fn normalizeAggregateExitOwns(
-        self: *Analyzer,
-        owns: *LiveSet,
-        entry_owns: *const LiveSet,
-        aggregate_dest: ir.LocalId,
-    ) void {
-        const dest_was_owned = if (self.local_to_arc_index.get(aggregate_dest)) |idx|
-            owns.contains(idx)
-        else
-            false;
-        owns.intersectWith(entry_owns);
-        if (dest_was_owned) {
-            if (self.local_to_arc_index.get(aggregate_dest)) |idx| owns.set(idx);
+        const Way = struct {
+            end: End,
+            /// Without what the way hands to the branch as its result.
+            owners: Owners,
+        };
+        const End = union(enum) {
+            /// The end of a child stream, as `ArcOwnership.armEndKey`.
+            stream: u64,
+            case_break: InstructionId,
+        };
+
+        fn deinit(self: *BranchJoin, allocator: std.mem.Allocator) void {
+            for (self.ways.items) |*way| way.owners.deinit(allocator);
+            self.ways.deinit(allocator);
+        }
+    };
+
+    fn computeOwnedAtRet(self: *Analyzer, ownership: *ArcOwnership) !void {
+        if (self.arc_locals.items.len == 0) return;
+        var owners = Owners{
+            .locals = try .init(self.allocator, @intCast(self.arc_locals.items.len)),
+            .consumed_slots = undefined,
+        };
+        defer owners.locals.deinit(self.allocator);
+        owners.consumed_slots = try .init(self.allocator, @intCast(self.function.param_conventions.len));
+        defer owners.consumed_slots.deinit(self.allocator);
+
+        for (self.function.body) |block| {
+            _ = try self.forwardOwnsStream(block.instructions, &owners, null, ownership);
         }
     }
 
-    fn snapshotOwnedAtCaseBreak(
+    /// Follows the owners through one stream and says whether control reaches
+    /// its end. A `case_break` ends a way of `enclosing_case`.
+    fn forwardOwnsStream(
+        self: *Analyzer,
+        stream: []const ir.Instruction,
+        owners: *Owners,
+        enclosing_case: ?*BranchJoin,
+        ownership: *ArcOwnership,
+    ) error{OutOfMemory}!bool {
+        for (stream, 0..) |*instr, k| {
+            const id = self.idForStreamInstruction(stream, k);
+            if (instr.* == .case_break) {
+                if (enclosing_case) |join| try self.endWay(join, .{ .case_break = id }, instr.case_break.value, owners);
+                return false;
+            }
+            if (!try self.forwardOwnsArms(instr, id, owners, enclosing_case, ownership)) return false;
+            self.applyOwnsEffect(instr.*, &owners.locals, &owners.consumed_slots);
+            if (isReturnEquivalentTerminator(instr.*) and !owners.locals.isEmpty()) {
+                try self.recordLocals(&ownership.owned_at_ret, id, &owners.locals);
+            }
+            if (isTerminator(instr.*)) return false;
+        }
+        return true;
+    }
+
+    /// Follows the owners through the arms of `branch`, if it is one, and says
+    /// whether control goes on behind it.
+    fn forwardOwnsArms(
+        self: *Analyzer,
+        branch: *const ir.Instruction,
+        id: InstructionId,
+        owners: *Owners,
+        enclosing_case: ?*BranchJoin,
+        ownership: *ArcOwnership,
+    ) error{OutOfMemory}!bool {
+        var join: BranchJoin = .{};
+        defer join.deinit(self.allocator);
+        switch (branch.*) {
+            .if_expr => |x| {
+                try self.forwardOwnsArm(&join, id, 0, x.then_instrs, x.then_result, owners, enclosing_case, ownership);
+                try self.forwardOwnsArm(&join, id, 1, x.else_instrs, x.else_result, owners, enclosing_case, ownership);
+            },
+            .switch_literal => |x| {
+                for (x.cases, 0..) |case, index| {
+                    try self.forwardOwnsArm(&join, id, @intCast(index), case.body_instrs, case.result, owners, enclosing_case, ownership);
+                }
+                try self.forwardOwnsArm(&join, id, @intCast(x.cases.len), x.default_instrs, x.default_result, owners, enclosing_case, ownership);
+            },
+            .union_switch => |x| {
+                for (x.cases, 0..) |case, index| {
+                    try self.forwardOwnsArm(&join, id, @intCast(index), case.body_instrs, null, owners, enclosing_case, ownership);
+                }
+                if (x.has_else) {
+                    try self.forwardOwnsArm(&join, id, @intCast(x.cases.len), x.else_instrs, x.else_result, owners, enclosing_case, ownership);
+                }
+            },
+            .try_call_named => |x| {
+                // The call consumes its `.owned` argument slots before either
+                // arm runs: the `__try` variant owns them whether or not a
+                // clause matches (its no-match exit releases them).
+                self.applyCallConsumeEffect(null, x.name, x.args, &owners.locals, &owners.consumed_slots);
+                try self.forwardOwnsArm(&join, id, 0, x.handler_instrs, x.handler_result, owners, enclosing_case, ownership);
+                try self.forwardOwnsArm(&join, id, 1, x.success_instrs, x.success_result, owners, enclosing_case, ownership);
+            },
+            .case_block => |x| {
+                // The conditions of the arms run one after the other until one
+                // holds, after what comes before all arms.
+                var undecided = try owners.clone(self.allocator);
+                defer undecided.deinit(self.allocator);
+                var is_undecided = try self.forwardOwnsStream(x.pre_instrs, &undecided, &join, ownership);
+                for (x.arms, 0..) |arm, index| {
+                    if (!is_undecided) break;
+                    is_undecided = try self.forwardOwnsStream(arm.cond_instrs, &undecided, &join, ownership);
+                    if (!is_undecided) break;
+                    try self.forwardOwnsArm(&join, id, @intCast(2 * index + 2), arm.body_instrs, arm.result, &undecided, &join, ownership);
+                }
+                if (is_undecided) {
+                    try self.forwardOwnsArm(&join, id, @intCast(2 * x.arms.len + 1), x.default_instrs, x.default_result, &undecided, &join, ownership);
+                }
+            },
+            .guard_block => |x| {
+                var body_owners = try owners.clone(self.allocator);
+                defer body_owners.deinit(self.allocator);
+                if (!try self.forwardOwnsStream(x.body, &body_owners, enclosing_case, ownership)) return true;
+                // The way around the body has no place to give anything back.
+                // It needs none: a body that reaches its end gives nothing
+                // away that was made before it (`LocalLiveness`).
+                var given_away = try owners.locals.clone(self.allocator);
+                defer given_away.deinit(self.allocator);
+                given_away.subtract(&body_owners.locals);
+                std.debug.assert(given_away.isEmpty());
+                body_owners.locals.subtract(&owners.locals);
+                try self.recordOwnedAtEnd(ownership, .{ .stream = ArcOwnership.armEndKey(id, 0) }, &body_owners.locals);
+                owners.consumed_slots.unionWith(&body_owners.consumed_slots);
+                return true;
+            },
+            .switch_return => |x| {
+                for (x.cases, 0..) |case, index| {
+                    try self.forwardOwnsReturnArm(id, @intCast(index), case.body_instrs, case.return_value, owners, enclosing_case, ownership);
+                }
+                try self.forwardOwnsReturnArm(id, @intCast(x.cases.len), x.default_instrs, x.default_result, owners, enclosing_case, ownership);
+                return false;
+            },
+            .union_switch_return => |x| {
+                for (x.cases) |case| {
+                    var case_owners = try owners.clone(self.allocator);
+                    defer case_owners.deinit(self.allocator);
+                    _ = try self.forwardOwnsStream(case.body_instrs, &case_owners, enclosing_case, ownership);
+                }
+                return false;
+            },
+            .optional_dispatch => |x| {
+                for ([_][]const ir.Instruction{ x.nil_instrs, x.struct_instrs }) |stream| {
+                    var arm_owners = try owners.clone(self.allocator);
+                    defer arm_owners.deinit(self.allocator);
+                    _ = try self.forwardOwnsStream(stream, &arm_owners, enclosing_case, ownership);
+                }
+                return false;
+            },
+            else => return true,
+        }
+
+        // Behind the branch only that is owned which every way owns at its end.
+        if (join.ways.items.len == 0) return false;
+        for (join.ways.items) |*way| {
+            owners.locals.intersectWith(&way.owners.locals);
+            owners.consumed_slots.unionWith(&way.owners.consumed_slots);
+        }
+        for (join.ways.items) |*way| {
+            way.owners.locals.subtract(&owners.locals);
+            try self.recordOwnedAtEnd(ownership, way.end, &way.owners.locals);
+        }
+        return true;
+    }
+
+    /// One arm that goes on behind its branch when it reaches its end.
+    fn forwardOwnsArm(
+        self: *Analyzer,
+        join: *BranchJoin,
+        branch_id: InstructionId,
+        child_index: u32,
+        stream: []const ir.Instruction,
+        result: ?ir.LocalId,
+        owners: *const Owners,
+        enclosing_case: ?*BranchJoin,
+        ownership: *ArcOwnership,
+    ) error{OutOfMemory}!void {
+        var arm_owners = try owners.clone(self.allocator);
+        defer arm_owners.deinit(self.allocator);
+        if (!try self.forwardOwnsStream(stream, &arm_owners, enclosing_case, ownership)) return;
+        try self.endWay(join, .{ .stream = ArcOwnership.armEndKey(branch_id, child_index) }, result, &arm_owners);
+    }
+
+    /// One arm of a `switch_return`, which returns `result` from the function
+    /// when it reaches its end and releases all else that it owns there.
+    fn forwardOwnsReturnArm(
+        self: *Analyzer,
+        branch_id: InstructionId,
+        child_index: u32,
+        stream: []const ir.Instruction,
+        result: ?ir.LocalId,
+        owners: *const Owners,
+        enclosing_case: ?*BranchJoin,
+        ownership: *ArcOwnership,
+    ) error{OutOfMemory}!void {
+        var arm_owners = try owners.clone(self.allocator);
+        defer arm_owners.deinit(self.allocator);
+        if (!try self.forwardOwnsStream(stream, &arm_owners, enclosing_case, ownership)) return;
+        if (result) |local| self.clearOwnsForLocalAndAliases(local, &arm_owners.locals, null);
+        try self.recordOwnedAtEnd(ownership, .{ .stream = ArcOwnership.armEndKey(branch_id, child_index) }, &arm_owners.locals);
+    }
+
+    /// Adds a way to `join` that ends here. The branch takes `result` over.
+    fn endWay(
+        self: *Analyzer,
+        join: *BranchJoin,
+        end: BranchJoin.End,
+        result: ?ir.LocalId,
+        owners: *const Owners,
+    ) error{OutOfMemory}!void {
+        var owners_at_end = try owners.clone(self.allocator);
+        errdefer owners_at_end.deinit(self.allocator);
+        if (result) |local| self.clearOwnsForLocalAndAliases(local, &owners_at_end.locals, null);
+        try join.ways.append(self.allocator, .{ .end = end, .owners = owners_at_end });
+    }
+
+    fn recordOwnedAtEnd(
         self: *Analyzer,
         ownership: *ArcOwnership,
-        id: InstructionId,
-        owns: *const LiveSet,
-        entry_owns: *const LiveSet,
-        case_result: ?ir.LocalId,
+        end: BranchJoin.End,
+        owns: *const LocalSet,
     ) error{OutOfMemory}!void {
+        if (owns.isEmpty()) return;
+        switch (end) {
+            .stream => |key| try self.recordLocals(&ownership.owned_at_arm_end, key, owns),
+            .case_break => |id| try self.recordLocals(&ownership.owned_at_case_break, id, owns),
+        }
+    }
+
+    /// Puts `locals` under `key` into one of the tables of `ArcOwnership`,
+    /// which frees them.
+    fn recordLocals(self: *Analyzer, table: anytype, key: anytype, locals: *const LocalSet) error{OutOfMemory}!void {
         var local_set: ArcLocalSet = .empty;
         errdefer local_set.deinit(self.allocator);
-        var bit_index: u32 = 0;
-        const bit_count: u32 = @intCast(self.arc_locals.items.len);
-        while (bit_index < bit_count) : (bit_index += 1) {
-            if (!owns.contains(bit_index)) continue;
-            if (entry_owns.contains(bit_index)) continue;
-            const local_id = self.arc_locals.items[bit_index];
-            if (case_result) |result| {
-                if (local_id == result) continue;
-            }
-            try local_set.put(self.allocator, local_id, {});
+        for (self.arc_locals.items, 0..) |local_id, bit| {
+            if (locals.contains(@intCast(bit))) try local_set.put(self.allocator, local_id, {});
         }
-        if (local_set.count() == 0) {
-            local_set.deinit(self.allocator);
-            return;
-        }
-        try ownership.owned_at_case_break.putNoClobber(self.allocator, id, local_set);
+        try table.putNoClobber(self.allocator, key, local_set);
     }
 
     /// Apply a single instruction's forward effect on the `owns` set.
@@ -2617,10 +1553,9 @@ const Analyzer = struct {
     fn applyOwnsEffect(
         self: *Analyzer,
         instr: ir.Instruction,
-        owns: *LiveSet,
-        consumed_owned_param_slots: *LiveSet,
-        ownership: *ArcOwnership,
-    ) error{OutOfMemory}!void {
+        owns: *LocalSet,
+        consumed_owned_param_slots: *LocalSet,
+    ) void {
         const local_ownership = self.function.local_ownership;
         switch (instr) {
             .release => |r| {
@@ -2641,7 +1576,7 @@ const Analyzer = struct {
                 // (clear source, set dest) keeps the set's invariant
                 // "owns[i] == 1 iff there is exactly one live owner
                 // alias for the i-th ARC local". Without this, a
-                // post-local_set tail_call's `live_before_ret` snapshot
+                // post-local_set tail_call's `owned_at_ret` snapshot
                 // includes both source and dest, and drop insertion
                 // emits a stale `release{source}` that double-frees the
                 // cell the dest is about to consume.
@@ -2665,6 +1600,9 @@ const Analyzer = struct {
                 for (tc.args) |arg_local| {
                     self.clearOwnsForLocalAndAliases(arg_local, owns, consumed_owned_param_slots);
                 }
+            },
+            .ret => |ret| {
+                if (ret.value) |local| self.clearOwnsForLocalAndAliases(local, owns, consumed_owned_param_slots);
             },
             // Phase E.10: aggregate-init instructions consume their
             // operands. List, tuple, struct, and union cells are bump-
@@ -2772,7 +1710,7 @@ const Analyzer = struct {
             // consumes the i-th arg local — its scope-exit drop is
             // the sole decrement that balances the producer's +1.
             // The dataflow must clear the consumed arg's owns bit
-            // here so `live_before_ret` doesn't carry the local
+            // here so `owned_at_ret` doesn't carry the local
             // through to ret, which would let `arc_drop_insertion`
             // emit a stale post-call release on top of the callee's
             // own drop (double-free).
@@ -2814,7 +1752,7 @@ const Analyzer = struct {
             // slots to either a last-use move or an independent COW owner and
             // drops the stale post-call release. The ownership dataflow must
             // mirror that transfer by clearing the argument's owns bit;
-            // otherwise `live_before_ret` carries the consumed state to a
+            // otherwise `owned_at_ret` carries the consumed state to a
             // terminator and drop insertion emits a second release. This
             // includes iterator-state transitions (`List.next` / `Map.next`):
             // they are not `alwaysConsumingBuiltinArg` for rewrite planning,
@@ -2843,7 +1781,7 @@ const Analyzer = struct {
             // (`unique`) receiver consumes the box: the vtable adapter owns
             // the inner cell's disposal (state-transfer reuse, or a shallow
             // cell free), so the receiver's owns bit must clear here —
-            // otherwise `live_before_ret` carries the consumed box to a
+            // otherwise `owned_at_ret` carries the consumed box to a
             // terminator and drop insertion emits a `protocol_box_drop`
             // on top of the adapter's own disposal (double-free, slab
             // corruption). Non-consuming receivers keep the borrow
@@ -2896,12 +1834,12 @@ const Analyzer = struct {
             .param_get => |pg| {
                 if (pg.dest >= local_ownership.len) return;
                 if (local_ownership[pg.dest] != .owned) return;
+                const conventions = self.function.param_conventions;
+                if (pg.index < conventions.len and conventions[pg.index] == .borrowed) return;
+                // Read again after the slot's reference was given away, the
+                // parameter is only another name for the value.
                 if (pg.index < consumed_owned_param_slots.bit_count and
-                    consumed_owned_param_slots.contains(pg.index))
-                {
-                    try ownership.non_owning_param_refetches.put(self.allocator, pg.dest, {});
-                    return;
-                }
+                    consumed_owned_param_slots.contains(pg.index)) return;
                 const dest_idx = self.local_to_arc_index.get(pg.dest) orelse return;
                 if (self.param_alias_group.get(pg.dest)) |aliases| {
                     for (aliases) |alias| {
@@ -2944,8 +1882,8 @@ const Analyzer = struct {
         callee_id: ?ir.FunctionId,
         callee_name: ?[]const u8,
         args: []const ir.LocalId,
-        owns: *LiveSet,
-        consumed_owned_param_slots: *LiveSet,
+        owns: *LocalSet,
+        consumed_owned_param_slots: *LocalSet,
     ) void {
         const program = self.program orelse return;
         const conventions = lookupCalleeConventions(program, callee_id, callee_name) orelse return;
@@ -2972,8 +1910,8 @@ const Analyzer = struct {
     fn clearOwnsForLocalAndAliases(
         self: *Analyzer,
         local: ir.LocalId,
-        owns: *LiveSet,
-        consumed_owned_param_slots: ?*LiveSet,
+        owns: *LocalSet,
+        consumed_owned_param_slots: ?*LocalSet,
     ) void {
         if (consumed_owned_param_slots) |consumed| {
             if (self.owned_param_slot_by_local.get(local)) |slot| {
@@ -2997,62 +1935,11 @@ const Analyzer = struct {
     /// `local_ownership` class is `.owned`. Mirrors the generic-
     /// case fallthrough in `applyOwnsEffect` so the call branches
     /// don't lose the dest-side `+1` accounting.
-    fn applyCallDestEffect(self: *Analyzer, dest: ir.LocalId, owns: *LiveSet) void {
+    fn applyCallDestEffect(self: *Analyzer, dest: ir.LocalId, owns: *LocalSet) void {
         const local_ownership = self.function.local_ownership;
         if (dest >= local_ownership.len) return;
         if (local_ownership[dest] != .owned) return;
         if (self.local_to_arc_index.get(dest)) |idx| owns.set(idx);
-    }
-
-    /// Materialise the `owns` bitset into a `LocalId`-keyed
-    /// `ArcLocalSet` and store it under `id` in `ownership.owned_at_ret`.
-    fn snapshotOwnedAtRet(
-        self: *Analyzer,
-        ownership: *ArcOwnership,
-        id: InstructionId,
-        owns: *const LiveSet,
-    ) error{OutOfMemory}!void {
-        var local_set: ArcLocalSet = .empty;
-        errdefer local_set.deinit(self.allocator);
-        var bit_index: u32 = 0;
-        const bit_count: u32 = @intCast(self.arc_locals.items.len);
-        while (bit_index < bit_count) : (bit_index += 1) {
-            if (owns.contains(bit_index)) {
-                const local_id = self.arc_locals.items[bit_index];
-                try local_set.put(self.allocator, local_id, {});
-            }
-        }
-        try ownership.owned_at_ret.putNoClobber(self.allocator, id, local_set);
-    }
-
-    /// Materialise the `owns` bitset at a fallthrough arm's implicit
-    /// return edge. Multi-arm return terminators do not carry real
-    /// `.ret` instructions in their arm bodies, so `owned_at_ret`
-    /// cannot represent this path-sensitive state without a separate
-    /// arm key.
-    fn snapshotOwnedAtReturnArm(
-        self: *Analyzer,
-        ownership: *ArcOwnership,
-        parent_id: InstructionId,
-        arm_index: u32,
-        is_default: bool,
-        owns: *const LiveSet,
-    ) error{OutOfMemory}!void {
-        var local_set: ArcLocalSet = .empty;
-        errdefer local_set.deinit(self.allocator);
-        var bit_index: u32 = 0;
-        const bit_count: u32 = @intCast(self.arc_locals.items.len);
-        while (bit_index < bit_count) : (bit_index += 1) {
-            if (owns.contains(bit_index)) {
-                const local_id = self.arc_locals.items[bit_index];
-                try local_set.put(self.allocator, local_id, {});
-            }
-        }
-        try ownership.owned_at_return_arm.putNoClobber(
-            self.allocator,
-            ArcOwnership.returnArmKey(parent_id, arm_index, is_default),
-            local_set,
-        );
     }
 
     // ----------------------------------------------------------
@@ -3087,8 +1974,7 @@ const Analyzer = struct {
             const rec = self.records.items[id];
             switch (rec.instr.*) {
                 .share_value => |sv| {
-                    const arc_idx = self.local_to_arc_index.get(sv.source) orelse continue;
-                    std.debug.assert(!self.live_after.items[id].contains(arc_idx));
+                    std.debug.assert(!self.liveness.?.isLiveAfter(id, sv.source));
                 },
                 else => unreachable,
             }
@@ -4200,14 +3086,9 @@ test "arc_liveness: iterator next call_builtin clears consumed state owner" {
         );
         defer ownership.deinit(std.testing.allocator);
 
-        var saw_ret_snapshot = false;
-        var live_iter = ownership.live_before_ret.valueIterator();
-        while (live_iter.next()) |set_ptr| {
-            saw_ret_snapshot = true;
-            try std.testing.expect(!set_ptr.contains(1));
-            try std.testing.expect(set_ptr.contains(2));
-        }
-        try std.testing.expect(saw_ret_snapshot);
+        // The call consumed the state and the caller gets the result, so the
+        // function has nothing to release.
+        try std.testing.expectEqual(@as(usize, 0), ownership.owned_at_ret.count());
     }
 }
 
@@ -4517,12 +3398,9 @@ test "arc_liveness: List.cons call_builtin clears consumed share owners" {
     );
     defer ownership.deinit(std.testing.allocator);
 
-    var owned_ret_iter = ownership.owned_at_ret.valueIterator();
-    while (owned_ret_iter.next()) |set_ptr| {
-        try std.testing.expect(!set_ptr.contains(1));
-        try std.testing.expect(!set_ptr.contains(3));
-        try std.testing.expect(set_ptr.contains(4));
-    }
+    // The new list took the shares over, and the caller takes the new list
+    // over. What was shared is still owned.
+    try expectLeftOver(&.{ 0, 2 }, ownership.owned_at_ret.get(5));
 }
 
 test "arc_liveness: ownedMutatingBuiltinSlot recognizes Phase 3 unchecked variants" {
@@ -4653,20 +3531,6 @@ const DisjointChecker = struct {
 // ============================================================
 // Helpers: terminators, def/use lists, type predicates.
 // ============================================================
-
-/// Returns true when control reaches the end of `stream` along at
-/// least one path — i.e. the stream's last reachable instruction is
-/// not an unconditional terminator. Used by `forwardOwnsChildren`
-/// for `guard_block` to decide whether the body's ownership
-/// mutations should be merged back into the parent's `owns` set.
-///
-/// An empty stream falls through trivially. A stream whose final
-/// instruction is a terminator (case_break/ret/tail_call/jump/
-/// branch/etc) does not.
-fn streamFallsThrough(stream: []const ir.Instruction) bool {
-    if (stream.len == 0) return true;
-    return !isTerminator(stream[stream.len - 1]);
-}
 
 pub fn isTerminator(instr: ir.Instruction) bool {
     return switch (instr) {
@@ -4850,6 +3714,16 @@ pub fn collectUses(
         ArmResultAppender.visit,
     );
     if (arm_result_appender.err) |err| return err;
+    try collectOperands(allocator, instr, buf);
+}
+
+/// Append every local that this instruction reads itself, before it enters a
+/// sub-stream. The results of its arms are not among them (`collectUses`).
+pub fn collectOperands(
+    allocator: std.mem.Allocator,
+    instr: ir.Instruction,
+    buf: *UseList,
+) error{OutOfMemory}!void {
     switch (instr) {
         .const_int, .const_float, .const_string, .const_bool, .const_atom => {},
         .const_nil => {},
@@ -5268,60 +4142,6 @@ test "arc_liveness: collectUses propagates OOM when use-list overflow allocation
     try std.testing.expect(failing_allocator.has_induced_failure);
 }
 
-test "arc_liveness: Analyzer.applyUses propagates use-list overflow OOM" {
-    const function = ir.Function{
-        .id = 0,
-        .name = "apply_uses_oom_test",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .void,
-        .body = &.{},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 100,
-        .param_conventions = &.{},
-        .local_ownership = &.{},
-        .result_convention = .owned,
-    };
-
-    var analyzer = Analyzer{
-        .allocator = std.testing.allocator,
-        .function = &function,
-        .type_store = suite_dummy_type_store_for_h6,
-        .arc_managed = arc_managed_for_h6,
-        .records = .empty,
-        .pointer_to_id = .empty,
-        .arc_locals = .empty,
-        .local_to_arc_index = .empty,
-        .live_after = .empty,
-    };
-    defer analyzer.deinit();
-
-    var elements: [17]ir.LocalId = undefined;
-    for (&elements, 0..) |*element, index| {
-        const local: ir.LocalId = @intCast(index + 1);
-        element.* = local;
-        try analyzer.local_to_arc_index.put(std.testing.allocator, local, @intCast(index));
-    }
-
-    const instr = ir.Instruction{ .tuple_init = .{
-        .dest = 99,
-        .elements = &elements,
-    } };
-
-    var live_set = try LiveSet.init(std.testing.allocator, @intCast(elements.len));
-    defer live_set.deinit(std.testing.allocator);
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    analyzer.allocator = failing_allocator.allocator();
-    const apply_result = analyzer.applyUses(instr, &live_set);
-    analyzer.allocator = std.testing.allocator;
-
-    try std.testing.expectError(error.OutOfMemory, apply_result);
-    try std.testing.expect(failing_allocator.has_induced_failure);
-}
-
 test "arc_liveness: Analyzer.deinit frees shared alias slices without allocating" {
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var analyzer_allocator = failing_allocator.allocator();
@@ -5351,7 +4171,6 @@ test "arc_liveness: Analyzer.deinit frees shared alias slices without allocating
         .pointer_to_id = .empty,
         .arc_locals = .empty,
         .local_to_arc_index = .empty,
-        .live_after = .empty,
     };
     errdefer analyzer.deinit();
 
@@ -5378,183 +4197,6 @@ fn zigTypeIsArcManaged(t: ir.ZigType) bool {
         else => false,
     };
 }
-
-// ============================================================
-// Live set: u64 bitset for ≤ 64 ARC locals; DynamicBitSet otherwise.
-// ============================================================
-
-const LiveSet = struct {
-    storage: Storage,
-    bit_count: u32,
-
-    const Storage = union(enum) {
-        small: u64,
-        large: std.DynamicBitSet,
-    };
-
-    pub fn init(allocator: std.mem.Allocator, bit_count: u32) !LiveSet {
-        if (bit_count <= 64) {
-            return .{ .storage = .{ .small = 0 }, .bit_count = bit_count };
-        }
-        const large = try std.DynamicBitSet.initEmpty(allocator, bit_count);
-        return .{ .storage = .{ .large = large }, .bit_count = bit_count };
-    }
-
-    /// Reset every bit to 0. Preserves the storage variant.
-    pub fn clear(self: *LiveSet) void {
-        switch (self.storage) {
-            .small => |*v| v.* = 0,
-            .large => |*l| {
-                var i: u32 = 0;
-                while (i < self.bit_count) : (i += 1) l.unset(i);
-            },
-        }
-    }
-
-    pub fn deinit(self: *LiveSet, allocator: std.mem.Allocator) void {
-        _ = allocator;
-        switch (self.storage) {
-            .large => |*l| l.deinit(),
-            .small => {},
-        }
-    }
-
-    pub fn clone(self: *const LiveSet, allocator: std.mem.Allocator) !LiveSet {
-        switch (self.storage) {
-            .small => |v| return .{ .storage = .{ .small = v }, .bit_count = self.bit_count },
-            .large => |l| {
-                var new = try std.DynamicBitSet.initEmpty(allocator, self.bit_count);
-                new.setUnion(l);
-                return .{ .storage = .{ .large = new }, .bit_count = self.bit_count };
-            },
-        }
-    }
-
-    /// Replace `self`'s contents with a copy of `other`'s. Same
-    /// `bit_count` required.
-    pub fn copyFrom(self: *LiveSet, other: *const LiveSet) void {
-        std.debug.assert(self.bit_count == other.bit_count);
-        switch (self.storage) {
-            .small => |*v| switch (other.storage) {
-                .small => |ov| v.* = ov,
-                .large => |ol| {
-                    // Copy first 64 bits.
-                    var tmp: u64 = 0;
-                    var i: u32 = 0;
-                    while (i < self.bit_count and i < 64) : (i += 1) {
-                        if (ol.isSet(i)) tmp |= (@as(u64, 1) << @intCast(i));
-                    }
-                    v.* = tmp;
-                },
-            },
-            .large => |*l| {
-                // Wipe and copy.
-                var i: u32 = 0;
-                while (i < self.bit_count) : (i += 1) l.unset(i);
-                switch (other.storage) {
-                    .small => |ov| {
-                        var b: u32 = 0;
-                        while (b < self.bit_count and b < 64) : (b += 1) {
-                            if ((ov & (@as(u64, 1) << @intCast(b))) != 0) l.set(b);
-                        }
-                    },
-                    .large => |ol| {
-                        l.setUnion(ol);
-                    },
-                }
-            },
-        }
-    }
-
-    pub fn set(self: *LiveSet, bit: u32) void {
-        std.debug.assert(bit < self.bit_count);
-        switch (self.storage) {
-            .small => |*v| v.* |= (@as(u64, 1) << @intCast(bit)),
-            .large => |*l| l.set(bit),
-        }
-    }
-
-    pub fn unset(self: *LiveSet, bit: u32) void {
-        std.debug.assert(bit < self.bit_count);
-        switch (self.storage) {
-            .small => |*v| v.* &= ~(@as(u64, 1) << @intCast(bit)),
-            .large => |*l| l.unset(bit),
-        }
-    }
-
-    pub fn contains(self: *const LiveSet, bit: u32) bool {
-        std.debug.assert(bit < self.bit_count);
-        return switch (self.storage) {
-            .small => |v| (v & (@as(u64, 1) << @intCast(bit))) != 0,
-            .large => |l| l.isSet(bit),
-        };
-    }
-
-    /// In-place bitwise intersection. Bits set in `self` after the
-    /// call are exactly those set in BOTH `self` (before) and
-    /// `other`. Same `bit_count` required.
-    pub fn intersectWith(self: *LiveSet, other: *const LiveSet) void {
-        std.debug.assert(self.bit_count == other.bit_count);
-        switch (self.storage) {
-            .small => |*v| switch (other.storage) {
-                .small => |ov| v.* &= ov,
-                .large => |ol| {
-                    var b: u32 = 0;
-                    while (b < self.bit_count and b < 64) : (b += 1) {
-                        if (!ol.isSet(b)) {
-                            v.* &= ~(@as(u64, 1) << @intCast(b));
-                        }
-                    }
-                },
-            },
-            .large => |*l| switch (other.storage) {
-                .small => |ov| {
-                    var b: u32 = 0;
-                    while (b < self.bit_count) : (b += 1) {
-                        if (b < 64) {
-                            if ((ov & (@as(u64, 1) << @intCast(b))) == 0) l.unset(b);
-                        } else {
-                            l.unset(b);
-                        }
-                    }
-                },
-                .large => |ol| {
-                    var b: u32 = 0;
-                    while (b < self.bit_count) : (b += 1) {
-                        if (l.isSet(b) and !ol.isSet(b)) l.unset(b);
-                    }
-                },
-            },
-        }
-    }
-
-    /// In-place bitwise union. Bits set in `self` after the call are
-    /// those set in either `self` or `other`. Same `bit_count`
-    /// required.
-    pub fn unionWith(self: *LiveSet, other: *const LiveSet) void {
-        std.debug.assert(self.bit_count == other.bit_count);
-        switch (self.storage) {
-            .small => |*v| switch (other.storage) {
-                .small => |ov| v.* |= ov,
-                .large => |ol| {
-                    var b: u32 = 0;
-                    while (b < self.bit_count and b < 64) : (b += 1) {
-                        if (ol.isSet(b)) v.* |= (@as(u64, 1) << @intCast(b));
-                    }
-                },
-            },
-            .large => |*l| switch (other.storage) {
-                .small => |ov| {
-                    var b: u32 = 0;
-                    while (b < self.bit_count and b < 64) : (b += 1) {
-                        if ((ov & (@as(u64, 1) << @intCast(b))) != 0) l.set(b);
-                    }
-                },
-                .large => |ol| l.setUnion(ol),
-            },
-        }
-    }
-};
 
 // ============================================================
 // Test scaffolding
@@ -5683,7 +4325,7 @@ test "arc_liveness: identity function returns its borrowed parameter (Phase E.5 
     // eligible for return-source elision — the borrow owns no +1,
     // so eliding the retain on ret would leave the caller with
     // a borrow that under-flows the post-call release ABI.
-    // `canElideReturnSource` rejects these locals; the table
+    // `localAliasesOuterValue` rejects these locals; the table
     // stays empty and the retain-on-ret discipline fires.
     const source =
         \\pub struct Test {
@@ -5741,9 +4383,7 @@ test "arc_liveness: branching case last-uses param in both arms" {
     defer ownership.deinit(std.testing.allocator);
 
     // Each arm has a share_value of `h` to f/g, but with the borrow-
-    // by-default ABI no share is promoted to consume. The branching
-    // shape itself is exercised by `live_before_ret` and
-    // `return_source_locals`; consume sites stay empty.
+    // by-default ABI no share is promoted to consume.
     try std.testing.expectEqual(@as(usize, 0), ownership.consume_share_sites.count());
 }
 
@@ -5799,11 +4439,8 @@ test "arc_liveness: tail-recursion k-nucleotide shape (return + recursive call)"
     // return-source bookkeeping table is now empty for this shape
     // because the structural elision target has moved into per-arm
     // self-termination — neither the base arm's `ret m` (m is a
-    // borrowed param, blocked by `canElideReturnSource`) nor the
-    // recursive arm's `tail_call` (no operand-as-ret-value) populates
-    // the table. The drop-list filter does not need an entry here:
-    // the borrowed param is excluded from drops by Phase B's
-    // parameter-skip logic, not by return-source elision.
+    // borrowed param) nor the recursive arm's `tail_call` (no
+    // operand-as-ret-value) populates the table.
     const source =
         \\pub struct Test {
         \\  opaque Handle = String
@@ -6263,7 +4900,7 @@ test "arc_liveness: runProgramArcOwnership populates per-function table" {
 
 test "arc_liveness: runProgramArcOwnership leaves every share_value at retain (borrow ABI)" {
     // Under the borrow-by-default ABI, the program-level driver
-    // populates `return_source_locals` and `live_before_ret` for
+    // populates `return_source_locals` for
     // every function but leaves `consume_share_sites` empty for all.
     // Consequently the write-back step over the IR does not promote
     // any share_value to `.consume`; every share retains its default
@@ -6315,48 +4952,8 @@ test "arc_liveness: runProgramArcOwnership leaves every share_value at retain (b
 }
 
 // ============================================================
-// Phase 5 unit tests: return-source drop elision.
-//
-// Phase 5 wires `return_source_locals` into the function-epilogue
-// release filter via `ZirDriver.markReturned` + `isReleaseSuppressed`.
-// The runtime counter `arc_return_elisions_total` is bumped at the
-// elision point so the load-bearing observation is visible under
-// `ZAP_ARC_STATS=1`. These tests pin the IR-level invariants the
-// lowering depends on:
-//   1. For an Arc-managed identity function, the analyzer records the
-//      parameter as a return source.
-//   2. For a function that calls a helper and returns the call's
-//      result, the analyzer records the call's dest (an ARC local) as
-//      a return source — *not* the parameter (which is consumed at
-//      the call). The two sets are disjoint by construction.
-//   3. For the k-nucleotide-shaped tail loop, both consume and
-//      return-source categories populate, exactly as Phase 5 needs to
-//      handle the dual elision (release of `m` in the base-case arm
-//      AND retain/release elision around the recursive-call arg).
+// Whose reference a returned local carries (`return_source_locals`).
 // ============================================================
-
-/// Collect every local that appears as the source of any `release`
-/// instruction in `function`, walking nested control-flow streams.
-/// Used by Phase 5 tests to verify which scope-exit releases the
-/// release filter would suppress.
-fn collectReleaseSources(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-) !std.AutoHashMapUnmanaged(ir.LocalId, void) {
-    var result: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
-    const Walker = struct {
-        result: *std.AutoHashMapUnmanaged(ir.LocalId, void),
-        allocator: std.mem.Allocator,
-        fn visit(self: *@This(), instr: *const ir.Instruction) void {
-            if (instr.* == .release) {
-                self.result.put(self.allocator, instr.release.value, {}) catch {};
-            }
-        }
-    };
-    var walker = Walker{ .result = &result, .allocator = allocator };
-    try ir.forEachInstruction(allocator, function, &walker, Walker.visit);
-    return result;
-}
 
 test "arc_liveness: Phase 5 — direct return of borrowed param NOT in return_source (Phase E.5 Gap 4)" {
     // Pre-Phase-E.5 behavior: the identity function added its
@@ -6364,7 +4961,7 @@ test "arc_liveness: Phase 5 — direct return of borrowed param NOT in return_so
     // last use was `ret`. Phase E.5 Gap 4: the borrow owns no +1,
     // so eliding the retain on ret is wrong — the caller would
     // receive a borrow that under-flows the post-call release ABI.
-    // `canElideReturnSource` rejects borrowed-param-returned locals.
+    // `localAliasesOuterValue` rejects borrowed-param-returned locals.
     const source =
         \\pub struct Test {
         \\  opaque Handle = String
@@ -6395,11 +4992,8 @@ test "arc_liveness: Phase 5 — branching pick of borrowed params NOT in return_
     // aggregate dest) were added to `return_source_locals` because
     // each arm directly returns a borrowed param.
     //
-    // Phase E.5 Gap 4: `canElideReturnSource` rejects borrowed-param-
-    // returned locals; the gate cascades into
-    // `propagateReturnSourcesThroughAggregates` so the case
-    // expression's aggregate dest backs off too. Result: the set is
-    // empty, and per-arm retains fire to give the caller a fresh
+    // Phase E.5 Gap 4: `localAliasesOuterValue` rejects borrowed-param-
+    // returned locals; per-arm retains fire to give the caller a fresh
     // owner.
     const source =
         \\pub struct Test {
@@ -6425,11 +5019,8 @@ test "arc_liveness: Phase 5 — branching pick of borrowed params NOT in return_
     );
     defer ownership.deinit(std.testing.allocator);
 
-    // The aggregate case-block dest may still be added to
-    // return_source_locals by `applySpecialization` on the ret
-    // (since the aggregate dest is not itself a param_get). What
-    // MUST be true after Phase E.5 Gap 4: the underlying borrowed-
-    // param locals (`x`, `y`) are NOT propagated through.
+    // The case_block's dest may be a return source, since it is not
+    // itself a param_get. The borrowed-param locals (`x`, `y`) are none.
     var iter = ownership.return_source_locals.keyIterator();
     while (iter.next()) |local_ptr| {
         // Each entry must NOT be a borrowed param.
@@ -6452,7 +5043,7 @@ test "arc_liveness: Phase 5 — branching pick of borrowed params NOT in return_
 test "arc_liveness: Phase 5 — owned-binding ret IS in return_source (Phase E.5 Gap 4 inverse)" {
     // Inverse to the borrowed-param exclusion: when the ret value
     // is sourced from a freshly-allocated owner (e.g., the dest of
-    // a Test.fresh() call), `canElideReturnSource` accepts it. The
+    // a Test.fresh() call), its reference goes to the caller. The
     // returned value flows through the call's ownership transfer
     // semantics; the post-call retain is unnecessary because the
     // call_named already produced +1.
@@ -6494,8 +5085,7 @@ test "arc_liveness: Phase 5 — k-nucleotide-shaped tail loop populates both cat
     // The construct's dest D is no longer consumed by any
     // instruction, so `return_source_locals` does not record it. The
     // base arm's `ret m` does not propagate to `return_source_locals`
-    // either: `m` is a borrowed param and `canElideReturnSource`
-    // refuses to elide for borrowed params (per Phase E.5 Gap 4 — a
+    // either: `m` is a borrowed param (per Phase E.5 Gap 4 a
     // borrowed param's retain-on-ret discipline must fire). The
     // borrow ABI invariant the test pins (consume_share_sites empty)
     // remains; the return-source bookkeeping migrates to a different
@@ -6573,382 +5163,141 @@ test "arc_liveness: Phase 5 — function returning helper(x) does not list param
     // the disjointness invariant is trivially satisfied either way.
 }
 
-test "arc_liveness: Phase 5 — release filter pipes through return_source_locals" {
-    // Phase 5's load-bearing post-condition: the ZIR backend's
-    // release-emission filter (`isReleaseSuppressed`) returns true
-    // for every local recorded in `arc_returned_locals`. The Phase
-    // 4-installed `markReturned` hook copies entries from the
-    // analyzer's `return_source_locals` into `arc_returned_locals`
-    // at function-begin time; here we exercise the end-to-end set
-    // membership via the public driver API.
-    //
-    // Phase E.5 Gap 4: the canonical identity function on a borrowed
-    // ARC param now produces an EMPTY `return_source_locals` because
-    // borrowed params can't elide their retain-on-ret. We exercise
-    // a non-borrowed shape — a function whose ret-source is the
-    // dest of a Test.fresh() call (an owned binding) — to keep the
-    // pipe-through assertion meaningful.
-    const source =
+// ============================================================
+// What a function still owns where it is left (`owned_at_ret`,
+// `owned_at_arm_end`).
+// ============================================================
+
+/// A function without parameters whose locals are of the given classes.
+fn functionOf(arena: std.mem.Allocator, instructions: []const ir.Instruction, classes: []const ir.OwnershipClass) !ir.Function {
+    const blocks = try arena.alloc(ir.Block, 1);
+    blocks[0] = .{ .label = 0, .instructions = instructions };
+    return .{
+        .id = 0,
+        .name = "function_of",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .string,
+        .body = blocks,
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = @intCast(classes.len),
+        .param_conventions = &.{},
+        .local_ownership = try arena.dupe(ir.OwnershipClass, classes),
+        .result_convention = .owned,
+    };
+}
+
+fn expectLeftOver(expected: []const ir.LocalId, left_over: ?ArcLocalSet) !void {
+    const locals = left_over orelse return std.testing.expectEqual(@as(usize, 0), expected.len);
+    try std.testing.expectEqual(expected.len, locals.count());
+    for (expected) |local| try std.testing.expect(locals.contains(local));
+}
+
+test "arc_liveness: a function has nothing left over that it returns or only borrowed" {
+    for ([_][]const u8{
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn run(h :: Handle) -> Handle { h }
+        \\}
+        ,
         \\pub struct Test {
         \\  opaque Handle = String
         \\
         \\  pub fn fresh() -> Handle { "x" }
         \\
-        \\  pub fn make() -> Handle { Test.fresh() }
+        \\  pub fn run() -> Handle { Test.fresh() }
         \\}
-    ;
-    var suite = try TestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const make_func = suite.findFunctionByName("make") orelse return error.MissingFunction;
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        make_func,
-        suite.typeStore(),
-        defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    try std.testing.expect(ownership.return_source_locals.count() >= 1);
-
-    // Simulate Phase 4's `beginFunction` replay: every entry in
-    // `return_source_locals` flows through `markReturned` into
-    // `arc_returned_locals`. The driver's `isReleaseSuppressed` then
-    // reports true for each of those locals, which is what tells the
-    // .release lowering to skip emission and bump the
-    // `arc_return_elisions_total` counter.
-    const zb = @import("zir_builder.zig");
-    var driver = zb.ZirDriver{
-        .handle = undefined,
-        .local_refs = .empty,
-        .param_refs = .empty,
-        .allocator = std.testing.allocator,
-        .program = null,
-    };
-    defer {
-        driver.arc_share_skipped.deinit(driver.allocator);
-        driver.arc_returned_locals.deinit(driver.allocator);
-    }
-
-    var ret_iter = ownership.return_source_locals.keyIterator();
-    while (ret_iter.next()) |local_ptr| {
-        try driver.markReturned(local_ptr.*);
-        try std.testing.expect(driver.isReleaseSuppressed(local_ptr.*));
-    }
-
-    // Auxiliary observation: the IR may or may not emit a release
-    // for the parameter at scope exit (it currently doesn't, because
-    // the parameter was never shared into a callee). Any release
-    // that *does* exist on a return-source local would be filtered
-    // by `isReleaseSuppressed`. The collector below verifies the
-    // helper does in fact run without error, pinning the public API.
-    var release_sources = try collectReleaseSources(std.testing.allocator, make_func);
-    defer release_sources.deinit(std.testing.allocator);
-    // No assertion on count: the test's contract is the membership
-    // check above, not a specific release-count expectation.
-}
-
-// ============================================================
-// Phase 6 prep: per-terminator live-before-ret snapshots.
-//
-// `ArcOwnership.live_before_ret` records, for every ret-equivalent
-// terminator instruction id, the set of ARC-managed locals live
-// immediately before that terminator. A future drop-insertion pass
-// consults this map to know which locals need a scope-exit `release`
-// inserted at each termination point. The tests below pin the
-// expected shape of the map across the canonical control-flow
-// patterns the drop-insertion pass will encounter.
-// ============================================================
-
-test "arc_liveness: live_before_ret records ARC locals at simple ret(local)" {
-    // The identity function: a single `ret value` instruction whose
-    // value is the (ARC-managed) parameter. The live-before set at
-    // the ret must contain exactly that parameter local.
-    const source =
+        ,
         \\pub struct Test {
         \\  opaque Handle = String
         \\
-        \\  pub fn id(h :: Handle) -> Handle { h }
-        \\}
-    ;
-    var suite = try TestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const id_func = suite.findFunctionByName("id") orelse return error.MissingFunction;
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        id_func,
-        suite.typeStore(),
-        defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    // The ret terminator (or a tail-call equivalent) must have a
-    // live-before-ret entry. For an identity function the IR builder
-    // may emit either a `ret` directly or a `tail_call` of a value
-    // synthesized via param_get; either is a ret-equivalent
-    // terminator and gets its own snapshot. We don't pin the exact
-    // tag — the load-bearing assertion is that *some* live-before-ret
-    // entry contains an ARC-managed local that traces back to `h`.
-    try std.testing.expect(ownership.live_before_ret.count() >= 1);
-
-    // Every snapshot must be non-empty for an identity function,
-    // since the parameter `h` is live up to the function's exit.
-    var saw_non_empty = false;
-    var live_iter = ownership.live_before_ret.valueIterator();
-    while (live_iter.next()) |set_ptr| {
-        if (set_ptr.count() >= 1) saw_non_empty = true;
-    }
-    try std.testing.expect(saw_non_empty);
-}
-
-test "arc_liveness: live_before_ret records the case-aggregate flowing into ret" {
-    // Two branches that each return a distinct ARC-managed parameter.
-    // Zap's case-lowering allocates an aggregate dest local that both
-    // arms `share_value` into (consuming `x` and `y` at last-use along
-    // each arm); the post-case `ret` sees only the aggregate as live.
-    // The live-before-ret snapshot at the ret therefore contains
-    // exactly one ARC-managed local (the case aggregate) — the
-    // analyzer's `propagateReturnSourcesThroughAggregates` step is
-    // what later folds the underlying `x`/`y` arm locals into the
-    // return-source set. The two side-tables address different needs:
-    //   * `live_before_ret` answers "what is dataflow-live at the
-    //     terminator?" — the answer is the aggregate.
-    //   * `return_source_locals` answers "which underlying locals'
-    //     ownership flows through the aggregate to the caller?" —
-    //     that includes `x` and `y` after propagation.
-    const source =
-        \\pub struct Test {
-        \\  opaque Handle = String
-        \\
-        \\  pub fn pick(b :: Bool, x :: Handle, y :: Handle) -> Handle {
+        \\  pub fn run(b :: Bool, x :: Handle, y :: Handle) -> Handle {
         \\    case b {
         \\      true -> x
         \\      false -> y
         \\    }
         \\  }
         \\}
-    ;
-    var suite = try TestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const pick_func = suite.findFunctionByName("pick") orelse return error.MissingFunction;
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        pick_func,
-        suite.typeStore(),
-        defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    // At least one ret-equivalent terminator must have a snapshot,
-    // and at least one of those snapshots must contain at least one
-    // ARC-managed local (the aggregate). The exact count depends on
-    // the lowering shape; pinning the *non-empty* contract is the
-    // load-bearing assertion for downstream drop-insertion.
-    try std.testing.expect(ownership.live_before_ret.count() >= 1);
-    var saw_non_empty = false;
-    var live_iter = ownership.live_before_ret.valueIterator();
-    while (live_iter.next()) |set_ptr| {
-        if (set_ptr.count() >= 1) saw_non_empty = true;
-    }
-    try std.testing.expect(saw_non_empty);
-}
-
-test "arc_liveness: live_before_ret captures cond_return live set" {
-    // A multi-clause function lowers to a sequence of `cond_return`
-    // (or `switch_return`) instructions, each of which is a
-    // ret-equivalent terminator. Each terminator's live-before set
-    // should reflect the specific value being returned at that point.
-    const source =
-        \\pub struct Test {
-        \\  opaque Handle = String
-        \\
-        \\  pub fn first(h :: Handle, _g :: Handle) -> Handle { h }
-        \\  pub fn second(_h :: Handle, g :: Handle) -> Handle { g }
-        \\}
-    ;
-    var suite = try TestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const first_func = suite.findFunctionByName("first") orelse return error.MissingFunction;
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        first_func,
-        suite.typeStore(),
-        defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    // Whatever ret-equivalent terminator the IR builder emits for
-    // a single-clause function, there must be at least one snapshot,
-    // and it must contain at least one ARC-managed local (the
-    // returned parameter `h`).
-    try std.testing.expect(ownership.live_before_ret.count() >= 1);
-    var saw_non_empty = false;
-    var live_iter = ownership.live_before_ret.valueIterator();
-    while (live_iter.next()) |set_ptr| {
-        if (set_ptr.count() >= 1) saw_non_empty = true;
-    }
-    try std.testing.expect(saw_non_empty);
-}
-
-test "arc_liveness: live_before_ret populated for switch_return-shaped multi-clause" {
-    // Multi-clause Arc-typed functions can lower to `switch_return`
-    // (literal-dispatch) or to per-clause `cond_return` chains. In
-    // either case every ret-equivalent terminator instruction
-    // produces its own live-before snapshot. This test pins the
-    // invariant that *some* snapshot contains an ARC-managed local
-    // when the function returns one — without pinning the exact
-    // lowering shape, since the IR builder's choice of dispatch is
-    // an implementation detail.
-    const source =
-        \\pub struct Test {
-        \\  opaque Handle = String
-        \\
-        \\  pub fn pick(c :: i64, x :: Handle, y :: Handle) -> Handle {
-        \\    case c {
-        \\      0 -> x
-        \\      _ -> y
-        \\    }
-        \\  }
-        \\}
-    ;
-    var suite = try TestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const pick_func = suite.findFunctionByName("pick") orelse return error.MissingFunction;
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        pick_func,
-        suite.typeStore(),
-        defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    try std.testing.expect(ownership.live_before_ret.count() >= 1);
-    var saw_arc_local = false;
-    var live_iter = ownership.live_before_ret.valueIterator();
-    while (live_iter.next()) |set_ptr| {
-        if (set_ptr.count() >= 1) saw_arc_local = true;
-    }
-    try std.testing.expect(saw_arc_local);
-}
-
-test "arc_liveness: live_before_ret is empty/absent when no ARC locals are in scope" {
-    // A function with no ARC-managed locals must produce an
-    // ownership table whose `live_before_ret` is empty, since the
-    // analyzer short-circuits before running the dataflow when
-    // `arc_locals` is empty. This exercises the no-op contract from
-    // the field's docstring.
-    const source =
+        ,
         \\pub struct Test {
         \\  pub fn run(x :: i64) -> i64 {
         \\    x + (1 :: i64)
         \\  }
         \\}
-    ;
-    var suite = try TestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const run_func = suite.findFunctionByName("run") orelse return error.MissingFunction;
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        run_func,
-        suite.typeStore(),
-        defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(usize, 0), ownership.live_before_ret.count());
+    }) |source| {
+        var suite = try TestSuite.init(std.testing.allocator, source);
+        defer suite.deinit();
+        const function = @constCast(suite.findFunctionByName("run") orelse return error.MissingFunction);
+        {
+            var ownership = try computeArcOwnership(std.testing.allocator, function, suite.typeStore(), defaultArcManagedTypeId);
+            defer ownership.deinit(std.testing.allocator);
+            try @import("arc_ownership.zig").classifyAndNormalize(suite.arena.allocator(), function, &ownership, suite.typeStore());
+        }
+        var ownership = try computeArcOwnership(std.testing.allocator, function, suite.typeStore(), defaultArcManagedTypeId);
+        defer ownership.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), ownership.owned_at_ret.count());
+        try std.testing.expectEqual(@as(usize, 0), ownership.owned_at_arm_end.count());
+        try std.testing.expectEqual(@as(usize, 0), ownership.owned_at_case_break.count());
+    }
 }
 
-test "arc_liveness: live_before_ret keys all map to ret-equivalent terminator instructions" {
-    // Soundness invariant: every key in `live_before_ret` is the
-    // `InstructionId` of an instruction whose tag is one of the
-    // ret-equivalent terminators (`ret`, `cond_return`, `tail_call`,
-    // `switch_return`, `union_switch_return`). Walks the function's
-    // structural region tree using the same depth-first numbering as
-    // the analyzer and checks each recorded id.
-    const source =
-        \\pub struct Test {
-        \\  opaque Handle = String
-        \\
-        \\  pub fn id(h :: Handle) -> Handle { h }
-        \\}
-    ;
-    var suite = try TestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const id_func = suite.findFunctionByName("id") orelse return error.MissingFunction;
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        id_func,
-        suite.typeStore(),
-        defaultArcManagedTypeId,
-    );
+test "arc_liveness: what one way out of a function returns is left over on the other" {
+    // Each way returns one of the two values and has to release the other one.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const function = try functionOf(arena, &.{
+        .{ .const_string = .{ .dest = 0, .value = "first" } },
+        .{ .const_string = .{ .dest = 1, .value = "second" } },
+        .{ .const_bool = .{ .dest = 2, .value = true } },
+        .{ .guard_block = .{ .condition = 2, .body = &.{.{ .ret = .{ .value = 0 } }} } },
+        .{ .ret = .{ .value = 1 } },
+    }, &.{ .owned, .owned, .trivial });
+    var ownership = try computeArcOwnership(std.testing.allocator, &function, suite_dummy_type_store_for_h6, arc_managed_for_h6);
     defer ownership.deinit(std.testing.allocator);
 
-    // Build a map from InstructionId → tag using the same depth-first
-    // walk as the analyzer.
-    var id_to_tag: std.AutoHashMapUnmanaged(InstructionId, std.meta.Tag(ir.Instruction)) = .empty;
-    defer id_to_tag.deinit(std.testing.allocator);
-    const Walker = struct {
-        next_id: InstructionId = 0,
-        id_to_tag: *std.AutoHashMapUnmanaged(InstructionId, std.meta.Tag(ir.Instruction)),
-        allocator: std.mem.Allocator,
-        pending_error: ?error{OutOfMemory} = null,
+    // The body of the guard comes right behind the guard.
+    try expectLeftOver(&.{1}, ownership.owned_at_ret.get(4));
+    try expectLeftOver(&.{0}, ownership.owned_at_ret.get(5));
+}
 
-        fn walkFunction(self: *@This(), func: *const ir.Function) error{OutOfMemory}!void {
-            for (func.body) |block| try self.walkStream(block.instructions);
-        }
+test "arc_liveness: what one arm hands on is left over at the end of the other" {
+    // The inner arms both hand 0 on, so only the outer ones differ.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const inner: ir.Instruction = .{ .if_expr = .{
+        .dest = 3,
+        .condition = 2,
+        .then_instrs = &.{},
+        .then_result = 0,
+        .else_instrs = &.{},
+        .else_result = 0,
+    } };
+    const function = try functionOf(arena, &.{
+        .{ .const_string = .{ .dest = 0, .value = "first" } },
+        .{ .const_string = .{ .dest = 1, .value = "second" } },
+        .{ .const_bool = .{ .dest = 2, .value = true } },
+        .{ .if_expr = .{
+            .dest = 4,
+            .condition = 2,
+            .then_instrs = &.{inner},
+            .then_result = 3,
+            .else_instrs = &.{},
+            .else_result = 1,
+        } },
+        .{ .ret = .{ .value = 4 } },
+    }, &.{ .owned, .owned, .trivial, .owned, .owned });
+    var ownership = try computeArcOwnership(std.testing.allocator, &function, suite_dummy_type_store_for_h6, arc_managed_for_h6);
+    defer ownership.deinit(std.testing.allocator);
 
-        fn walkStream(self: *@This(), stream: []const ir.Instruction) error{OutOfMemory}!void {
-            for (stream) |*instr| {
-                const my_id = self.next_id;
-                self.next_id += 1;
-                try self.id_to_tag.put(self.allocator, my_id, std.meta.activeTag(instr.*));
-                try self.walkChildren(instr);
-            }
-        }
-
-        fn walkChildren(self: *@This(), instr: *const ir.Instruction) error{OutOfMemory}!void {
-            // Recurse via the canonical enumerator so this test walker
-            // cannot drift from the production traversal (it previously
-            // skipped `union_switch.else_instrs` — GAP-P1R2-02/FU-3).
-            // `forEachChildStream`'s callback is void-returning, so the
-            // OOM from the recursive `walkStream` is stashed and
-            // re-raised after the walk.
-            ir.forEachChildStream(instr, self, visitChildStream);
-            if (self.pending_error) |err| {
-                self.pending_error = null;
-                return err;
-            }
-        }
-
-        fn visitChildStream(self: *@This(), child: ir.ChildStream) void {
-            if (self.pending_error != null) return;
-            self.walkStream(child.stream) catch |err| {
-                self.pending_error = err;
-            };
-        }
-    };
-    var walker = Walker{
-        .id_to_tag = &id_to_tag,
-        .allocator = std.testing.allocator,
-    };
-    try walker.walkFunction(id_func);
-
-    var live_iter = ownership.live_before_ret.keyIterator();
-    while (live_iter.next()) |id_ptr| {
-        const tag = id_to_tag.get(id_ptr.*) orelse return error.IdNotFound;
-        const ok = tag == .ret or
-            tag == .cond_return or
-            tag == .tail_call or
-            tag == .switch_return or
-            tag == .union_switch_return;
-        try std.testing.expect(ok);
-    }
+    try expectLeftOver(&.{1}, ownership.owned_at_arm_end.get(ArcOwnership.armEndKey(3, 0)));
+    try expectLeftOver(&.{0}, ownership.owned_at_arm_end.get(ArcOwnership.armEndKey(3, 1)));
+    try std.testing.expectEqual(@as(usize, 2), ownership.owned_at_arm_end.count());
+    try std.testing.expectEqual(@as(usize, 0), ownership.owned_at_ret.count());
 }
 
 // ============================================================
@@ -6977,31 +5326,9 @@ fn functionContainsOptionalDispatch(
     return detector.seen;
 }
 
-test "arc_liveness: analyzer recurses into optional_dispatch arms without crashing (Phase D)" {
-    // Phase D (Phase 6 redux plan §3.D): the analyzer's
-    // the analyzer flatten traversal must enter both arm bodies of an
-    // `optional_dispatch` so every nested instruction — including
-    // ret-equivalent terminators like `tail_call` — receives an
-    // `InstructionId` and a `live_before_ret` snapshot.
-    //
-    // Without the Phase D recursion, an `optional_dispatch` whose
-    // struct arm is self-recursive (lowered by `containsTailCall`-
-    // detection into a `tail_call`) would never trigger the
-    // `snapshotLiveBeforeRet` call inside the arm — the snapshot
-    // is gated on `isReturnEquivalentTerminator(instr)` AND
-    // `processStream` having been entered for the enclosing stream;
-    // skipping the recursion skips both.
-    //
-    // The Zap source below has two clauses:
-    //   - `process(nil, h)` → returns `h`.
-    //   - `process(_n :: Node, h)` → recurses on `nil` (always
-    //      reaches the base case after one step). The struct arm's
-    //      body is `Test.process(nil, h)` — a self-recursive call
-    //      lowered to a `tail_call` in IR.
-    // The IR builder synthesises an `optional_dispatch` with a
-    // `tail_call` inside the struct arm body. Phase D guarantees
-    // the analyzer records a `live_before_ret` snapshot at that
-    // tail_call.
+test "arc_liveness: the analyzer numbers every instruction in both arms of an optional_dispatch" {
+    // The second clause calls the function itself, so the arm for a payload
+    // ends in a `tail_call`.
     const source =
         \\pub struct Test {
         \\  opaque Handle = String
@@ -7017,13 +5344,7 @@ test "arc_liveness: analyzer recurses into optional_dispatch arms without crashi
     defer suite.deinit();
 
     const process_func = suite.findFunctionByName("process") orelse return error.MissingFunction;
-    if (!try functionContainsOptionalDispatch(std.testing.allocator, process_func)) {
-        // The IR builder declined to emit `optional_dispatch`. Phase
-        // D's recursion structure is correctness-preserving on every
-        // shape, but the load-bearing assertion needs the shape to
-        // be present.
-        return;
-    }
+    try std.testing.expect(try functionContainsOptionalDispatch(std.testing.allocator, process_func));
 
     var ownership = try computeArcOwnership(
         std.testing.allocator,
@@ -7033,148 +5354,16 @@ test "arc_liveness: analyzer recurses into optional_dispatch arms without crashi
     );
     defer ownership.deinit(std.testing.allocator);
 
-    // Walk every instruction (forEachInstruction recurses into
-    // optional_dispatch as of Phase D) using the analyzer's depth-
-    // first numbering scheme. Map ids to (a) whether the
-    // instruction is a ret-equivalent terminator and (b) whether
-    // it lives inside an optional_dispatch arm body. The
-    // load-bearing Phase D invariant: at least one instruction
-    // lives inside optional_dispatch arms (proving the recursion
-    // structurally fired) AND every `live_before_ret` key maps to
-    // a ret-equivalent terminator (proving the analyzer's
-    // analyzer flatten traversal numbering remained consistent under the
-    // new recursion).
-    var id_to_is_term: std.AutoHashMapUnmanaged(InstructionId, bool) = .empty;
-    defer id_to_is_term.deinit(std.testing.allocator);
-    const Walker = struct {
-        next_id: InstructionId = 0,
-        id_to_is_term: *std.AutoHashMapUnmanaged(InstructionId, bool),
-        allocator: std.mem.Allocator,
-        instructions_inside_optional: usize = 0,
-        depth_in_optional: usize = 0,
-        pending_error: ?error{OutOfMemory} = null,
+    const Counter = struct {
+        instructions: usize = 0,
 
-        fn walkFunction(self: *@This(), func: *const ir.Function) error{OutOfMemory}!void {
-            for (func.body) |block| try self.walkStream(block.instructions);
-        }
-
-        fn walkStream(self: *@This(), stream: []const ir.Instruction) error{OutOfMemory}!void {
-            for (stream) |*instr| {
-                const my_id = self.next_id;
-                self.next_id += 1;
-                const is_term = isReturnEquivalentTerminator(instr.*);
-                try self.id_to_is_term.put(self.allocator, my_id, is_term);
-                if (self.depth_in_optional > 0) {
-                    self.instructions_inside_optional += 1;
-                }
-                try self.walkChildren(instr);
-            }
-        }
-
-        fn walkChildren(self: *@This(), instr: *const ir.Instruction) error{OutOfMemory}!void {
-            // Recurse via the canonical enumerator so this test walker
-            // cannot drift from the production traversal (it previously
-            // skipped `union_switch.else_instrs` — GAP-P1R2-02/FU-3).
-            // `forEachChildStream` yields exactly both arm bodies of an
-            // `optional_dispatch`, so bumping `depth_in_optional` around
-            // the whole walk reproduces the old per-arm wrapping exactly.
-            const in_optional = instr.* == .optional_dispatch;
-            if (in_optional) self.depth_in_optional += 1;
-            ir.forEachChildStream(instr, self, visitChildStream);
-            if (in_optional) self.depth_in_optional -= 1;
-            if (self.pending_error) |err| {
-                self.pending_error = null;
-                return err;
-            }
-        }
-
-        fn visitChildStream(self: *@This(), child: ir.ChildStream) void {
-            if (self.pending_error != null) return;
-            self.walkStream(child.stream) catch |err| {
-                self.pending_error = err;
-            };
+        fn visit(counter: *@This(), _: *const ir.Instruction) void {
+            counter.instructions += 1;
         }
     };
-    var walker = Walker{
-        .id_to_is_term = &id_to_is_term,
-        .allocator = std.testing.allocator,
-    };
-    try walker.walkFunction(process_func);
-
-    // Pre-condition: at least one instruction must live inside
-    // the optional_dispatch arms. Without Phase D's recursion, the
-    // walker would also skip them (it mirrors the analyzer's
-    // structure exactly), so the precondition would be unsatisfiable
-    // — but we'd never reach here because the analyzer would
-    // produce *fewer* records than the walker's count and the
-    // soundness check below would trip.
-    try std.testing.expect(walker.instructions_inside_optional >= 1);
-
-    // Soundness invariant: every `live_before_ret` key must map to
-    // a ret-equivalent terminator. The analyzer's depth-first
-    // numbering matches the walker above, so the mapping is
-    // direct. Without Phase D, the analyzer would assign FEWER ids
-    // than the walker would — keys for instructions outside
-    // optional_dispatch would still match (since their numbering
-    // is unaffected), but the walker would assert IDs the analyzer
-    // never assigned. Phase D's recursion ensures the numbering
-    // stays consistent end-to-end.
-    var live_iter = ownership.live_before_ret.keyIterator();
-    while (live_iter.next()) |id_ptr| {
-        const is_term = id_to_is_term.get(id_ptr.*) orelse return error.IdNotFound;
-        try std.testing.expect(is_term);
-    }
-}
-
-test "arc_liveness: deeply nested case recursion is depth-uniform (Phase D)" {
-    // Phase D (Phase 6 redux plan §3.D): the analyzer must visit
-    // every level of nesting uniformly. Today this works for
-    // case/switch combinations; this test pins that invariant.
-    // Combining it with the optional_dispatch test above guarantees
-    // that the recursion structure is uniform across every IR shape.
-    const source =
-        \\pub struct Test {
-        \\  opaque Handle = String
-        \\
-        \\  pub fn pick(outer :: Bool, inner :: Bool, x :: Handle, y :: Handle) -> Handle {
-        \\    case outer {
-        \\      true ->
-        \\        case inner {
-        \\          true -> x
-        \\          false -> x
-        \\        }
-        \\      false ->
-        \\        case inner {
-        \\          true -> y
-        \\          false -> y
-        \\        }
-        \\    }
-        \\  }
-        \\}
-    ;
-    var suite = try TestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const pick_func = suite.findFunctionByName("pick") orelse return error.MissingFunction;
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        pick_func,
-        suite.typeStore(),
-        defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    // The function returns one of two ARC-managed locals via deeply-
-    // nested if + case structure. The analyzer must reach every
-    // ret-equivalent terminator and produce non-empty live snapshots
-    // for each.
-    try std.testing.expect(ownership.live_before_ret.count() >= 1);
-    var saw_arc_local = false;
-    var live_iter = ownership.live_before_ret.valueIterator();
-    while (live_iter.next()) |set_ptr| {
-        if (set_ptr.count() >= 1) saw_arc_local = true;
-    }
-    try std.testing.expect(saw_arc_local);
+    var counter = Counter{};
+    try ir.forEachInstruction(std.testing.allocator, process_func, &counter, Counter.visit);
+    try std.testing.expectEqual(counter.instructions, ownership.record_count.?);
 }
 
 test "arc_liveness: Phase H.6 — multiple param_get of same .owned slot share one +1" {
@@ -7228,7 +5417,7 @@ test "arc_liveness: Phase H.6 — multiple param_get of same .owned slot share o
     //   [2] call_named "borrow_call" args=[%2] dest=%3 -- borrow
     //   [3] release %2                   -- drops the share's +1
     //   [4] param_get %4 = param[0]      -- SECOND alias of slot 0
-    //   [5] ret %4
+    //   [5] ret
     //
     // Liveness tracks slot 0's single +1 across the function. The
     // pre-fix dataflow set BOTH `%1` and `%4`'s owns bits; the snapshot
@@ -7246,7 +5435,7 @@ test "arc_liveness: Phase H.6 — multiple param_get of same .owned slot share o
     } };
     stream[3] = .{ .release = .{ .value = 2 } };
     stream[4] = .{ .param_get = .{ .dest = 4, .index = 0 } };
-    stream[5] = .{ .ret = .{ .value = 4 } };
+    stream[5] = .{ .ret = .{ .value = null } };
 
     const blocks = try arena.alloc(ir.Block, 1);
     blocks[0] = .{ .label = 0, .instructions = stream };
@@ -7299,10 +5488,8 @@ test "arc_liveness: Phase H.6 — multiple param_get of same .owned slot share o
     );
     defer ownership.deinit(std.testing.allocator);
 
-    // Probe the `owned_at_ret` snapshot at the `ret` instruction. With
-    // the fix, the snapshot has exactly ONE entry for slot 0 (either
-    // `%1` or `%4`, but not both). Without the fix, it has BOTH.
-    // Walk the snapshot and count slot-0 aliases.
+    // The function returns nothing, so the slot's one reference is left over
+    // -- under one of its two names, not under both.
     var slot0_count: u32 = 0;
     var owned_iter = ownership.owned_at_ret.valueIterator();
     while (owned_iter.next()) |set_ptr| {
@@ -7383,9 +5570,9 @@ test "arc_liveness: param_get after owned-slot consume is non-owning" {
     );
     defer ownership.deinit(std.testing.allocator);
 
-    try std.testing.expect(ownership.non_owning_param_refetches.contains(3));
-    const tail_owned = ownership.owned_at_ret.get(5) orelse return error.MissingTailSnapshot;
-    try std.testing.expect(!tail_owned.contains(3));
+    // The tail call takes the moved list over, and the refetched name owns
+    // nothing.
+    try std.testing.expectEqual(@as(usize, 0), ownership.owned_at_ret.count());
 }
 
 test "arc_liveness: flat case_block keeps branch-owned locals out of outer ret" {
@@ -7449,17 +5636,7 @@ test "arc_liveness: flat case_block keeps branch-owned locals out of outer ret" 
     );
     defer ownership.deinit(std.testing.allocator);
 
-    var outer_ret_has_case_dest = false;
-    var outer_ret_has_branch_local = false;
-    var owned_ret_iter = ownership.owned_at_ret.valueIterator();
-    while (owned_ret_iter.next()) |set_ptr| {
-        if (set_ptr.contains(1)) outer_ret_has_case_dest = true;
-        if (set_ptr.contains(2) or set_ptr.contains(3) or set_ptr.contains(4)) {
-            outer_ret_has_branch_local = true;
-        }
-    }
-    try std.testing.expect(outer_ret_has_case_dest);
-    try std.testing.expect(!outer_ret_has_branch_local);
+    try std.testing.expectEqual(@as(usize, 0), ownership.owned_at_ret.count());
 
     var case_break_releases_temp = false;
     var case_break_releases_result = false;
@@ -7574,19 +5751,12 @@ test "arc_liveness: Phase 2.7 ignores non-ARC aggregate without ARC-managed extr
 }
 
 test "arc_liveness: switch_return arm-local struct_init return value enters return_source_locals" {
-    // Regression test for commit `1e73e66`: `applySpecialization`
-    // handles `.switch_return` by iterating every arm's
-    // `return_value`. When an arm body builds a fresh `struct_init`
-    // and the switch_return's arm marks that dest as `return_value`,
-    // the local is at last-use at the switch_return instruction (the
-    // struct's only reader is the implicit return) and
-    // `canElideReturnSource` accepts it (the local was NOT loaded
-    // from a borrowed param), so the dest must be added to
-    // `return_source_locals`. Without this, the function-epilogue
-    // retain-on-ret fires while the (no-op) release at the parent
-    // level fires against an unset slot — exactly the +1-per-return
-    // leak that binarytrees' `make` exhibited at 7.1 GB peak RSS
-    // pre-fix.
+    // Regression test for commit `1e73e66`: an arm body builds a
+    // fresh `struct_init`, which the arm of the switch_return returns.
+    // The caller takes its reference over, so the dest must be in
+    // `return_source_locals`. Otherwise it is retained on return as if
+    // it were borrowed — exactly the +1-per-return leak that
+    // binarytrees' `make` exhibited at 7.1 GB peak RSS.
     var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_obj.deinit();
     const arena = arena_obj.allocator();
@@ -7671,10 +5841,7 @@ test "arc_liveness: switch_return arm-local struct_init return value enters retu
     );
     defer ownership.deinit(std.testing.allocator);
 
-    // Pre-fix (before commit 1e73e66): `return_source_locals` was
-    // empty for switch_return arms because `applySpecialization`
-    // handled only `.ret` and `.cond_return`. Post-fix: both arm
-    // returns (%2 and %4) enter `return_source_locals`.
+    // Both arm returns (%2 and %4) enter `return_source_locals`.
     try std.testing.expect(ownership.return_source_locals.contains(2));
     try std.testing.expect(ownership.return_source_locals.contains(4));
 }

@@ -1009,14 +1009,10 @@ pub const ZirDriver = struct {
     skip_next_ret_local: ?ir.LocalId = null,
     /// Analysis results from the escape/region/ARC pipeline.
     analysis_context: ?*const @import("escape_lattice.zig").AnalysisContext = null,
-    /// Per-function ARC ownership tables produced by Phase 4 of the
-    /// k-nucleotide RSS gap implementation plan. Each entry maps a
-    /// `FunctionId` to the function's `ArcOwnership` table; lookup
-    /// happens during `begin_function` so that the function's
-    /// `return_source_locals` can be replayed into
-    /// `arc_returned_locals`. The table itself is owned by the caller
-    /// of `buildAndInject` (the compiler pipeline) — the driver only
-    /// borrows it.
+    /// The ARC ownership table of each function, whose
+    /// `arc_managed_locals` tells the driver which locals hold counted
+    /// values. The caller of `buildAndInject` (the compiler pipeline)
+    /// owns the tables; the driver only borrows them.
     arc_ownership: ?*const @import("arc_liveness.zig").ProgramArcOwnership = null,
     /// Memory Manager ABI v1.0 capability bitmask declared by the
     /// active manager (see `docs/memory-manager-abi.md` section 7).
@@ -1088,10 +1084,6 @@ pub const ZirDriver = struct {
     /// must skip its decrement too — emitting an unpaired release would
     /// destroy a refcount that was never bumped, causing double-free.
     arc_share_skipped: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
-    /// Locals that are the source of a `ret` instruction; ownership
-    /// flows to the caller's return slot, so the callee's scope-exit
-    /// release is suppressed. Populated by phase 5.
-    arc_returned_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
     /// Set of every ARC-managed local in the currently-emitting
     /// function. Mirrored from `ArcOwnership.arc_managed_locals` at
     /// `emitFunction` start. Consulted by `shouldSkipArc` to enforce
@@ -1188,7 +1180,6 @@ pub const ZirDriver = struct {
         self.case_exit_blocks.deinit(self.allocator);
         self.closure_function_map.deinit(self.allocator);
         self.arc_share_skipped.deinit(self.allocator);
-        self.arc_returned_locals.deinit(self.allocator);
         self.arc_managed_locals.deinit(self.allocator);
         self.aggregate_component_original_refs.deinit(self.allocator);
         self.param_derived_closure_locals.deinit(self.allocator);
@@ -1278,37 +1269,12 @@ pub const ZirDriver = struct {
         return try builder.encode();
     }
 
-    /// Mark a local whose ownership was transferred into the function's
-    /// return slot. The matching scope-exit release for this local
-    /// must be suppressed because the caller now owns the value.
-    /// Phase 5 wires the call site that populates this set; phase 3
-    /// introduces the marker so the release filter is symmetric and
-    /// downstream phases only have to add the producer, not the seam.
-    pub fn markReturned(self: *ZirDriver, local: ir.LocalId) !void {
-        try self.arc_returned_locals.put(self.allocator, local, {});
-    }
-
-    /// True when a `.release` IR instruction targeting `local` should
-    /// be suppressed by the lowering. Two causes, both of which leave
-    /// the value's refcount unchanged from the caller's perspective:
-    ///   1. Escape analysis decided the matching `share_value` retain
-    ///      was unnecessary — `arc_share_skipped`.
-    ///   2. The local is the source of the function's `ret`, so
-    ///      ownership flows to the caller — `arc_returned_locals`.
-    ///
-    /// Note: `share_value(.consume)` is NOT a release-suppression
-    /// cause. Consume mode is purely an "elide the retain" optimization
-    /// for the caller-side share — it relies on the source local being
-    /// at its last use so no extra refcount bump is needed. The
-    /// post-call `.release` IR instruction targeting the per-call
-    /// shared dest local must still fire so that the cell's refcount
-    /// is decremented; the callee borrows the value but does not
-    /// consume it. Suppressing the post-call release here would leak
-    /// the cell on every consume-mode share. (See the consume-mode
-    /// branch in the share_value lowering for the full reasoning.)
-    pub fn isReleaseSuppressed(self: *const ZirDriver, local: ir.LocalId) bool {
-        return self.arc_share_skipped.contains(local) or
-            self.arc_returned_locals.contains(local);
+    /// True when a `.release` of `local` has nothing to release, because the
+    /// matching retain was not emitted: escape analysis found that it was not
+    /// needed. Every other release in the IR is emitted; drop insertion has
+    /// put each where a reference has to be given back.
+    fn isReleaseSuppressed(self: *const ZirDriver, local: ir.LocalId) bool {
+        return self.arc_share_skipped.contains(local);
     }
 
     /// Cancel the provisional `arc_share_skipped` release-suppression for a
@@ -1373,7 +1339,7 @@ pub const ZirDriver = struct {
     /// Returns `true` when the active manager declares `REFCOUNT_V1`
     /// and refcount-aware instructions should be emitted at retain /
     /// release / freeAny / prepareReleaseAny / destroyPreparedAny /
-    /// resetAny / reuseAllocByType / noteConsume / noteReturnElision
+    /// resetAny / reuseAllocByType / noteConsume
     /// call sites.
     ///
     /// Call this from emission sites that aren't already routed through
@@ -6286,30 +6252,12 @@ pub const ZirDriver = struct {
         // them here so a previous function's local id can never alias
         // into this function's release-emission filter.
         self.arc_share_skipped.clearRetainingCapacity();
-        self.arc_returned_locals.clearRetainingCapacity();
         self.arc_managed_locals.clearRetainingCapacity();
         self.aggregate_component_original_refs.clearRetainingCapacity();
-        // Phase 4 of the k-nucleotide RSS gap implementation plan:
-        // when the IR-lowering phase produced an ARC ownership table
-        // for this function, replay its `return_source_locals` into
-        // `arc_returned_locals` here so the existing
-        // `isReleaseSuppressed` filter elides the scope-exit release
-        // for any local whose ownership flowed into the function's
-        // return slot. The set is part of the per-function arc
-        // bookkeeping cleared immediately above, so there is no
-        // chance of cross-function bleed.
-        //
-        // The same fan-out also seeds `arc_managed_locals` from the
-        // ownership table's `arc_managed_locals` field so
-        // `shouldSkipArc` can enforce the soundness invariant that
-        // ARC-managed locals are never stack-eligible — see the
-        // field doc on `arc_managed_locals` for the full reasoning.
+        // `shouldSkipArc` must know the counted locals: they are never
+        // stack-eligible (see the field doc on `arc_managed_locals`).
         if (self.arc_ownership) |ownership| {
             if (ownership.get(func.id)) |fn_ownership| {
-                var ret_it = fn_ownership.return_source_locals.keyIterator();
-                while (ret_it.next()) |local_id_ptr| {
-                    try self.markReturned(local_id_ptr.*);
-                }
                 var arc_it = fn_ownership.arc_managed_locals.keyIterator();
                 while (arc_it.next()) |local_id_ptr| {
                     try self.arc_managed_locals.put(self.allocator, local_id_ptr.*, {});
@@ -11198,46 +11146,7 @@ pub const ZirDriver = struct {
                 }
             },
             .release => |rel| {
-                if (rel.kind != .aggregate_component and self.isReleaseSuppressed(rel.value)) {
-                    // The matching retain was either skipped (escape
-                    // analysis), elided because ownership transferred to
-                    // a callee (consume mode — phase 4), or elided
-                    // because ownership flowed into the function's
-                    // return slot (return-source elision — phase 5).
-                    // Suppress the release to keep the pair balanced.
-                    //
-                    // Phase 5: when the elision is specifically due to
-                    // return-source ownership transfer, emit a ZIR call
-                    // to `ArcRuntime.noteReturnElision` so the runtime
-                    // `arc_return_elisions_total` counter is bumped at
-                    // the program point where the release would have
-                    // been emitted. Mirrors how `noteConsume` is wired
-                    // from the share_value(.consume) lowering: one call
-                    // per elided release. The three suppression causes
-                    // are disjoint by construction (escape analysis
-                    // operates over `dest` locals while consume/return
-                    // operate over `source`/`ret-value` locals; the
-                    // analyzer's `checkSoundness` further asserts
-                    // consume and return are disjoint), so no double-
-                    // counting is possible.
-                    if (self.arc_returned_locals.contains(rel.value) and self.shouldEmitRefcountOps()) {
-                        // Phase 6 elision: the `noteReturnElision`
-                        // counter belongs to the refcount instrumentation
-                        // pathway; under a non-REFCOUNT_V1 manager there
-                        // are no releases to elide and the counter is
-                        // not maintained.
-                        const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
-                        if (rt_import == error_ref) return error.EmitFailed;
-                        const arc_runtime = emitRuntimeNamespaceField(self.handle, rt_import, runtime_ns.arc_runtime);
-                        if (arc_runtime == error_ref) return error.EmitFailed;
-                        const note_return_fn = zir_builder_emit_field_val(self.handle, arc_runtime, "noteReturnElision", 17);
-                        if (note_return_fn == error_ref) return error.EmitFailed;
-                        const args = [_]u32{};
-                        const note_return_ref = zir_builder_emit_call_ref(self.handle, note_return_fn, &args, 0);
-                        if (note_return_ref == error_ref) return error.EmitFailed;
-                    }
-                    return;
-                }
+                if (rel.kind != .aggregate_component and self.isReleaseSuppressed(rel.value)) return;
                 // Phase 1.2.5.d / G-box: protocol-existential drops route
                 // through the per-protocol synthetic `<Protocol>VTable.drop(box)`
                 // helper rather than the generic `releaseAny` dispatcher.
@@ -16650,20 +16559,7 @@ fn findFieldDef(struct_def: ir.StructDef, name: []const u8) ?ir.StructFieldDef {
     return null;
 }
 
-// ============================================================
-// Release-suppression bookkeeping tests
-//
-// These tests pin the lifecycle and contract of the two release-
-// suppression sets (`arc_share_skipped`, `arc_returned_locals`)
-// without depending on the C-ABI ZIR-emit path. Consume mode is
-// NOT a release-suppression cause — see the consume-mode branch in
-// `share_value` lowering for the design rationale (callees borrow,
-// they don't consume; suppressing the post-call release would leak
-// the cell). Consume's only effect on lowering is "skip the retain
-// at the share site"; the post-call release fires normally.
-// ============================================================
-
-test "ZirDriver: release-suppression sets default to empty" {
+test "ZirDriver.isReleaseSuppressed: only a release whose retain was skipped" {
     var driver = ZirDriver{
         .handle = undefined,
         .local_refs = .empty,
@@ -16671,87 +16567,12 @@ test "ZirDriver: release-suppression sets default to empty" {
         .allocator = std.testing.allocator,
         .program = null,
     };
-    defer {
-        driver.arc_share_skipped.deinit(driver.allocator);
-        driver.arc_returned_locals.deinit(driver.allocator);
-    }
+    defer driver.arc_share_skipped.deinit(driver.allocator);
 
-    try std.testing.expectEqual(@as(u32, 0), driver.arc_share_skipped.size);
-    try std.testing.expectEqual(@as(u32, 0), driver.arc_returned_locals.size);
-    try std.testing.expect(!driver.isReleaseSuppressed(0));
-    try std.testing.expect(!driver.isReleaseSuppressed(1234));
-}
-
-test "ZirDriver.markReturned populates arc_returned_locals" {
-    var driver = ZirDriver{
-        .handle = undefined,
-        .local_refs = .empty,
-        .param_refs = .empty,
-        .allocator = std.testing.allocator,
-        .program = null,
-    };
-    defer {
-        driver.arc_share_skipped.deinit(driver.allocator);
-        driver.arc_returned_locals.deinit(driver.allocator);
-    }
-
-    try driver.markReturned(7);
-    try std.testing.expect(driver.arc_returned_locals.contains(7));
-    try std.testing.expect(!driver.arc_returned_locals.contains(8));
-}
-
-test "ZirDriver.isReleaseSuppressed reports either of the two causes" {
-    var driver = ZirDriver{
-        .handle = undefined,
-        .local_refs = .empty,
-        .param_refs = .empty,
-        .allocator = std.testing.allocator,
-        .program = null,
-    };
-    defer {
-        driver.arc_share_skipped.deinit(driver.allocator);
-        driver.arc_returned_locals.deinit(driver.allocator);
-    }
-
-    // Escape-analysis cause.
+    try std.testing.expect(!driver.isReleaseSuppressed(100));
     try driver.arc_share_skipped.put(driver.allocator, 100, {});
     try std.testing.expect(driver.isReleaseSuppressed(100));
-
-    // Return-source cause.
-    try driver.markReturned(102);
-    try std.testing.expect(driver.isReleaseSuppressed(102));
-
-    // Locals not in any set are not suppressed.
     try std.testing.expect(!driver.isReleaseSuppressed(103));
-}
-
-test "ZirDriver.isReleaseSuppressed: causes are independent" {
-    // Pinning the contract that the two causes are distinct sets:
-    // a local marked as a return source must NOT trip the share-
-    // skipped check, and vice versa. Escape elision (low-level
-    // physical optimization on the dest) and return-source ownership
-    // transfer (semantic, on the source) target different IR locals
-    // in normal code; encoding them as disjoint sets keeps the
-    // diagnostic trail clean.
-    var driver = ZirDriver{
-        .handle = undefined,
-        .local_refs = .empty,
-        .param_refs = .empty,
-        .allocator = std.testing.allocator,
-        .program = null,
-    };
-    defer {
-        driver.arc_share_skipped.deinit(driver.allocator);
-        driver.arc_returned_locals.deinit(driver.allocator);
-    }
-
-    try driver.arc_share_skipped.put(driver.allocator, 50, {});
-    try std.testing.expect(driver.arc_share_skipped.contains(50));
-    try std.testing.expect(!driver.arc_returned_locals.contains(50));
-
-    try driver.markReturned(51);
-    try std.testing.expect(driver.arc_returned_locals.contains(51));
-    try std.testing.expect(!driver.arc_share_skipped.contains(51));
 }
 
 test "ZirDriver.unmarkShareSkippedForClone clears provisional suppression only under clone-on-share" {
@@ -16889,7 +16710,6 @@ test "ZirDriver.shouldSkipArc returns true unconditionally under declared_caps=0
     };
     defer {
         driver.arc_share_skipped.deinit(driver.allocator);
-        driver.arc_returned_locals.deinit(driver.allocator);
         driver.arc_managed_locals.deinit(driver.allocator);
     }
 
@@ -16942,7 +16762,6 @@ test "ZirDriver.shouldSkipArc respects local state under REFCOUNT_V1" {
     };
     defer {
         driver.arc_share_skipped.deinit(driver.allocator);
-        driver.arc_returned_locals.deinit(driver.allocator);
         driver.arc_managed_locals.deinit(driver.allocator);
     }
 
