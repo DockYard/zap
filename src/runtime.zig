@@ -12781,8 +12781,8 @@ pub const ArcRuntime = struct {
     /// union must become a no-op when that invocation carries a scalar member.
     /// Keeping this check inside the generic runtime boundary makes retain and
     /// release total over every canonical union member without pretending that
-    /// a scalar is an ARC cell.
-    fn isArcDispatchPointer(comptime T: type) bool {
+    /// a scalar is an ARC cell. A pointer to a function is no ARC cell either.
+    pub fn isArcDispatchPointer(comptime T: type) bool {
         if (comptime pointerChildIsErasedOpaque(T)) return false;
         const pointer_info = switch (@typeInfo(T)) {
             .optional => |optional_info| switch (@typeInfo(optional_info.child)) {
@@ -12840,7 +12840,7 @@ pub const ArcRuntime = struct {
         if (comptime pointerChildIsErasedOpaque(FieldType)) return false;
         return switch (@typeInfo(FieldType)) {
             .optional => |opt| fieldTypeHasArcChild(opt.child),
-            .pointer => |p| p.size == .one,
+            .pointer => isArcDispatchPointer(FieldType),
             // A by-value aggregate field (a nested struct, or a
             // `union(enum)` like `Option(<protocol>)`) needs walking when
             // any of its own fields/variants carry an Arc child.
@@ -13575,7 +13575,7 @@ pub const ArcRuntime = struct {
                 }
             },
             .pointer => |p| {
-                if (p.size == .one) {
+                if (comptime isArcDispatchPointer(FieldType)) {
                     if (comptime hasInlineArcHeader(p.child)) {
                         // An inline-header List/Map-class cell (a captured
                         // `List(t)` / `Map(k, v)`, or a cell stored into a struct
@@ -14007,7 +14007,7 @@ pub const ArcRuntime = struct {
                 if (value) |inner| releaseFieldChildAny(opt.child, allocator, inner);
             },
             .pointer => |p| {
-                if (p.size == .one) {
+                if (comptime isArcDispatchPointer(FieldType)) {
                     releaseArcAny(p.child, allocator, @constCast(value));
                 }
             },
@@ -14092,7 +14092,7 @@ pub const ArcRuntime = struct {
                 // already excludes it, so this is reached only via a
                 // direct recursive call); skip it rather than instantiate
                 // the uninstantiable `releaseArcAny(anyopaque)`.
-                if (comptime p.size == .one and p.child != anyopaque) {
+                if (comptime isArcDispatchPointer(T)) {
                     releaseArcAny(p.child, allocator, @constCast(slot.*));
                     if (comptime !hasInlineArcHeader(p.child)) {
                         // An indirect-storage (side-table) cell is eagerly freed
@@ -14197,7 +14197,7 @@ pub const ArcRuntime = struct {
                 if (value) |inner| retainFieldChildAny(opt.child, inner);
             },
             .pointer => |p| {
-                if (p.size == .one) {
+                if (comptime isArcDispatchPointer(FieldType)) {
                     // Struct/aggregate field deep-retain represents a
                     // genuine new persistent owner of the inner ARC
                     // value (the parent aggregate). Route through the
@@ -16940,7 +16940,7 @@ pub fn List(comptime T: type) type {
                     if (value) |inner| releaseElementShape(opt.child, inner, allocator);
                 },
                 .pointer => |p| {
-                    if (p.size == .one) {
+                    if (comptime ArcRuntime.isArcDispatchPointer(ElemT)) {
                         ArcRuntime.releaseArcAny(p.child, allocator, @constCast(value));
                     }
                 },
@@ -16961,7 +16961,7 @@ pub fn List(comptime T: type) type {
                     if (value) |inner| retainElementShape(opt.child, inner);
                 },
                 .pointer => |p| {
-                    if (p.size == .one) {
+                    if (comptime ArcRuntime.isArcDispatchPointer(ElemT)) {
                         ArcRuntime.retainAnyPersistent(@as(*const p.child, @constCast(value)));
                     }
                 },
@@ -26265,7 +26265,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
                     if (value) |inner| releaseAnyShape(opt.child, inner, allocator);
                 },
                 .pointer => |p| {
-                    if (p.size == .one) {
+                    if (comptime ArcRuntime.isArcDispatchPointer(T)) {
                         ArcRuntime.releaseArcAny(p.child, allocator, @constCast(value));
                     }
                 },
@@ -26286,7 +26286,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
                     if (value) |inner| retainAnyShape(opt.child, inner);
                 },
                 .pointer => |p| {
-                    if (p.size == .one) {
+                    if (comptime ArcRuntime.isArcDispatchPointer(T)) {
                         ArcRuntime.retainAnyPersistent(@as(*const p.child, @constCast(value)));
                     }
                 },
@@ -30483,6 +30483,24 @@ test "ArcRuntime.releaseAny invokes per-type deep-walk on the zero-transition" {
     // Second release decrements 1 -> 0; the manager invokes deep_walk
     // (no children for i64) and returns the slot to the slab pool.
     ArcRuntime.releaseAny(alloc, val);
+}
+
+test "a function beside a list in a tuple is no counted part of it" {
+    const Items = List(i64);
+    const Functions = struct {
+        fn double(value: i64) i64 {
+            return 2 * value;
+        }
+    };
+    const items = Items.push(Items.empty(), 7);
+    const pair: struct { ?*const Items, *const fn (i64) i64 } = .{ items, &Functions.double };
+
+    ArcRuntime.retainAnyPersistent(pair);
+    try std.testing.expectEqual(@as(u32, 2), ArcRuntime.refCountAny(items));
+    ArcRuntime.releaseAny(std.testing.allocator, pair);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+    try std.testing.expectEqual(@as(i64, 14), pair[1](Items.get(items, 0)));
+    ArcRuntime.releaseAny(std.testing.allocator, pair);
 }
 
 test "Phase 4 ABI: ARC manager is bound by default in test builds" {
