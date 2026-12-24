@@ -1528,7 +1528,6 @@ fn cloneInstruction(allocator: std.mem.Allocator, instruction: Instruction) Clon
             .dest = value.dest,
             .elements = try clonePlainSlice(LocalId, allocator, value.elements),
             .component_types = if (value.component_types) |types| try cloneZigTypeSlice(allocator, types) else null,
-            .reuse_token = value.reuse_token,
         } },
         .list_init => |value| .{ .list_init = .{
             .dest = value.dest,
@@ -2081,13 +2080,6 @@ pub const AggregateInit = struct {
     /// like `{Atom, Term}`) wrap concrete element values via `Term.from`.
     /// `null` for tuples where component types are not statically known.
     component_types: ?[]const ZigType = null,
-    /// Perceus reuse: when set, this tuple is constructed by reusing the
-    /// allocation referenced by the token's LocalId rather than allocating
-    /// fresh. The token is produced by a preceding `.reset` IR instruction
-    /// whose `dest` matches this value. `arc_materialize.materializeReusePairs`
-    /// sets this field when the Perceus analyzer paired this construction
-    /// site with an upstream deconstruction site.
-    reuse_token: ?LocalId = null,
 };
 
 pub const MapInit = struct {
@@ -2106,7 +2098,12 @@ pub const StructInit = struct {
     dest: LocalId,
     type_name: []const u8,
     fields: []const StructFieldInit,
-    /// Perceus reuse: see `AggregateInit.reuse_token` for the contract.
+    /// Perceus reuse: when set, this struct is constructed by reusing the
+    /// allocation referenced by the token's LocalId rather than allocating
+    /// fresh. The token is produced by a preceding `.reset` IR instruction
+    /// whose `dest` matches this value. `arc_materialize.materializeReusePairs`
+    /// sets this field when the Perceus analyzer paired this construction
+    /// site with an upstream deconstruction site.
     reuse_token: ?LocalId = null,
 };
 
@@ -2388,7 +2385,7 @@ pub const UnionInit = struct {
     union_type: []const u8,
     variant_name: []const u8,
     value: LocalId,
-    /// Perceus reuse: see `AggregateInit.reuse_token` for the contract.
+    /// Perceus reuse: see `StructInit.reuse_token` for the contract.
     reuse_token: ?LocalId = null,
 };
 

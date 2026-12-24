@@ -196,11 +196,10 @@ pub fn materializeAnalysisArcOps(
     }
 
     // Rewrite each reuse_pair's construction instruction
-    // (tuple_init / struct_init / union_init) to carry the
-    // `reuse_token` field. The ZIR backend's tuple_init /
-    // struct_init / union_init handlers dispatch on this field,
-    // routing through `emitReuseAllocCall` when set — the single
-    // canonical `reuseAllocByType` emission site.
+    // (struct_init / union_init) to carry the `reuse_token` field.
+    // The ZIR backend's struct_init / union_init handlers dispatch
+    // on this field, routing through `emitReuseAllocCall` when set —
+    // the single canonical `reuseAllocByType` emission site.
     //
     // `rewritten_tokens` records the tokens whose construction rewrite
     // actually applied. The `.reset` materialization below consults it so a
@@ -453,8 +452,8 @@ fn findResetTokenForSource(
 }
 
 /// Walk `analysis_context.reuse_pairs` and rewrite each matching
-/// construction instruction (tuple_init / struct_init / union_init)
-/// to carry the pair's reuse token in its `reuse_token` field. The
+/// construction instruction (struct_init / union_init) to carry
+/// the pair's reuse token in its `reuse_token` field. The
 /// ZIR backend's canonical lowering reads `instruction.reuse_token`
 /// directly and routes through `emitReuseAllocCall`. Construction
 /// sites can live at any nesting depth; the rewrite walks the
@@ -491,13 +490,13 @@ fn rewriteReuseConstructions(
     }
 }
 
-/// Find the index of the construction instruction (`tuple_init` /
-/// `struct_init` / `union_init`) defining `expected_dest` within
-/// `stream`. Checks the recorded `recorded_index` first (fast path
-/// when the stream hasn't shifted), then falls back to a scan keyed on
-/// the construction's `dest` (its SSA-unique identity). Returns `null`
-/// if no matching construction is present (the anchor was deleted or
-/// moved out of this stream).
+/// Find the index of the construction instruction (`struct_init` /
+/// `union_init`) defining `expected_dest` within `stream`. Checks the
+/// recorded `recorded_index` first (fast path when the stream hasn't
+/// shifted), then falls back to a scan keyed on the construction's
+/// `dest` (its SSA-unique identity). Returns `null` if no matching
+/// construction is present (the anchor was deleted or moved out of
+/// this stream).
 fn locateConstructionByDest(
     stream: []const ir.Instruction,
     recorded_index: u32,
@@ -513,11 +512,10 @@ fn locateConstructionByDest(
 }
 
 /// The `dest` of a reuse-eligible construction instruction
-/// (`tuple_init` / `struct_init` / `union_init`), or `null` for any
-/// other instruction.
+/// (`struct_init` / `union_init`), or `null` for any other
+/// instruction.
 fn constructionDest(instr: ir.Instruction) ?ir.LocalId {
     return switch (instr) {
-        .tuple_init => |ti| ti.dest,
         .struct_init => |si| si.dest,
         .union_init => |ui| ui.dest,
         else => null,
@@ -747,22 +745,15 @@ fn rewriteParentChild(
     };
 }
 
-/// Set the `reuse_token` field of `instr` if it's a tuple_init,
-/// struct_init, or union_init whose `dest` matches `expected_dest`.
-/// Returns the rewritten instruction or `null` if the shape didn't
-/// match.
+/// Set the `reuse_token` field of `instr` if it's a struct_init or
+/// union_init whose `dest` matches `expected_dest`. Returns the
+/// rewritten instruction or `null` if the shape didn't match.
 fn rewriteConstructionInstruction(
     instr: ir.Instruction,
     expected_dest: ir.LocalId,
     token: ir.LocalId,
 ) ?ir.Instruction {
     switch (instr) {
-        .tuple_init => |ti| {
-            if (ti.dest != expected_dest) return null;
-            var copy = ti;
-            copy.reuse_token = token;
-            return ir.Instruction{ .tuple_init = copy };
-        },
         .struct_init => |si| {
             if (si.dest != expected_dest) return null;
             var copy = si;

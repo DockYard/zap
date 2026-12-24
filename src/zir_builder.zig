@@ -1037,7 +1037,6 @@ pub const ZirDriver = struct {
     base_declared_caps: u64 = 0,
     reuse_backed_struct_locals: std.AutoHashMapUnmanaged(ir.LocalId, []const u8) = .empty,
     reuse_backed_union_locals: std.AutoHashMapUnmanaged(ir.LocalId, ir.UnionInit) = .empty,
-    reuse_backed_tuple_locals: std.AutoHashMapUnmanaged(ir.LocalId, usize) = .empty,
     /// Locals whose ZIR ref holds a `runtime.Term` value. When a
     /// Term-typed local is used as an argument or assignment source
     /// for a concrete-typed slot, the materialiser inserts a
@@ -1183,7 +1182,6 @@ pub const ZirDriver = struct {
         self.reuse_backed_struct_locals.deinit(self.allocator);
         self.term_typed_locals.deinit(self.allocator);
         self.reuse_backed_union_locals.deinit(self.allocator);
-        self.reuse_backed_tuple_locals.deinit(self.allocator);
         self.capture_param_refs.deinit(self.allocator);
         if (self.type_rewrite_arena) |*arena| arena.deinit();
         if (self.symbol_table_builder) |*sym| sym.deinit();
@@ -1457,8 +1455,8 @@ pub const ZirDriver = struct {
     /// alloc_ref, token_ref)` runtime call. Single source for every
     /// `reuseAllocByType` ZIR emission in the driver — the
     /// canonical `.reuse_alloc` IR handler and the construction-
-    /// instruction reuse paths (`tuple_init` / `struct_init` /
-    /// `union_init` with `reuse_token` set) all route through this
+    /// instruction reuse paths (`struct_init` / `union_init` with
+    /// `reuse_token` set) all route through this
     /// helper so the V10 audit catalogues a single emission site
     /// instead of one per consumer.
     fn emitReuseAllocCall(self: *ZirDriver, type_ref: u32, token_ref: u32) BuildError!u32 {
@@ -2032,10 +2030,6 @@ pub const ZirDriver = struct {
         try self.reuse_backed_union_locals.put(self.allocator, union_init.dest, union_init);
     }
 
-    fn markReuseBackedTupleLocal(self: *ZirDriver, dest: ir.LocalId, arity: usize) !void {
-        try self.reuse_backed_tuple_locals.put(self.allocator, dest, arity);
-    }
-
     fn propagateReuseBackedUnionLocal(self: *ZirDriver, dest: ir.LocalId, source: ir.LocalId) !void {
         if (self.reuse_backed_union_locals.get(source)) |union_init| {
             var copied = union_init;
@@ -2043,14 +2037,6 @@ pub const ZirDriver = struct {
             try self.reuse_backed_union_locals.put(self.allocator, dest, copied);
         } else {
             _ = self.reuse_backed_union_locals.remove(dest);
-        }
-    }
-
-    fn propagateReuseBackedTupleLocal(self: *ZirDriver, dest: ir.LocalId, source: ir.LocalId) !void {
-        if (self.reuse_backed_tuple_locals.get(source)) |arity| {
-            try self.reuse_backed_tuple_locals.put(self.allocator, dest, arity);
-        } else {
-            _ = self.reuse_backed_tuple_locals.remove(dest);
         }
     }
 
@@ -3997,28 +3983,6 @@ pub const ZirDriver = struct {
     }
 
     fn refForValueLocal(self: *ZirDriver, local: ir.LocalId) BuildError!u32 {
-        if (self.reuse_backed_tuple_locals.get(local)) |arity| {
-            const ptr_ref = try self.refForLocal(local);
-            var names_ptrs: std.ArrayListUnmanaged([*]const u8) = .empty;
-            defer names_ptrs.deinit(self.allocator);
-            var names_lens: std.ArrayListUnmanaged(u32) = .empty;
-            defer names_lens.deinit(self.allocator);
-            var values: std.ArrayListUnmanaged(u32) = .empty;
-            defer values.deinit(self.allocator);
-            var index_field_name_batch = try IndexFieldNameBatch.init(self.allocator, arity);
-            defer index_field_name_batch.deinit();
-            for (0..arity) |i| {
-                const name = index_field_name_batch.get(i);
-                const field_ref = zir_builder_emit_field_val(self.handle, ptr_ref, name.ptr, name.len);
-                if (field_ref == error_ref) return error.EmitFailed;
-                try names_ptrs.append(self.allocator, name.ptr);
-                try names_lens.append(self.allocator, name.len);
-                try values.append(self.allocator, field_ref);
-            }
-            const value_ref = zir_builder_emit_struct_init_anon(self.handle, names_ptrs.items.ptr, names_lens.items.ptr, values.items.ptr, @intCast(values.items.len));
-            if (value_ref == error_ref) return error.EmitFailed;
-            return value_ref;
-        }
         if (self.reuse_backed_union_locals.get(local)) |union_init| {
             const ptr_ref = try self.refForLocal(local);
             const payload_ref = zir_builder_emit_field_val(self.handle, ptr_ref, union_init.variant_name.ptr, @intCast(union_init.variant_name.len));
@@ -4382,7 +4346,6 @@ pub const ZirDriver = struct {
                     for (funcs) |func| {
                         self.reuse_backed_struct_locals.clearRetainingCapacity();
                         self.reuse_backed_union_locals.clearRetainingCapacity();
-                        self.reuse_backed_tuple_locals.clearRetainingCapacity();
                         self.emitFunction(func) catch |err| {
                             std.log.err("ZIR emit failed for function {s}: {s}", .{ func.name, @errorName(err) });
                             self.recordFailureAttribution(func);
@@ -4572,7 +4535,6 @@ pub const ZirDriver = struct {
             for (root_funcs.items) |func| {
                 self.reuse_backed_struct_locals.clearRetainingCapacity();
                 self.reuse_backed_union_locals.clearRetainingCapacity();
-                self.reuse_backed_tuple_locals.clearRetainingCapacity();
                 self.emitFunction(func) catch |err| {
                     std.log.err("ZIR emit failed for function {s}: {s}", .{ func.name, @errorName(err) });
                     self.recordFailureAttribution(func);
@@ -7186,7 +7148,6 @@ pub const ZirDriver = struct {
             .local_get => |lg| {
                 try self.propagateReuseBackedStructLocal(lg.dest, lg.source);
                 try self.propagateReuseBackedUnionLocal(lg.dest, lg.source);
-                try self.propagateReuseBackedTupleLocal(lg.dest, lg.source);
                 try self.propagateParamDerivedClosureLocal(lg.dest, lg.source);
                 if (self.closure_function_map.get(lg.source)) |func_id|
                     try self.closure_function_map.put(self.allocator, lg.dest, func_id);
@@ -7203,7 +7164,6 @@ pub const ZirDriver = struct {
             .borrow_value => |bv| {
                 try self.propagateReuseBackedStructLocal(bv.dest, bv.source);
                 try self.propagateReuseBackedUnionLocal(bv.dest, bv.source);
-                try self.propagateReuseBackedTupleLocal(bv.dest, bv.source);
                 try self.propagateParamDerivedClosureLocal(bv.dest, bv.source);
                 if (self.closure_function_map.get(bv.source)) |func_id|
                     try self.closure_function_map.put(self.allocator, bv.dest, func_id);
@@ -7241,7 +7201,6 @@ pub const ZirDriver = struct {
                 // (`retainAny` vs `retainAnyPersistent`).
                 try self.propagateReuseBackedStructLocal(cv.dest, cv.source);
                 try self.propagateReuseBackedUnionLocal(cv.dest, cv.source);
-                try self.propagateReuseBackedTupleLocal(cv.dest, cv.source);
                 try self.propagateParamDerivedClosureLocal(cv.dest, cv.source);
                 if (self.closure_function_map.get(cv.source)) |func_id|
                     try self.closure_function_map.put(self.allocator, cv.dest, func_id);
@@ -7279,7 +7238,6 @@ pub const ZirDriver = struct {
             .local_set => |ls| {
                 try self.propagateReuseBackedStructLocal(ls.dest, ls.value);
                 try self.propagateReuseBackedUnionLocal(ls.dest, ls.value);
-                try self.propagateReuseBackedTupleLocal(ls.dest, ls.value);
                 try self.propagateParamDerivedClosureLocal(ls.dest, ls.value);
                 if (self.closure_function_map.get(ls.value)) |func_id|
                     try self.closure_function_map.put(self.allocator, ls.dest, func_id);
@@ -7290,7 +7248,6 @@ pub const ZirDriver = struct {
             .move_value => |mv| {
                 try self.propagateReuseBackedStructLocal(mv.dest, mv.source);
                 try self.propagateReuseBackedUnionLocal(mv.dest, mv.source);
-                try self.propagateReuseBackedTupleLocal(mv.dest, mv.source);
                 try self.propagateParamDerivedClosureLocal(mv.dest, mv.source);
                 if (self.closure_function_map.get(mv.source)) |func_id|
                     try self.closure_function_map.put(self.allocator, mv.dest, func_id);
@@ -7301,7 +7258,6 @@ pub const ZirDriver = struct {
             .share_value => |sv| {
                 try self.propagateReuseBackedStructLocal(sv.dest, sv.source);
                 try self.propagateReuseBackedUnionLocal(sv.dest, sv.source);
-                try self.propagateReuseBackedTupleLocal(sv.dest, sv.source);
                 try self.propagateParamDerivedClosureLocal(sv.dest, sv.source);
                 if (self.closure_function_map.get(sv.source)) |func_id|
                     try self.closure_function_map.put(self.allocator, sv.dest, func_id);
@@ -8585,13 +8541,11 @@ pub const ZirDriver = struct {
                 // `Callable` `call` slot / impl param expect. This is the
                 // construction-site half of the empty-tuple
                 // canonicalization (`emitTupleTypeRef` is the half for the
-                // type positions). A zero-element tuple holds no values, so
-                // it never participates in Perceus reuse.
+                // type positions).
                 if (ti.elements.len == 0) {
                     const empty_ty = try self.emitEmptyTupleTypeRef();
                     const ref = zir_builder_emit_struct_init_empty(self.handle, empty_ty);
                     if (ref == error_ref) return error.EmitFailed;
-                    _ = self.reuse_backed_tuple_locals.remove(ti.dest);
                     try self.setLocal(ti.dest, ref);
                     return;
                 }
@@ -8629,58 +8583,23 @@ pub const ZirDriver = struct {
                 // always falls through to the anonymous init path.
                 self.tuple_init_count += 1;
                 const body_local_type: u32 = 0;
-                if (ti.reuse_token) |token_local| {
-                    const seed_ref = if (body_local_type != 0)
-                        zir_builder_emit_struct_init_typed(
-                            self.handle,
-                            body_local_type,
-                            names_ptrs.items.ptr,
-                            names_lens.items.ptr,
-                            values.items.ptr,
-                            @intCast(values.items.len),
-                        )
-                    else
-                        zir_builder_emit_struct_init_anon(
-                            self.handle,
-                            names_ptrs.items.ptr,
-                            names_lens.items.ptr,
-                            values.items.ptr,
-                            @intCast(values.items.len),
-                        );
-                    if (seed_ref == error_ref) return error.EmitFailed;
-                    const type_ref = zir_builder_emit_typeof(self.handle, seed_ref);
-                    if (type_ref == error_ref) return error.EmitFailed;
-                    const token_ref = try self.refForLocal(token_local);
-                    const ptr_ref = try self.emitReuseAllocCall(type_ref, token_ref);
-                    // Store the COMPLETE seed tuple into the reused cell in one
-                    // aggregate store rather than element-by-element (IR-ZIRB-2--01,
-                    // kept coherent with the struct/union reuse paths). The seed
-                    // already carries every element (with `Term`-wrapping
-                    // applied above), so this writes them all; it cannot leave
-                    // any element holding stale bytes from the dropped value.
-                    if (zir_builder_emit_store(self.handle, ptr_ref, seed_ref) != 0) return error.EmitFailed;
-                    try self.markReuseBackedTupleLocal(ti.dest, ti.elements.len);
-                    try self.setLocal(ti.dest, ptr_ref);
-                } else {
-                    _ = self.reuse_backed_tuple_locals.remove(ti.dest);
-                    const result = if (body_local_type != 0)
-                        zir_builder_emit_struct_init_typed(
-                            self.handle,
-                            body_local_type,
-                            names_ptrs.items.ptr,
-                            names_lens.items.ptr,
-                            values.items.ptr,
-                            @intCast(values.items.len),
-                        )
-                    else
-                        zir_builder_emit_array_init_anon(
-                            self.handle,
-                            values.items.ptr,
-                            @intCast(values.items.len),
-                        );
-                    if (result == error_ref) return error.EmitFailed;
-                    try self.setLocal(ti.dest, result);
-                }
+                const result = if (body_local_type != 0)
+                    zir_builder_emit_struct_init_typed(
+                        self.handle,
+                        body_local_type,
+                        names_ptrs.items.ptr,
+                        names_lens.items.ptr,
+                        values.items.ptr,
+                        @intCast(values.items.len),
+                    )
+                else
+                    zir_builder_emit_array_init_anon(
+                        self.handle,
+                        values.items.ptr,
+                        @intCast(values.items.len),
+                    );
+                if (result == error_ref) return error.EmitFailed;
+                try self.setLocal(ti.dest, result);
             },
             .list_init => |li| {
                 const list_cell = try self.emitListCellRef(li.element_type);
