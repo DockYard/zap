@@ -2932,7 +2932,7 @@ const MonomorphContext = struct {
                 if (selected_clause.bounded_variables.len > 0) {
                     if (self.store.violatedTypeBound(selected_clause.bounded_variables, &subs, self.interner)) |violation| {
                         const binding_is_concrete = if (violation.binding) |binding| try self.typeArgIsMonomorphizationReady(binding) else false;
-                        if (!binding_is_concrete and try self.currentScanIsGeneric()) return;
+                        if (!binding_is_concrete and self.current_scan_is_generic) return;
                         if (binding_is_concrete) {
                             try self.appendError(expr.span, "no clause of `{s}/{d}` accepts this call's argument types", .{ self.interner.get(generic_group.name), generic_group.arity });
                         } else {
