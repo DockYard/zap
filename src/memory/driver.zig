@@ -290,7 +290,7 @@ const TOOLCHAIN_IDENTITY_DIGEST_LEN: usize = std.crypto.hash.sha2.Sha256.digest_
 const ToolchainIdentityDigest = [TOOLCHAIN_IDENTITY_DIGEST_LEN]u8;
 
 /// The selected manager and where its backend lies.
-pub const ManagerSourceSelection = struct {
+const ManagerSourceSelection = struct {
     /// Concrete manager type selected by the manifest.
     type_name: []const u8,
 
@@ -675,7 +675,7 @@ pub fn freeResolved(allocator: std.mem.Allocator, resolved: *ResolvedManager) vo
 /// Resolve only the selected manager backend source. The returned
 /// strings are owned by `allocator` and must be released with
 /// `freeManagerSourceSelection`.
-pub fn resolveManagerSource(
+fn resolveManagerSource(
     allocator: std.mem.Allocator,
     options: ResolveOptions,
     diag: *DriverDiagnostic,
@@ -710,7 +710,7 @@ pub fn resolveManagerSource(
 }
 
 /// Free the owned memory inside a `ManagerSourceSelection`. Safe to call once.
-pub fn freeManagerSourceSelection(allocator: std.mem.Allocator, selection: *ManagerSourceSelection) void {
+fn freeManagerSourceSelection(allocator: std.mem.Allocator, selection: *ManagerSourceSelection) void {
     allocator.free(selection.type_name);
     allocator.free(selection.active_manager_source_path);
     selection.type_name = "";

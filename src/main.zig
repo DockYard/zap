@@ -729,6 +729,19 @@ test "a build deletes the directories of builds that were killed, and no others"
     }
 }
 
+/// A reader for a script or a single test, whose program and records are kept
+/// under `script_cache_root`. A kept program also runs from a cache that cannot
+/// be written, whose clock nobody can read then.
+fn readerForKeptScript(allocator: std.mem.Allocator, script_cache_root: []const u8) build_inputs.Reader {
+    return build_inputs.Reader.init(allocator, global_io, script_cache_root) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => .initUnkept(allocator, global_io),
+        else => {
+            std.debug.print("Error: could not write to {s}: {s}\n", .{ script_cache_root, @errorName(err) });
+            std.process.exit(1);
+        },
+    };
+}
+
 /// Enforce the single-file script contract on the parsed script. D1:
 /// the script is exempt from one-struct-per-file / name=path
 /// validation (it is one synthetic module). D4: the carve-out applies
@@ -1730,7 +1743,11 @@ fn runScript(
     const alloc = arena.allocator();
 
     // ----- Read the script ------------------------------------------------
-    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    const script_cache_root = resolveScriptCacheRoot(alloc) catch |err| {
+        std.debug.print("Error: could not resolve the script cache directory: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    var reader = readerForKeptScript(allocator, script_cache_root);
     defer reader.deinit();
     const script_source = reader.readFile(script_path, build_inputs.source_file_limit) catch |err| {
         std.debug.print("Error: could not read script '{s}': {}\n", .{ script_path, err });
@@ -1845,11 +1862,7 @@ fn runScript(
         std.debug.print("Error: could not hash Zap stdlib identity for the script cache key: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
-    const script_cache_root_for_identity = resolveScriptCacheRoot(alloc) catch |err| {
-        std.debug.print("Error: could not resolve script cache root for the toolchain identity cache: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    const script_toolchain_cache_dir = std.fs.path.join(alloc, &.{ script_cache_root_for_identity, "zap", "toolchains" }) catch {
+    const script_toolchain_cache_dir = std.fs.path.join(alloc, &.{ script_cache_root, "zap", "toolchains" }) catch {
         std.debug.print("Error: out of memory resolving the toolchain identity cache directory\n", .{});
         std.process.exit(1);
     };
@@ -1870,16 +1883,7 @@ fn runScript(
         .debug_info_tag = debugInfoCacheTagFor(config.debug_info),
         .frame_pointers_tag = framePointersCacheTagFor(config.frame_pointers),
         .runtime_concurrency = config.runtime_concurrency,
-        .concurrency_kernel_key = scriptConcurrencyKernelKey(
-            alloc,
-            &reader,
-            config,
-            zap_lib,
-            zig_lib_dir,
-            compiler_identity_digest,
-            zig_lib_identity_digest,
-            script_optimize_policy.memory_driver_optimize,
-        ),
+        .runtime_tracing = config.runtime_tracing,
     }) catch {
         std.debug.print("Error: out of memory computing the script content key\n", .{});
         std.process.exit(1);
@@ -2276,7 +2280,11 @@ fn runTestFile(
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+    const script_cache_root = resolveScriptCacheRoot(alloc) catch |err| {
+        std.debug.print("Error: could not resolve the script cache directory: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    var reader = readerForKeptScript(allocator, script_cache_root);
     defer reader.deinit();
     const test_source = reader.readFile(test_path, build_inputs.source_file_limit) catch |err| {
         std.debug.print("Error: could not read test file '{s}': {}\n", .{ test_path, err });
@@ -2335,11 +2343,7 @@ fn runTestFile(
         std.debug.print("Error: could not hash Zap stdlib identity for the test cache key: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
-    const script_cache_root_for_identity = resolveScriptCacheRoot(alloc) catch |err| {
-        std.debug.print("Error: could not resolve script cache root for the toolchain identity cache: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    const script_toolchain_cache_dir = std.fs.path.join(alloc, &.{ script_cache_root_for_identity, "zap", "toolchains" }) catch {
+    const script_toolchain_cache_dir = std.fs.path.join(alloc, &.{ script_cache_root, "zap", "toolchains" }) catch {
         std.debug.print("Error: out of memory resolving the toolchain identity cache directory\n", .{});
         std.process.exit(1);
     };
@@ -2361,16 +2365,7 @@ fn runTestFile(
         .debug_info_tag = debugInfoCacheTagFor(config.debug_info),
         .frame_pointers_tag = framePointersCacheTagFor(config.frame_pointers),
         .runtime_concurrency = config.runtime_concurrency,
-        .concurrency_kernel_key = scriptConcurrencyKernelKey(
-            alloc,
-            &reader,
-            config,
-            zap_lib,
-            zig_lib_dir,
-            compiler_identity_digest,
-            zig_lib_identity_digest,
-            test_optimize_policy.memory_driver_optimize,
-        ),
+        .runtime_tracing = config.runtime_tracing,
     }) catch {
         std.debug.print("Error: out of memory computing the test content key\n", .{});
         std.process.exit(1);
@@ -6639,7 +6634,7 @@ const OptionalSubdirectories = union(enum) {
     skipped: OptionalSourceRootSkipReason,
 
     fn list(reader: *build_inputs.Reader, root_path: []const u8) !OptionalSubdirectories {
-        return .{ .present = reader.listDirectory(root_path, .sources) catch |err| {
+        return .{ .present = reader.listDirectory(root_path) catch |err| {
             if (optionalSourceRootSkipReason(err)) |reason| return .{ .skipped = reason };
             return err;
         } };
@@ -6704,7 +6699,7 @@ fn appendPackageSourceRoots(
     const lib_dir = try std.fs.path.join(alloc, &.{ package_dir, "lib" });
     const selected_root, const entries = switch (try OptionalSubdirectories.list(reader, lib_dir)) {
         .present => |entries| .{ lib_dir, entries },
-        .skipped => .{ package_dir, try reader.listDirectory(package_dir, .sources) },
+        .skipped => .{ package_dir, try reader.listDirectory(package_dir) },
     };
     try source_roots.append(alloc, .{ .name = root_name, .path = selected_root });
     try appendImmediateSubdirectoryRoots(alloc, source_roots, root_name, selected_root, entries, .tree);
@@ -7834,66 +7829,18 @@ const ManifestCacheInputs = struct {
     snapshot_path: []const u8,
 };
 
-const ManifestCacheKeyFailureStage = enum {
-    active_manager_source_hash,
-    build_input_hash,
-    hex_encoding,
-};
-
-const ManifestCacheKeyFailure = struct {
-    stage: ManifestCacheKeyFailureStage = .build_input_hash,
-    active_manager_source_path: ?[]const u8 = null,
-};
-
-fn emitManifestCacheKeyFailureDiagnostic(failure: ManifestCacheKeyFailure, err: anyerror) void {
-    switch (failure.stage) {
-        .active_manager_source_hash => {
-            if (failure.active_manager_source_path) |source_path| {
-                zap.diagnostics.emitStderrFmt(
-                    "Error: could not hash active memory manager source for manifest cache key ({s}): {s}\n",
-                    .{ source_path, @errorName(err) },
-                );
-            } else {
-                zap.diagnostics.emitStderrFmt(
-                    "Error: could not hash active memory manager source for manifest cache key: {s}\n",
-                    .{@errorName(err)},
-                );
-            }
-        },
-        .build_input_hash => zap.diagnostics.emitStderrFmt(
-            "Error: could not hash manifest cache key inputs: {s}\n",
-            .{@errorName(err)},
-        ),
-        .hex_encoding => zap.diagnostics.emitStderrFmt(
-            "Error: could not encode manifest cache key digest: {s}\n",
-            .{@errorName(err)},
-        ),
-    }
-}
-
 /// The key for everything that is known before the program is compiled. What
-/// its compile-time code reads comes on top (`build_cache.recordKeyHex`).
+/// only the compile finds out comes on top (`build_cache.recordKeyHex`): what
+/// compile-time code reads, and the files of memory managers and of the
+/// concurrency kernel.
 fn computeManifestCacheKeyHex(
     alloc: std.mem.Allocator,
     inputs: CompileAndLinkInputs,
     config: zap.builder.BuildConfig,
-    active_manager_source_path: []const u8,
-    /// P2-J1: content-address key of the concurrency kernel object
-    /// (`concurrency_driver.kernelCacheKeyHex`) when
-    /// `config.runtime_concurrency` is ON; "" when OFF.
-    concurrency_kernel_key: []const u8,
-    failure: ?*ManifestCacheKeyFailure,
-) ![]const u8 {
-    if (failure) |failure_info| failure_info.* = .{
-        .stage = .active_manager_source_hash,
-        .active_manager_source_path = active_manager_source_path,
-    };
-    const active_manager_source_digest = try hashActiveManagerSource(inputs.reader, active_manager_source_path);
+) std.mem.Allocator.Error![]const u8 {
     const optimize_policy = optimizePolicyForBuildConfig(config.optimize);
-    if (failure) |failure_info| failure_info.* = .{ .stage = .build_input_hash };
     const cache_digest = try computeBuildCacheKey(alloc, inputs.cache_source, inputs.source_units, inputs.target_name, .{
         .manifest_result_hash = inputs.manifest_result_hash,
-        .active_manager_source_digest = active_manager_source_digest,
         .compiler_identity_digest = inputs.compiler_identity_digest,
         .zig_lib_identity_digest = inputs.zig_lib_identity_digest,
         .collect_arc_stats = inputs.collect_arc_stats,
@@ -7905,9 +7852,8 @@ fn computeManifestCacheKeyHex(
         .debug_info_tag = debugInfoCacheTagFor(config.debug_info),
         .frame_pointers_tag = framePointersCacheTagFor(config.frame_pointers),
         .runtime_concurrency = config.runtime_concurrency,
-        .concurrency_kernel_key = concurrency_kernel_key,
+        .runtime_tracing = config.runtime_tracing,
     });
-    if (failure) |failure_info| failure_info.* = .{ .stage = .hex_encoding };
     return digestHexAlloc(alloc, cache_digest);
 }
 
@@ -8269,41 +8215,34 @@ fn compileAndLink(
         .execution_model = zap.memory_abi.ExecutionModel.fromConcurrencyGate(config.runtime_concurrency),
     };
 
-    var manager_source_node = ScopedProgressNode.start(progress, compile_parent_node, "Manager source");
-    defer manager_source_node.deinit();
-    var source_selection = zap.memory_driver.resolveManagerSource(
-        alloc,
-        memory_driver_options,
-        &driver_diag,
-    ) catch |err| {
-        std.debug.print("Error: memory manager source resolution failed: {s}\n", .{@errorName(err)});
-        if (driver_diag.text().len > 0) {
-            std.debug.print("  {s}\n", .{driver_diag.text()});
-        }
-        std.process.exit(1);
-    };
-    defer zap.memory_driver.freeManagerSourceSelection(alloc, &source_selection);
-    manager_source_node.updateCurrentItem(source_selection.active_manager_source_path, "Memory: locating manager backend", .{});
-    manager_source_node.succeed();
-
     // ------------------------------------------------------------------
     // P2-J1 — concurrency gate. When `runtime_concurrency` resolved ON,
     // the concurrency kernel unit (`src/runtime/concurrency/`, rooted at
     // `abi.zig`) is compiled per target through the same fork primitive
-    // as manager sources and its object is linked into the binary. The
-    // kernel's content-address key is computed HERE (cheap: a source
-    // digest, no compile) so it participates in the artifact cache key;
-    // the object compile itself happens after an artifact-cache miss,
-    // mirroring the manager's source-selection/object split.
+    // as manager sources and its object is linked into the binary. That
+    // happens after an artifact-cache miss, like the compile of the manager
+    // object. Whether the target has a kernel is asked first.
     // ------------------------------------------------------------------
     const runtime_concurrency_enabled = config.runtime_concurrency;
     validateRuntimeTracingGate(config);
+    if (runtime_concurrency_enabled) {
+        var kernel_diag_buf: [4096]u8 = undefined;
+        var kernel_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &kernel_diag_buf };
+        zap.concurrency_driver.validateKernelTargetSupport(compile_target, &kernel_diag) catch |err| {
+            std.debug.print("Error: concurrency kernel resolution failed: {s}\n", .{@errorName(err)});
+            if (kernel_diag.text().len > 0) {
+                std.debug.print("  {s}\n", .{kernel_diag.text()});
+            }
+            std.process.exit(1);
+        };
+    }
     const concurrency_kernel_source_dir = try std.fs.path.join(
         alloc,
         &.{ zap_source_tree_root, zap.concurrency_driver.KERNEL_UNIT_RELATIVE_DIR },
     );
     const concurrency_cache_dir = try std.fs.path.join(alloc, &.{ backend_cache_dir, "concurrency" });
     const concurrency_kernel_options: zap.concurrency_driver.KernelResolveOptions = .{
+        .reader = inputs.reader,
         .kernel_source_dir = concurrency_kernel_source_dir,
         .cache_dir = concurrency_cache_dir,
         .zig_lib_dir = zig_lib_dir,
@@ -8315,34 +8254,14 @@ fn compileAndLink(
         .progress = progress,
         .runtime_tracing = config.runtime_tracing,
     };
-    var concurrency_kernel_key_storage: [64]u8 = undefined;
-    const concurrency_kernel_key: []const u8 = if (runtime_concurrency_enabled) blk: {
-        inputs.reader.readTreeForZig(concurrency_kernel_source_dir, ".zig") catch |err| {
-            std.debug.print("Error: could not read the concurrency kernel in {s}: {s}\n", .{ concurrency_kernel_source_dir, @errorName(err) });
-            std.process.exit(1);
-        };
-        var kernel_diag_buf: [4096]u8 = undefined;
-        var kernel_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &kernel_diag_buf };
-        concurrency_kernel_key_storage = zap.concurrency_driver.kernelCacheKeyHex(
-            alloc,
-            concurrency_kernel_options,
-            &kernel_diag,
-        ) catch |err| {
-            std.debug.print("Error: concurrency kernel resolution failed: {s}\n", .{@errorName(err)});
-            if (kernel_diag.text().len > 0) {
-                std.debug.print("  {s}\n", .{kernel_diag.text()});
-            }
-            std.process.exit(1);
-        };
-        break :blk &concurrency_kernel_key_storage;
-    } else "";
 
     // Compilation caching: hash the cache source (build.zap or the
-    // script source) + all Zap sources + target name, the selected
-    // backend source, the running compiler identity, and EVERY build
-    // control that changes the emitted artifact — including the
-    // (post-override) optimize mode, frontend policy, memory manager,
-    // cross target, cpu, and the P2-J1 concurrency gate + kernel key.
+    // script source) + all Zap sources + target name, the running
+    // compiler identity, and EVERY build control that changes the emitted
+    // artifact — including the (post-override) optimize mode, frontend
+    // policy, memory manager, cross target, cpu, and the P2-J1 concurrency
+    // gate. The files of the manager and of the kernel come on top, with
+    // whatever else only the compile finds out.
     // Folding these controls means flipping any
     // `-D` flag invalidates the cache (and is the exact key Phase 5's
     // content-addressed script skip-recompile attaches to: see
@@ -8351,18 +8270,7 @@ fn compileAndLink(
     defer input_hash_node.deinit();
     var cache_inputs = inputs;
     cache_inputs.manifest_result_hash = effective_manifest_hash;
-    var cache_key_failure: ManifestCacheKeyFailure = .{};
-    const known_key_hex = computeManifestCacheKeyHex(
-        alloc,
-        cache_inputs,
-        config,
-        source_selection.active_manager_source_path,
-        concurrency_kernel_key,
-        &cache_key_failure,
-    ) catch |err| {
-        emitManifestCacheKeyFailureDiagnostic(cache_key_failure, err);
-        std.process.exit(1);
-    };
+    const known_key_hex = try computeManifestCacheKeyHex(alloc, cache_inputs, config);
     input_hash_node.updateCurrentItem(known_key_hex, "Cache: hashing build inputs", .{});
     input_hash_node.succeed();
     const artifacts_dir = try build_cache.artifactsDirectory(alloc, backend_cache_dir);
@@ -8582,6 +8490,7 @@ fn compileAndLink(
     var backend_node = ScopedProgressNode.start(progress, compile_parent_node, "ZIR/backend/link");
     defer backend_node.deinit();
     var backend_failure_attribution: ?zap.diagnostics.DeclarationAttribution = null;
+    var zig_report: build_inputs.ZigReport = .{ .reader = inputs.reader };
     zir_backend.compile(alloc, result.ir_program, .{
         .zig_lib_dir = zig_lib_dir,
         .cache_dir = backend_cache_dir,
@@ -8663,6 +8572,7 @@ fn compileAndLink(
         // not where, which is the difference between a filable bug report and a
         // shrug.
         .failure_attribution = &backend_failure_attribution,
+        .zig_report = &zig_report,
     }) catch |err| {
         // Report nothing here. This site knows the error kind but not whether
         // anything reached the user, and `error.CompilationFailed` (Sema/AIR/LLVM
@@ -8672,13 +8582,12 @@ fn compileAndLink(
         // defect. Hand the boundary the error plus what we learned about where it
         // happened and let it consult the render watermark.
         if (out_failure_attribution) |slot| slot.* = backend_failure_attribution;
+        // Unless the compiler has read a file that was being saved.
+        if (!try programDependsOnZigReport(&zig_report, .failed)) return error.InputChangedDuringBuild;
         return err;
     };
     backend_node.succeed();
-    if (try inputs.reader.changeUnderZig()) |changed| {
-        std.debug.print("[{s} was changed during the build, so zap builds again]\n", .{changed.subject()});
-        return error.InputChangedDuringBuild;
-    }
+    if (!try programDependsOnZigReport(&zig_report, .compiled)) return error.InputChangedDuringBuild;
 
     if (needsDarwinDebugSymbols(config)) {
         var debug_symbols_node = ScopedProgressNode.start(progress, compile_parent_node, "Debug symbols");
@@ -8725,6 +8634,23 @@ fn compileAndLink(
     const artifact = try makeBuildArtifact(allocator, output_path, run_path, config.kind, compile_target, config.pipeline);
     compile_parent_succeeded = true;
     return artifact;
+}
+
+/// Makes the program depend on the files that the Zig compiler has read for it.
+/// False when one of them may have been saved meanwhile, so that nobody knows
+/// what the compiler has read. The user has read which one then.
+fn programDependsOnZigReport(
+    report: *const build_inputs.ZigReport,
+    outcome: build_inputs.ZigReport.Outcome,
+) (build_inputs.Reader.ReadFileError || build_inputs.CheckError)!bool {
+    switch (try report.findings(outcome)) {
+        .certain => |found_files| for (found_files) |found_file| try report.reader.recordAtCompileTime(found_file),
+        .uncertain => |path| {
+            std.debug.print("[{s} may have been changed during the build, so zap builds again]\n", .{path});
+            return false;
+        },
+    }
+    return true;
 }
 
 /// P3-J3 driver-backed per-spawn manager resolver + registry accumulator
@@ -8856,9 +8782,6 @@ const SpawnManagerAccumulator = struct {
             }
             const new_index: u32 = @intCast(self.registrations.items.len + 1);
             const backend_path_copy = self.alloc.dupe(u8, resolved_manager.active_manager_source_path) catch return error.OutOfMemory;
-            _ = self.reader.readFileForZig(backend_path_copy) catch |err| {
-                return self.refuse(failure, "could not read per-spawn memory manager '{s}' in {s}: {s}", .{ manager_type_name, backend_path_copy, @errorName(err) });
-            };
             self.registrations.append(self.alloc, .{
                 .index = new_index,
                 .backend_source_path = backend_path_copy,
@@ -9120,7 +9043,6 @@ fn testBuildCacheDigest(byte: u8) BuildCacheDigest {
 /// digest, matching Zig's collision-resistant object-cache model.
 const BuildCacheOptions = struct {
     manifest_result_hash: u64,
-    active_manager_source_digest: BuildCacheDigest = zeroBuildCacheDigest(),
     /// Identity digest of the running compiler binary. Manifest artifact
     /// cache hits can skip memory-manager validation, so compiler,
     /// runtime, ABI, and backend changes must force a rebuild.
@@ -9163,12 +9085,9 @@ const BuildCacheOptions = struct {
     /// line (kernel object present/absent), so it must produce a
     /// different artifact, never a stale cache hit.
     runtime_concurrency: bool = false,
-    /// P2-J1: content-address key of the concurrency kernel object
-    /// (`concurrency_driver.kernelCacheKeyHex`) when the gate is ON,
-    /// "" when OFF. Folding it means editing any kernel source under
-    /// `src/runtime/concurrency/` invalidates cached gated-on binaries
-    /// even when the compiler binary itself is unchanged.
-    concurrency_kernel_key: []const u8 = "",
+    /// The resolved `runtime_tracing` gate, which the concurrency kernel is
+    /// compiled with.
+    runtime_tracing: bool = false,
 
     const Section = extern struct {
         magic: u32,
@@ -9196,10 +9115,11 @@ const BuildCacheOptions = struct {
     /// otherwise satisfy a cache hit with a fresh request that now
     /// expects the new shape. Version 8 (P2-J1) folds the
     /// `runtime_concurrency` gate and the concurrency kernel object
-    /// key into artifact identity. Version 9 leaves what the compile-time
-    /// code of the program reads to the key of the program
-    /// (`build_cache.recordKeyHex`).
-    const CONTROL_VERSION: u16 = 9;
+    /// key into artifact identity. Version 9 leaves what only the compile
+    /// finds out to the key of the program (`build_cache.recordKeyHex`).
+    /// Version 10 leaves the files of the memory manager and of the
+    /// concurrency kernel to it as well.
+    const CONTROL_VERSION: u16 = 10;
 
     fn runtimeFlags(self: BuildCacheOptions) u16 {
         var flags: u16 = 0;
@@ -9209,7 +9129,6 @@ const BuildCacheOptions = struct {
 
     fn updateHasher(self: BuildCacheOptions, hasher: *std.crypto.hash.sha2.Sha256) void {
         hasher.update(std.mem.asBytes(&self.manifest_result_hash));
-        hasher.update(&self.active_manager_source_digest);
         hasher.update(&self.compiler_identity_digest);
         hasher.update(&self.zig_lib_identity_digest);
 
@@ -9238,13 +9157,9 @@ const BuildCacheOptions = struct {
         // policy does not match the request.
         hasher.update(std.mem.asBytes(&self.debug_info_tag));
         hasher.update(std.mem.asBytes(&self.frame_pointers_tag));
-        // P2-J1: fold the concurrency gate and the kernel-object key
-        // (length-prefixed, "" when the gate is OFF).
-        const concurrency_gate_byte: u8 = if (self.runtime_concurrency) 1 else 0;
-        hasher.update(std.mem.asBytes(&concurrency_gate_byte));
-        const kernel_key_len: u64 = self.concurrency_kernel_key.len;
-        hasher.update(std.mem.asBytes(&kernel_key_len));
-        hasher.update(self.concurrency_kernel_key);
+        // P2-J1: fold the concurrency gate, and whether the kernel traces.
+        const concurrency_gates = [_]u8{ @intFromBool(self.runtime_concurrency), @intFromBool(self.runtime_tracing) };
+        hasher.update(&concurrency_gates);
 
         const runtime_flags = self.runtimeFlags();
         if (runtime_flags == 0) return;
@@ -9257,16 +9172,6 @@ const BuildCacheOptions = struct {
         hasher.update(std.mem.asBytes(&section));
     }
 };
-
-/// The identity of the active manager's backend, which the Zig compiler
-/// compiles where it lies.
-fn hashActiveManagerSource(reader: *build_inputs.Reader, source_path: []const u8) !BuildCacheDigest {
-    const source = try reader.readFileForZig(source_path);
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hashUpdateLenPrefixed(&hasher, source_path);
-    hashUpdateLenPrefixed(&hasher, source);
-    return hasher.finalResult();
-}
 
 fn computeBuildCacheKey(
     alloc: std.mem.Allocator,
@@ -9344,7 +9249,8 @@ const SCRIPT_CONTENT_KEY_MAGIC: u32 = 0x5a_53_43_31; // "ZSC1"
 // path must never be reused.
 // v6: this key is only the known part of a program's key
 // (`build_cache.recordKeyHex`).
-const SCRIPT_CONTENT_KEY_VERSION: u16 = 6;
+// v7: the files of the concurrency kernel are left to the rest of it.
+const SCRIPT_CONTENT_KEY_VERSION: u16 = 7;
 
 fn hashUpdateLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     const len: u64 = bytes.len;
@@ -9450,14 +9356,8 @@ const ScriptContentKeyControls = struct {
     /// `-Druntime-concurrency=` on the same script must produce a
     /// distinct artifact (different runtime rewrite + link line).
     runtime_concurrency: bool = false,
-    /// P2-J1: content-address key of the concurrency kernel object
-    /// when the gate is ON, "" when OFF. Mirror of
-    /// `BuildCacheOptions.concurrency_kernel_key` — editing a kernel
-    /// source under `src/runtime/concurrency/` must invalidate cached
-    /// gated-on script artifacts (the stdlib identity hash covers only
-    /// `.zap` files, and the compiler identity covers only the
-    /// executable's own bytes).
-    concurrency_kernel_key: []const u8 = "",
+    /// Mirror of `BuildCacheOptions.runtime_tracing`.
+    runtime_tracing: bool = false,
 };
 
 /// Resolve the opt-out concurrency default. Concurrency is ON unless you opt
@@ -9490,63 +9390,6 @@ fn validateRuntimeTracingGate(config: zap.builder.BuildConfig) void {
         );
         std.process.exit(1);
     }
-}
-
-/// P2-J1: resolve the concurrency-kernel content key for a script-mode
-/// content key: "" when the gate is OFF; otherwise the same
-/// `kernelCacheKeyHex` the compile tail folds into the manifest cache
-/// key, computed over `<dirname(zap_lib)>/src/runtime/concurrency`.
-/// Exits with a diagnostic on failure (a gated-on script whose kernel
-/// unit cannot be read cannot build either). Allocated in `alloc`.
-fn scriptConcurrencyKernelKey(
-    alloc: std.mem.Allocator,
-    reader: *build_inputs.Reader,
-    config: zap.builder.BuildConfig,
-    zap_lib: []const u8,
-    zig_lib_dir: []const u8,
-    compiler_identity_digest: BuildCacheDigest,
-    zig_lib_identity_digest: BuildCacheDigest,
-    driver_optimize: zap.memory_driver.ZapForkOptimize,
-) []const u8 {
-    validateRuntimeTracingGate(config);
-    if (!config.runtime_concurrency) return "";
-    const zap_source_root = std.fs.path.dirname(zap_lib) orelse ".";
-    const kernel_source_dir = std.fs.path.join(
-        alloc,
-        &.{ zap_source_root, zap.concurrency_driver.KERNEL_UNIT_RELATIVE_DIR },
-    ) catch {
-        std.debug.print("Error: out of memory resolving the concurrency kernel source directory\n", .{});
-        std.process.exit(1);
-    };
-    reader.readTreeForZig(kernel_source_dir, ".zig") catch |err| {
-        std.debug.print("Error: could not read the concurrency kernel in {s}: {s}\n", .{ kernel_source_dir, @errorName(err) });
-        std.process.exit(1);
-    };
-    var kernel_diag_buf: [4096]u8 = undefined;
-    var kernel_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &kernel_diag_buf };
-    const key = zap.concurrency_driver.kernelCacheKeyHex(alloc, .{
-        .kernel_source_dir = kernel_source_dir,
-        // Key computation reads sources only; the object cache dir is
-        // resolved later by the shared compile tail.
-        .cache_dir = "",
-        .zig_lib_dir = zig_lib_dir,
-        .compiler_identity_digest = compiler_identity_digest,
-        .zig_lib_identity_digest = zig_lib_identity_digest,
-        .optimize = driver_optimize,
-        .target = config.target,
-        .cpu = config.cpu,
-        .runtime_tracing = config.runtime_tracing,
-    }, &kernel_diag) catch |err| {
-        std.debug.print("Error: concurrency kernel resolution failed: {s}\n", .{@errorName(err)});
-        if (kernel_diag.text().len > 0) {
-            std.debug.print("  {s}\n", .{kernel_diag.text()});
-        }
-        std.process.exit(1);
-    };
-    return alloc.dupe(u8, &key) catch {
-        std.debug.print("Error: out of memory computing the concurrency kernel key\n", .{});
-        std.process.exit(1);
-    };
 }
 
 /// Compute the hex content key for a script. Same full-SHA-256
@@ -9583,11 +9426,10 @@ fn computeScriptContentKey(
     // distinct cache key.
     hasher.update(std.mem.asBytes(&controls.debug_info_tag));
     hasher.update(std.mem.asBytes(&controls.frame_pointers_tag));
-    // P2-J1: fold the concurrency gate + kernel-object key (mirror of
-    // `BuildCacheOptions.updateHasher`).
-    const concurrency_gate_byte: u8 = if (controls.runtime_concurrency) 1 else 0;
-    hasher.update(std.mem.asBytes(&concurrency_gate_byte));
-    hashUpdateLenPrefixed(&hasher, controls.concurrency_kernel_key);
+    // P2-J1: fold the concurrency gate, and whether the kernel traces (mirror
+    // of `BuildCacheOptions.updateHasher`).
+    const concurrency_gates = [_]u8{ @intFromBool(controls.runtime_concurrency), @intFromBool(controls.runtime_tracing) };
+    hasher.update(&concurrency_gates);
 
     return digestHexAlloc(alloc, hasher.finalResult());
 }
@@ -10129,21 +9971,12 @@ const IncrementalWatchState = struct {
     /// Resolved active manager backend source path. Owned by `allocator`;
     /// freed in `deinit`.
     active_manager_source_path: []const u8,
-    /// Content identity of `active_manager_source_path` at context creation.
-    /// The manager object and generated runtime are pinned to this source; a
-    /// later content change requires rebuilding the persistent Zig context.
-    active_manager_source_digest: BuildCacheDigest,
     /// P2-J1: the resolved `runtime_concurrency` gate, pinned for the
     /// watch session exactly like the memory manager (the kernel object
     /// and rewritten runtime were baked into the persistent Zig context
     /// at `init`; a manifest gate flip tears the session down through
     /// the same build.zap-change flow).
     runtime_concurrency: bool,
-    /// P2-J1: content-address key of the pinned kernel object ("" when
-    /// the gate is OFF). Owned by `allocator`; freed in `deinit`. Folded
-    /// into the rebuild metadata cache key so gated-on watch artifacts
-    /// are keyed to the exact kernel sources they linked.
-    concurrency_kernel_key: []const u8,
     /// The pinned kernel object every persistent context this session
     /// creates links (null when the gate is OFF). Owned by `allocator`;
     /// freed in `deinit`.
@@ -10176,7 +10009,6 @@ const IncrementalWatchState = struct {
         self.allocator.free(self.output_name);
         if (self.target) |target| self.allocator.free(target);
         self.allocator.free(self.active_manager_source_path);
-        self.allocator.free(self.concurrency_kernel_key);
         if (self.concurrency_kernel_object_path) |kernel_object_path| self.allocator.free(kernel_object_path);
         freeSpawnManagerRegistrations(self.allocator, self.spawn_managers);
         freeSpawnManagerRegistrations(self.allocator, self.discovered_spawn_managers);
@@ -10320,6 +10152,9 @@ const IncrementalWatchState = struct {
             project_root;
         var driver_diag_buf: [4096]u8 = undefined;
         var driver_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &driver_diag_buf };
+        // What the manager and the kernel are compiled from is found out by
+        // their compiles, so the session keeps it with what compile-time code
+        // reads (`compile_time_dependencies`), and ends when it changes.
         var resolved_manager = zap.memory_driver.resolve(
             alloc,
             .{
@@ -10354,8 +10189,6 @@ const IncrementalWatchState = struct {
             return incrementalInitErrorOrStatus(err, error.MemoryManagerError);
         };
         defer zap.memory_driver.freeResolved(alloc, &resolved_manager);
-        const active_manager_source_digest = hashActiveManagerSource(reader, resolved_manager.active_manager_source_path) catch |err|
-            return incrementalInitErrorOrStatus(err, error.MemoryManagerError);
 
         // Watch mode supports every manager that produces a valid
         // `.zapmem` section:
@@ -10387,17 +10220,12 @@ const IncrementalWatchState = struct {
                 alloc,
                 &.{ zap_source_tree_root, zap.concurrency_driver.KERNEL_UNIT_RELATIVE_DIR },
             ) catch return error.OutOfMemory;
-            reader.witness = &pinned_dependencies;
-            reader.readTreeForZig(concurrency_kernel_source_dir, ".zig") catch |err| {
-                std.debug.print("Error: could not read the concurrency kernel in {s}: {s}\n", .{ concurrency_kernel_source_dir, @errorName(err) });
-                return incrementalInitErrorOrStatus(err, error.BackendError);
-            };
-            reader.witness = null;
             var kernel_diag_buf: [4096]u8 = undefined;
             var kernel_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &kernel_diag_buf };
             resolved_concurrency_kernel = zap.concurrency_driver.resolveKernelObject(
                 alloc,
                 .{
+                    .reader = reader,
                     .kernel_source_dir = concurrency_kernel_source_dir,
                     .cache_dir = ".zap-cache/concurrency",
                     .zig_lib_dir = zig_lib_dir,
@@ -10421,12 +10249,6 @@ const IncrementalWatchState = struct {
                 return incrementalInitErrorOrStatus(err, error.BackendError);
             };
         }
-        const concurrency_kernel_key_owned: []const u8 = if (resolved_concurrency_kernel) |resolved_kernel|
-            (allocator.dupe(u8, &resolved_kernel.cache_key_hex) catch return error.OutOfMemory)
-        else
-            (allocator.dupe(u8, "") catch return error.OutOfMemory);
-        errdefer allocator.free(concurrency_kernel_key_owned);
-
         const output_name_raw = if (config.asset_name) |an| (if (an.len > 0) an else config.name) else config.name;
         const out_dir: []const u8 = switch (config.kind) {
             .bin => "zap-out/bin",
@@ -10514,9 +10336,7 @@ const IncrementalWatchState = struct {
             .declared_caps = declared_caps,
             .refcount_sized_extension = refcount_sized_extension,
             .active_manager_source_path = active_manager_source_path_owned,
-            .active_manager_source_digest = active_manager_source_digest,
             .runtime_concurrency = runtime_concurrency_enabled,
-            .concurrency_kernel_key = concurrency_kernel_key_owned,
             .concurrency_kernel_object_path = concurrency_kernel_object_path_owned,
             // P3-J3: pin the manager family this context was created with, so
             // `rebuild` can detect a spawn-manager set change and force a fresh
@@ -10636,10 +10456,12 @@ const IncrementalWatchState = struct {
         self: *IncrementalWatchState,
         allocator: std.mem.Allocator,
         result: *compiler.CompileResult,
+        zig_report: *build_inputs.ZigReport,
         progress: ?*zap.progress.Reporter,
     ) zir_backend.CompileOptions {
         _ = allocator;
         var options = self.backendContextOptions();
+        options.zig_report = zig_report;
         options.analysis_context = if (result.analysis_context) |*ctx| ctx else null;
         options.arc_ownership = if (result.arc_ownership) |*ownership| ownership else null;
         options.progress = progress;
@@ -10762,11 +10584,6 @@ const IncrementalWatchState = struct {
         ) catch |err| return incrementalErrorOrStatus(err, error.ManifestError);
         _ = memory_adapter_eval.manager orelse return error.ManifestError;
         if (memory_adapter_eval.result_hash != self.memory_adapter_result_hash) {
-            return error.ContextInvalidated;
-        }
-        const current_active_manager_source_digest = hashActiveManagerSource(reader, self.active_manager_source_path) catch |err|
-            return incrementalErrorOrStatus(err, error.ContextInvalidated);
-        if (!std.mem.eql(u8, current_active_manager_source_digest[0..], self.active_manager_source_digest[0..])) {
             return error.ContextInvalidated;
         }
         profileLap(&profile_timer, "memory validation", .{});
@@ -10940,6 +10757,7 @@ const IncrementalWatchState = struct {
             }
         }
 
+        var zig_report: build_inputs.ZigReport = .{ .reader = reader };
         switch (backend_plan) {
             .selected => |selection| if (backend_updated) {
                 const context = self.zir_ctx.?;
@@ -10961,7 +10779,7 @@ const IncrementalWatchState = struct {
                 };
                 profileLap(&profile_timer, "backend prepare", .{});
 
-                const backend_options = self.backendOptions(alloc, &result, progress);
+                const backend_options = self.backendOptions(alloc, &result, &zig_report, progress);
                 if (progress) |reporter| reporter.stage("Backend: compiling ZIR and linking", .{});
                 zir_backend.injectPreparedSelectedAndUpdate(
                     alloc,
@@ -10970,13 +10788,16 @@ const IncrementalWatchState = struct {
                     backend_options,
                     selection.struct_names,
                     selection.include_root,
-                ) catch |err| return incrementalBackendErrorOrStatus(err, error.BackendError);
+                ) catch |err| {
+                    try sessionDependsOnZigReport(&zig_report, .failed);
+                    return incrementalBackendErrorOrStatus(err, error.BackendError);
+                };
                 profileLap(&profile_timer, "backend incremental update", .{});
             },
             .fresh_context => {
                 self.discardBackendContext();
                 const context = try self.createBackendContext(progress);
-                const backend_options = self.backendOptions(alloc, &result, progress);
+                const backend_options = self.backendOptions(alloc, &result, &zig_report, progress);
                 if (progress) |reporter| reporter.stage("Backend: compiling ZIR and linking", .{});
                 zir_backend.injectAndUpdate(alloc, result.ir_program, context, backend_options) catch |err| {
                     // The fresh context now holds a program no stored hashes
@@ -10984,16 +10805,13 @@ const IncrementalWatchState = struct {
                     // whatever this failed program left in the modules that
                     // update does not select.
                     self.discardBackendContext();
+                    try sessionDependsOnZigReport(&zig_report, .failed);
                     return incrementalErrorOrStatus(err, error.BackendError);
                 };
                 profileLap(&profile_timer, "backend full update", .{});
             },
         }
-        const change_under_zig = reader.changeUnderZig() catch |err| return incrementalErrorOrStatus(err, error.ReadError);
-        if (change_under_zig) |changed| {
-            std.debug.print("[{s} was changed during the build, so zap builds again]\n", .{changed.subject()});
-            return error.ContextInvalidated;
-        }
+        try sessionDependsOnZigReport(&zig_report, .compiled);
 
         try frontend_prepared.commit();
         try self.replaceStoredIncrementalHashes(&current_hashes, current_source_topology_hash);
@@ -11033,8 +10851,7 @@ const IncrementalWatchState = struct {
                 .snapshot_path = manifest_snapshot_path,
             },
         };
-        const known_key_hex = computeManifestCacheKeyHex(alloc, metadata_inputs, config, self.active_manager_source_path, self.concurrency_kernel_key, null) catch |err|
-            return incrementalErrorOrStatus(err, error.CacheMetadataError);
+        const known_key_hex = try computeManifestCacheKeyHex(alloc, metadata_inputs, config);
         const artifacts_dir = try build_cache.artifactsDirectory(alloc, ".zap-cache");
         const cache_key_hex = build_cache.recordKeyHex(alloc, artifacts_dir, known_key_hex, reader.compile_time.items) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
@@ -11055,6 +10872,19 @@ const IncrementalWatchState = struct {
         if (self.published_artifact_path) |previous_artifact_path| self.allocator.free(previous_artifact_path);
         self.published_artifact_path = published_artifact_path;
         self.baseline_established = true;
+    }
+
+    /// Makes the program and the session depend on what the Zig compiler has
+    /// read for the program, also when that could not be compiled: then a watch
+    /// session waits for one of these files to change. The session has to start
+    /// again when nobody knows what the compiler has read.
+    fn sessionDependsOnZigReport(
+        report: *const build_inputs.ZigReport,
+        outcome: build_inputs.ZigReport.Outcome,
+    ) IncrementalError!void {
+        const is_certain = programDependsOnZigReport(report, outcome) catch |err|
+            return incrementalErrorOrStatus(err, error.ReadError);
+        if (!is_certain) return error.ContextInvalidated;
     }
 
     /// Install the artifact the last successful `rebuild` published into
@@ -20211,83 +20041,6 @@ test "computeBuildCacheKey includes manifest result hash" {
     try testing.expect(!std.mem.eql(u8, first[0..], second[0..]));
 }
 
-test "P4J2: manifest cache key records active manager source hash failures" {
-    const allocator = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(tmp_path);
-    const missing_manager_source_path = try std.fs.path.join(allocator, &.{ tmp_path, "missing_manager.zap" });
-    defer allocator.free(missing_manager_source_path);
-
-    const config: zap.builder.BuildConfig = .{
-        .name = "app",
-        .version = "0.0.0",
-        .kind = .bin,
-    };
-    var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
-    defer reader.deinit();
-    const inputs: CompileAndLinkInputs = .{
-        .reader = &reader,
-        .config = config,
-        .source_roots = &.{},
-        .source_units = &.{},
-        .struct_order = null,
-        .level_boundaries = null,
-        .manifest_result_hash = 0,
-        .cache_source = "",
-        .target_name = "default",
-        .build_opts = .empty,
-        .zap_lib_dir = null,
-        .zig_lib_dir = "",
-        .compiler_identity_digest = zeroBuildCacheDigest(),
-        .zig_lib_identity_digest = zeroBuildCacheDigest(),
-        .project_root = tmp_path,
-        .collect_arc_stats = false,
-        .layout = .manifest,
-    };
-
-    var failure: ManifestCacheKeyFailure = .{};
-    try testing.expectError(
-        error.FileNotFound,
-        computeManifestCacheKeyHex(
-            allocator,
-            inputs,
-            config,
-            missing_manager_source_path,
-            "",
-            &failure,
-        ),
-    );
-    try testing.expectEqual(ManifestCacheKeyFailureStage.active_manager_source_hash, failure.stage);
-    try testing.expectEqualStrings(missing_manager_source_path, failure.active_manager_source_path.?);
-}
-
-test "P4J2: manifest cache key failure diagnostics name the failing stage" {
-    var captured: std.ArrayListUnmanaged(u8) = .empty;
-    defer captured.deinit(testing.allocator);
-    const previous_capture = zap.diagnostics.installStderrCapture(.{
-        .list = &captured,
-        .allocator = testing.allocator,
-    });
-    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
-
-    emitManifestCacheKeyFailureDiagnostic(.{
-        .stage = .active_manager_source_hash,
-        .active_manager_source_path = "lib/memory/arc.zap",
-    }, error.FileNotFound);
-    emitManifestCacheKeyFailureDiagnostic(.{ .stage = .build_input_hash }, error.OutOfMemory);
-    emitManifestCacheKeyFailureDiagnostic(.{ .stage = .hex_encoding }, error.OutOfMemory);
-
-    try testing.expectEqualStrings(
-        "Error: could not hash active memory manager source for manifest cache key (lib/memory/arc.zap): FileNotFound\n" ++
-            "Error: could not hash manifest cache key inputs: OutOfMemory\n" ++
-            "Error: could not encode manifest cache key digest: OutOfMemory\n",
-        captured.items,
-    );
-}
-
 test "computeBuildCacheKey includes source contents" {
     const build_source = "pub struct App.Builder {}";
     const first_units = [_]compiler.SourceUnit{
@@ -20368,26 +20121,6 @@ test "Phase 2 ARC stats: build cache key separates runtime collection shape" {
     });
 
     try testing.expect(!std.mem.eql(u8, default_key[0..], stats_key[0..]));
-}
-
-test "computeBuildCacheKey includes active manager source hash" {
-    const build_source = "pub struct App.Builder {}";
-    const units = [_]compiler.SourceUnit{
-        .{ .file_path = "lib/app.zap", .source = "pub struct App {}" },
-    };
-    const target_name = "default";
-    const manifest_hash: u64 = 111;
-
-    const first_key = try computeBuildCacheKey(testing.allocator, build_source, &units, target_name, .{
-        .manifest_result_hash = manifest_hash,
-        .active_manager_source_digest = testBuildCacheDigest(1),
-    });
-    const second_key = try computeBuildCacheKey(testing.allocator, build_source, &units, target_name, .{
-        .manifest_result_hash = manifest_hash,
-        .active_manager_source_digest = testBuildCacheDigest(2),
-    });
-
-    try testing.expect(!std.mem.eql(u8, first_key[0..], second_key[0..]));
 }
 
 test "computeBuildCacheKey includes compiler identity hash" {
@@ -21209,7 +20942,7 @@ test "project source roots and source files are collected in name order" {
     var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
     defer reader.deinit();
     var source_roots: std.ArrayListUnmanaged(zap.discovery.SourceRoot) = .empty;
-    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path, try reader.listDirectory(root_path, .sources), .directory);
+    try appendImmediateSubdirectoryRoots(allocator, &source_roots, "project", root_path, try reader.listDirectory(root_path), .directory);
     var source_root_paths: std.ArrayListUnmanaged([]const u8) = .empty;
     for (source_roots.items) |source_root| try source_root_paths.append(allocator, source_root.path);
     try expectPathsUnder(root_path, &.{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot" }, source_root_paths.items);

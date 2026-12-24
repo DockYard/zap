@@ -1597,7 +1597,7 @@ test "a snapshot reads as it was written" {
                 .content_digest = testDigest(0x11),
                 .state = .{ .size = 12, .inode = 13, .mtime_nanos = 14, .ctime_nanos = 15 },
             } },
-            .{ .directory = .{ .path = "lib", .names = .sources, .listing_hash = 22 } },
+            .{ .directory = .{ .path = "lib", .listing_hash = 22 } },
             .{ .env_var = .{ .name = "PATH", .present = true, .value_hash = 33 } },
             .{ .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 44 } },
         },
@@ -2317,7 +2317,7 @@ test "snapshot validation propagates allocation failures" {
     defer allocator.free(cached_artifact_path);
 
     for ([_]build_inputs.Dependency{
-        .{ .directory = .{ .path = tmp_path, .names = .all, .listing_hash = 0 } },
+        .{ .directory = .{ .path = tmp_path, .listing_hash = 0 } },
         .{ .glob = .{ .pattern = cached_artifact_path, .result_hash = 0 } },
     }) |dependency| {
         const snapshot: Snapshot = .{

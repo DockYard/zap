@@ -67,20 +67,12 @@ pub const FileState = struct {
     }
 };
 
-/// Which names of a directory a build looks at.
-pub const ListedNames = enum(u8) {
-    /// The Zap files, and whatever can lead to more of them: directories and
-    /// links. A name that begins with a dot belongs to a tool.
-    sources,
-    all,
-
-    fn include(names: ListedNames, name: []const u8, kind: Io.File.Kind) bool {
-        return switch (names) {
-            .all => true,
-            .sources => name[0] != '.' and (kind != .file or std.mem.endsWith(u8, name, ".zap")),
-        };
-    }
-};
+/// Whether a build looks at this name in a directory. It looks for the Zap
+/// files, and for whatever can lead to more of them: directories and links. A
+/// name that begins with a dot belongs to a tool.
+fn isListed(name: []const u8, kind: Io.File.Kind) bool {
+    return name[0] != '.' and (kind != .file or std.mem.endsWith(u8, name, ".zap"));
+}
 
 /// Every Zap file is smaller.
 pub const source_file_limit: Io.Limit = .limited(10 * 1024 * 1024);
@@ -133,8 +125,8 @@ pub const Dependency = union(enum) {
     },
     directory: struct {
         path: []const u8,
-        names: ListedNames,
-        /// Null when there was no such directory.
+        /// Of the names that `isListed` lets in. Null when there was no such
+        /// directory.
         listing_hash: ?u64,
     },
     /// Where a path leads that goes through a link.
@@ -160,10 +152,9 @@ pub const Dependency = union(enum) {
         graph_hash: u64,
     },
 
-    fn ofListing(path: []const u8, names: ListedNames, entries: ?[]const Io.Dir.Entry) Dependency {
+    fn ofListing(path: []const u8, entries: ?[]const Io.Dir.Entry) Dependency {
         return .{ .directory = .{
             .path = path,
-            .names = names,
             .listing_hash = if (entries) |present| hashEntries(present) else null,
         } };
     }
@@ -230,7 +221,7 @@ pub const Dependency = union(enum) {
                 return if (std.mem.eql(u8, &digest, &expected_digest)) null else .file_content_changed;
             },
             .directory => |directory| {
-                const listing = listNames(allocator, io, directory.path, directory.names) catch |err| switch (err) {
+                const listing = listNames(allocator, io, directory.path) catch |err| switch (err) {
                     error.FileNotFound, error.NotDir => return if (directory.listing_hash == null) null else .directory_presence_changed,
                     else => |list_err| return list_err,
                 };
@@ -264,8 +255,6 @@ pub const Dependency = union(enum) {
     fn sameSubject(dependency: Dependency, other: Dependency) bool {
         if (std.meta.activeTag(dependency) != std.meta.activeTag(other)) return false;
         return switch (dependency) {
-            .directory => |directory| directory.names == other.directory.names and
-                std.mem.eql(u8, directory.path, other.directory.path),
             .reflected_source => |reflected| {
                 if (reflected.paths.len != other.reflected_source.paths.len) return false;
                 for (reflected.paths, other.reflected_source.paths) |path, other_path| {
@@ -349,7 +338,6 @@ pub const Dependency = union(enum) {
             },
             .directory => |directory| {
                 try writeString(writer, directory.path);
-                try writer.writeByte(@intFromEnum(directory.names));
                 try writer.writeByte(@intFromBool(directory.listing_hash != null));
                 if (directory.listing_hash) |hash| try writer.writeInt(u64, hash, .little);
             },
@@ -406,9 +394,8 @@ pub const Dependency = union(enum) {
             .directory => {
                 const path = try takeString(allocator, reader);
                 errdefer allocator.free(path);
-                const names = std.enums.fromInt(ListedNames, try takeByte(reader)) orelse return error.InvalidDependency;
                 const listing_hash: ?u64 = if (try takeBool(reader)) try takeInt(u64, reader) else null;
-                return .{ .directory = .{ .path = path, .names = names, .listing_hash = listing_hash } };
+                return .{ .directory = .{ .path = path, .listing_hash = listing_hash } };
             },
             .real_path => {
                 const path = try takeString(allocator, reader);
@@ -543,14 +530,12 @@ pub const Reader = struct {
     /// when nobody keeps the dependencies.
     began_nanos: ?i128,
     files: std.StringHashMapUnmanaged(FileRead) = .empty,
-    directories: [std.enums.values(ListedNames).len]std.StringHashMapUnmanaged(?[]const Io.Dir.Entry) = @splat(.empty),
+    directories: std.StringHashMapUnmanaged(?[]const Io.Dir.Entry) = .empty,
     /// Everything that was read, each thing once.
     dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
     /// What only the compile finds out: what compile-time code reads, and what
     /// the Zig compiler reads by itself (`ZigReport`).
     compile_time: std.ArrayListUnmanaged(Dependency) = .empty,
-    /// The files that the Zig compiler reads by itself (`readFileForZig`).
-    for_zig: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Whoever wants to know what a part of the build depends on puts a list
     /// here for that long. On it goes all that the part asks for, also what
     /// has been read before.
@@ -654,42 +639,6 @@ pub const Reader = struct {
         return target;
     }
 
-    /// Reads a file that the Zig compiler will read by itself, because it
-    /// compiles the file where that lies. Ask for `changeUnderZig` once the
-    /// compiler is done.
-    pub fn readFileForZig(reader: *Reader, path: []const u8) ReadFileError![]const u8 {
-        const allocator = reader.arena.allocator();
-        const content = try reader.readFile(path, .unlimited);
-        try reader.for_zig.append(allocator, try withoutCurrentDirectories(allocator, path));
-        return content;
-    }
-
-    /// `readFileForZig` for each file whose name ends in `suffix`, in the
-    /// directory at `path` and below it.
-    pub fn readTreeForZig(reader: *Reader, path: []const u8, suffix: []const u8) (ReadFileError || ListError)!void {
-        const allocator = reader.arena.allocator();
-        for (try reader.listDirectory(path, .all)) |entry| {
-            const entry_path = try std.fs.path.join(allocator, &.{ path, entry.name });
-            switch (entry.kind) {
-                .directory => try reader.readTreeForZig(entry_path, suffix),
-                .file => if (std.mem.endsWith(u8, entry.name, suffix)) {
-                    _ = try reader.readFileForZig(entry_path);
-                },
-                else => {},
-            }
-        }
-    }
-
-    /// A file that is not as this build has read it any more, so that the Zig
-    /// compiler may have read something else. Null when there is none.
-    pub fn changeUnderZig(reader: *Reader) CheckError!?Dependency {
-        for (reader.for_zig.items) |key| {
-            const dependency = reader.dependencies.items[reader.files.get(key).?.dependency_index];
-            if (!try reader.isUntouched(reader.arena.allocator(), dependency)) return dependency;
-        }
-        return null;
-    }
-
     /// What this build has read and what is not as it was then: the files,
     /// directories and patterns, for a watch session. They live as long as the
     /// reader; the caller frees the slice.
@@ -721,21 +670,21 @@ pub const Reader = struct {
         return try dependency.change(allocator, reader.io, null) == null;
     }
 
-    /// The names in the directory at `path` that `names` includes, sorted.
-    pub fn listDirectory(reader: *Reader, path: []const u8, names: ListedNames) ListError![]const Io.Dir.Entry {
+    /// The names in the directory at `path` that can lead to Zap files
+    /// (`isListed`), sorted.
+    pub fn listDirectory(reader: *Reader, path: []const u8) ListError![]const Io.Dir.Entry {
         const allocator = reader.arena.allocator();
         const key = try withoutCurrentDirectories(allocator, path);
-        const directories = &reader.directories[@intFromEnum(names)];
-        if (directories.get(key)) |maybe_entries| {
-            try reader.tellWitness(.ofListing(key, names, maybe_entries));
+        if (reader.directories.get(key)) |maybe_entries| {
+            try reader.tellWitness(.ofListing(key, maybe_entries));
             return maybe_entries orelse error.FileNotFound;
         }
 
-        const listing = listNames(allocator, reader.io, path, names) catch |err| {
-            if (err == error.FileNotFound or err == error.NotDir) try reader.recordDirectory(key, names, null);
+        const listing = listNames(allocator, reader.io, path) catch |err| {
+            if (err == error.FileNotFound or err == error.NotDir) try reader.recordDirectory(key, null);
             return err;
         };
-        try reader.recordDirectory(key, names, listing.entries);
+        try reader.recordDirectory(key, listing.entries);
         return listing.entries;
     }
 
@@ -754,7 +703,7 @@ pub const Reader = struct {
         extent: SourceExtent,
     ) ListError!void {
         const allocator = reader.arena.allocator();
-        for (try reader.listDirectory(directory_path, .sources)) |entry| switch (entry.kind) {
+        for (try reader.listDirectory(directory_path)) |entry| switch (entry.kind) {
             .file => try source_files.append(allocator, try std.fs.path.join(allocator, &.{ directory_path, entry.name })),
             .directory => if (extent == .tree) {
                 try reader.appendSourceFiles(source_files, try std.fs.path.join(allocator, &.{ directory_path, entry.name }), extent);
@@ -771,14 +720,12 @@ pub const Reader = struct {
         while (!std.mem.eql(u8, child, ".") and !std.mem.eql(u8, std.fs.path.basename(child), "..")) {
             const name = std.fs.path.basename(child);
             const parent = std.fs.path.dirname(child) orelse if (std.fs.path.isAbsolute(child)) return false else ".";
-            for (std.enums.values(ListedNames)) |names| {
-                if (!names.include(name, child_kind)) continue;
-                const entries = (reader.directories[@intFromEnum(names)].get(parent) orelse continue) orelse return true;
-                for (entries) |entry| {
+            if (isListed(name, child_kind)) if (reader.directories.get(parent)) |maybe_entries| {
+                for (maybe_entries orelse return true) |entry| {
                     if (std.mem.eql(u8, entry.name, name)) return false;
                 }
                 return true;
-            }
+            };
             child = parent;
             child_kind = .directory;
         }
@@ -894,11 +841,11 @@ pub const Reader = struct {
                 return dependency.sameFinding((try reader.fileDependency(expected.path)).?);
             },
             .directory => |expected| {
-                const entries: ?[]const Io.Dir.Entry = reader.listDirectory(expected.path, expected.names) catch |err| switch (err) {
+                const entries: ?[]const Io.Dir.Entry = reader.listDirectory(expected.path) catch |err| switch (err) {
                     error.FileNotFound, error.NotDir => null,
                     else => |list_err| return list_err,
                 };
-                return dependency.sameFinding(.ofListing(expected.path, expected.names, entries));
+                return dependency.sameFinding(.ofListing(expected.path, entries));
             },
             .real_path => |expected| {
                 const target = try reader.realPath(expected.path) orelse return false;
@@ -927,12 +874,11 @@ pub const Reader = struct {
     fn recordDirectory(
         reader: *Reader,
         key: []const u8,
-        names: ListedNames,
         entries: ?[]const Io.Dir.Entry,
     ) std.mem.Allocator.Error!void {
         const allocator = reader.arena.allocator();
-        const dependency: Dependency = .ofListing(key, names, entries);
-        try reader.directories[@intFromEnum(names)].put(allocator, key, entries);
+        const dependency: Dependency = .ofListing(key, entries);
+        try reader.directories.put(allocator, key, entries);
         try reader.dependencies.append(allocator, dependency);
         try reader.tellWitness(dependency);
     }
@@ -1075,7 +1021,6 @@ fn listNames(
     allocator: std.mem.Allocator,
     io: Io,
     path: []const u8,
-    names: ListedNames,
 ) Reader.ListError!directory_listing.SortedListing {
     var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
@@ -1084,7 +1029,7 @@ fn listNames(
     const entries = try listing.arena.allocator().dupe(Io.Dir.Entry, listing.entries);
     var included_count: usize = 0;
     for (entries) |entry| {
-        if (!names.include(entry.name, entry.kind)) continue;
+        if (!isListed(entry.name, entry.kind)) continue;
         entries[included_count] = entry;
         included_count += 1;
     }
@@ -1382,12 +1327,12 @@ test "a file that appears or vanishes has changed" {
     const nested_path = try build.pathTo("lib/app.zap");
     try testing.expectError(error.NotDir, build.reader.readFile(nested_path, .unlimited));
     try build.expectChange((try build.reader.fileDependency(nested_path)).?, null, 0);
-    try testing.expectError(error.NotDir, build.reader.listDirectory(try build.pathTo("lib"), .sources));
+    try testing.expectError(error.NotDir, build.reader.listDirectory(try build.pathTo("lib")));
     try build.expectChange(build.reader.dependencies.getLast(), null, 0);
     for ([_]Dependency{
         .{ .file = .{ .path = try build.pathTo("lib/app.zap"), .content_digest = @splat(1) } },
         .{ .file = .{ .path = try build.pathTo("lib/app.zap"), .content_digest = null } },
-        .{ .directory = .{ .path = try build.pathTo("lib"), .names = .sources, .listing_hash = 1 } },
+        .{ .directory = .{ .path = try build.pathTo("lib"), .listing_hash = 1 } },
     }, [_]?Change{ .file_missing, null, .directory_presence_changed }) |dependency, expected| {
         try build.expectChange(dependency, expected, 0);
     }
@@ -1431,7 +1376,7 @@ test "a directory has changed when a source or a directory is added, and only th
     const lib_path = try build.pathTo("lib");
     FileClockForTest.save(try build.pathTo("lib/app.zap"), "text");
 
-    const entries = try build.reader.listDirectory(lib_path, .sources);
+    const entries = try build.reader.listDirectory(lib_path);
     try testing.expectEqual(@as(usize, 2), entries.len);
     try testing.expectEqualStrings("app.zap", entries[0].name);
     try testing.expectEqualStrings("deep", entries[1].name);
@@ -1448,7 +1393,7 @@ test "a directory has changed when a source or a directory is added, and only th
     FileClockForTest.save(try build.pathTo("lib/extra.zap"), "text");
     try build.expectChange(dependency, .directory_listing_changed, 0);
     // The build goes on with what it has seen.
-    try testing.expectEqual(@as(usize, 2), (try build.reader.listDirectory(lib_path, .sources)).len);
+    try testing.expectEqual(@as(usize, 2), (try build.reader.listDirectory(lib_path)).len);
     try build.tmp_dir.dir.deleteFile(testing.io, "lib/extra.zap");
     // A link can lead to sources too, so it is a name like theirs.
     try build.tmp_dir.dir.symLink(testing.io, "../elsewhere", "lib/link", .{});
@@ -1460,7 +1405,7 @@ test "a directory has changed when a source or a directory is added, and only th
     try build.expectChange(dependency, .directory_presence_changed, 0);
 
     try build.beginAgain();
-    try testing.expectError(error.FileNotFound, build.reader.listDirectory(lib_path, .sources));
+    try testing.expectError(error.FileNotFound, build.reader.listDirectory(lib_path));
     const absent = build.reader.dependencies.items[0];
     try build.expectChange(absent, null, 0);
     try build.tmp_dir.dir.createDirPath(testing.io, "lib");
@@ -1471,7 +1416,7 @@ test "a listing says which files there are not" {
     var build = try BuildForTest.begin();
     defer build.end();
     try build.tmp_dir.dir.createDirPath(testing.io, "lib/deep");
-    _ = try build.reader.listDirectory(try build.pathTo("lib"), .sources);
+    _ = try build.reader.listDirectory(try build.pathTo("lib"));
     const recorded = build.reader.dependencies.items.len;
 
     for ([_][]const u8{ "lib/app.zap", "lib/none/app.zap", "lib/none/.app" }) |name| {
@@ -1495,7 +1440,7 @@ test "a listing says which files there are not" {
 test "no listing says anything about where the build is" {
     var reader: Reader = .initUnkept(testing.allocator, testing.io);
     defer reader.deinit();
-    _ = try reader.listDirectory(".", .all);
+    _ = try reader.listDirectory(".");
     for ([_][]const u8{ ".", "..", "../..", "/" }) |path| try testing.expect(!reader.listingShowsAbsence(path));
     try testing.expect(reader.listingShowsAbsence("no-such-directory/app.zap"));
 }
@@ -1555,35 +1500,6 @@ test "what a build writes itself is not a change" {
     try testing.expectEqualStrings("locked", try build.reader.readFile(path, .unlimited));
     FileClockForTest.save(path, "edited");
     try build.expectChange(dependency, .file_content_changed, 1);
-}
-
-test "a file that is saved while the Zig compiler reads it is noticed, also when it is as before then" {
-    var build = try BuildForTest.begin();
-    defer build.end();
-    try build.tmp_dir.dir.createDirPath(testing.io, "unit/deep");
-    for ([_][]const u8{ "unit/main.zig", "unit/deep/part.zig", "unit/notes.txt" }) |name| {
-        FileClockForTest.save(try build.pathTo(name), "old");
-    }
-    const part_path = try build.pathTo("unit/deep/part.zig");
-    // Whether or not the times of the files prove anything (`provenState`).
-    for ([_]i96{ 0, 60 }) |age_seconds| {
-        FileClockForTest.tick(age_seconds);
-        try build.beginAgain();
-        try build.reader.readTreeForZig(try build.pathTo("unit"), ".zig");
-        try testing.expectEqual(null, try build.reader.changeUnderZig());
-        FileClockForTest.save(try build.pathTo("unit/notes.txt"), "new");
-        try testing.expectEqual(null, try build.reader.changeUnderZig());
-
-        FileClockForTest.save(part_path, "new");
-        try testing.expectEqualStrings(part_path, (try build.reader.changeUnderZig()).?.subject());
-        FileClockForTest.tick(1);
-        FileClockForTest.save(part_path, "old");
-        try testing.expectEqualStrings(part_path, (try build.reader.changeUnderZig()).?.subject());
-        try build.beginAgain();
-    }
-    try build.reader.readTreeForZig(try build.pathTo("unit"), ".zig");
-    try build.tmp_dir.dir.deleteFile(testing.io, "unit/deep/part.zig");
-    try testing.expectEqualStrings(part_path, (try build.reader.changeUnderZig()).?.subject());
 }
 
 test "a build depends on where a path leads that goes through a link" {
@@ -1748,17 +1664,19 @@ test "another name for a file is no change, and an old time does not hide one" {
         FileClockForTest.save(path, "old");
         FileClockForTest.tick(age_seconds);
         try build.beginAgain();
-        _ = try build.reader.readFileForZig(path);
+        _ = try build.reader.readFile(path, .unlimited);
         const dependency = (try build.reader.fileDependency(path)).?;
+        var report: ZigReport = .{ .reader = &build.reader };
+        ZigReport.receive(&report, path.ptr, path.len);
 
         FileClockForTest.tick(1);
         FileClockForTest.link(path, try build.pathTo(link_name));
-        try testing.expectEqual(null, try build.reader.changeUnderZig());
+        try testing.expect(try report.findings(.compiled) == .certain);
         try build.expectTouched(&.{});
         try build.expectChange(dependency, null, 1);
 
         FileClockForTest.saveWithOldTime(path, "new");
-        try testing.expectEqualStrings(path, (try build.reader.changeUnderZig()).?.subject());
+        try testing.expectEqualStrings(path, (try report.findings(.compiled)).uncertain);
         try build.expectTouched(&.{path});
         try build.expectChange(dependency, .file_content_changed, 1);
     }
@@ -1775,7 +1693,7 @@ test "a watch session sees what is touched after a build has read it" {
     for ([_]i96{ 0, 60 }) |age_seconds| {
         FileClockForTest.tick(age_seconds);
         try build.reader.restart(build.root);
-        _ = try build.reader.listDirectory(try build.pathTo("lib"), .sources);
+        _ = try build.reader.listDirectory(try build.pathTo("lib"));
         _ = try build.reader.readFile(app_path, .unlimited);
         try testing.expectError(error.FileNotFound, build.reader.readFile(lock_path, .unlimited));
         _ = try build.reader.variable("ZAP_TEST_NO_SUCH_VARIABLE");
@@ -1806,7 +1724,7 @@ test "a witness is told all that is asked for, also what was read before" {
     FileClockForTest.save(app_path, "text");
     const ask = struct {
         fn ask(reader: *Reader, list_path: []const u8, file_path: []const u8, missing_path: []const u8) !void {
-            _ = try reader.listDirectory(list_path, .sources);
+            _ = try reader.listDirectory(list_path);
             _ = try reader.readFile(file_path, .unlimited);
             try testing.expectError(error.FileNotFound, reader.readFile(missing_path, .unlimited));
         }
@@ -1835,7 +1753,7 @@ test "what compile-time code reads is recorded apart as well" {
     _ = try build.reader.readFile(note_path, .unlimited);
     _ = try build.reader.match(pattern);
     // It shows that there is no other text.
-    _ = try build.reader.listDirectory(build.root, .all);
+    _ = try build.reader.listDirectory(build.root);
     try testing.expectEqual(@as(usize, 0), build.reader.compile_time.items.len);
 
     try testing.expectEqualStrings("text", try build.reader.readFileAtCompileTime(note_path, .unlimited));
@@ -1865,7 +1783,7 @@ test "a build takes over the result of an earlier evaluation with all that it de
     _ = try build.reader.readFileAtCompileTime(list_path, .unlimited);
     _ = try build.reader.matchAtCompileTime(try build.pathTo("*.txt"));
     _ = try build.reader.variableAtCompileTime("ZAP_TEST_NO_SUCH_VARIABLE");
-    _ = try build.reader.listDirectory(try build.pathTo("lib"), .sources);
+    _ = try build.reader.listDirectory(try build.pathTo("lib"));
     const dependencies = try cloneDependencies(testing.allocator, build.reader.dependencies.items);
     defer deinitDependencies(testing.allocator, dependencies);
     try testing.expectEqual(@as(usize, 5), dependencies.len);
@@ -1909,8 +1827,8 @@ const dependencies_for_test = [_]Dependency{
         .state = .{ .size = 12, .inode = 13, .mtime_nanos = 14, .ctime_nanos = -15 },
     } },
     .{ .file = .{ .path = "", .content_digest = null } },
-    .{ .directory = .{ .path = "lib", .names = .sources, .listing_hash = 22 } },
-    .{ .directory = .{ .path = "test", .names = .all, .listing_hash = null } },
+    .{ .directory = .{ .path = "lib", .listing_hash = 22 } },
+    .{ .directory = .{ .path = "test", .listing_hash = null } },
     .{ .real_path = .{ .path = "deps/pool", .target_hash = 77 } },
     .{ .env_var = .{ .name = "PATH", .value_hash = 33, .present = true } },
     .{ .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 44 } },
@@ -1951,7 +1869,7 @@ test "two findings about one thing both stay" {
     try testing.expectEqual(dependencies_for_test.len, dependencies.items.len);
 
     try appendDependency(testing.allocator, &dependencies, .{ .file = .{ .path = "lib/app.zap", .content_digest = @splat(0x12) } });
-    try appendDependency(testing.allocator, &dependencies, .{ .directory = .{ .path = "lib", .names = .all, .listing_hash = 22 } });
+    try appendDependency(testing.allocator, &dependencies, .{ .directory = .{ .path = "lib", .listing_hash = 23 } });
     try testing.expectEqual(dependencies_for_test.len + 2, dependencies.items.len);
 }
 
@@ -1967,5 +1885,8 @@ test "the clock of a file system leaves no file behind" {
     try testing.expect(try fileSystemTime(testing.io, cache_directory) >= first);
     var reader = try Reader.init(testing.allocator, testing.io, root);
     defer reader.deinit();
-    try testing.expectEqual(@as(usize, 0), (try reader.listDirectory(cache_directory, .all)).len);
+    var directory = try Io.Dir.cwd().openDir(testing.io, cache_directory, .{ .iterate = true });
+    defer directory.close(testing.io);
+    var iterator = directory.iterate();
+    try testing.expectEqual(null, try iterator.next(testing.io));
 }

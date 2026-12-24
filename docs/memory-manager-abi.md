@@ -1552,6 +1552,9 @@ pub extern fn zap_fork_compile_zig_to_object(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
+    receive_input: ?*const fn (context: ?*anyopaque, path: [*]const u8, path_len: usize) callconv(.c) void,
+    input_context: ?*anyopaque,
 ) callconv(.c) ZapForkResult;
 ```
 
@@ -1617,7 +1620,25 @@ On `CompilationFailed`, the diagnostic buffer is populated with the formatted co
     that touches `std` OS facilities — that contract belongs to the
     caller, exactly like the final link.
 
-The four optional pointers are `?[*:0]const u8` and follow C-string
+`stack_check`
+    The caller's stack-clash protection decision
+    (`ZapForkStackCheck`, not optional), in the same three forms as
+    `link_libc`. Zap passes `on` for the concurrency kernel object, which
+    runs on fiber stacks.
+
+`receive_input`, `input_context`
+    A function that receives the path of each file that the compile has
+    read, and the first argument for it. It is also called when the
+    compile fails, so that a caller which waits for a correction knows
+    where to look. The files are those that the Zig compiler collects for
+    `zig build --watch`: sources, embedded files and ZON, also when their
+    names are computed. Files of the Zig library and files in the caches
+    are left out. The headers that a C import reads and the files that
+    assembly takes in with `.incbin` are not in the list, because the
+    compiler does not know of them. The path is valid during the call. A
+    relative one starts at the working directory. Null to do without.
+
+The four optional paths are `?[*:0]const u8` and follow C-string
 conventions: NUL-terminated UTF-8 paths/strings or `null` to request
 the default. The primitive never takes ownership of the buffers; the
 caller may free them as soon as the call returns.
@@ -1654,9 +1675,16 @@ Multi-process binaries (future) will replace this global with a per-process slot
 
 ### 10.3 Build cache integration
 
-The compiled `<manager>.o` is content-addressed by `(zig_fork_version, manager_source_hash, target, optimize)`. The compiler caches compiled manager objects in the same on-disk cache as Zap-generated objects; the cache miss happens only on first build or when one of the cache keys changes.
+A backend can import and embed other files, and only the Zig compiler knows which. So a compiled `<manager>.o` is found in two steps:
 
-A cached binary is served without resolving its managers again, so traced-heap admission (section 10.5) does not run on such a hit. That is sound only while admission is a pure function of what the key of the binary holds: every manager's backend source, the target, the execution model and the compiler's identity. Admission may read nothing else, and a key must leave none of these out. (The key of a script does not hold the backend source yet, and the key of a project holds only the manifest manager's: issue #133.)
+1. The known key covers what is known before the compile: the manager's name, where `manager.zig` lies, the target, the CPU, the optimize mode and the identities of the compiler and of the Zig library.
+2. Under that key lies a record of the files that the last compile has read, with a digest of each one's content, and of the links on the way to the backend. When all of them are as they were, the object of that compile is used again. The object's name covers the record.
+
+The record of a program works the same way. It has the files of every manager that the program uses, the manifest's and those of `spawn`, the files of the concurrency kernel, what compile-time code has read, and the files that the Zig compiler has read when it compiled the program itself. That goes for projects, scripts and single tests, and for the daemon and watch sessions, which start a new session when one of these files changes.
+
+A build that finds a file changed after the compile cannot know what the compiler has read, so it compiles again. It keeps nothing that it is not certain about.
+
+A cached binary is served without resolving its managers again, so traced-heap admission (section 10.5) does not run on such a hit. That is sound only while admission is a pure function of what the key and the record of the binary hold: every manager's backend, the target, the execution model and the compiler's identity. Admission may read nothing else, and neither may leave any of these out.
 
 ### 10.4 Failure modes and diagnostics
 
