@@ -1810,7 +1810,12 @@ pub const TypeStore = struct {
 
         // UNKNOWN and ERROR unify with anything
         if (type_a == .unknown or type_b == .unknown) return true;
-        if (type_a == .error_type or type_b == .error_type) return true;
+        if (type_a == .error_type or type_b == .error_type) {
+            // A type that contains a refused one is not known either.
+            if (type_a == .type_var) try subs.bind(type_a.type_var, resolved_b);
+            if (type_b == .type_var) try subs.bind(type_b.type_var, resolved_a);
+            return true;
+        }
 
         // `Term` unifies with any concrete type without binding the
         // typevar — heterogeneous storage tolerates every value type
@@ -2833,6 +2838,9 @@ pub const TypeChecker = struct {
     /// type-checked. Guards against the recursive helper call that desugar
     /// emits inside `__for_N` triggering an infinite eager re-check loop.
     eager_helper_in_flight: std.AutoHashMap(ast.StringId, void) = undefined,
+    /// Whether the clause being checked is one of a synthetic helper
+    /// (`isSyntheticHelperName`).
+    in_synthetic_helper: bool = false,
 
     /// Build-manifest CTFE compiles `build.zap` before target/dependency
     /// sources are known. In that pass, first-class `Type` and `Function`
@@ -3322,7 +3330,9 @@ pub const TypeChecker = struct {
     /// still index into the scrutinee's tuple type. Skipped entirely if
     /// `parent_type` contains type variables — pinning a generic
     /// function's case-binding to a concrete inferred type would
-    /// poison the function's monomorphization for other call sites.
+    /// poison the function's monomorphization for other call sites. In a
+    /// synthetic helper they are recorded: its signature is inferred with
+    /// the same variables, which every specialization of it replaces.
     fn recordCasePatternBindingTypes(
         self: *TypeChecker,
         pat: *const ast.Pattern,
@@ -3344,8 +3354,10 @@ pub const TypeChecker = struct {
         parent_ownership: Ownership,
         source_span: ast.SourceSpan,
     ) !void {
-        if (parent_type == TypeStore.UNKNOWN or parent_type == TypeStore.ERROR) return;
-        if (try self.store.containsTypeVars(parent_type)) return;
+        if (parent_type == TypeStore.UNKNOWN) return;
+        if (!self.in_synthetic_helper and (try self.store.containsTypeVars(parent_type))) return;
+        // Nothing is known about the parts of a value whose type was refused, either.
+        const other_part = if (parent_type == TypeStore.ERROR) TypeStore.ERROR else TypeStore.UNKNOWN;
         switch (pat.*) {
             .wildcard => try self.requirePatternOccurrence(pat, .discard),
             .literal => {},
@@ -3362,20 +3374,20 @@ pub const TypeChecker = struct {
                     const elem_type = if (parent_typ == .tuple and idx < parent_typ.tuple.elements.len)
                         parent_typ.tuple.elements[idx]
                     else
-                        TypeStore.UNKNOWN;
+                        other_part;
                     try self.recordCasePatternBindingTypesWithOwnership(sub_pat, elem_type, parent_ownership, source_span);
                 }
             },
             .list => |lp| {
                 const parent_typ = self.store.getType(parent_type);
-                const elem_type = if (parent_typ == .list) parent_typ.list.element else TypeStore.UNKNOWN;
+                const elem_type = if (parent_typ == .list) parent_typ.list.element else other_part;
                 for (lp.elements) |sub_pat| {
                     try self.recordCasePatternBindingTypesWithOwnership(sub_pat, elem_type, parent_ownership, source_span);
                 }
             },
             .list_cons => |lc| {
                 const parent_typ = self.store.getType(parent_type);
-                const elem_type = if (parent_typ == .list) parent_typ.list.element else TypeStore.UNKNOWN;
+                const elem_type = if (parent_typ == .list) parent_typ.list.element else other_part;
                 for (lc.heads) |head_pat| {
                     try self.recordCasePatternBindingTypesWithOwnership(head_pat, elem_type, parent_ownership, source_span);
                 }
@@ -3444,7 +3456,7 @@ pub const TypeChecker = struct {
             },
             .map => |mp| {
                 const parent_typ = self.store.getType(parent_type);
-                const value_type = if (parent_typ == .map) parent_typ.map.value else TypeStore.UNKNOWN;
+                const value_type = if (parent_typ == .map) parent_typ.map.value else other_part;
                 for (mp.fields) |field| {
                     try self.recordCasePatternBindingTypesWithOwnership(field.value, value_type, parent_ownership, source_span);
                 }
@@ -4624,7 +4636,10 @@ pub const TypeChecker = struct {
                 break :blk TypeStore.UNKNOWN;
             };
             try param_types.append(self.allocator, param_type);
-            try param_ownerships.append(self.allocator, self.resolveParamOwnership(param, param_type));
+            // A `for` leaves the collection to whoever wrote it: its helper is
+            // given a reference of its own.
+            const ownership = if (self.isSyntheticHelperName(name)) .shared else self.resolveParamOwnership(param, param_type);
+            try param_ownerships.append(self.allocator, ownership);
         }
 
         const declared_return_type = if (clause.return_type) |rt|
@@ -4917,9 +4932,11 @@ pub const TypeChecker = struct {
             // Generic call: use unification to bind type variables
             var subs = SubstitutionMap.init(self.allocator);
             var unification_failed = false;
+            var argument_refused = false;
 
             for (call.args, 0..) |arg, idx| {
                 const arg_type = try self.inferExpr(arg);
+                if (arg_type == TypeStore.ERROR) argument_refused = true;
                 if (idx < signature.params.len) {
                     const expected = signature.params[idx];
                     if (expected != TypeStore.UNKNOWN and arg_type != TypeStore.UNKNOWN and arg_type != TypeStore.ERROR) {
@@ -4960,6 +4977,8 @@ pub const TypeChecker = struct {
             else
                 signature.return_type;
 
+            // What a refused argument would have told about the result.
+            if (argument_refused and try self.store.containsTypeVars(resolved_return)) return TypeStore.ERROR;
             return resolved_return;
         }
 
@@ -5202,6 +5221,52 @@ pub const TypeChecker = struct {
         const family = self.graph.getFamily(family_id);
         if (family.clauses.items.len == 0) return null;
         return family.clauses.items[0].decl;
+    }
+
+    /// Give a parameter without an annotation the type that the calls of its
+    /// function have.
+    fn recordInferredParamType(self: *TypeChecker, param: ast.Param, param_type: TypeId) !void {
+        const ownership = self.resolveParamOwnership(param, param_type);
+        const span = param.pattern.getMeta().span;
+        if (param.pattern.* == .bind) {
+            // Same direct-bind rule as for an annotated parameter: record on
+            // the exact identity without the compound-destructuring type-var
+            // guard.
+            try self.recordPatternBindingQualifiedType(param.pattern, QualifiedType.init(param_type, ownership), span);
+        } else {
+            try self.recordParamBindingTypes(param.pattern, param_type, ownership, span);
+        }
+    }
+
+    /// Record what a call of the generated helper `name` tells about its
+    /// signature. What one call leaves open another one can tell: a `for` starts
+    /// with an empty list, and only the helper's call of itself has the type of
+    /// the elements. The rest of the body that this call stands in then sees the
+    /// parameter with its type.
+    fn recordInferredHelperSignature(
+        self: *TypeChecker,
+        scope_id: scope_mod.ScopeId,
+        name: ast.StringId,
+        param_types: []TypeId,
+        return_type: TypeId,
+    ) !void {
+        if (self.store.inferred_signatures.get(name)) |known| {
+            const helper = if (self.eager_helper_in_flight.contains(name))
+                self.lookupFunctionDecl(scope_id, name, @intCast(param_types.len))
+            else
+                null;
+            for (param_types, 0..) |*param_type, index| {
+                if (index >= known.param_types.len) break;
+                if (param_type.* == TypeStore.UNKNOWN) {
+                    param_type.* = known.param_types[index];
+                } else if (known.param_types[index] == TypeStore.UNKNOWN) {
+                    if (helper) |declaration| {
+                        for (declaration.clauses) |clause| try self.recordInferredParamType(clause.params[index], param_type.*);
+                    }
+                }
+            }
+        }
+        try self.store.inferred_signatures.put(name, .{ .param_types = param_types, .return_type = return_type });
     }
 
     /// Type-check a synthetic helper immediately when its call-site-inferred
@@ -9652,6 +9717,10 @@ pub const TypeChecker = struct {
         self.current_scope = self.graph.resolveClauseScope(clause.meta) orelse clause.meta.scope_id;
         defer self.current_scope = prev_scope;
 
+        const was_in_synthetic_helper = self.in_synthetic_helper;
+        self.in_synthetic_helper = self.isSyntheticHelperName(func.name);
+        defer self.in_synthetic_helper = was_in_synthetic_helper;
+
         // Each function clause gets its own type variable scope so that
         // `a` in `fn foo(x :: a) -> a` refers to the same type variable.
         self.type_var_scope.clearRetainingCapacity();
@@ -9771,25 +9840,7 @@ pub const TypeChecker = struct {
                 }
             } else if (inferred_sig) |sig| {
                 if (param_idx < sig.param_types.len and sig.param_types[param_idx] != TypeStore.UNKNOWN) {
-                    const param_type = sig.param_types[param_idx];
-                    const qualified = QualifiedType.init(param_type, self.resolveParamOwnership(param, param_type));
-                    if (param.pattern.* == .bind) {
-                        // Same direct-bind rule as the annotated branch:
-                        // record on the exact identity without the
-                        // compound-destructuring type-var guard.
-                        try self.recordPatternBindingQualifiedType(
-                            param.pattern,
-                            qualified,
-                            param.pattern.getMeta().span,
-                        );
-                    } else {
-                        try self.recordParamBindingTypes(
-                            param.pattern,
-                            param_type,
-                            qualified.ownership,
-                            param.pattern.getMeta().span,
-                        );
-                    }
+                    try self.recordInferredParamType(param, sig.param_types[param_idx]);
                 }
             } else if (param.pattern.* == .literal) {
                 // Infer type from literal pattern — no annotation needed
@@ -10641,6 +10692,7 @@ pub const TypeChecker = struct {
                 }
                 // Infer object type; for known struct types, look up field type
                 const obj_type = try self.inferExpr(fa.object);
+                if (obj_type == TypeStore.ERROR) return TypeStore.ERROR;
                 if (obj_type != TypeStore.UNKNOWN) {
                     const t = self.store.getType(obj_type);
                     if (t == .struct_type) {
@@ -11659,10 +11711,7 @@ pub const TypeChecker = struct {
                             }
                         }
                         if (has_concrete) {
-                            try self.store.inferred_signatures.put(vr.name, .{
-                                .param_types = inferred_params,
-                                .return_type = inferred_return,
-                            });
+                            try self.recordInferredHelperSignature(scope_id, vr.name, inferred_params, inferred_return);
                         }
 
                         // Eager helper resolution: when the call's return type
@@ -11707,9 +11756,11 @@ pub const TypeChecker = struct {
                         // Generic call: use unification to bind type variables
                         var subs = SubstitutionMap.init(self.allocator);
                         var unification_failed = false;
+                        var argument_refused = false;
 
                         for (call.args, 0..) |arg, idx| {
                             const arg_type = try self.inferExpr(arg);
+                            if (arg_type == TypeStore.ERROR) argument_refused = true;
                             if (idx < signature.params.len) {
                                 const expected = signature.params[idx];
                                 if (expected != TypeStore.UNKNOWN and arg_type != TypeStore.UNKNOWN and arg_type != TypeStore.ERROR) {
@@ -11760,6 +11811,8 @@ pub const TypeChecker = struct {
 
                         const borrowed = try self.applyCallOwnershipWithSafeParams(call.args, signature.toFunctionType(), safe_params);
                         defer self.endBorrowedBindings(borrowed) catch {};
+                        // What a refused argument would have told about the result.
+                        if (argument_refused and try self.store.containsTypeVars(resolved_return)) return TypeStore.ERROR;
                         return resolved_return;
                     }
 
@@ -19267,6 +19320,77 @@ test "the last word of a type's name is refused wherever a type is written" {
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
+test "a for has the type of the list that it builds" {
+    const library =
+        \\@native_type = "list"
+        \\pub struct List(t) {
+        \\  pub fn push(list :: List(t), value :: t) -> List(t) { :zig.List.push(list, value) }
+        \\}
+        \\
+        \\pub protocol Enumerable(element) {
+        \\  fn next(state :: unique Enumerable(element)) -> {Atom, element, Enumerable(element)}
+        \\  fn dispose(state :: unique Enumerable(element)) -> Nil
+        \\}
+        \\
+        \\pub impl Enumerable(member) for List(member) {
+        \\  pub fn next(list :: unique List(member)) -> {Atom, member, List(member)} { :zig.List.next(list) }
+        \\  pub fn dispose(_list :: unique List(member)) -> Nil { nil }
+        \\}
+        \\
+        \\
+    ;
+    const cases = [_]struct { function: []const u8, wrong: []const u8, got: []const u8 }{
+        .{
+            .function =
+            \\  pub fn run(values :: [i64]) -> [i64] { for value <- values { value * 2 } }
+            ,
+            .wrong = "[i64] {",
+            .got = "expected `String`, got `[i64]`",
+        },
+        .{
+            .function =
+            \\  pub fn run(values :: [i64]) -> [Bool] { for value <- values, value > 1 { value > 2 } }
+            ,
+            .wrong = "[Bool] {",
+            .got = "expected `String`, got `[Bool]`",
+        },
+        .{
+            .function =
+            \\  pub fn run(rows :: [[i64]]) -> [[{i64, String}]] { for row <- rows { for column <- row { {column, "a"} } } }
+            ,
+            .wrong = "[[{i64, String}]] {",
+            .got = "expected `String`, got `[[{i64, String}]]`",
+        },
+        .{
+            .function =
+            \\  pub fn run(values :: [item]) -> [{item, i64}] { for value <- values { {value, 1} } }
+            ,
+            .wrong = "[{item, i64}] {",
+            .got = "expected `String`, got `[{{type_var}, i64}]`",
+        },
+        .{
+            .function =
+            \\  pub fn run(values :: [i64]) -> [i64] { for value <- for inner <- values { inner + 1 } { value * 2 } }
+            ,
+            .wrong = "[i64] {",
+            .got = "expected `String`, got `[i64]`",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in this function:\n{s}\n", .{case.function});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const right = try std.mem.concat(alloc, u8, &.{ library, "pub struct Probe {\n", case.function, "\n}\n" });
+        try expectNoTypeErrorsForTest((try @import("desugar.zig").desugarAndCheckForTest(alloc, right)).checker);
+
+        const wrong = try std.mem.replaceOwned(u8, alloc, right, case.wrong, "String {");
+        const errors = (try @import("desugar.zig").desugarAndCheckForTest(alloc, wrong)).checker.errors.items;
+        try std.testing.expectEqual(@as(usize, 1), errors.len);
+        try std.testing.expectEqualStrings(case.got, errors[0].label orelse "");
+    }
+}
+
 test "a type that was refused is compared with nothing" {
     // `Nope` stands where it is refused; the rest of each program uses it.
     const programs = [_][]const u8{
@@ -19372,13 +19496,32 @@ test "a type that was refused is compared with nothing" {
         \\  fn sized(box :: TYPE) -> String { Shapes.Sized.size(box) }
         \\}
         ,
+        \\@native_type = "list"
+        \\pub struct List(t) {
+        \\  pub fn push(list :: List(t), value :: t) -> List(t) { :zig.List.push(list, value) }
+        \\}
+        \\
         \\pub protocol Enumerable(element) {
         \\  fn next(state :: unique Enumerable(element)) -> {Atom, element, Enumerable(element)}
         \\  fn dispose(state :: unique Enumerable(element)) -> Nil
         \\}
         \\
+        \\pub impl Enumerable(member) for List(member) {
+        \\  pub fn next(list :: unique List(member)) -> {Atom, member, List(member)} { :zig.List.next(list) }
+        \\  pub fn dispose(_list :: unique List(member)) -> Nil { nil }
+        \\}
+        \\
         \\pub struct Probe {
         \\  fn widths(boxes :: [TYPE]) -> [i64] { for box <- boxes { box.width } }
+        \\}
+        ,
+        \\@native_type = "list"
+        \\pub struct List(t) {
+        \\  pub fn push(list :: List(t), value :: t) -> List(t) { :zig.List.push(list, value) }
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  fn widths(box :: TYPE) -> [i64] { List.push([], box.width) }
         \\}
         ,
         \\pub struct Probe {
