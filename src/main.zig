@@ -7686,7 +7686,7 @@ fn buildTarget(
                 zap_lib_dir_override,
                 progress_root,
             ) catch |err| exitForManifestDaemonError(alloc, manifest_invocation_identity, err, progress_root)) {
-                .sent, .pending_request => {},
+                .sent, .not_needed => {},
             }
         }
         return artifact;
@@ -7829,7 +7829,7 @@ fn buildTarget(
             zap_lib_dir_override,
             progress_root,
         ) catch |err| exitForManifestDaemonError(alloc, manifest_invocation_identity, err, progress_root)) {
-            .sent, .pending_request => {},
+            .sent, .not_needed => {},
         }
     }
     return artifact;
@@ -12201,33 +12201,28 @@ const manifest_daemon_start_lock_suffix = ".start-lock";
 const manifest_daemon_lock_file_permissions: std.Io.File.Permissions = .fromMode(0o600);
 
 const MANIFEST_DAEMON_IDLE_TIMEOUT_MS: i32 = 5 * 60 * 1000;
-/// How long the daemon sleeps between two looks at its files and the clock.
+/// How long the daemon sleeps between two looks at its endpoint and the clock.
 const MANIFEST_DAEMON_ENDPOINT_POLL_MS: i32 = 250;
 /// How often a client looks again at what it waits for.
 const manifest_daemon_poll_interval: std.Io.Duration = .fromMilliseconds(25);
 /// How long a client waits for the start lock before it says so.
 const MANIFEST_DAEMON_LOCK_NOTICE_DELAY_MS: i64 = 2 * 1000;
-/// How long a new daemon may take until it is ready. It has to load zap,
-/// which takes seconds on an overloaded machine. One that needs longer than
-/// this is stuck.
+/// How long a client waits for a daemon that does nothing which anybody waits
+/// for: until a new one is ready, until another client is done with starting or
+/// stopping it, and until it takes a request up. Then the client builds by
+/// itself, so a machine on which this is too short loses time and not the
+/// build. An overloaded machine needs seconds to load a new daemon.
+const MANIFEST_DAEMON_PATIENCE_MS: i64 = 30 * 1000;
+/// How long a client waits for the end of a daemon that it has told to end.
+/// Only one that the system does not let run needs longer.
+const MANIFEST_DAEMON_END_LIMIT_MS: i64 = 5 * 1000;
+/// When a new daemon that is still not ready ends itself. Until then it can
+/// get ready for the next build.
 const MANIFEST_DAEMON_START_LIMIT_MS: i64 = 5 * 60 * 1000;
-/// How long the daemon may leave a request alone although it does nothing
-/// that anybody waits for. The client then ends it and builds by itself, so
-/// a machine on which this is too short loses time and not the build.
-const MANIFEST_DAEMON_REQUEST_DISPATCH_TIMEOUT_MS: i64 = 30 * 1000;
-/// How long a daemon that is asked to shut down may take before a signal ends
-/// it. An idle one is gone at once. One that builds would only read the
-/// request after that, and whoever shuts it down wants it gone now.
-const MANIFEST_DAEMON_SHUTDOWN_LIMIT_MS: i64 = 2 * 1000;
-/// How long a daemon may take to end after `SIGTERM`, before `SIGKILL` does.
-const MANIFEST_DAEMON_TERM_LIMIT_MS: i64 = 10 * 1000;
-/// How long the kernel may take to end a killed daemon.
-const MANIFEST_DAEMON_KILL_LIMIT_MS: i64 = 60 * 1000;
 
 const ManifestDaemonRequestMode = enum(u8) {
     warm = 1,
     build = 2,
-    shutdown = 3,
 };
 
 fn manifestDaemonRequestRequiresSourceRecheck(
@@ -12316,7 +12311,8 @@ const ManifestDaemonBuildResult = union(enum) {
 
 const ManifestDaemonWarmResult = enum {
     sent,
-    pending_request,
+    /// The daemon has other work, or zap does without it.
+    not_needed,
 };
 
 const ManifestDaemonState = struct {
@@ -13133,7 +13129,7 @@ test "P4J2: manifest daemon request reports requested progress setup failure" {
     var daemon_state: ManifestDaemonState = .{};
     defer daemon_state.deinit(allocator);
 
-    try std.testing.expect(!try handleManifestDaemonRequestFile(allocator, request_path, &daemon_state));
+    try handleManifestDaemonRequestFile(allocator, request_path, &daemon_state);
 
     const response = try readManifestDaemonResponseFile(allocator, allocator, response_path);
     defer deinitManifestDaemonResponse(allocator, response);
@@ -13218,11 +13214,10 @@ test "manifest daemon request names are tied to full invocation identities" {
     try std.testing.expect(!manifestDaemonRequestNameMatchesIdentity(matching_name, other_identity));
 }
 
-test "manifest daemon request header parser identifies warm build and shutdown modes" {
+test "manifest daemon request header parser identifies warm and build modes" {
     inline for (.{
         .{ @as(u8, 1), ManifestDaemonRequestMode.warm },
         .{ @as(u8, 2), ManifestDaemonRequestMode.build },
-        .{ @as(u8, 3), ManifestDaemonRequestMode.shutdown },
     }) |case| {
         var bytes: [MANIFEST_DAEMON_REQUEST_HEADER_LEN]u8 = undefined;
         std.mem.writeInt(u32, bytes[0..4], MANIFEST_DAEMON_REQUEST_MAGIC, .little);
@@ -13950,7 +13945,6 @@ fn readManifestDaemonRequestPayload(allocator: std.mem.Allocator, reader: *std.I
     const mode: ManifestDaemonRequestMode = switch (mode_tag) {
         1 => .warm,
         2 => .build,
-        3 => .shutdown,
         else => return error.InvalidDaemonProtocol,
     };
     var invocation_identity: build_cache.InvocationIdentity = undefined;
@@ -14099,29 +14093,44 @@ fn readManifestDaemonResponse(
 //   <identity>.start-lock     the start lock: held by whoever starts or stops
 //                             the daemon, cleans up after it, or hands it a
 //                             request; the file stays for good
-//   <identity>.pid            the daemon's process number; the daemon creates
-//                             this file and keeps it locked while it lives
+//   <identity>.pid            the daemon creates this file and keeps it locked
+//                             while it lives; its number stands in it, for
+//                             people
 //   <identity>.fifo           the endpoint, on which the daemon reads the
 //                             paths of request files
 //   <identity>.<request>.req  a request, locked by its client for as long as
 //                             that waits for the response; `.ack`, `.resp`
 //                             and `.progress` beside it hold the answers
 //   <identity>.link/          what the daemon links
-//   <identity>.log            the daemon's standard error
+//   <identity>.log            the daemon's standard error, which it signs
 //
 // The locks are leases (`file_lease`): the kernel drops them with the process
 // that holds them, however it ends. So nobody has to judge a daemon by a
 // number in a file or by how long something takes:
 //
-//   * A daemon lives exactly as long as its pid file is locked, and then the
-//     number in that file is its own. An unlocked pid file is a leftover, and
-//     its number may belong to another process by now.
+//   * A daemon lives exactly as long as its pid file is locked. An unlocked
+//     pid file is a leftover.
 //   * A new daemon shares the start lock with the client that starts it until
-//     it is ready, so the lock stays taken when that client is killed in
-//     between. Whoever gets the start lock therefore finds a ready daemon, or
-//     none; and if there is none, every file of the identity is a leftover.
+//     it is ready, so the lock stays taken when that client ends in between.
+//     Whoever gets the start lock therefore finds a ready daemon, or none; and
+//     if there is none, every file of the identity is a leftover.
 //   * An idle daemon takes the start lock before it decides to stop, so no
 //     client hands a request to a daemon that has stopped reading.
+//
+// Nobody signals a daemon. No check makes sure that a number still is the
+// daemon's when the signal arrives, and a copy of another project's cache can
+// have put a stranger's number into the pid file. Every daemon ends itself
+// instead. It has a thread for that (`ManifestDaemonGuard`), so it does not
+// matter what else it is doing, or whether it hangs:
+//
+//   * Whoever holds the start lock ends the daemon by deleting its endpoint.
+//     The daemon also ends when the cache directory is deleted, or when
+//     another project is copied over this one.
+//   * A new daemon ends when it does not get ready.
+//
+// A daemon that is stopped, or stuck in the kernel, does neither before it
+// runs again. A client waits for it for a while, builds by itself then, and
+// names the process, which the kernel tells by the signature of the log.
 // ---------------------------------------------------------------------------
 
 /// Where the daemon reads its requests, as the daemon holds it open.
@@ -14155,6 +14164,12 @@ const ManifestDaemonEndpoint = struct {
             .read_fd = read_fd,
             .keepalive_write_fd = try openManifestDaemonEndpointForWrite(endpoint_path),
         };
+    }
+
+    /// What tells this endpoint from any other that is at its path later.
+    fn inode(self: ManifestDaemonEndpoint) !std.Io.File.INode {
+        const file: std.Io.File = .{ .handle = self.read_fd, .flags = .{ .nonblocking = true } };
+        return (try file.stat(global_io)).inode;
     }
 
     fn deinit(self: ManifestDaemonEndpoint) void {
@@ -14272,23 +14287,6 @@ fn manifestDaemonEndpointIsRead(endpoint_path: []const u8) !bool {
     return true;
 }
 
-fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) !void {
-    var index: usize = 0;
-    while (index < bytes.len) {
-        const rc = std.posix.system.write(fd, bytes[index..].ptr, bytes.len - index);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                const written: usize = @intCast(rc);
-                if (written == 0) return error.DaemonEndpointUnavailable;
-                index += written;
-            },
-            .INTR => {},
-            .AGAIN => global_io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
-            else => return error.DaemonEndpointUnavailable,
-        }
-    }
-}
-
 fn notifyManifestDaemon(endpoint_path: []const u8, request_path: []const u8) !void {
     const write_fd = openManifestDaemonEndpointForWrite(endpoint_path) catch |err| {
         // The daemon has ended in this very moment.
@@ -14296,8 +14294,15 @@ fn notifyManifestDaemon(endpoint_path: []const u8, request_path: []const u8) !vo
         return err;
     };
     defer closeFd(write_fd, true);
-    try writeAllFd(write_fd, request_path);
-    try writeAllFd(write_fd, "\n");
+    var line_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const line = try std.fmt.bufPrint(&line_buffer, "{s}\n", .{request_path});
+    // A FIFO takes a short line as a whole or not at all. Not at all, because
+    // it is full, means that the daemon has read nothing for a long time.
+    while (true) switch (std.posix.errno(std.posix.system.write(write_fd, line.ptr, line.len))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.DaemonEndpointUnavailable,
+    };
 }
 
 /// The start lock of one build identity, held. Its holder is the only one who
@@ -14308,24 +14313,25 @@ const ManifestDaemonStartLock = struct {
     lease: file_lease.Lease,
 
     /// Waits until nobody else holds the lock. A holder that ends drops it in
-    /// the same moment, and a holder that lives only starts or stops a daemon,
-    /// which has its own limits. Tells the user when that takes long.
+    /// the same moment, and one that lives only starts or stops a daemon. Null
+    /// when that takes longer than a client waits. Tells the user before that.
     fn acquire(
         allocator: std.mem.Allocator,
         invocation_identity: build_cache.InvocationIdentity,
         progress_node: ?zap.progress.Node,
-    ) !ManifestDaemonStartLock {
+    ) !?ManifestDaemonStartLock {
         const notice = "waiting for another zap that starts or stops the incremental daemon";
         const started_ms = manifestDaemonNowMs();
         var user_was_told = false;
         while (true) {
-            try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
             if (try tryAcquire(allocator, invocation_identity)) |start_lock| return start_lock;
+            const waited_ms = manifestDaemonNowMs() - started_ms;
+            if (waited_ms >= MANIFEST_DAEMON_PATIENCE_MS) return null;
             if (!user_was_told) {
                 if (progress_node) |node| {
                     node.updateCurrentItem(notice);
                     user_was_told = true;
-                } else if (manifestDaemonNowMs() - started_ms >= MANIFEST_DAEMON_LOCK_NOTICE_DELAY_MS) {
+                } else if (waited_ms >= MANIFEST_DAEMON_LOCK_NOTICE_DELAY_MS) {
                     std.debug.print("[{s}]\n", .{notice});
                     user_was_told = true;
                 }
@@ -14334,11 +14340,12 @@ const ManifestDaemonStartLock = struct {
         }
     }
 
-    /// Takes the lock unless somebody holds it. The daemon directory exists.
+    /// Takes the lock unless somebody holds it.
     fn tryAcquire(
         allocator: std.mem.Allocator,
         invocation_identity: build_cache.InvocationIdentity,
     ) !?ManifestDaemonStartLock {
+        try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
         const lock_path = try manifestDaemonStartLockPath(allocator, invocation_identity);
         defer allocator.free(lock_path);
         const lease = try file_lease.acquire(global_io, std.Io.Dir.cwd(), lock_path, .{
@@ -14358,7 +14365,6 @@ const ManifestDaemonStartLock = struct {
 /// while it lives. A client that holds on to this stays with the daemon it
 /// means, also when another one has taken over the names of its files.
 const RunningManifestDaemon = struct {
-    pid: std.posix.pid_t,
     pid_file: std.Io.File,
 
     /// The daemon that runs for the identity of `start_lock`, or null.
@@ -14374,7 +14380,7 @@ const RunningManifestDaemon = struct {
             pid_file.close(global_io);
             return null;
         }
-        return .{ .pid = try readManifestDaemonPid(pid_file), .pid_file = pid_file };
+        return .{ .pid_file = pid_file };
     }
 
     fn close(self: RunningManifestDaemon) void {
@@ -14402,16 +14408,6 @@ const RunningManifestDaemon = struct {
         return false;
     }
 };
-
-fn readManifestDaemonPid(pid_file: std.Io.File) !std.posix.pid_t {
-    var pid_buffer: [32]u8 = undefined;
-    const pid_length = try pid_file.readPositionalAll(global_io, &pid_buffer, 0);
-    const pid_text = std.mem.trim(u8, pid_buffer[0..pid_length], " \t\r\n");
-    const pid = std.fmt.parseInt(std.posix.pid_t, pid_text, 10) catch return error.InvalidDaemonPid;
-    // Zero and negative numbers do not name one process.
-    if (pid <= 0) return error.InvalidDaemonPid;
-    return pid;
-}
 
 /// Creates the pid file of this process, the daemon of `invocation_identity`,
 /// and locks it. The daemon never gives the lease up: the kernel drops it when
@@ -14503,7 +14499,6 @@ fn readManifestDaemonRequestModeHeader(bytes: []const u8) !ManifestDaemonRequest
     return switch (try reader.takeInt(u8, .little)) {
         1 => .warm,
         2 => .build,
-        3 => .shutdown,
         else => error.InvalidDaemonProtocol,
     };
 }
@@ -14645,6 +14640,7 @@ fn removeManifestDaemonFiles(allocator: std.mem.Allocator, start_lock: ManifestD
     try deleteManifestDaemonPendingRequests(allocator, invocation_identity);
     try deleteManifestDaemonLinkDirectory(allocator, invocation_identity);
     try deleteManifestDaemonFileIfPresent(pid_path);
+    // Last, because it ends the daemon when that cleans up by itself.
     try deleteManifestDaemonFileIfPresent(endpoint_path);
 }
 
@@ -14661,38 +14657,22 @@ fn processIsAlive(pid: std.posix.pid_t) !bool {
     return true;
 }
 
-fn signalManifestDaemonProcess(pid: std.posix.pid_t, signal: std.posix.SIG) !void {
-    std.posix.kill(pid, signal) catch |err| switch (err) {
-        error.ProcessNotFound => return,
-        else => |kill_err| return kill_err,
-    };
-}
-
-const ManifestDaemonSignalFn = *const fn (std.posix.pid_t, std.posix.SIG) anyerror!void;
-
-/// What a client does to a daemon's process. Tests put functions of their own
-/// in place, to start fake daemons and to see who would get a signal.
-const ManifestDaemonProcessControl = struct {
-    launch: ManifestDaemonLaunchFn = launchManifestDaemon,
-    signal: ManifestDaemonSignalFn = signalManifestDaemonProcess,
-};
-
-/// Ends a daemon that does not end by itself. Its number is its own while it
-/// runs, and that is checked right before each signal: the kernel hands
-/// numbers out in turn, so it does not give this one to another process in
-/// that moment. (Containers that number their processes apart must not share
-/// a cache directory.)
-fn endManifestDaemon(daemon: RunningManifestDaemon, signal_process: ManifestDaemonSignalFn) !void {
-    const steps = [_]struct { signal: std.posix.SIG, limit_ms: i64 }{
-        .{ .signal = .TERM, .limit_ms = MANIFEST_DAEMON_TERM_LIMIT_MS },
-        .{ .signal = .KILL, .limit_ms = MANIFEST_DAEMON_KILL_LIMIT_MS },
-    };
-    for (steps) |step| {
-        if (!try daemon.isRunning()) return;
-        try signal_process(daemon.pid, step.signal);
-        if (try daemon.endsWithin(step.limit_ms)) return;
-    }
-    return error.DaemonTerminationFailed;
+/// Ends the running daemon of `start_lock`'s identity: deletes its endpoint,
+/// which its guard notices. Returns whether it has ended. If not, the system
+/// does not let it run at the moment, and it ends as soon as it can.
+fn endManifestDaemon(
+    allocator: std.mem.Allocator,
+    start_lock: ManifestDaemonStartLock,
+    daemon: RunningManifestDaemon,
+) !bool {
+    const pid_path = try manifestDaemonPidPath(allocator, start_lock.invocation_identity);
+    defer allocator.free(pid_path);
+    const endpoint_path = try manifestDaemonEndpointPath(allocator, start_lock.invocation_identity);
+    defer allocator.free(endpoint_path);
+    // Otherwise the endpoint there is that of its successor.
+    const lease: file_lease.Lease = .{ .file = daemon.pid_file };
+    if (try lease.isLinked(global_io, std.Io.Dir.cwd(), pid_path)) try deleteManifestDaemonFileIfPresent(endpoint_path);
+    return daemon.endsWithin(MANIFEST_DAEMON_END_LIMIT_MS);
 }
 
 /// Opens the log for a new daemon, empty. The daemon appends to it, so it
@@ -14811,24 +14791,19 @@ fn endFailedManifestDaemonLaunch(comptime failed_step: []const u8) noreturn {
     std.c._exit(127);
 }
 
-/// Why a daemon did not get ready.
-const ManifestDaemonStartFailure = union(enum) {
-    /// Its process has ended.
-    ended: std.process.Child.Term,
-    /// This process was still not ready at the limit, and was killed.
-    stuck: std.posix.pid_t,
-};
-
 const ManifestDaemonStart = union(enum) {
     ready: RunningManifestDaemon,
-    failed: ManifestDaemonStartFailure,
+    /// The process of the new daemon has ended before it was ready.
+    ended: std.process.Child.Term,
+    /// The new daemon takes too long, or an old one does not end.
+    stuck,
 };
 
 /// The running daemon of `start_lock`'s identity, or else a new one.
 fn findOrStartManifestDaemon(
     allocator: std.mem.Allocator,
     start_lock: ManifestDaemonStartLock,
-    process_control: ManifestDaemonProcessControl,
+    launch: ManifestDaemonLaunchFn,
 ) !ManifestDaemonStart {
     const endpoint_path = try manifestDaemonEndpointPath(allocator, start_lock.invocation_identity);
     defer allocator.free(endpoint_path);
@@ -14836,23 +14811,22 @@ fn findOrStartManifestDaemon(
     const endpoint_is_read = try manifestDaemonEndpointIsRead(endpoint_path);
     if (try RunningManifestDaemon.find(allocator, start_lock)) |daemon| {
         if (endpoint_is_read) return .{ .ready = daemon };
-        // Somebody has deleted its endpoint, so nothing reaches it any more.
+        // Its endpoint is gone, so nothing reaches it any more.
         defer daemon.close();
-        try endManifestDaemon(daemon, process_control.signal);
+        if (!try endManifestDaemon(allocator, start_lock, daemon)) return .stuck;
     }
     try removeManifestDaemonFiles(allocator, start_lock);
-    return startManifestDaemon(allocator, start_lock, endpoint_path, process_control);
+    return startManifestDaemon(allocator, start_lock, endpoint_path, launch);
 }
 
 /// Starts the daemon of `start_lock`'s identity, of which there is none, and
-/// waits until it is ready. How long that takes says nothing about the
-/// daemon, so this waits for as long as its process lives, up to a limit that
-/// only a stuck daemon reaches.
+/// waits until it is ready. When that takes too long, the daemon goes on by
+/// itself. It keeps the start lock until it is ready or has ended.
 fn startManifestDaemon(
     allocator: std.mem.Allocator,
     start_lock: ManifestDaemonStartLock,
     endpoint_path: []const u8,
-    process_control: ManifestDaemonProcessControl,
+    launch: ManifestDaemonLaunchFn,
 ) !ManifestDaemonStart {
     const daemon_pid = launched: {
         const executable = try running_executable.get(global_io);
@@ -14867,7 +14841,7 @@ fn startManifestDaemon(
             .CLOEXEC = true,
         }, 0);
         defer closeFd(dev_null_fd, false);
-        break :launched try process_control.launch(.{
+        break :launched try launch(.{
             .exe_path = executable.pathToStartAgain(),
             .zap_path = executable.path,
             .endpoint_path = endpoint_path_z,
@@ -14882,12 +14856,8 @@ fn startManifestDaemon(
         if (try manifestDaemonEndpointIsRead(endpoint_path)) {
             if (try RunningManifestDaemon.find(allocator, start_lock)) |daemon| return .{ .ready = daemon };
         }
-        if (try endedChildTerm(daemon_pid)) |term| return .{ .failed = .{ .ended = term } };
-        if (manifestDaemonNowMs() - launched_ms >= MANIFEST_DAEMON_START_LIMIT_MS) {
-            // This process's child, not yet reaped: the number is still its own.
-            try process_control.signal(daemon_pid, .KILL);
-            return .{ .failed = .{ .stuck = daemon_pid } };
-        }
+        if (try endedChildTerm(daemon_pid)) |term| return .{ .ended = term };
+        if (manifestDaemonNowMs() - launched_ms >= MANIFEST_DAEMON_PATIENCE_MS) return .stuck;
         try global_io.sleep(manifest_daemon_poll_interval, .awake);
     }
 }
@@ -14912,24 +14882,18 @@ fn endedChildTerm(pid: std.posix.pid_t) !?std.process.Child.Term {
     }
 }
 
-/// What a user reads about a daemon that did not get ready.
+/// What a user reads about a daemon that has ended before it was ready.
 const ManifestDaemonStartFailureReport = struct {
-    failure: ManifestDaemonStartFailure,
+    term: std.process.Child.Term,
     log_path: []const u8,
     log: []const u8,
 
     pub fn format(report: ManifestDaemonStartFailureReport, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("Error: the incremental daemon ");
-        switch (report.failure) {
-            .ended => |term| switch (term) {
-                .exited => |exit_code| try writer.print("ended with exit code {d} before it was ready.", .{exit_code}),
-                .signal => |signal| try writer.print("was ended by signal {d} before it was ready.", .{@intFromEnum(signal)}),
-                .stopped, .unknown => try writer.writeAll("ended before it was ready."),
-            },
-            .stuck => |pid| try writer.print("(process {d}) was not ready after {d} minutes, so it was ended.", .{
-                pid,
-                @divTrunc(MANIFEST_DAEMON_START_LIMIT_MS, std.time.ms_per_min),
-            }),
+        switch (report.term) {
+            .exited => |exit_code| try writer.print("ended with exit code {d} before it was ready.", .{exit_code}),
+            .signal => |signal| try writer.print("was ended by signal {d} before it was ready.", .{@intFromEnum(signal)}),
+            .stopped, .unknown => try writer.writeAll("ended before it was ready."),
         }
         const log = std.mem.trimEnd(u8, report.log, "\n");
         if (log.len == 0) {
@@ -14940,6 +14904,46 @@ const ManifestDaemonStartFailureReport = struct {
         try writer.writeAll("ZAP_NO_MANIFEST_DAEMON=1 builds without it.\n");
     }
 };
+
+/// What a user reads when zap does without a daemon that does not react, or
+/// that another zap keeps to itself.
+const StuckManifestDaemonReport = struct {
+    /// The daemon, when it is the one that is stuck and the system knows it.
+    daemon: ?std.posix.pid_t,
+    log_path: []const u8,
+
+    /// Asks the system. Whoever serves the endpoint is not stuck.
+    fn of(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity, log_path: []const u8) !StuckManifestDaemonReport {
+        const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
+        defer allocator.free(endpoint_path);
+        const daemon = if (try manifestDaemonEndpointIsRead(endpoint_path)) null else signer: {
+            const log = std.Io.Dir.cwd().openFile(global_io, log_path, .{}) catch break :signer null;
+            defer log.close(global_io);
+            break :signer file_lease.signer(log);
+        };
+        return .{ .daemon = daemon, .log_path = log_path };
+    }
+
+    pub fn format(report: StuckManifestDaemonReport, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (report.daemon) |pid| return writer.print(
+            "[zap does without the incremental daemon, because it does not react: it is process {d}, and its log is {s}]\n",
+            .{ pid, report.log_path },
+        );
+        try writer.writeAll("[zap does without the incremental daemon, because another zap still starts or stops it]\n");
+    }
+};
+
+fn reportStuckManifestDaemon(
+    allocator: std.mem.Allocator,
+    invocation_identity: build_cache.InvocationIdentity,
+    progress_node: ?zap.progress.Node,
+) !void {
+    const log_path = try manifestDaemonLogPath(allocator, invocation_identity);
+    defer allocator.free(log_path);
+    const report: StuckManifestDaemonReport = try .of(allocator, invocation_identity, log_path);
+    if (progress_node) |node| node.handoffExternalOutput(.clear);
+    std.debug.print("{f}", .{report});
+}
 
 fn manifestDaemonFallbackMessage(reason: ManifestDaemonFallbackReason) []const u8 {
     return switch (reason) {
@@ -15103,7 +15107,7 @@ fn waitForManifestDaemonResponse(
             } else {
                 const now_ms = manifestDaemonNowMs();
                 if (idle_since_ms == null) idle_since_ms = now_ms;
-                if (now_ms - idle_since_ms.? >= MANIFEST_DAEMON_REQUEST_DISPATCH_TIMEOUT_MS) {
+                if (now_ms - idle_since_ms.? >= MANIFEST_DAEMON_PATIENCE_MS) {
                     return error.DaemonRequestNotAcknowledged;
                 }
             }
@@ -15114,62 +15118,55 @@ fn waitForManifestDaemonResponse(
 }
 
 /// Ends a daemon that has left the request at `request_path` alone for too
-/// long. Returns false, and leaves it alone, when it has taken the request up
-/// while this client waited for the start lock.
+/// long, and tells the user when that does not work. Returns false, and leaves
+/// it alone, when it has taken the request up while this client waited for the
+/// start lock.
 fn giveUpOnManifestDaemon(
     allocator: std.mem.Allocator,
     invocation_identity: build_cache.InvocationIdentity,
     daemon: RunningManifestDaemon,
     request_path: []const u8,
     response_path: []const u8,
-    signal_process: ManifestDaemonSignalFn,
     progress_node: ?zap.progress.Node,
 ) !bool {
-    const start_lock = try ManifestDaemonStartLock.acquire(allocator, invocation_identity, progress_node);
-    defer start_lock.release();
-    const ack_path = try manifestDaemonRequestAckPath(allocator, request_path);
-    defer allocator.free(ack_path);
-    if (try manifestDaemonPathExists(ack_path) or try manifestDaemonPathExists(response_path)) return false;
-    try endManifestDaemon(daemon, signal_process);
+    if (try ManifestDaemonStartLock.acquire(allocator, invocation_identity, progress_node)) |start_lock| {
+        defer start_lock.release();
+        const ack_path = try manifestDaemonRequestAckPath(allocator, request_path);
+        defer allocator.free(ack_path);
+        if (try manifestDaemonPathExists(ack_path) or try manifestDaemonPathExists(response_path)) return false;
+        if (try endManifestDaemon(allocator, start_lock, daemon)) return true;
+    }
+    try reportStuckManifestDaemon(allocator, invocation_identity, progress_node);
     return true;
 }
 
 /// Ends the daemon of `invocation_identity`, if one runs or is starting, and
-/// removes what it leaves.
-fn shutdownManifestDaemon(
-    allocator: std.mem.Allocator,
-    invocation_identity: build_cache.InvocationIdentity,
-    signal_process: ManifestDaemonSignalFn,
-) !void {
-    const start_lock = try ManifestDaemonStartLock.acquire(allocator, invocation_identity, null);
+/// removes what it leaves. Returns whether it has ended.
+fn shutdownManifestDaemon(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) !bool {
+    const start_lock = try ManifestDaemonStartLock.acquire(allocator, invocation_identity, null) orelse return false;
     defer start_lock.release();
-
     if (try RunningManifestDaemon.find(allocator, start_lock)) |daemon| {
         defer daemon.close();
-        if (sendManifestDaemonRequest(allocator, start_lock, .shutdown, null, null, ".", "", .empty, .{}, false, false, null)) |request| {
-            defer request.deinit(allocator);
-            _ = try daemon.endsWithin(MANIFEST_DAEMON_SHUTDOWN_LIMIT_MS);
-        } else |_| {
-            // It cannot be asked, for example because somebody has deleted
-            // its endpoint.
-        }
-        // Does nothing to a daemon that has ended. Another one works on
-        // something, or it hangs.
-        try endManifestDaemon(daemon, signal_process);
+        if (!try endManifestDaemon(allocator, start_lock, daemon)) return false;
     }
     try removeManifestDaemonFiles(allocator, start_lock);
+    return true;
 }
 
 /// Shuts down every daemon of the project in the working directory. Each one
 /// that was ever started here has a start lock file, also while it is still
 /// starting.
 fn shutdownManifestDaemonsInCwd(allocator: std.mem.Allocator) !void {
+    var every_daemon_has_ended = true;
     var invocation_identities: std.ArrayListUnmanaged(build_cache.InvocationIdentity) = .empty;
     defer invocation_identities.deinit(allocator);
     try collectManifestDaemonIdentities(allocator, MANIFEST_DAEMON_DIR, &invocation_identities);
     for (invocation_identities.items) |invocation_identity| {
-        try shutdownManifestDaemon(allocator, invocation_identity, signalManifestDaemonProcess);
+        if (try shutdownManifestDaemon(allocator, invocation_identity)) continue;
+        try reportStuckManifestDaemon(allocator, invocation_identity, null);
+        every_daemon_has_ended = false;
     }
+    if (!every_daemon_has_ended) return error.DaemonStuck;
 }
 
 /// Appends the identity of every start lock file in `daemon_dir`.
@@ -15194,7 +15191,8 @@ fn collectManifestDaemonIdentities(
 /// What a user reads about `err` from the work with a daemon.
 fn manifestDaemonErrorText(err: anyerror) []const u8 {
     return switch (err) {
-        error.DaemonTerminationFailed => "it hangs, and could not be ended",
+        error.DaemonStuck => "it does not react",
+        error.FileLocksUnsupported => "the file system that " ++ MANIFEST_DAEMON_DIR ++ " is on has no file locks",
         error.DaemonForkUnavailable => "the system has no room for another process",
         error.DaemonEndpointUnavailable => "it ended as soon as it was ready",
         else => @errorName(err),
@@ -15210,31 +15208,37 @@ fn exitForManifestDaemonError(
 ) noreturn {
     const log_path = manifestDaemonLogPath(allocator, invocation_identity) catch "in " ++ MANIFEST_DAEMON_DIR;
     if (progress_node) |node| node.handoffExternalOutput(.clear);
-    std.debug.print(
-        \\Error: the incremental daemon cannot be used: {s}.
-        \\Its log is {s}. ZAP_NO_MANIFEST_DAEMON=1 builds without it.
-        \\
-    , .{ manifestDaemonErrorText(err), log_path });
+    std.debug.print("Error: the incremental daemon cannot be used: {s}.\n", .{manifestDaemonErrorText(err)});
+    if (err == error.FileLocksUnsupported) {
+        std.debug.print("The compiler needs them too, so zap cannot build there without the daemon either.\n", .{});
+    } else {
+        std.debug.print("Its log is {s}. ZAP_NO_MANIFEST_DAEMON=1 builds without it.\n", .{log_path});
+    }
     std.process.exit(1);
 }
 
-/// The daemon of `start_lock`'s identity, started if need be. When it does
-/// not get ready, this ends the command with a report.
-fn requireManifestDaemon(
+/// The daemon of `start_lock`'s identity, started if need be. Null, after a
+/// word to the user, when zap has to do without it. When a new daemon ends
+/// before it is ready, this ends the command with a report.
+fn usableManifestDaemon(
     allocator: std.mem.Allocator,
     start_lock: ManifestDaemonStartLock,
     progress_node: ?zap.progress.Node,
-) !RunningManifestDaemon {
+) !?RunningManifestDaemon {
     if (progress_node) |node| node.updateCurrentItem("starting incremental daemon");
-    const failure = switch (try findOrStartManifestDaemon(allocator, start_lock, .{})) {
+    const term = switch (try findOrStartManifestDaemon(allocator, start_lock, launchManifestDaemon)) {
         .ready => |daemon| return daemon,
-        .failed => |failure| failure,
+        .stuck => {
+            try reportStuckManifestDaemon(allocator, start_lock.invocation_identity, progress_node);
+            return null;
+        },
+        .ended => |term| term,
     };
     const log_path = try manifestDaemonLogPath(allocator, start_lock.invocation_identity);
     defer allocator.free(log_path);
     if (progress_node) |node| node.handoffExternalOutput(.clear);
     std.debug.print("{f}", .{ManifestDaemonStartFailureReport{
-        .failure = failure,
+        .term = term,
         .log_path = log_path,
         .log = readManifestDaemonLog(allocator, log_path) orelse "",
     }});
@@ -15252,13 +15256,14 @@ fn warmManifestDaemon(
     zap_lib_dir_override: ?[]const u8,
     progress_node: ?zap.progress.Node,
 ) !ManifestDaemonWarmResult {
-    const start_lock = try ManifestDaemonStartLock.acquire(allocator, invocation_identity, progress_node);
+    // Whoever has the lock has work for the daemon, or ends it.
+    const start_lock = try ManifestDaemonStartLock.tryAcquire(allocator, invocation_identity) orelse return .not_needed;
     defer start_lock.release();
-    const daemon = try requireManifestDaemon(allocator, start_lock, progress_node);
+    const daemon = try usableManifestDaemon(allocator, start_lock, progress_node) orelse return .not_needed;
     defer daemon.close();
     const pending_requests = try pendingManifestDaemonRequests(allocator, invocation_identity);
     defer allocator.free(pending_requests);
-    if (pending_requests.len > 0) return .pending_request;
+    if (pending_requests.len > 0) return .not_needed;
     const request = try sendManifestDaemonRequest(
         allocator,
         start_lock,
@@ -15327,9 +15332,13 @@ fn tryManifestDaemonBuild(
     defer if (progress_poller) |*poller| poller.deinit();
 
     const requested_build: RequestedManifestDaemonBuild = requested: {
-        const start_lock = try ManifestDaemonStartLock.acquire(scratch_allocator, invocation_identity, progress_node);
+        const start_lock = try ManifestDaemonStartLock.acquire(scratch_allocator, invocation_identity, progress_node) orelse {
+            try reportStuckManifestDaemon(scratch_allocator, invocation_identity, progress_node);
+            return .{ .fallback = .daemon_unavailable };
+        };
         defer start_lock.release();
-        const daemon = try requireManifestDaemon(scratch_allocator, start_lock, progress_node);
+        const daemon = try usableManifestDaemon(scratch_allocator, start_lock, progress_node) orelse
+            return .{ .fallback = .daemon_unavailable };
         errdefer daemon.close();
 
         const pending_requests = try pendingManifestDaemonRequests(scratch_allocator, invocation_identity);
@@ -15383,7 +15392,6 @@ fn tryManifestDaemonBuild(
                 requested_build.daemon,
                 requested_build.request.path,
                 response_path,
-                signalManifestDaemonProcess,
                 progress_node,
             )) continue;
             return .{ .fallback = fallback_reason };
@@ -15569,7 +15577,7 @@ fn handleManifestDaemonRequestFile(
     allocator: std.mem.Allocator,
     request_path: []const u8,
     daemon_state: *ManifestDaemonState,
-) !bool {
+) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const request_allocator = arena.allocator();
@@ -15584,7 +15592,6 @@ fn handleManifestDaemonRequestFile(
         std.Io.Dir.cwd().deleteFile(global_io, ack_path) catch {};
         allocator.free(ack_path);
     }
-    if (request.mode == .shutdown) return true;
 
     setIncrementalTraceEnabledOverride(request.trace_enabled);
     compiler.setIncrementalTraceEnabledOverride(request.trace_enabled);
@@ -15597,7 +15604,7 @@ fn handleManifestDaemonRequestFile(
     if (request.progress_path) |progress_path| {
         progress_writer = ManifestDaemonProgressWriter.init(allocator, progress_path) catch |err| {
             try reportManifestDaemonRequestError(allocator, request_allocator, request, err);
-            return false;
+            return;
         };
     }
     defer if (progress_writer) |*writer| writer.deinit();
@@ -15614,13 +15621,13 @@ fn handleManifestDaemonRequestFile(
         if (progress_reporter) |*reporter| reporter else null,
     ) catch |err| {
         try reportManifestDaemonRequestError(allocator, request_allocator, request, err);
-        return false;
+        return;
     };
 
     if (progress_writer) |*writer| {
         writer.check() catch |err| {
             try reportManifestDaemonRequestError(allocator, request_allocator, request, err);
-            return false;
+            return;
         };
     }
 
@@ -15628,14 +15635,7 @@ fn handleManifestDaemonRequestFile(
         const response_path = request.response_path orelse return error.InvalidDaemonProtocol;
         try writeManifestDaemonResponseFile(allocator, response_path, state);
     }
-
-    return false;
 }
-
-const ManifestDaemonEndpointProcessResult = struct {
-    read_any: bool,
-    shutdown_requested: bool,
-};
 
 const ManifestDaemonBuildQueuePolicy = enum {
     send_immediately,
@@ -15647,12 +15647,14 @@ fn manifestDaemonBuildQueuePolicy(has_pending_warm_request: bool) ManifestDaemon
     return .send_immediately;
 }
 
+/// Handles the requests that wait at the endpoint. Returns whether there was
+/// one.
 fn processManifestDaemonEndpoint(
     allocator: std.mem.Allocator,
     endpoint: ManifestDaemonEndpoint,
     daemon_state: *ManifestDaemonState,
     pending_line: *std.ArrayListUnmanaged(u8),
-) !ManifestDaemonEndpointProcessResult {
+) !bool {
     var read_buffer: [4096]u8 = undefined;
     var read_any = false;
 
@@ -15670,13 +15672,8 @@ fn processManifestDaemonEndpoint(
                     const request_path = try allocator.dupe(u8, pending_line.items);
                     defer allocator.free(request_path);
                     pending_line.clearRetainingCapacity();
-                    const shutdown_requested = handleManifestDaemonRequestFile(allocator, request_path, daemon_state) catch |err| blk: {
+                    handleManifestDaemonRequestFile(allocator, request_path, daemon_state) catch |err| {
                         std.debug.print("Error: manifest incremental daemon request failed: {s}\n", .{@errorName(err)});
-                        break :blk false;
-                    };
-                    if (shutdown_requested) return .{
-                        .read_any = true,
-                        .shutdown_requested = true,
                     };
                 }
             } else {
@@ -15686,10 +15683,7 @@ fn processManifestDaemonEndpoint(
         }
     }
 
-    return .{
-        .read_any = read_any,
-        .shutdown_requested = false,
-    };
+    return read_any;
 }
 
 /// The start lock for a daemon that nobody has used for a while and that wants
@@ -15711,10 +15705,46 @@ fn startLockToStopIdleManifestDaemon(
     return null;
 }
 
-/// Serves the build identity that `endpoint_path` names, until a client asks
-/// this daemon to shut down, nobody has used it for a while, or no client can
-/// find it any more. `start_lock_fd` is the start lock's open file, shared
-/// with the client that started this process.
+/// Ends this daemon when it is no use to clients: when it does not get ready,
+/// and when its endpoint is gone. The guard has a thread of its own, takes no
+/// lock that another thread can hold, and ends the process as abruptly as a
+/// signal would. So it also ends a daemon that builds or hangs.
+const ManifestDaemonGuard = struct {
+    /// The file that this daemon reads at its endpoint's path. Zero until it is
+    /// ready.
+    var endpoint_inode: std.atomic.Value(std.Io.File.INode) = .init(0);
+
+    fn watch(endpoint_path: []const u8) void {
+        const started_ms = manifestDaemonNowMs();
+        while (true) {
+            global_io.sleep(.fromMilliseconds(MANIFEST_DAEMON_ENDPOINT_POLL_MS), .awake) catch {};
+            const own_inode = endpoint_inode.load(.acquire);
+            if (own_inode == 0) {
+                if (manifestDaemonNowMs() - started_ms >= MANIFEST_DAEMON_START_LIMIT_MS) endStuckStart();
+                continue;
+            }
+            const linked = std.Io.Dir.cwd().statFile(global_io, endpoint_path, .{ .follow_symlinks = false }) catch |err| {
+                if (isMissingPathAccessError(err)) std.c._exit(0);
+                // That says nothing about the endpoint, and may pass.
+                continue;
+            };
+            if (linked.inode != own_inode) std.c._exit(0);
+        }
+    }
+
+    fn endStuckStart() noreturn {
+        const complaint = std.fmt.comptimePrint("Error: the incremental daemon was not ready after {d} minutes\n", .{
+            @divExact(MANIFEST_DAEMON_START_LIMIT_MS, std.time.ms_per_min),
+        });
+        _ = std.posix.system.write(std.posix.STDERR_FILENO, complaint.ptr, complaint.len);
+        std.c._exit(2);
+    }
+};
+
+/// Serves the build identity that `endpoint_path` names, until nobody has used
+/// this daemon for a while. Before that, only its guard ends it.
+/// `start_lock_fd` is the start lock's open file, shared with the client that
+/// started this process.
 fn runManifestIncrementalDaemon(
     allocator: std.mem.Allocator,
     endpoint_path: []const u8,
@@ -15725,6 +15755,10 @@ fn runManifestIncrementalDaemon(
     // Nothing that this daemon starts may keep the start lock.
     if (std.c.fcntl(start_lock_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.InvalidDaemonStartLock;
     const shared_start_lock: file_lease.Lease = .{ .file = .{ .handle = start_lock_fd, .flags = .{ .nonblocking = false } } };
+    // Without the signature, a client that does without this daemon cannot
+    // name it. The daemon works all the same.
+    file_lease.sign(.stderr()) catch {};
+    (try std.Thread.spawn(.{}, ManifestDaemonGuard.watch, .{endpoint_path})).detach();
 
     const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
     defer allocator.free(pid_path);
@@ -15737,6 +15771,7 @@ fn runManifestIncrementalDaemon(
         return err;
     };
     defer endpoint.deinit();
+    ManifestDaemonGuard.endpoint_inode.store(try endpoint.inode(), .release);
     // This daemon is ready: from now on, whoever has the start lock finds it.
     shared_start_lock.release(global_io);
 
@@ -15746,19 +15781,13 @@ fn runManifestIncrementalDaemon(
     defer pending_line.deinit(allocator);
     var last_activity_ms = manifestDaemonNowMs();
 
-    const idle_stop_lock: ?ManifestDaemonStartLock = while (true) {
-        if (try endpoint.waitForRequest(MANIFEST_DAEMON_ENDPOINT_POLL_MS)) {
-            const result = try processManifestDaemonEndpoint(allocator, endpoint, &daemon_state, &pending_line);
-            // The client that asked for it holds the start lock, waits for
-            // the end of this process, and removes its files.
-            if (result.shutdown_requested) break null;
-            if (result.read_any) {
-                last_activity_ms = manifestDaemonNowMs();
-                continue;
-            }
+    const stop_lock: ManifestDaemonStartLock = while (true) {
+        if (try endpoint.waitForRequest(MANIFEST_DAEMON_ENDPOINT_POLL_MS) and
+            try processManifestDaemonEndpoint(allocator, endpoint, &daemon_state, &pending_line))
+        {
+            last_activity_ms = manifestDaemonNowMs();
+            continue;
         }
-        // The cache directory was deleted, so no client finds this daemon.
-        if (!try pid_lease.isLinked(global_io, std.Io.Dir.cwd(), pid_path)) break null;
         if (manifestDaemonNowMs() - last_activity_ms < MANIFEST_DAEMON_IDLE_TIMEOUT_MS) continue;
         if (try startLockToStopIdleManifestDaemon(allocator, invocation_identity, endpoint, pid_lease)) |start_lock| break start_lock;
     };
@@ -15767,7 +15796,7 @@ fn runManifestIncrementalDaemon(
     // is destroyed: tear the session down before removing the directory.
     daemon_state.deinit(allocator);
     // The start lock stays taken until this process has ended.
-    if (idle_stop_lock) |start_lock| try removeManifestDaemonFiles(allocator, start_lock);
+    try removeManifestDaemonFiles(allocator, stop_lock);
 }
 
 fn establishIncrementalWatchState(
@@ -18515,13 +18544,6 @@ fn reapedChildPidForManifestDaemonTest() !std.posix.pid_t {
     return pid;
 }
 
-test "P4J2: manifest daemon signal treats ESRCH as an exited-process race" {
-    const pid = try reapedChildPidForManifestDaemonTest();
-
-    try signalManifestDaemonProcess(pid, .TERM);
-    try testing.expect(!(try processIsAlive(pid)));
-}
-
 test "P4J2: manifest daemon build propagates path allocation failure" {
     const allocator = testing.allocator;
     const invocation_identity = testBuildCacheDigest(0xd4);
@@ -18705,9 +18727,8 @@ const ManifestDaemonSceneForTest = struct {
     var last_launched_pid: std.atomic.Value(std.posix.pid_t) = undefined;
     var processes: [8]std.posix.pid_t = undefined;
     var process_count: std.atomic.Value(usize) = undefined;
-    var signals_sent: u32 = undefined;
-    /// Why the last daemon did not get ready.
-    var last_failure: ManifestDaemonStartFailure = undefined;
+    /// How the last daemon ended that did not get ready.
+    var last_term: std.process.Child.Term = undefined;
 
     fn begin(during_sleep: *const fn () void) !void {
         test_pid = std.c.getpid();
@@ -18721,7 +18742,6 @@ const ManifestDaemonSceneForTest = struct {
         launch_count = .init(0);
         last_launched_pid = .init(0);
         process_count = .init(0);
-        signals_sent = 0;
         try std.Io.Dir.cwd().createDirPath(testing.io, MANIFEST_DAEMON_DIR);
         VirtualTimeForTest.begin(during_sleep);
     }
@@ -18758,7 +18778,7 @@ const ManifestDaemonSceneForTest = struct {
     }
 
     fn takeStartLock() !ManifestDaemonStartLock {
-        return ManifestDaemonStartLock.acquire(testing.allocator, identity, null);
+        return (try ManifestDaemonStartLock.acquire(testing.allocator, identity, null)).?;
     }
 
     /// Whether somebody reads the endpoint.
@@ -18771,7 +18791,25 @@ const ManifestDaemonSceneForTest = struct {
         if (gate_is_open) return;
         gate_is_open = true;
         _ = std.c.write(gate[1], "x", 1);
-        while (!endpointIsRead()) VirtualTimeForTest.yield();
+        awaitDaemon();
+    }
+
+    /// Waits until somebody reads the endpoint. A daemon that this process has
+    /// launched, and that has ended, does not get there: the code under test
+    /// says so.
+    fn awaitDaemon() void {
+        while (!endpointIsRead()) {
+            const pid = last_launched_pid.load(.seq_cst);
+            if (pid != 0 and !(childRunsForTest(pid) catch true)) return;
+            VirtualTimeForTest.yield();
+        }
+    }
+
+    /// For the hook of a client that waits for the end of a daemon whose
+    /// endpoint is gone. The daemon notices that in real time.
+    fn giveDaemonTimeToEnd() void {
+        if (manifestDaemonPathExists(endpoint_path) catch true) return VirtualTimeForTest.yield();
+        testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
     }
 
     /// The launched process that never got ready has ended.
@@ -18808,14 +18846,17 @@ const ManifestDaemonSceneForTest = struct {
         std.c._exit(0);
     }
 
-    /// Starts a daemon that gets ready and then reacts to nothing.
+    /// Starts a daemon that gets ready and then does nothing at all, as one
+    /// that is stopped.
     fn launchHangingDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
         const pid = try forkForTest();
         if (pid != 0) {
             noteLaunch(pid);
-            while (!endpointIsRead()) VirtualTimeForTest.yield();
+            awaitDaemon();
             return pid;
         }
+        _ = std.c.dup2(launch.log_fd, std.posix.STDERR_FILENO);
+        file_lease.sign(.stderr()) catch std.c._exit(100);
         _ = IdleManifestDaemonForTest.begin() catch std.c._exit(101);
         _ = std.c.close(launch.start_lock_fd);
         pauseForTest();
@@ -18859,11 +18900,6 @@ const ManifestDaemonSceneForTest = struct {
         pauseForTest();
     }
 
-    /// Counts signals instead of sending them.
-    fn countSignal(_: std.posix.pid_t, _: std.posix.SIG) anyerror!void {
-        signals_sent += 1;
-    }
-
     /// Starts another client, which runs `body`, as a process.
     fn startClientProcess(comptime body: fn () anyerror!void) !std.posix.pid_t {
         const pid = try forkForTest();
@@ -18904,7 +18940,7 @@ const ManifestDaemonSceneForTest = struct {
         fn comeDuringStart() void {
             if (std.Thread.getCurrentId() == id.load(.seq_cst)) {
                 waits_or_is_done.store(true, .seq_cst);
-                return VirtualTimeForTest.yield();
+                return giveDaemonTimeToEnd();
             }
             if (thread == null) thread = std.Thread.spawn(.{}, run, .{}) catch @panic("no thread for another client");
             while (!waits_or_is_done.load(.seq_cst)) VirtualTimeForTest.yield();
@@ -18928,12 +18964,13 @@ fn startManifestDaemonForTest(launch: ManifestDaemonLaunchFn) !void {
     const Scene = ManifestDaemonSceneForTest;
     const start_lock = try Scene.takeStartLock();
     defer start_lock.release();
-    switch (try findOrStartManifestDaemon(testing.allocator, start_lock, .{ .launch = launch })) {
+    switch (try findOrStartManifestDaemon(testing.allocator, start_lock, launch)) {
         .ready => |daemon| daemon.close(),
-        .failed => |failure| {
-            Scene.last_failure = failure;
+        .ended => |term| {
+            Scene.last_term = term;
             return error.ManifestDaemonNotReady;
         },
+        .stuck => return error.ManifestDaemonStuck,
     }
 }
 
@@ -18944,19 +18981,15 @@ fn failedManifestDaemonStartForTest(launch: ManifestDaemonLaunchFn) ![]const u8 
     const log = readManifestDaemonLog(testing.allocator, Scene.log_path).?;
     defer testing.allocator.free(log);
     return std.fmt.allocPrint(testing.allocator, "{f}", .{ManifestDaemonStartFailureReport{
-        .failure = Scene.last_failure,
+        .term = Scene.last_term,
         .log_path = Scene.log_path,
         .log = log,
     }});
 }
 
 /// Has a client end the scene's daemon.
-fn endManifestDaemonForTest(signal_process: ManifestDaemonSignalFn) !void {
-    try shutdownManifestDaemon(testing.allocator, ManifestDaemonSceneForTest.identity, signal_process);
-}
-
 fn shutdownManifestDaemonForTest() anyerror!void {
-    try endManifestDaemonForTest(signalManifestDaemonProcess);
+    try testing.expect(try shutdownManifestDaemon(testing.allocator, ManifestDaemonSceneForTest.identity));
 }
 
 /// The test process in the role of a ready daemon that does nothing by itself.
@@ -19039,15 +19072,11 @@ const ManifestDaemonRequestForTest = struct {
         return waitForManifestDaemonResponse(testing.allocator, testing.allocator, Scene.identity, request.daemon, request.request_path, request.response_path, null);
     }
 
-    fn giveUp(request: ManifestDaemonRequestForTest, signal_process: ManifestDaemonSignalFn) !bool {
+    fn giveUp(request: ManifestDaemonRequestForTest) !bool {
         const Scene = ManifestDaemonSceneForTest;
-        return giveUpOnManifestDaemon(testing.allocator, Scene.identity, request.daemon, request.request_path, request.response_path, signal_process, null);
+        return giveUpOnManifestDaemon(testing.allocator, Scene.identity, request.daemon, request.request_path, request.response_path, null);
     }
 };
-
-fn denyManifestDaemonSignalForTest(_: std.posix.pid_t, _: std.posix.SIG) anyerror!void {
-    return error.PermissionDenied;
-}
 
 test "a manifest daemon that needs ten seconds to start is waited for" {
     const Scene = ManifestDaemonSceneForTest;
@@ -19160,7 +19189,7 @@ test "a shutdown beside a start waits for the new manifest daemon and ends it" {
     try testing.expect(!try manifestDaemonPathExists(Scene.pid_path));
 }
 
-test "a process that has the number of an ended manifest daemon is not signalled" {
+test "a process that has the number of an ended manifest daemon is left alone" {
     const Scene = ManifestDaemonSceneForTest;
     try Scene.begin(VirtualTimeForTest.nothing);
     defer Scene.end();
@@ -19176,9 +19205,8 @@ test "a process that has the number of an ended manifest daemon is not signalled
         var text: [32]u8 = undefined;
     }.text, "{d}\n", .{other_process}));
 
-    const client = endManifestDaemonForTest(Scene.countSignal);
-    try testing.expectEqual(@as(u32, 0), Scene.signals_sent);
-    try client;
+    try shutdownManifestDaemonForTest();
+    try testing.expect(try childRunsForTest(other_process));
     try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
     try testing.expect(!try manifestDaemonPathExists(Scene.pid_path));
 }
@@ -19196,7 +19224,7 @@ test "a client sees the end of a manifest daemon that it started itself" {
     defer Scene.end();
 
     try startManifestDaemonForTest(Scene.launchGatedDaemon);
-    try endManifestDaemonForTest(signalManifestDaemonProcess);
+    try shutdownManifestDaemonForTest();
 }
 
 test "a client waits while the manifest daemon builds for another client" {
@@ -19388,7 +19416,7 @@ test "a client that gives a manifest daemon up leaves the process alone that the
     try Scene.begin(struct {
         fn hook() void {
             // Only what happens to other processes takes effect in real time.
-            if (VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_REQUEST_DISPATCH_TIMEOUT_MS) VirtualTimeForTest.yield();
+            if (VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS) VirtualTimeForTest.yield();
         }
     }.hook);
     defer Scene.end();
@@ -19410,7 +19438,7 @@ test "a project that is copied over another one gets a manifest daemon of its ow
     try Scene.begin(struct {
         fn hook() void {
             if (Scene.launch_count.load(.seq_cst) != 1 or !Scene.gate_is_open) return Scene.letDaemonGetReady();
-            VirtualTimeForTest.yield();
+            Scene.giveDaemonTimeToEnd();
         }
     }.hook);
     defer Scene.end();
@@ -19441,22 +19469,19 @@ test "a project that is copied over another one gets a manifest daemon of its ow
     _ = try ownEndStatusForTest(first_daemon);
 }
 
-test "a manifest daemon that never gets ready is killed at the start limit, and named" {
+test "a client does without a manifest daemon that is not ready in time, and the next one uses it" {
     const Scene = ManifestDaemonSceneForTest;
     try Scene.begin(VirtualTimeForTest.nothing);
     defer Scene.end();
 
-    const report = try failedManifestDaemonStartForTest(Scene.launchGatedDaemon);
-    defer testing.allocator.free(report);
-    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_START_LIMIT_MS);
-    const daemon_pid = Scene.last_launched_pid.load(.seq_cst);
-    var expected_buffer: [128]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buffer, "(process {d}) was not ready after 5 minutes", .{daemon_pid});
-    try testing.expect(std.mem.indexOf(u8, report, expected) != null);
+    try testing.expectError(error.ManifestDaemonStuck, startManifestDaemonForTest(Scene.launchGatedDaemon));
+    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS);
+    try testing.expect(try childRunsForTest(Scene.last_launched_pid.load(.seq_cst)));
 
-    const status = try waitStatusForTest(daemon_pid);
-    try testing.expect(std.posix.W.IFSIGNALED(status));
-    try testing.expectEqual(std.posix.SIG.KILL, std.posix.W.TERMSIG(status));
+    Scene.letDaemonGetReady();
+    VirtualTimeForTest.during_sleep = VirtualTimeForTest.yield;
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expectEqual(@as(u32, 1), Scene.launch_count.load(.seq_cst));
 }
 
 test "a manifest daemon that cannot be executed says why in its log" {
@@ -19486,7 +19511,7 @@ test "the report about a manifest daemon that did not get ready names its log" {
         \\ZAP_NO_MANIFEST_DAEMON=1 builds without it.
         \\
     , try std.fmt.bufPrint(&report_buffer, "{f}", .{ManifestDaemonStartFailureReport{
-        .failure = .{ .ended = .{ .signal = .KILL } },
+        .term = .{ .signal = .KILL },
         .log_path = "daemon.log",
         .log = "",
     }}));
@@ -19497,10 +19522,123 @@ test "the report about a manifest daemon that did not get ready names its log" {
         \\ZAP_NO_MANIFEST_DAEMON=1 builds without it.
         \\
     , try std.fmt.bufPrint(&report_buffer, "{f}", .{ManifestDaemonStartFailureReport{
-        .failure = .{ .ended = .{ .exited = 2 } },
+        .term = .{ .exited = 2 },
         .log_path = "daemon.log",
         .log = "no room\n",
     }}));
+}
+
+test "whoever gets the start lock never finds a manifest daemon that is only half started" {
+    const Scene = ManifestDaemonSceneForTest;
+    // Stops the daemon wherever it allocates something.
+    const step = struct {
+        fn allocator() std.mem.Allocator {
+            return .{ .ptr = undefined, .vtable = &.{
+                .alloc = alloc,
+                .resize = std.mem.Allocator.noResize,
+                .remap = std.mem.Allocator.noRemap,
+                .free = free,
+            } };
+        }
+
+        fn alloc(_: *anyopaque, length: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+            var pass: [1]u8 = undefined;
+            _ = std.c.write(Scene.news[1], "x", 1);
+            if (std.c.read(Scene.gate[0], &pass, 1) != 1) std.c._exit(100);
+            return std.heap.smp_allocator.rawAlloc(length, alignment, return_address);
+        }
+
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+            std.heap.smp_allocator.rawFree(memory, alignment, return_address);
+        }
+
+        /// Whether the daemon has stopped once more. It has not when it is ready.
+        fn isNext() !bool {
+            var poll_fds = [_]std.posix.pollfd{.{ .fd = Scene.news[0], .events = std.c.POLL.IN, .revents = 0 }};
+            while (try std.posix.poll(&poll_fds, 1) == 0) {
+                if (Scene.endpointIsRead()) return false;
+            }
+            var arrival: [1]u8 = undefined;
+            return std.c.read(Scene.news[0], &arrival, 1) == 1;
+        }
+    };
+    try Scene.begin(VirtualTimeForTest.yield);
+    defer Scene.end();
+
+    {
+        const start_lock = try Scene.takeStartLock();
+        defer start_lock.release();
+        const daemon_pid = try forkForTest();
+        if (daemon_pid == 0) {
+            global_io = testing.io;
+            runManifestIncrementalDaemon(step.allocator(), Scene.endpoint_path, start_lock.lease.file.handle) catch std.c._exit(101);
+            std.c._exit(0);
+        }
+        Scene.noteLaunch(daemon_pid);
+    }
+    var step_count: usize = 0;
+    while (try step.isNext()) : (step_count += 1) {
+        try testing.expectEqual(null, try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity));
+        _ = std.c.write(Scene.gate[1], "x", 1);
+    }
+    try testing.expect(step_count > 2);
+
+    const start_lock = try Scene.takeStartLock();
+    defer start_lock.release();
+    const daemon = (try RunningManifestDaemon.find(testing.allocator, start_lock)).?;
+    daemon.close();
+}
+
+test "a manifest daemon gets the start lock from its client, and is told where" {
+    const Scene = ManifestDaemonSceneForTest;
+    std.Io.Dir.accessAbsolute(testing.io, "/bin/bash", .{}) catch return error.SkipZigTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    // In place of zap: it closes the descriptor that it was told, and waits
+    // before and after that. The pipes are open in it as well.
+    const executable_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}.sh", .{Scene.endpoint_path}, 0);
+    defer testing.allocator.free(executable_path);
+    {
+        const executable = try std.Io.Dir.cwd().createFile(testing.io, executable_path, .{ .permissions = .fromMode(0o700) });
+        defer executable.close(testing.io);
+        var script_buffer: [256]u8 = undefined;
+        try executable.writeStreamingAll(testing.io, try std.fmt.bufPrint(&script_buffer,
+            \\#!/bin/bash
+            \\printf x >&{[news]d}; read -r -u {[gate]d}
+            \\eval "exec $3>&-"
+            \\printf x >&{[news]d}; read -r -u {[gate]d}
+            \\
+        , .{ .news = Scene.news[1], .gate = Scene.gate[0] }));
+    }
+    {
+        const endpoint_path = try testing.allocator.dupeZ(u8, Scene.endpoint_path);
+        defer testing.allocator.free(endpoint_path);
+        const start_lock = try Scene.takeStartLock();
+        defer start_lock.release();
+        const log_fd = try openManifestDaemonLog(Scene.log_path);
+        defer closeFd(log_fd, false);
+        Scene.noteLaunch(try launchManifestDaemon(.{
+            .exe_path = executable_path,
+            .zap_path = "zap",
+            .endpoint_path = endpoint_path,
+            .start_lock_fd = start_lock.lease.file.handle,
+            .log_fd = log_fd,
+            .dev_null_fd = log_fd,
+        }));
+    }
+    for ([_]bool{ true, false }) |holds_start_lock| {
+        var poll_fds = [_]std.posix.pollfd{.{ .fd = Scene.news[0], .events = std.c.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&poll_fds, 30_000) == 0) return error.TestExpectedNews;
+        var arrival: [1]u8 = undefined;
+        try testing.expectEqual(@as(isize, 1), std.c.read(Scene.news[0], &arrival, 1));
+
+        const start_lock = try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity);
+        defer if (start_lock) |held| held.release();
+        try testing.expectEqual(holds_start_lock, start_lock == null);
+        _ = std.c.write(Scene.gate[1], "\n", 1);
+    }
+    try testing.expectEqual(@as(u32, 0), try waitStatusForTest(Scene.last_launched_pid.load(.seq_cst)));
 }
 
 test "a manifest daemon never takes over an endpoint that is there" {
@@ -19548,9 +19686,7 @@ test "a manifest daemon without an endpoint is ended before the next one starts"
 
     try startManifestDaemonForTest(Scene.launchGatedDaemon);
     try testing.expectEqual(@as(u32, 2), Scene.launch_count.load(.seq_cst));
-    const status = try waitStatusForTest(first_daemon);
-    try testing.expect(std.posix.W.IFSIGNALED(status));
-    try testing.expectEqual(std.posix.SIG.TERM, std.posix.W.TERMSIG(status));
+    _ = try waitStatusForTest(first_daemon);
 }
 
 test "a start leaves a running manifest daemon and its requests alone" {
@@ -19582,14 +19718,12 @@ test "a client gives up on a manifest daemon that hangs in a build nobody waits 
     defer request.deinit();
 
     try testing.expectError(error.DaemonRequestNotAcknowledged, request.waitForResponse());
-    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_REQUEST_DISPATCH_TIMEOUT_MS);
+    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS);
 
-    // It ends the daemon, or says why it could not, and leaves the files to
-    // whoever starts the next one.
-    try testing.expectError(error.DaemonTerminationFailed, request.giveUp(Scene.countSignal));
-    try testing.expectEqual(@as(u32, 2), Scene.signals_sent);
-    try testing.expectError(error.PermissionDenied, request.giveUp(denyManifestDaemonSignalForTest));
-    try testing.expect(try manifestDaemonPathExists(Scene.endpoint_path));
+    // It tells the daemon to end, does not wait for that for ever, and leaves
+    // the other files to whoever starts the next one.
+    try testing.expect(try request.giveUp());
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
     try testing.expect(try manifestDaemonPathExists(Scene.pid_path));
 }
 
@@ -19603,10 +19737,26 @@ test "a client does not give up on a manifest daemon that takes the request up a
     defer request.deinit();
 
     try request.acknowledge();
-    try testing.expect(!try request.giveUp(Scene.countSignal));
+    try testing.expect(!try request.giveUp());
     try request.finish();
-    try testing.expect(!try request.giveUp(Scene.countSignal));
-    try testing.expectEqual(@as(u32, 0), Scene.signals_sent);
+    try testing.expect(!try request.giveUp());
+    try testing.expect(Scene.endpointIsRead());
+}
+
+test "a client that gives an old manifest daemon up leaves the one alone that has taken its place" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const first_daemon = try IdleManifestDaemonForTest.begin();
+    defer first_daemon.end();
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+    try Scene.deleteFiles();
+    const second_daemon = try IdleManifestDaemonForTest.begin();
+    defer second_daemon.end();
+
+    try testing.expect(try request.giveUp());
+    try testing.expect(Scene.endpointIsRead());
 }
 
 test "a client waits for a warm manifest daemon build, and for as long as it takes" {
@@ -19676,8 +19826,8 @@ test "a build does without a manifest daemon that hangs" {
     const Scene = ManifestDaemonSceneForTest;
     try Scene.begin(struct {
         fn hook() void {
-            // Only the signal takes effect in real time.
-            if (VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_REQUEST_DISPATCH_TIMEOUT_MS) VirtualTimeForTest.yield();
+            // Only what happens to other processes takes effect in real time.
+            if (VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS) VirtualTimeForTest.yield();
         }
     }.hook);
     defer Scene.end();
@@ -19685,9 +19835,34 @@ test "a build does without a manifest daemon that hangs" {
 
     const result = try tryManifestDaemonBuild(testing.allocator, testing.allocator, Scene.identity, ".", "default", .empty, .{}, false, null, null);
     try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, result.fallback);
-    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_REQUEST_DISPATCH_TIMEOUT_MS);
+    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS);
     try testing.expect(!Scene.endpointIsRead());
-    try testing.expect(std.posix.W.IFSIGNALED(try waitStatusForTest(Scene.last_launched_pid.load(.seq_cst))));
+    // Nobody but the user ends it.
+    try testing.expect(try childRunsForTest(Scene.last_launched_pid.load(.seq_cst)));
+}
+
+test "a client names a stuck manifest daemon by what the system says, not by its pid file" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    try writeFile(Scene.pid_path, "1\n");
+
+    // It still reads its endpoint, so nothing shows that it is stuck.
+    try testing.expectEqual(null, (try StuckManifestDaemonReport.of(testing.allocator, Scene.identity, Scene.log_path)).daemon);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+    const report = try StuckManifestDaemonReport.of(testing.allocator, Scene.identity, Scene.log_path);
+    try testing.expectEqual(Scene.last_launched_pid.load(.seq_cst), report.daemon);
+
+    var report_buffer: [512]u8 = undefined;
+    try testing.expectEqualStrings(
+        "[zap does without the incremental daemon, because it does not react: it is process 42, and its log is daemon.log]\n",
+        try std.fmt.bufPrint(&report_buffer, "{f}", .{StuckManifestDaemonReport{ .daemon = 42, .log_path = "daemon.log" }}),
+    );
+    try testing.expectEqualStrings(
+        "[zap does without the incremental daemon, because another zap still starts or stops it]\n",
+        try std.fmt.bufPrint(&report_buffer, "{f}", .{StuckManifestDaemonReport{ .daemon = null, .log_path = "daemon.log" }}),
+    );
 }
 
 test "a build does without a manifest daemon that ends in the middle of it" {
@@ -19754,9 +19929,12 @@ test "a shutdown keeps the files of a manifest daemon that it cannot end" {
     const daemon = try IdleManifestDaemonForTest.begin();
     defer daemon.end();
 
-    try testing.expectError(error.PermissionDenied, endManifestDaemonForTest(denyManifestDaemonSignalForTest));
-    try testing.expect(try manifestDaemonPathExists(Scene.endpoint_path));
+    const request = try ManifestDaemonRequestForTest.write(.build, 1);
+    defer request.deinit();
+
+    try testing.expect(!try shutdownManifestDaemon(testing.allocator, Scene.identity));
     try testing.expect(try manifestDaemonPathExists(Scene.pid_path));
+    try testing.expect(try manifestDaemonPathExists(request.request_path));
 }
 
 test "a shutdown removes what an ended manifest daemon has left" {

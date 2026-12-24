@@ -5,6 +5,10 @@
 //! latest when the holding process ends, however it ends. A lease that can be
 //! taken therefore has no live holder, and nobody has to guess from a process
 //! number or from how long something has taken.
+//!
+//! A lease does not say who holds it. Where people want to know which process
+//! is at work, the process signs a file (`sign`), and the system tells the
+//! number (`signer`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -163,6 +167,33 @@ pub fn acquire(io: Io, dir: Io.Dir, path: []const u8, request: Request) LeaseErr
         }
     }
     return error.LeaseFileUnstable;
+}
+
+/// Signs `file`, which is open for writing, with the number of this process.
+/// The system takes the signature away when the process ends, and also when it
+/// closes any descriptor of the file, so it opens the file only once. Nobody
+/// else can sign the file meanwhile.
+pub fn sign(file: Io.File) error{SignatureUnavailable}!void {
+    var signature = wholeFileRecordLock();
+    if (std.c.fcntl(file.handle, std.c.F.SETLK, &signature) != 0) return error.SignatureUnavailable;
+}
+
+/// The number of the process that has signed `file`, unless that is this one.
+/// Null when nobody has, and when the process has no number here because it
+/// runs in another container or on another computer.
+pub fn signer(file: Io.File) ?std.posix.pid_t {
+    var signature = wholeFileRecordLock();
+    if (std.c.fcntl(file.handle, std.c.F.GETLK, &signature) != 0) return null;
+    if (signature.type == std.c.F.UNLCK or signature.pid <= 0) return null;
+    return signature.pid;
+}
+
+/// Record locks, unlike the locks of leases, have an owner that can be asked
+/// for. On macOS one file cannot have both kinds.
+fn wholeFileRecordLock() std.c.Flock {
+    var lock = std.mem.zeroes(std.c.Flock);
+    lock.type = std.c.F.WRLCK;
+    return lock;
 }
 
 // Linux emulates flock() with POSIX record locks on NFS and CIFS, and those
@@ -369,4 +400,41 @@ test "a lease is trusted only while its file is still linked under its name" {
     // Retired and recreated by a later holder: the name is another file.
     try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "probe.lease", .data = "" });
     try testing.expect(!try held.isLinked(testing.io, tmp_dir.dir, "probe.lease"));
+}
+
+test "a signature is that of the process that has signed, for as long as it lives" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const file = try tmp_dir.dir.createFile(testing.io, "signed.log", .{ .read = true });
+    defer file.close(testing.io);
+    try testing.expectEqual(null, signer(file));
+
+    var signed: [2]std.posix.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&signed));
+    var may_end: [2]std.posix.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&may_end));
+    defer for ([_]std.posix.fd_t{ signed[0], may_end[0] }) |fd| {
+        _ = std.c.close(fd);
+    };
+    const process = std.c.fork();
+    if (process < 0) return error.SkipZigTest;
+    var byte = [_]u8{0};
+    if (process == 0) {
+        _ = std.c.close(may_end[1]);
+        sign(file) catch std.c._exit(1);
+        _ = std.c.write(signed[1], &byte, 1);
+        _ = std.c.read(may_end[0], &byte, 1);
+        std.c._exit(0);
+    }
+    // So that the end of the process ends the wait for its signature.
+    _ = std.c.close(signed[1]);
+    defer {
+        // It ends when nobody can write into this pipe any more.
+        _ = std.c.close(may_end[1]);
+        var status: c_int = 0;
+        _ = std.c.waitpid(process, &status, 0);
+    }
+    try testing.expectEqual(@as(isize, 1), std.c.read(signed[0], &byte, 1));
+    try testing.expectEqual(@as(?std.posix.pid_t, process), signer(file));
+    try testing.expectError(error.SignatureUnavailable, sign(file));
 }
