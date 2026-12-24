@@ -3002,31 +3002,7 @@ pub const Desugarer = struct {
                     // name is the only stdlib name the desugarer
                     // hardcodes here, mirroring how `for` desugars
                     // through `Enumerable.next`.
-                    const interner_mut: *ast.StringInterner = @constCast(self.interner);
-                    const proto_name = try interner_mut.intern("Stringable");
-                    const fn_name = try interner_mut.intern("to_string");
-                    const proto_parts = try self.allocator.alloc(ast.StringId, 1);
-                    proto_parts[0] = proto_name;
-                    const proto_ref = try self.create(ast.Expr, .{
-                        .struct_ref = .{
-                            .meta = si.meta,
-                            .name = .{ .parts = proto_parts, .span = si.meta.span },
-                        },
-                    });
-                    const callee = try self.create(ast.Expr, .{
-                        .field_access = .{
-                            .meta = si.meta,
-                            .object = proto_ref,
-                            .field = fn_name,
-                        },
-                    });
-                    break :blk try self.create(ast.Expr, .{
-                        .call = .{
-                            .meta = si.meta,
-                            .callee = callee,
-                            .args = try self.allocSlice(*const ast.Expr, &.{desugared}),
-                        },
-                    });
+                    break :blk try self.buildStructCall("Stringable", "to_string", &.{desugared}, si.meta);
                 },
             };
 
@@ -3058,10 +3034,10 @@ pub const Desugarer = struct {
     // for x <- iterable { body }
     // →
     // {
-    //   fn __for_N(__state, __built) {
-    //     case Enumerable.next(__state) {
-    //       {:cont, x, __next} -> __for_N(__next, List.push(__built, body))
-    //       {:done, _, _} -> __built
+    //   fn __for_N(state, built) {
+    //     case Enumerable.next(state) {
+    //       {:cont, x, next_state} -> __for_N(next_state, List.push(built, body))
+    //       {:done, _, _} -> built
     //     }
     //   }
     //   __for_N(iterable, [])
@@ -3093,7 +3069,7 @@ pub const Desugarer = struct {
 
     fn buildLoopBind(self: *Desugarer, fe: *const ast.ForExpr, meta: ast.NodeMeta) !LoopBind {
         if (fe.var_type_annotation) |ta| {
-            const raw_name = try self.interner.intern("__loop_raw");
+            const raw_name = try self.internLoopVariable("element");
             const raw_pat = try self.create(ast.Pattern, .{
                 .bind = .{ .meta = meta, .name = raw_name },
             });
@@ -3167,15 +3143,22 @@ pub const Desugarer = struct {
         return self.desugarForEnumerable(fe);
     }
 
+    /// The name of a variable that the helper of a `for` has for itself. It has a
+    /// space in it, so no program can write it: the body of the `for` stands in
+    /// the helper and sees the variables around the `for`, whatever their names.
+    fn internLoopVariable(self: *Desugarer, comptime name: []const u8) !ast.StringId {
+        return self.interner.intern("__for " ++ name);
+    }
+
     /// Desugar for comprehension via the Enumerable protocol. Generates
     /// a recursive helper that scrutinises `Enumerable.next(state)`,
     /// branches on the `{:cont, val, next_state}` / `{:done, _, _}`
     /// shape and carries the list that it has built so far:
     ///
-    ///   fn __for_N(__state :: unique, __built) {
-    ///     case Enumerable.next(__state) {
-    ///       {:cont, x, __next_state} -> __for_N(__next_state, List.push(__built, body))
-    ///       {:done, _, _} -> __built
+    ///   fn __for_N(state :: unique, built) {
+    ///     case Enumerable.next(state) {
+    ///       {:cont, x, next_state} -> __for_N(next_state, List.push(built, body))
+    ///       {:done, _, _} -> built
     ///     }
     ///   }
     ///
@@ -3188,7 +3171,7 @@ pub const Desugarer = struct {
     ///
     /// The `Enumerable.next/1` invocation lowers to the matching impl's
     /// `T.next/1` at HIR build time (`HirBuilder.protocolDispatchStruct`),
-    /// based on `__state`'s inferred type. This keeps the desugar pass
+    /// based on the state's inferred type. This keeps the desugar pass
     /// type-agnostic — list, range, map, and user-defined Enumerables all
     /// share the same generated shape.
     fn desugarForEnumerable(self: *Desugarer, fe: *const ast.ForExpr) !*const ast.Expr {
@@ -3196,20 +3179,20 @@ pub const Desugarer = struct {
 
         const name_str = try std.fmt.allocPrint(self.allocator, "__for_{d}", .{takeNextIndex(&self.counters().for_comprehension)});
         const helper_name = try self.interner.intern(name_str);
-        const state_name = try self.interner.intern("__state");
-        const next_state_name = try self.interner.intern("__next_state");
-        const built_name = try self.interner.intern("__built");
+        const state_name = try self.internLoopVariable("state");
+        const next_state_name = try self.internLoopVariable("next state");
+        const built_name = try self.internLoopVariable("built");
 
         const state_ref = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = state_name } });
         const next_state_ref = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = next_state_name } });
         const helper_ref = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = helper_name } });
 
-        // Build `Enumerable.next(__state)`. The HIR builder rewrites this
+        // Build `Enumerable.next(state)`. The HIR builder rewrites this
         // protocol call to the concrete impl's `T.next(state)` based on
-        // `__state`'s inferred type.
+        // the state's inferred type.
         const next_call = try self.buildStructCall("Enumerable", "next", &.{state_ref}, meta);
 
-        // Step: __for_N(__next_state, List.push(__built, body(x)))
+        // Step: __for_N(next_state, List.push(built, body(x)))
         const body = try self.desugarExpr(fe.body);
         const list_struct = self.interner.get(try self.nativeTypeName(.list, "List"));
         const pushed_on = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = built_name } });
@@ -3233,7 +3216,7 @@ pub const Desugarer = struct {
             });
         }
 
-        // Tuple pattern: {:done, _, _} -> __built
+        // Tuple pattern: {:done, _, _} -> built
         const result = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = built_name } });
         const done_atom = try self.create(ast.Pattern, .{ .literal = .{ .atom = .{ .meta = meta, .value = try self.interner.intern("done") } } });
         const wildcard1 = try self.create(ast.Pattern, .{ .wildcard = .{ .meta = meta } });
@@ -3242,7 +3225,7 @@ pub const Desugarer = struct {
             .tuple = .{ .meta = meta, .elements = try self.allocSlice(*const ast.Pattern, &.{ done_atom, wildcard1, wildcard2 }) },
         });
 
-        // Tuple pattern: {:cont, <user-pattern>, __next_state} -> step
+        // Tuple pattern: {:cont, <user-pattern>, next_state} -> step
         // When no annotation is present, the user's pattern slots
         // directly into the second tuple element. With `:: T`, the slot
         // becomes an internal bind and the cont-arm body opens with a

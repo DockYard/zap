@@ -9780,7 +9780,7 @@ pub const TypeChecker = struct {
         // annotations, so their parameter types come from `inferred_signatures`,
         // which the type checker populates when external call sites are
         // processed. Looking it up once here lets the body see the right
-        // `__state` type for protocol dispatch on `Enumerable.next(__state)`.
+        // type of the state for protocol dispatch on `Enumerable.next(state)`.
         const inferred_sig = self.store.inferred_signatures.get(func.name);
 
         // The annotated parameters with their types, for the `where` bounds'

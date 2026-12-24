@@ -8161,7 +8161,7 @@ pub const HirBuilder = struct {
                     // nested case (e.g. the filter-case the desugarer
                     // emits inside a for-comp's cont arm) still needs the
                     // outer arm's bindings — the user's loop variable and
-                    // `__next_state` — visible while building its own
+                    // the next state — visible while building its own
                     // clause bodies. Save the start index, append this
                     // clause's pattern bindings, build the body, snapshot
                     // just this clause's slice for the lowered arm, then

@@ -143,6 +143,15 @@ pub struct ForComprehensionTest {
     }
   }
 
+  describe("the variable of a for") {
+    test("can have any name") {
+      assert((for __built <- [1, 2, 3] { __built * 2 }) == [2, 4, 6])
+      assert((for __state <- [1, 2, 3] { __state * 2 }) == [2, 4, 6])
+      assert((for __next_state <- [1, 2, 3], __next_state > 1 { __next_state * 2 }) == [4, 6])
+      assert((for __loop_raw :: i64 <- [1, 2, 3] { __loop_raw * 2 }) == [2, 4, 6])
+    }
+  }
+
   describe("the list that a for builds") {
     test("is a new one") {
       numbers = [1, 2, 3]

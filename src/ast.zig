@@ -143,11 +143,10 @@ pub fn makeMeta(span: SourceSpan) NodeMeta {
 
 /// Whether a binding name follows the user-discard convention (Elixir-
 /// style `_name` for "intentionally unused"). Compiler-synthesised names
-/// use a double-underscore prefix (e.g. `__next_state`, `__loop_raw`,
-/// `__err`, `__state`, `__loop_raw`) and must NOT be treated as discards
-/// — they back generated bindings that downstream lowering passes
-/// reference. The bare wildcard `_` is parsed as a wildcard pattern, not
-/// a bind, so it never reaches this helper.
+/// use a double-underscore prefix (e.g. `__err`, `__for state`) and must
+/// NOT be treated as discards — they back generated bindings that
+/// downstream lowering passes reference. The bare wildcard `_` is parsed
+/// as a wildcard pattern, not a bind, so it never reaches this helper.
 pub fn isDiscardBindName(name: []const u8) bool {
     return name.len >= 2 and name[0] == '_' and name[1] != '_';
 }
