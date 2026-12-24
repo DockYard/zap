@@ -284,16 +284,17 @@ pub const ArcOwnership = struct {
     /// and is not among them.
     owned_at_case_break: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
 
-    /// Tuples that the function takes apart and has read for the last time, by
-    /// the id of the instruction behind which it releases them. Not at the end
-    /// of the function: what was taken out of a tuple can be changed in place
-    /// only while nothing else has a reference to it.
-    tuples_done_after: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
+    /// Tuples, unions and values that may be nil which the function takes apart
+    /// and has read for the last time, by the id of the instruction behind which
+    /// it releases them. Not at the end of the function: what was taken out of
+    /// one can be changed in place only while nothing else has a reference to
+    /// it.
+    wholes_done_after: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
 
-    /// The retains of components that take the reference of their tuple over,
-    /// by id. The function takes all of the tuple's components out and does
-    /// not read it again, so that neither the retains nor the release of the
-    /// tuple are needed.
+    /// The retains of parts that take over the references of the tuple, union or
+    /// value that may be nil which they were taken out of, by id. The function
+    /// takes out all that it has and does not read it again, so that neither the
+    /// retains nor its release are needed.
     handed_over: std.AutoHashMapUnmanaged(InstructionId, void) = .empty,
 
     /// Total number of instruction records the analyzer flattened for
@@ -332,11 +333,11 @@ pub const ArcOwnership = struct {
             set_ptr.deinit(allocator);
         }
         self.owned_at_case_break.deinit(allocator);
-        var done_iter = self.tuples_done_after.valueIterator();
+        var done_iter = self.wholes_done_after.valueIterator();
         while (done_iter.next()) |set_ptr| {
             set_ptr.deinit(allocator);
         }
-        self.tuples_done_after.deinit(allocator);
+        self.wholes_done_after.deinit(allocator);
         self.handed_over.deinit(allocator);
     }
 
@@ -648,7 +649,7 @@ const Analyzer = struct {
     /// (`computeLiveness`).
     liveness: ?LocalLiveness = null,
 
-    tuples: Tuples = .{},
+    wholes: Wholes = .{},
 
     /// Phase 4 (dense Map) — alias group bookkeeping for `.owned`
     /// parameter slots.
@@ -717,7 +718,7 @@ const Analyzer = struct {
         self.param_alias_group.deinit(self.allocator);
         self.owned_param_slot_by_local.deinit(self.allocator);
         if (self.liveness) |*liveness| liveness.deinit();
-        self.tuples.deinit(self.allocator);
+        self.wholes.deinit(self.allocator);
     }
 
     // ----------------------------------------------------------
@@ -1282,25 +1283,37 @@ const Analyzer = struct {
         }
     };
 
-    /// The tuples that the function takes apart, but for those that a closure
-    /// refers to.
-    const Tuples = struct {
+    /// The values that the function takes parts out of, but for those that a
+    /// closure refers to. Each is a tuple, a union, or a value that may be nil:
+    /// one that has no cell of its own and holds references to what is in it.
+    const Wholes = struct {
         /// The local that owns each one.
         owners: std.ArrayListUnmanaged(ir.LocalId) = .empty,
-        /// Every name of a tuple, with the index of its owner. All names of
-        /// one tuple share a bit of `liveness`: it is read as long as any of
+        /// Every name of a whole, with the index of its owner. All names of
+        /// one whole share a bit of `liveness`: it is read as long as any of
         /// them is.
         names: std.AutoHashMapUnmanaged(ir.LocalId, u32) = .empty,
         liveness: ?LocalLiveness = null,
 
-        fn deinit(self: *Tuples, allocator: std.mem.Allocator) void {
+        fn deinit(self: *Wholes, allocator: std.mem.Allocator) void {
             if (self.liveness) |*liveness| liveness.deinit();
             self.owners.deinit(allocator);
             self.names.deinit(allocator);
         }
     };
 
-    fn findTuples(self: *Analyzer) error{OutOfMemory}!void {
+    /// What `instruction` takes a part out of.
+    fn wholeOf(instruction: ir.Instruction) ?ir.LocalId {
+        return switch (instruction) {
+            .index_get => |index_get| index_get.object,
+            .union_switch => |union_switch| union_switch.scrutinee,
+            .variant_payload_get => |payload_get| payload_get.scrutinee,
+            .optional_unwrap => |unwrap| unwrap.source,
+            else => null,
+        };
+    }
+
+    fn findWholes(self: *Analyzer) error{OutOfMemory}!void {
         // A borrow is one more name for what its source names.
         var borrowed_from: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty;
         defer borrowed_from.deinit(self.allocator);
@@ -1320,23 +1333,22 @@ const Analyzer = struct {
                 try captured.put(self.allocator, owner, {});
             }
         }
-        const tuples = &self.tuples;
+        const wholes = &self.wholes;
         for (self.records.items) |rec| {
-            if (rec.instr.* != .index_get) continue;
-            var owner = rec.instr.index_get.object;
+            var owner = wholeOf(rec.instr.*) orelse continue;
             while (borrowed_from.get(owner)) |source| owner = source;
-            if (!self.isOwner(owner) or captured.contains(owner) or tuples.names.contains(owner)) continue;
-            try tuples.names.put(self.allocator, owner, @intCast(tuples.owners.items.len));
-            try tuples.owners.append(self.allocator, owner);
+            if (!self.isOwner(owner) or captured.contains(owner) or wholes.names.contains(owner)) continue;
+            try wholes.names.put(self.allocator, owner, @intCast(wholes.owners.items.len));
+            try wholes.owners.append(self.allocator, owner);
         }
-        if (tuples.owners.items.len == 0) return;
+        if (wholes.owners.items.len == 0) return;
         var borrows = borrowed_from.keyIterator();
         while (borrows.next()) |name| {
             var owner = name.*;
             while (borrowed_from.get(owner)) |source| owner = source;
-            if (tuples.names.get(owner)) |index| try tuples.names.put(self.allocator, name.*, index);
+            if (wholes.names.get(owner)) |index| try wholes.names.put(self.allocator, name.*, index);
         }
-        tuples.liveness = try LocalLiveness.compute(self.allocator, self.function, &tuples.names, &self.pointer_to_id);
+        wholes.liveness = try LocalLiveness.compute(self.allocator, self.function, &wholes.names, &self.pointer_to_id);
     }
 
     fn isOwner(self: *const Analyzer, local: ir.LocalId) bool {
@@ -1345,8 +1357,16 @@ const Analyzer = struct {
         return local < classes.len and classes[local] == .owned;
     }
 
-    /// Ends the tuples that nothing reads behind instruction `k` of `stream`.
-    fn endTuples(
+    /// Whether the function still owns the whole `index` and does not read it
+    /// behind the instruction `id`.
+    fn isDone(self: *const Analyzer, index: usize, id: InstructionId, owners: *const Owners) bool {
+        const owner = self.wholes.owners.items[index];
+        return owners.locals.contains(self.local_to_arc_index.get(owner).?) and
+            !self.wholes.liveness.?.isLiveAfter(id, owner);
+    }
+
+    /// Ends the wholes that nothing reads behind instruction `k` of `stream`.
+    fn endWholes(
         self: *Analyzer,
         stream: []const ir.Instruction,
         k: usize,
@@ -1354,52 +1374,85 @@ const Analyzer = struct {
         owners: *Owners,
         ownership: *ArcOwnership,
     ) error{OutOfMemory}!void {
-        if (self.tuples.owners.items.len == 0) return;
+        if (self.wholes.owners.items.len == 0) return;
         // What was just taken out gets its own reference first.
-        if (stream[k] == .index_get and k + 1 < stream.len and stream[k + 1] == .retain and
-            stream[k + 1].retain.value == stream[k].index_get.dest) return;
+        if (wholeOf(stream[k]) != null and isRetainedAt(stream, k + 1, collectDefs(stream[k]).slice())) return;
         var done = try LocalSet.init(self.allocator, owners.locals.bit_count);
         defer done.deinit(self.allocator);
-        for (self.tuples.owners.items, 0..) |owner, tuple| {
-            const bit = self.local_to_arc_index.get(owner).?;
-            if (!owners.locals.contains(bit) or self.tuples.liveness.?.isLiveAfter(id, owner)) continue;
-            owners.locals.unset(bit);
-            if (self.takesApart(stream[0 .. k + 1], @intCast(tuple))) |start| {
+        for (self.wholes.owners.items, 0..) |owner, whole| {
+            if (!self.isDone(whole, id, owners)) continue;
+            self.clearOwnsForLocalAndAliases(owner, &owners.locals, &owners.consumed_slots);
+            if (self.takesApart(stream[0 .. k + 1], @intCast(whole))) |start| {
                 for (start..k + 1) |index| {
                     if (stream[index] == .retain) try ownership.handed_over.put(self.allocator, self.idForStreamInstruction(stream, index), {});
                 }
-            } else done.set(bit);
+            } else done.set(self.local_to_arc_index.get(owner).?);
         }
-        if (!done.isEmpty()) try self.recordLocals(&ownership.tuples_done_after, id, &done);
+        if (!done.isEmpty()) try self.recordLocals(&ownership.wholes_done_after, id, &done);
     }
 
-    /// Where the last instructions of `stream` begin that take every component
-    /// out of a tuple, each of them once; null if they do not.
-    fn takesApart(self: *const Analyzer, stream: []const ir.Instruction, tuple: u32) ?usize {
+    /// Whether instruction `k` of `stream` retains one of `locals`.
+    fn isRetainedAt(stream: []const ir.Instruction, k: usize, locals: []const ir.LocalId) bool {
+        if (k >= stream.len or stream[k] != .retain) return false;
+        return std.mem.indexOfScalar(ir.LocalId, locals, stream[k].retain.value) != null;
+    }
+
+    /// Where the last instructions of `stream` begin that take all parts out of
+    /// a whole, each of them once; null if they do not.
+    fn takesApart(self: *const Analyzer, stream: []const ir.Instruction, whole: u32) ?usize {
         var taken: u64 = 0;
         var index = stream.len;
         while (index > 0) {
             index -= 1;
+            if (stream[index] == .retain) {
+                if (index == 0 or !isRetainedAt(stream, index, collectDefs(stream[index - 1]).slice())) return null;
+                continue;
+            }
+            const source = wholeOf(stream[index]) orelse return null;
+            if (self.wholes.names.get(source) != whole) return null;
             switch (stream[index]) {
-                .retain => |retain| if (index == 0 or stream[index - 1] != .index_get or
-                    stream[index - 1].index_get.dest != retain.value) return null,
                 .index_get => |index_get| {
-                    if (self.tuples.names.get(index_get.object) != tuple or index_get.coerce_term_to != .any) return null;
+                    if (index_get.coerce_term_to != .any) return null;
                     if (index_get.arity == 0 or index_get.arity > 64) return null;
                     const component = @as(u64, 1) << @intCast(index_get.index);
                     if (taken & component != 0) return null;
                     taken |= component;
                     if (@popCount(taken) == index_get.arity) return index;
                 },
+                // A union has one payload, and a value that is not nil is all
+                // that a value that may be nil has.
+                .variant_payload_get, .optional_unwrap => return index,
                 else => return null,
             }
         }
         return null;
     }
 
+    /// Gives the arm `case` of a union the payload, which its first instruction
+    /// retains. Where the arm does not read the union again, the payload takes
+    /// the union's reference over.
+    fn bindPayload(
+        self: *Analyzer,
+        scrutinee: ir.LocalId,
+        case: ir.UnionCase,
+        owners: *Owners,
+        ownership: *ArcOwnership,
+    ) error{OutOfMemory}!void {
+        for (case.field_bindings) |binding| {
+            if (!self.isOwner(binding.local_index)) continue;
+            owners.locals.set(self.local_to_arc_index.get(binding.local_index).?);
+            if (!isRetainedAt(case.body_instrs, 0, &.{binding.local_index})) continue;
+            const whole = self.wholes.names.get(scrutinee) orelse continue;
+            const id = self.idForStreamInstruction(case.body_instrs, 0);
+            if (!self.isDone(whole, id, owners)) continue;
+            self.clearOwnsForLocalAndAliases(self.wholes.owners.items[whole], &owners.locals, &owners.consumed_slots);
+            try ownership.handed_over.put(self.allocator, id, {});
+        }
+    }
+
     fn computeOwnedAtRet(self: *Analyzer, ownership: *ArcOwnership) !void {
         if (self.arc_locals.items.len == 0) return;
-        try self.findTuples();
+        try self.findWholes();
         var owners = Owners{
             .locals = try .init(self.allocator, @intCast(self.arc_locals.items.len)),
             .consumed_slots = undefined,
@@ -1434,7 +1487,7 @@ const Analyzer = struct {
                 try self.recordLocals(&ownership.owned_at_ret, id, &owners.locals);
             }
             if (isTerminator(instr.*)) return false;
-            try self.endTuples(stream, k, id, owners, ownership);
+            try self.endWholes(stream, k, id, owners, ownership);
         }
         return true;
     }
@@ -1464,7 +1517,10 @@ const Analyzer = struct {
             },
             .union_switch => |x| {
                 for (x.cases, 0..) |case, index| {
-                    try self.forwardOwnsArm(&join, id, @intCast(index), case.body_instrs, null, owners, enclosing_case, ownership);
+                    var case_owners = try owners.clone(self.allocator);
+                    defer case_owners.deinit(self.allocator);
+                    try self.bindPayload(x.scrutinee, case, &case_owners, ownership);
+                    try self.forwardOwnsArm(&join, id, @intCast(index), case.body_instrs, null, &case_owners, enclosing_case, ownership);
                 }
                 if (x.has_else) {
                     try self.forwardOwnsArm(&join, id, @intCast(x.cases.len), x.else_instrs, x.else_result, owners, enclosing_case, ownership);

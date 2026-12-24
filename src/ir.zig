@@ -3809,23 +3809,38 @@ pub const ZigType = union(enum) {
 /// `releaseAny`, `shareAnyPersistent`). The builder and the analysis passes
 /// all ask this one predicate.
 pub fn isArcManagedTypeId(type_store: *const types_mod.TypeStore, type_id: types_mod.TypeId) bool {
-    return isArcManagedTypeIdDepth(type_store, type_id, 0);
+    return isArcManagedInside(type_store, type_id, null);
 }
 
-/// Depth-guarded recursive worker behind `isArcManagedTypeId`. The
-/// `depth > types.items.len` cutoff terminates on
-/// any self-referential type graph (a recursive struct/union) without a
-/// visited set — the type count is a strict upper bound on the longest
-/// acyclic type path, so exceeding it proves a cycle was entered, and a
-/// cyclic type is handled by the recursive-boxing predicate at depth 0.
-fn isArcManagedTypeIdDepth(
+/// A type that `isArcManagedTypeId` is looking into.
+const EnclosingType = struct {
+    type_id: types_mod.TypeId,
+    /// What stands for the type variables in it, if it is an instance of a
+    /// parametric struct or union.
+    type_params: []const types_mod.TypeId = &.{},
+    type_args: []const types_mod.TypeId = &.{},
+    outer: ?*const EnclosingType,
+};
+
+fn isArcManagedInside(
     type_store: *const types_mod.TypeStore,
     type_id: types_mod.TypeId,
-    depth: usize,
+    enclosing: ?*const EnclosingType,
 ) bool {
     if (type_id >= type_store.types.items.len) return false;
-    if (depth > type_store.types.items.len) return false;
-    return switch (type_store.getType(type_id)) {
+    const inside = type_store.getType(type_id);
+    var next = enclosing;
+    while (next) |outer| : (next = outer.outer) {
+        if (inside == .type_var) {
+            const index = std.mem.indexOfScalar(types_mod.TypeId, outer.type_params, type_id) orelse continue;
+            if (index >= outer.type_args.len) return false;
+            return isArcManagedPart(type_store, outer.type_args[index], outer.outer);
+        }
+        // The parts of a type that holds itself are being looked at already.
+        if (outer.type_id == type_id) return false;
+    }
+    var here = EnclosingType{ .type_id = type_id, .outer = enclosing };
+    return switch (inside) {
         .opaque_type, .map, .list => true,
         // A BARE protocol constraint (`Error`) is an owning box, which is
         // released through the synthetic `<Protocol>VTable.drop(box)`
@@ -3841,31 +3856,42 @@ fn isArcManagedTypeIdDepth(
         // type-level predicate.
         .protocol_constraint => |pc| pc.type_params.len == 0,
         // A recursive struct (a tree) keeps its children in counted cells.
-        .struct_type => structTypeUsesRecursiveBoxing(type_store, type_id) or
-            structTypeHasArcManagedField(type_store, type_id, depth + 1),
+        .struct_type => |struct_type| structTypeUsesRecursiveBoxing(type_store, type_id) or for (struct_type.fields) |field| {
+            if (isArcManagedPart(type_store, field.type_id, &here)) break true;
+        } else false,
         .tuple => |tuple_type| for (tuple_type.elements) |element| {
-            if (isArcManagedPartTypeId(type_store, element, depth + 1)) break true;
+            if (isArcManagedPart(type_store, element, &here)) break true;
+        } else false,
+        .tagged_union => |tagged_union| for (tagged_union.variants) |variant| {
+            const payload = variant.type_id orelse continue;
+            if (isArcManagedPart(type_store, payload, &here)) break true;
         } else false,
         .union_type => |union_type| for (union_type.members) |member| {
-            if (isArcManagedTypeIdDepth(type_store, member, depth + 1)) break true;
+            if (isArcManagedInside(type_store, member, &here)) break true;
         } else false,
-        // `Option(Error)` etc. surface as `.applied{base, args}` before
-        // monomorphization rewrites them to a concrete union. The
-        // instance is ARC-managed when its base declaration is (a
-        // recursive-boxing / box-bearing struct or union). NOTE: we do
-        // NOT inspect the type ARGUMENTS here — an arg being ARC-managed
-        // does not make the instance own it (e.g. a phantom-typed
-        // wrapper). Only the resolved base's own fields/variants decide.
-        .applied => |applied_type| isArcManagedTypeIdDepth(type_store, applied_type.base, depth + 1),
+        // An instance of a parametric struct or union (`Option(Error)`)
+        // holds what its declaration says. A counted type argument does not
+        // make it counted by itself: the declaration need not hold a value of
+        // that type.
+        .applied => |applied_type| blk: {
+            here.type_params = switch (type_store.getType(applied_type.base)) {
+                .struct_type => |struct_type| struct_type.type_params,
+                .tagged_union => |tagged_union| tagged_union.type_params,
+                else => &.{},
+            };
+            here.type_args = applied_type.args;
+            break :blk isArcManagedInside(type_store, applied_type.base, &here);
+        },
         else => false,
     };
 }
 
-/// The same for the type of a struct's field or a tuple's element.
-fn isArcManagedPartTypeId(
+/// The same for the type of a struct's field, a tuple's element or a union's
+/// payload.
+fn isArcManagedPart(
     type_store: *const types_mod.TypeStore,
     type_id: types_mod.TypeId,
-    depth: usize,
+    enclosing: ?*const EnclosingType,
 ) bool {
     // A parametric protocol-constraint reached as a PART is ALWAYS a boxed
     // `ProtocolBox` existential, whether it is a boxed `Callable`
@@ -3886,16 +3912,10 @@ fn isArcManagedPartTypeId(
     // instantiation `.trivial`, its param never dropped, and the boxed field
     // LEAKED (invisible under ARC; a `leak summary:` under `Memory.Tracking`)
     // — while the structurally-identical concrete struct was clean.
-    return isArcManagedTypeIdDepth(type_store, type_id, depth) or
+    return isArcManagedInside(type_store, type_id, enclosing) or
         protocolConstraintIsParametricBoxedField(type_store, type_id);
 }
 
-/// True iff `type_id` is a struct with at least one ARC-managed field
-/// (recursively). Distinct from `structTypeUsesRecursiveBoxing` (which
-/// detects self-reference / heap-promoted recursive nodes); this detects
-/// a struct that OWNS an ARC value by value — chiefly a `ProtocolBox`
-/// reached through an `Option(<protocol>)` field. Depth-guarded against
-/// cyclic type graphs.
 /// True when `type_id` is a parametric `Callable({A...}, R)`
 /// `protocol_constraint` — a BOXED first-class-closure existential that
 /// always materializes a `runtime.ProtocolBox` at runtime. Distinct from the
@@ -4049,21 +4069,6 @@ fn typeIdContainsTypeVar(
         },
         else => false,
     };
-}
-
-fn structTypeHasArcManagedField(
-    type_store: *const types_mod.TypeStore,
-    type_id: types_mod.TypeId,
-    depth: usize,
-) bool {
-    if (type_id >= type_store.types.items.len) return false;
-    if (depth > type_store.types.items.len) return false;
-    if (type_store.getType(type_id) != .struct_type) return false;
-    const struct_type = type_store.getType(type_id).struct_type;
-    for (struct_type.fields) |field| {
-        if (isArcManagedPartTypeId(type_store, field.type_id, depth + 1)) return true;
-    }
-    return false;
 }
 
 fn structTypeUsesRecursiveBoxing(type_store: *const types_mod.TypeStore, type_id: types_mod.TypeId) bool {
@@ -13056,7 +13061,7 @@ pub const IrBuilder = struct {
                     .index = binding.element_index,
                 },
             });
-            try self.retainTupleElement(binding.local_index, tuple_hir, binding.element_index);
+            try self.ownTupleElement(binding.local_index, tuple_hir, binding.element_index);
         }
     }
 
@@ -14717,21 +14722,6 @@ pub const IrBuilder = struct {
                 const payload_local = self.next_local;
                 self.next_local += 1;
                 try scrutinee_map.put(case.payload_scrutinee_id, payload_local);
-                // Populate the payload local's HIR type so ownership
-                // classification and type-driven lowering see the variant's
-                // payload (the `optional_dispatch` precedent). Without it
-                // the payload local — and every binding local aliased from
-                // it via `emitLocalGet` — has no recorded type, is
-                // ownership-seeded `.trivial`, and an ARC-managed FIELD
-                // extracted from the payload trips ARC verifier V11 (and
-                // would leak its retain).
-                if (self.unionVariantPayloadHirType(scrutinee_local, case.variant_name)) |payload_type_id| {
-                    try self.local_hir_types.put(payload_local, payload_type_id);
-                    const payload_zig_type = try typeIdToZigTypeWithStore(payload_type_id, self.type_store);
-                    if (payload_zig_type != .any and payload_zig_type != .void) {
-                        try self.known_local_types.put(payload_local, payload_zig_type);
-                    }
-                }
                 // Whole-payload bind: empty field_name signals the ZIR
                 // backend to map this local directly to the switch's
                 // payload capture (no struct-field projection).
@@ -14744,6 +14734,9 @@ pub const IrBuilder = struct {
 
             var frame = self.pushInstructionBuffer();
             errdefer frame.discardAndRestore();
+            for (field_bindings.items) |binding| {
+                try self.ownUnionPayload(binding.local_index, scrutinee_local, case.variant_name);
+            }
             switch (context) {
                 .case => try self.lowerDecisionTreeForCase(case.next, case_arms, scrutinee_map, dest),
                 .dispatch => try self.lowerDecisionTreeForDispatch(case.next, clauses, scrutinee_map),
@@ -15026,7 +15019,7 @@ pub const IrBuilder = struct {
                     if (coerce_to != .any) {
                         try self.known_local_types.put(elem_local, coerce_to);
                     }
-                    try self.retainTupleElement(elem_local, scrutinee_tuple_hir, i);
+                    try self.ownTupleElement(elem_local, scrutinee_tuple_hir, i);
                     // audit ir-3--06: the pattern compiler always populates
                     // `element_scrutinee_ids`; require it rather than fall back
                     // to the removed `findParamGetIdInDecision` heuristic.
@@ -15649,6 +15642,7 @@ pub const IrBuilder = struct {
                                 .variant_name = variant_name,
                             },
                         });
+                        try self.ownUnionPayload(payload_local, scrutinee_local, case.variant_name);
                         try scrutinee_map.put(case.payload_scrutinee_id, payload_local);
                     }
                     try self.lowerDecisionTreeForDispatch(case.next, clauses, scrutinee_map);
@@ -15681,7 +15675,7 @@ pub const IrBuilder = struct {
                     try self.current_instrs.append(self.allocator, .{
                         .index_get = .{ .dest = elem_local, .object = scrutinee_local, .index = i, .arity = ct.expected_arity },
                     });
-                    try self.retainTupleElement(elem_local, scrutinee_tuple_hir, i);
+                    try self.ownTupleElement(elem_local, scrutinee_tuple_hir, i);
                     // audit ir-3--06: the pattern compiler always populates
                     // `element_scrutinee_ids`; require it rather than fall back
                     // to the removed `findParamGetIdInDecision` heuristic.
@@ -16300,14 +16294,32 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// Makes `elem_local`, which an `index_get` has just taken out of a tuple,
-    /// an owner of what it holds: with its type and a reference of its own.
+    /// Makes `part`, which has just been taken out of a tuple, a union or a
+    /// value that may be nil, an owner of what it holds: with its type and a
+    /// reference of its own.
     ///
-    /// Both follow from the tuple's type and not from the type of the
+    /// The type is the one that the whole has for it, and not the one of the
     /// expression, which may still be the one before a generic function was
-    /// specialized. The tuple is released as its type says, so what was taken
+    /// specialized. The whole is released as its type says, so what was taken
     /// out of it has to be retained by the same type.
-    fn retainTupleElement(
+    fn ownPart(self: *IrBuilder, part: LocalId, type_id: hir_mod.TypeId) !void {
+        const zig_type = try typeIdToZigTypeWithStore(type_id, self.type_store);
+        try self.local_hir_types.put(part, type_id);
+        if (zig_type != .any and zig_type != .void) {
+            try self.known_local_types.put(part, zig_type);
+        }
+        // A part of a parametric protocol type is a box, as in
+        // `isArcManagedPart`; the type of the local alone does not tell.
+        if (self.type_store) |store| {
+            if (zig_type == .protocol_box and protocolConstraintIsParametricBoxedField(store, type_id)) {
+                try self.boxed_existential_locals.put(self.allocator, part, {});
+            }
+        }
+        try self.emitArcRetainOnAggregateExtract(part);
+    }
+
+    /// `ownPart` for the component `element_index` of a tuple.
+    fn ownTupleElement(
         self: *IrBuilder,
         elem_local: LocalId,
         maybe_tuple_hir: ?hir_mod.TypeId,
@@ -16318,19 +16330,13 @@ pub const IrBuilder = struct {
         const tuple_type = ts.getType(tuple_hir);
         if (tuple_type != .tuple) return self.emitArcRetainOnAggregateExtract(elem_local);
         if (element_index >= tuple_type.tuple.elements.len) return;
+        try self.ownPart(elem_local, tuple_type.tuple.elements[element_index]);
+    }
 
-        const elem_hir = tuple_type.tuple.elements[element_index];
-        const elem_zig = try typeIdToZigTypeWithStore(elem_hir, self.type_store);
-        try self.local_hir_types.put(elem_local, elem_hir);
-        if (elem_zig != .any and elem_zig != .void) {
-            try self.known_local_types.put(elem_local, elem_zig);
-        }
-        // A component of a parametric protocol type is a box, as in
-        // `isArcManagedPartTypeId`; the type of the local alone does not tell.
-        if (elem_zig == .protocol_box and protocolConstraintIsParametricBoxedField(ts, elem_hir)) {
-            try self.boxed_existential_locals.put(self.allocator, elem_local, {});
-        }
-        try self.emitArcRetainOnAggregateExtract(elem_local);
+    /// `ownPart` for the payload of the variant `variant_name` of a union.
+    fn ownUnionPayload(self: *IrBuilder, payload_local: LocalId, union_local: LocalId, variant_name: ast.StringId) !void {
+        const payload_type_id = self.unionVariantPayloadHirType(union_local, variant_name) orelse return;
+        try self.ownPart(payload_local, payload_type_id);
     }
 
     fn isArcManagedType(self: *const IrBuilder, type_id: hir_mod.TypeId) bool {
@@ -18587,7 +18593,7 @@ pub const IrBuilder = struct {
     /// consumes" rule) until it is released itself, and the underlying
     /// runtime read (`elem_val_imm` / `field_val`) does not retain. So
     /// `dest`, which is released on its own, needs a reference of its
-    /// own. `arc_liveness.findTuples` leaves it out where a tuple ends
+    /// own. `arc_liveness.findWholes` leaves it out where a tuple ends
     /// with all its parts taken out: there each part is handed over.
     ///
     /// `dest`'s HIR type must be recorded in `local_hir_types` before
@@ -21131,7 +21137,7 @@ pub const IrBuilder = struct {
                 });
                 const tracked_type = self.local_hir_types.get(obj) orelse tig.object.type_id;
                 const tuple_type = try self.usableContextType(tracked_type) orelse tig.object.type_id;
-                try self.retainTupleElement(dest, tuple_type, tig.index);
+                try self.ownTupleElement(dest, tuple_type, tig.index);
             },
             .list_index_get => |lig| {
                 const list_local = try self.lowerExpr(lig.list);

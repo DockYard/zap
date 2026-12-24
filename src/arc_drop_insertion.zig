@@ -22,9 +22,10 @@ const elision = @import("memory/elision.zig");
 //     branch meet behind it. Each way releases what it owns beyond the
 //     others: what it made for itself, and what another way has given away.
 //     An arm of a `switch_return` returns from the function at its end.
-//   * `tuples_done_after`, behind the last read of a tuple that the function
-//     takes apart. Where that takes all components out, they take the tuple's
-//     references over instead, and the retains in `handed_over` go away.
+//   * `wholes_done_after`, behind the last read of a tuple, a union or a value
+//     that may be nil which the function takes apart. Where that takes all parts
+//     out, they take its references over instead, and the retains in
+//     `handed_over` go away.
 //
 // A function that returns a value it does not own -- a borrowed parameter, or
 // what its closure captured -- retains it for the caller first
@@ -703,7 +704,7 @@ const StreamRebuilder = struct {
             });
             const retains = try self.retainsForTerminator(instr);
 
-            const drops_after = try self.releasesOf(self.ownership.tuples_done_after.get(my_id));
+            const drops_after = try self.releasesOf(self.ownership.wholes_done_after.get(my_id));
             const is_needless = self.ownership.handed_over.contains(my_id);
 
             const outcome: InstructionOutcome = .{
@@ -1037,10 +1038,11 @@ pub fn rewriteProtocolBoxReleases(
 }
 
 /// Collect every local that appears as the `value` operand of a `local_set`
-/// or was taken out of a tuple, anywhere in the function body (walking nested
-/// control-flow streams). Used by `rewriteProtocolBoxReleases` to recognise a
-/// box value that becomes a named binding, or that the tuple releases as well
-/// (a genuine new owner), versus a transient borrow consumed in place.
+/// or was taken out of a tuple, a union or a value that may be nil, anywhere in
+/// the function body (walking nested control-flow streams). Used by
+/// `rewriteProtocolBoxReleases` to recognise a box value that becomes a named
+/// binding, or that what it was taken out of releases as well (a genuine new
+/// owner), versus a transient borrow consumed in place.
 fn collectBoundLocals(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
@@ -1052,12 +1054,20 @@ fn collectBoundLocals(
         err: ?std.mem.Allocator.Error = null,
 
         fn visit(self: *@This(), instr: *const ir.Instruction) void {
+            switch (instr.*) {
+                .local_set => |local_set| self.add(local_set.value),
+                .index_get => |index_get| self.add(index_get.dest),
+                .variant_payload_get => |payload_get| self.add(payload_get.dest),
+                .optional_unwrap => |unwrap| self.add(unwrap.dest),
+                .union_switch => |union_switch| for (union_switch.cases) |case| {
+                    for (case.field_bindings) |binding| self.add(binding.local_index);
+                },
+                else => {},
+            }
+        }
+
+        fn add(self: *@This(), bound: ir.LocalId) void {
             if (self.err != null) return;
-            const bound = switch (instr.*) {
-                .local_set => |local_set| local_set.value,
-                .index_get => |index_get| index_get.dest,
-                else => return,
-            };
             self.out.put(self.allocator, bound, {}) catch |err| {
                 self.err = err;
             };
