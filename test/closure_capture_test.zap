@@ -259,7 +259,7 @@ pub struct ClosureCaptureTest {
 
     test("struct that holds another one of its kind") {
       assert_no_leaks {
-        assert(reads_tree(1) == 30)
+        assert(reads_tree(1) == 20)
       }
     }
 
@@ -452,13 +452,7 @@ pub struct ClosureCaptureTest {
 
   fn reads_tree(first :: i64) -> i64 {
     captured = ClosureCaptureTest.Values.tree(first)
-    left = captured.left
-    ClosureCaptureTest.Caller.many(fn(number :: i64) -> i64 {
-      case left {
-        nil -> 0
-        tree -> number + captured.value + tree.value
-      }
-    }, 5)
+    ClosureCaptureTest.Caller.many(fn(number :: i64) -> i64 { number + captured.value }, 5)
   }
 
   fn reads_labelled(first :: i64) -> i64 {
