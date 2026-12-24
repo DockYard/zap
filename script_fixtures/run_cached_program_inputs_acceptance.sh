@@ -36,7 +36,11 @@
 #      concurrency kernel. A second name for its file, as a backup with hard
 #      links gives it, changes the state of the file and not its content, so
 #      that is no reason to.
-#   14) Two targets whose programs have the same name (#541). Their daemons used
+#   14) Functions that `manifest/1` calls, in build.zap and in the library. The
+#      result of a manifest was kept under a hash of `manifest/1` alone, so
+#      an edit of such a function had no effect. The key also joined the
+#      options of a build without their lengths (#583).
+#   15) Two targets whose programs have the same name (#541). Their daemons used
 #      to link in the same directory, so one could keep what the other had
 #      linked for the program of its own target.
 #
@@ -152,9 +156,9 @@ expect_error() {
 }
 
 run_project() {
-  # run_project — runs the project's program; captures combined output and
-  # exit code.
-  output=$(cd "$project" && "$ZAP" run "$TARGET" 2>&1)
+  # run_project [<option>...] — runs the project's program; captures combined
+  # output and exit code.
+  output=$(cd "$project" && "$ZAP" run "$TARGET" "$@" 2>&1)
   code=$?
 }
 
@@ -772,7 +776,45 @@ saved_managers_under_a_daemon() {
 }
 
 # ---------------------------------------------------------------------------
-# 14) targets with one program name
+# 14) the functions of a manifest
+# ---------------------------------------------------------------------------
+
+functions_of_the_manifest() {
+  TARGET=editions
+  copy_library
+  project="$section_dir/project"
+  try_editions "with a daemon"
+  project="$section_dir/project without a daemon"
+  export ZAP_NO_MANIFEST_DAEMON=1
+  try_editions "without a daemon"
+}
+
+edit_current_edition() {
+  # edit_current_edition <edition> — which edition the library's function names.
+  printf 'pub struct Editions {\n  pub fn current() -> String { "%s" }\n}\n' "$1" >"$library/lib/editions.zap"
+}
+
+try_editions() {
+  # try_editions <with or without a daemon>
+  cp -R "$repo_root/script_fixtures/editions_project" "$project"
+  edit_current_edition trial
+  run_project
+  expect_line "a manifest takes the edition from a function of the library ($1)" "edition: trial"
+  edit_current_edition full
+  run_project
+  expect_line "also when that function was edited" "edition: full"
+  sed 's/_ -> Editions.current()/_ -> "trial"/' "$project/build.zap" >"$section_dir/edited"
+  cat "$section_dir/edited" >"$project/build.zap"
+  run_project
+  expect_line "and when the function in build.zap was that calls it" "edition: trial"
+  run_project -Dedition=full
+  expect_line "an option selects an edition" "edition: full"
+  run_project -Deditio=nfull
+  expect_line "and one with another name and value does not" "edition: trial"
+}
+
+# ---------------------------------------------------------------------------
+# 15) targets with one program name
 # ---------------------------------------------------------------------------
 
 linking_directories() {
@@ -810,6 +852,7 @@ start_section managers_under_a_daemon
 start_section saved_managers_under_a_daemon
 start_section managers_under_a_watch_session
 start_section managers_of_scripts_and_single_tests
+start_section functions_of_the_manifest
 start_section two_targets_with_one_program_name
 
 if ! finish_sections; then
