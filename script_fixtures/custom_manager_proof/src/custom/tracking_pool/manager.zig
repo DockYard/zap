@@ -158,7 +158,19 @@ const BlockHeader = struct {
 
 const HEADER_RESERVE: usize = @sizeOf(BlockHeader) + @alignOf(BlockHeader);
 
+/// Marks a context this manager created ("TRACKPOO").
+const CONTEXT_MAGIC: u64 = 0x545241434B504F4F;
+
+/// `ctx` as one of this manager's contexts.
+fn ownContext(ctx: *anyopaque) *TrackingPoolContext {
+    const pool_ctx: *TrackingPoolContext = @ptrCast(@alignCast(ctx));
+    if (pool_ctx.magic != CONTEXT_MAGIC) @panic("Custom.TrackingPool was handed the context of another manager");
+    return pool_ctx;
+}
+
 const TrackingPoolContext = struct {
+    /// `CONTEXT_MAGIC`, checked by `ownContext`.
+    magic: u64 = CONTEXT_MAGIC,
     /// Number of live (allocated, not-yet-freed) blocks.
     live_count: u64,
     /// Sum of payload bytes across live blocks.
@@ -188,7 +200,7 @@ fn trackingPoolInit(options: ?*const ZapInitOptions) callconv(.c) ?*anyopaque {
 /// test). After reporting, the context is freed; the OS reclaims any survivor
 /// backing on exit.
 fn trackingPoolDeinit(ctx: *anyopaque) callconv(.c) void {
-    const pool_ctx: *TrackingPoolContext = @ptrCast(@alignCast(ctx));
+    const pool_ctx = ownContext(ctx);
     if (pool_ctx.live_count != 0) {
         // `std.debug.print` writes to stderr via basic syscalls, bypassing the
         // `Io` interface — the established self-contained-manager diagnostic
@@ -207,7 +219,7 @@ fn trackingPoolDeinit(ctx: *anyopaque) callconv(.c) void {
 /// header + alignment padding + payload, writes the header, bumps the live
 /// counter, and returns the aligned payload pointer.
 fn trackingPoolAllocate(ctx: *anyopaque, size: usize, alignment: u32) callconv(.c) ?[*]u8 {
-    const pool_ctx: *TrackingPoolContext = @ptrCast(@alignCast(ctx));
+    const pool_ctx = ownContext(ctx);
     std.debug.assert(alignment > 0 and std.math.isPowerOfTwo(alignment));
 
     // Reserve room for the header (which we place immediately before the
@@ -238,7 +250,7 @@ fn trackingPoolAllocate(ctx: *anyopaque, size: usize, alignment: u32) callconv(.
 /// `page_allocator`.
 fn trackingPoolDeallocate(ctx: *anyopaque, ptr: [*]u8, size: usize, alignment: u32) callconv(.c) void {
     _ = alignment;
-    const pool_ctx: *TrackingPoolContext = @ptrCast(@alignCast(ctx));
+    const pool_ctx = ownContext(ctx);
 
     const payload_addr = @intFromPtr(ptr);
     const header_addr = std.mem.alignBackward(usize, payload_addr - @sizeOf(BlockHeader), @alignOf(BlockHeader));
@@ -264,7 +276,7 @@ fn trackingPoolGetCapabilityDesc(ctx: *anyopaque, id: u32) callconv(.c) ?*const 
 /// samples. Presence of this decl makes the runtime's `leak_tracking_active`
 /// true for this manager, exactly as for `Memory.Tracking`.
 pub fn liveAllocationStats(ctx: *anyopaque, out_count: *u64, out_bytes: *u64) callconv(.c) void {
-    const pool_ctx: *TrackingPoolContext = @ptrCast(@alignCast(ctx));
+    const pool_ctx = ownContext(ctx);
     out_count.* = pool_ctx.live_count;
     out_bytes.* = pool_ctx.live_bytes;
 }
@@ -278,7 +290,7 @@ const ZapMemorySection = extern struct {
     core: ZapMemoryManagerCoreV1,
 };
 
-pub export const zap_memory_section: ZapMemorySection linksection(SECTION_NAME) = .{
+pub const zap_memory_section: ZapMemorySection = .{
     .meta = .{
         .magic = ZMEM_MAGIC,
         .abi_major = 1,
@@ -459,4 +471,11 @@ comptime {
     _ = @as(*const RetainSizedClassFn, retainSizedClass);
     _ = @as(*const ReleaseSizedClassFn, releaseSizedClass);
     _ = @as(*const RefcountSizedClassFn, refcountSizedClass);
+}
+
+// Only the object that the compiler validates carries the symbol: a program
+// with several managers would hold it twice (docs/memory-manager-abi.md
+// section 10.5).
+comptime {
+    if (builtin.output_mode == .Obj) @export(&zap_memory_section, .{ .name = "zap_memory_section", .section = SECTION_NAME, .linkage = .weak });
 }

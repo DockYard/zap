@@ -1733,11 +1733,31 @@ single-manager pipeline into an indexed **manager registry**:
 
 - **Per-process dispatch.** Each process's `ManagerContext.manager_state` points
   at a `ProcessManagerBinding { core, context }`; the scheduler publishes it per
-  quantum, and the runtime's raw allocate/deallocate hot path dispatches through
-  the RUNNING process's own core (`currentManagerCore`) under the
-  `multi_manager_active` gate — so an ARC process allocates from ARC and an
-  Arena process from Arena in the same binary. A single-manager binary keeps the
-  comptime-bound `active_manager` direct calls (zero-cost, unchanged).
+  quantum. Every raw allocation and free of the runtime goes through
+  `ArcRuntime.managerAllocate` and `managerDeallocate`, which use the RUNNING
+  process's own core (`currentManagerCore`) under the `multi_manager_active`
+  gate — so an ARC process allocates from ARC and an Arena process from Arena in
+  the same binary, and no manager is ever given another manager's context. A
+  single-manager binary keeps the comptime-bound `active_manager` direct calls
+  (zero-cost, unchanged).
+
+- **Per-process ownership rules.** The runtime is compiled once, for the
+  manifest's model. That fixes what a cell looks like (it has a refcount header
+  only under a REFCOUNTED manifest) and whether sharing a value clones it (only
+  under an INDIVIDUAL_NO_REFCOUNT manifest). Whether a list, map or iterator may
+  be changed in place, and whether a release frees at once, is decided by the
+  RUNNING process's model (`ArcRuntime.mayChangeInPlace`, `freesIndividually`):
+
+  | Running process | May change in place when | A release frees |
+  |---|---|---|
+  | REFCOUNTED (ARC/ORC) | the count is 1, which needs a REFCOUNTED manifest | at a count of zero, under the same condition |
+  | INDIVIDUAL_NO_REFCOUNT (Tracking) | the manifest has the same model, because then every owner has its own clone | at once, under the same condition |
+  | BULK_OR_NEVER, TRACED | never | never |
+
+  Everything else copies. A count of 1 proves nothing in a process without
+  refcounts: a retain does nothing there, so a cell keeps a count of 1 however
+  many names share it. Code that the compiler has proven to hold the only
+  reference (`*_owned_unchecked`) changes a cell in place in every model.
 
 - **Traced-heap admission (P0-09).** A tracing collector is sound only when
   every root class (section 4.8) has a provider for the execution context that owns its heap. One canonical
