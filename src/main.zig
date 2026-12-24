@@ -9,6 +9,7 @@ const build_inputs = zap.build_inputs;
 const plain_value = zap.plain_value;
 const atomic_publication = zap.atomic_publication;
 const file_lease = zap.file_lease;
+const PrivateTree = zap.PrivateTree;
 const running_executable = zap.running_executable;
 const zir_backend = zap.zir_backend;
 const zir_builder = zap.zir_builder;
@@ -612,7 +613,7 @@ const KeptScriptArtifact = struct {
         }
     }
 
-    /// Publishes the artifact that this run has compiled in `staging_dir`,
+    /// Publishes the artifact that this run has compiled in `staging`,
     /// runs it and ends this process.
     fn publishAndRun(
         kept: KeptScriptArtifact,
@@ -620,7 +621,7 @@ const KeptScriptArtifact = struct {
         alloc: std.mem.Allocator,
         reader: *const build_inputs.Reader,
         staged_path: []const u8,
-        staging_dir: []const u8,
+        staging: BuildStaging,
     ) !noreturn {
         const key = build_cache.recordProgramKeyHex(alloc, reader, kept.artifacts_dir, kept.known_key) catch |err| {
             std.debug.print("Error: could not record the compile-time inputs of the {s} in {s}: {s}\n", .{ kept.label, kept.artifacts_dir, @errorName(err) });
@@ -632,76 +633,99 @@ const KeptScriptArtifact = struct {
             std.process.exit(1);
         };
         const published_path = try std.fs.path.join(alloc, &.{ key_dir, kept.filename });
-        publishScriptArtifactToCache(alloc, kept.config, kept.label, staged_path, published_path, staging_dir) catch |err| {
+        publishScriptArtifactToCache(alloc, kept.config, kept.label, staged_path, published_path, staging.path) catch |err| {
             std.debug.print("Error: {s} artifact publish failed: {s}\n", .{ kept.label, @errorName(err) });
             std.process.exit(1);
         };
+        staging.end();
         // The same tail as for a kept artifact, so both keep the same
         // run-or-report contract.
         runScriptArtifactAndExit(allocator, kept.config.target, published_path, kept.run_args);
     }
 };
 
-var staging_sequence: std.atomic.Value(u64) = .init(0);
+/// The directory in which a build works until its program is complete. A build
+/// that ends before, however that happens, leaves it, and a later one deletes
+/// it.
+const BuildStaging = struct {
+    parent: std.Io.Dir,
+    tree: PrivateTree,
+    /// From the allocator of `begin`.
+    path: []const u8,
 
-/// A name that nobody else gives to anything.
-fn uniqueStagingName(alloc: std.mem.Allocator) error{OutOfMemory}![]const u8 {
-    // Monotonic clock + a process-private atomic sequence + the PID
-    // keep concurrent runs and back-to-back invocations from sharing
-    // a staging directory without pulling in a CSPRNG.
-    const ts = std.Io.Timestamp.now(global_io, .awake);
-    const seq = staging_sequence.fetchAdd(1, .monotonic);
-    const pid = std.c.getpid();
-    return std.fmt.allocPrint(alloc, "{d}-{d}-{d}", .{ pid, ts.nanoseconds, seq });
-}
+    /// Creates the directory in the cache at `cache_path`, whose builds all
+    /// work in directories of their own there. It is on the file system of the
+    /// cache, so a complete program can be renamed into its place.
+    fn begin(alloc: std.mem.Allocator, cache_path: []const u8) !BuildStaging {
+        var parent = try std.Io.Dir.cwd().createDirPathOpen(global_io, cache_path, .{});
+        errdefer parent.close(global_io);
+        try PrivateTree.reclaimAbandoned(alloc, global_io, parent);
+        const tree = try PrivateTree.claim(global_io, parent);
+        errdefer tree.discard(global_io, parent);
+        try parent.createDir(global_io, &tree.tree_path, .default_dir);
+        return .{ .parent = parent, .tree = tree, .path = try std.fs.path.join(alloc, &.{ cache_path, &tree.tree_path }) };
+    }
 
-/// Creates a directory in `staging_root` that belongs to one build alone. The
-/// build links there, and publishes its program into the cache only when it is
-/// complete.
-fn makeStagingDir(alloc: std.mem.Allocator, staging_root: []const u8) ![]const u8 {
-    const unique = try uniqueStagingName(alloc);
-    defer alloc.free(unique);
-    const dir = try std.fs.path.join(alloc, &.{ staging_root, unique });
-    errdefer alloc.free(dir);
-    try std.Io.Dir.cwd().createDirPath(global_io, dir);
-    return dir;
-}
+    /// Deletes the directory. If that fails now, a later build does it.
+    fn end(staging: BuildStaging) void {
+        staging.tree.discard(global_io, staging.parent);
+        staging.parent.close(global_io);
+    }
+};
 
-/// A private, process-unique STAGING directory under the same cache
-/// root, used to compile a fresh artifact before it is atomically
-/// published into its content-key directory. Concurrent runs that
-/// race on the same content key each stage in their own directory and
-/// then atomically rename the finished binary into place, so no run
-/// ever observes a half-written executable.
-fn makeScriptStagingDir(alloc: std.mem.Allocator) ![]const u8 {
+/// Where scripts and single tests are compiled. NOT inside `zap/scripts`, so
+/// that the content-key directory namespace under `zap/scripts/<key>` stays
+/// pristine (a staging entry there would be indistinguishable from a key dir).
+fn beginScriptStaging(alloc: std.mem.Allocator) !BuildStaging {
     const root = try resolveScriptCacheRoot(alloc);
-    // Staging lives under `zap/.staging` — a SIBLING of
-    // `zap/scripts`, NOT inside it — so the content-key directory
-    // namespace under `zap/scripts/<key>` stays pristine (a staging
-    // entry there would be indistinguishable from a key dir). It is
-    // still under the same cache root, so publishing into
-    // `zap/scripts/<key>` is a same-filesystem atomic rename.
-    return makeStagingDir(alloc, try std.fs.path.join(alloc, &.{ root, "zap", ".staging" }));
+    return BuildStaging.begin(alloc, try std.fs.path.join(alloc, &.{ root, "zap" }));
 }
 
-test "every build gets a staging directory of its own" {
+test "a build deletes the directories of builds that were killed, and no others" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const previous_io = global_io;
     global_io = std.testing.io;
     defer global_io = previous_io;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-    const staging_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
-    defer allocator.free(staging_root);
+    const cache_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(cache_path);
 
-    const first = try makeStagingDir(allocator, staging_root);
-    defer allocator.free(first);
-    const second = try makeStagingDir(allocator, staging_root);
-    defer allocator.free(second);
-    try std.testing.expect(!std.mem.eql(u8, first, second));
-    for ([_][]const u8{ first, second }) |staging_dir| {
-        try std.testing.expectEqualStrings(staging_root, std.fs.path.dirname(staging_dir).?);
-        try std.testing.expectEqual(CachedArtifactAccessResult.present, try cachedArtifactAccess(staging_dir));
+    const live = try BuildStaging.begin(allocator, cache_path);
+    defer allocator.free(live.path);
+    try std.Io.Dir.cwd().access(global_io, live.path, .{});
+
+    var arrival: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&arrival));
+    defer for (arrival) |fd| {
+        _ = std.c.close(fd);
+    };
+    const killed_build = try forkForTest();
+    if (killed_build == 0) {
+        const staging = BuildStaging.begin(std.heap.smp_allocator, cache_path) catch std.c._exit(100);
+        const program_path = std.fs.path.join(std.heap.smp_allocator, &.{ staging.path, "app" }) catch std.c._exit(100);
+        std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = program_path, .data = "half a program" }) catch std.c._exit(100);
+        _ = std.c.write(arrival[1], program_path.ptr, program_path.len);
+        pauseForTest();
+    }
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path_length: usize = @intCast(std.c.read(arrival[0], &path_buffer, path_buffer.len));
+    const left_program_path = path_buffer[0..path_length];
+    try std.Io.Dir.cwd().access(global_io, left_program_path, .{});
+    try std.posix.kill(killed_build, .KILL);
+    _ = try waitStatusForTest(killed_build);
+
+    // Its directory may get the name of the one that is gone: a process that is
+    // forked draws the same random numbers as its parent.
+    const next = try BuildStaging.begin(allocator, cache_path);
+    defer allocator.free(next.path);
+    try std.testing.expect(!std.mem.eql(u8, live.path, next.path));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(global_io, left_program_path, .{}));
+    for ([_]BuildStaging{ live, next }) |staging| {
+        try std.Io.Dir.cwd().access(global_io, staging.path, .{});
+        staging.end();
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(global_io, staging.path, .{}));
     }
 }
 
@@ -1890,7 +1914,7 @@ fn runScript(
     // executable (the atomic-publish race-safety guarantee). The
     // staging dir also keeps the fork's intermediate `.zap-cache`
     // out of the script's directory, exactly as before.
-    const staging_dir = makeScriptStagingDir(alloc) catch |err| {
+    const staging = beginScriptStaging(alloc) catch |err| {
         std.debug.print("Error: could not create script staging directory: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -1925,9 +1949,9 @@ fn runScript(
         // Cross target/cpu live on `config` (script mode: native, or
         // the `-Dtarget=`/`-Dcpu=` overrides applied above);
         // `compileAndLink` reads them off `config` — one channel.
-        .layout = .{ .script = .{ .base_dir = staging_dir } },
+        .layout = .{ .script = .{ .base_dir = staging.path } },
     }) catch |err| {
-        try cleanupRequiredPublishedArtifactStaging("script", staging_dir);
+        staging.end();
         return err;
     };
     defer artifact.deinit(allocator);
@@ -1937,7 +1961,7 @@ fn runScript(
         std.process.exit(1);
     }
 
-    try kept.publishAndRun(allocator, alloc, &reader, artifact.path, staging_dir);
+    try kept.publishAndRun(allocator, alloc, &reader, artifact.path, staging);
 }
 
 const LeakReportEnvPropagationError = error{
@@ -2368,7 +2392,7 @@ fn runTestFile(
     };
     try kept.runIfPresent(allocator, alloc, &reader);
 
-    const staging_dir = makeScriptStagingDir(alloc) catch |err| {
+    const staging = beginScriptStaging(alloc) catch |err| {
         std.debug.print("Error: could not create test staging directory: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -2393,9 +2417,9 @@ fn runTestFile(
         .zig_lib_identity_digest = zig_lib_identity_digest,
         .project_root = std.fs.path.dirname(zap_lib) orelse zap_lib,
         .collect_arc_stats = collect_arc_stats,
-        .layout = .{ .script = .{ .base_dir = staging_dir } },
+        .layout = .{ .script = .{ .base_dir = staging.path } },
     }) catch |err| {
-        try cleanupRequiredPublishedArtifactStaging("test", staging_dir);
+        staging.end();
         return err;
     };
     defer artifact.deinit(allocator);
@@ -2405,7 +2429,7 @@ fn runTestFile(
         std.process.exit(1);
     }
 
-    try kept.publishAndRun(allocator, alloc, &reader, artifact.path, staging_dir);
+    try kept.publishAndRun(allocator, alloc, &reader, artifact.path, staging);
 }
 
 fn buildPipelineRunArgs(
@@ -4315,8 +4339,9 @@ fn copyTreeCwd(
     source_path: []const u8,
     destination_path: []const u8,
 ) !void {
-    const unique = try uniqueStagingName(allocator);
-    defer allocator.free(unique);
+    var entropy: [8]u8 = undefined;
+    global_io.random(&entropy);
+    const unique = std.fmt.bytesToHex(entropy, .lower);
     const copy_path = try std.fmt.allocPrint(allocator, "{s}.{s}.new", .{ destination_path, unique });
     defer allocator.free(copy_path);
     const replaced_path = try std.fmt.allocPrint(allocator, "{s}.{s}.old", .{ destination_path, unique });
@@ -7752,9 +7777,6 @@ fn buildTargetOnce(
     return artifact;
 }
 
-/// Where each manifest build has a directory of its own to link in.
-const manifest_staging_root = ".zap-cache/staging";
-
 /// How and where build artifacts and compilation caches are written.
 /// The manifest path keeps the historical cwd-relative `zap-out/` +
 /// `.zap-cache/` layout for installed artifacts and cache storage. The
@@ -8062,8 +8084,8 @@ fn prepareRequiredOutputCacheDirs(
 
 /// Ends a build that has linked a program and cannot publish it, and removes
 /// what it has linked. The user has read why.
-fn endFailedPublication(staging_dir: ?[]const u8) noreturn {
-    if (staging_dir) |dir| std.Io.Dir.cwd().deleteTree(global_io, dir) catch {};
+fn endFailedPublication(maybe_staging: ?BuildStaging) noreturn {
+    if (maybe_staging) |staging| staging.end();
     std.process.exit(1);
 }
 
@@ -8547,15 +8569,15 @@ fn compileAndLink(
     // moment, in another mode or for another client. So a manifest build links
     // in a directory of its own, publishes what is there, and installs a copy
     // of the cache entry. A script's whole output directory is its own.
-    const staging_dir: ?[]const u8 = if (inputs.manifest_cache != null)
-        makeStagingDir(alloc, manifest_staging_root) catch |err| {
-            std.debug.print("Error: could not create a directory to link in under {s}: {s}\n", .{ manifest_staging_root, @errorName(err) });
+    var maybe_staging: ?BuildStaging = if (inputs.manifest_cache != null)
+        BuildStaging.begin(alloc, backend_cache_dir) catch |err| {
+            std.debug.print("Error: could not create a directory to link in under {s}: {s}\n", .{ backend_cache_dir, @errorName(err) });
             std.process.exit(1);
         }
     else
         null;
-    errdefer if (staging_dir) |dir| std.Io.Dir.cwd().deleteTree(global_io, dir) catch {};
-    const link_path = if (staging_dir) |dir| try std.fs.path.join(alloc, &.{ dir, output_filename }) else output_path;
+    errdefer if (maybe_staging) |staging| staging.end();
+    const link_path = if (maybe_staging) |staging| try std.fs.path.join(alloc, &.{ staging.path, output_filename }) else output_path;
     var backend_node = ScopedProgressNode.start(progress, compile_parent_node, "ZIR/backend/link");
     defer backend_node.deinit();
     var backend_failure_attribution: ?zap.diagnostics.DeclarationAttribution = null;
@@ -8660,7 +8682,7 @@ fn compileAndLink(
     if (needsDarwinDebugSymbols(config)) {
         var debug_symbols_node = ScopedProgressNode.start(progress, compile_parent_node, "Debug symbols");
         defer debug_symbols_node.deinit();
-        generateRequiredDarwinDebugSymbols(alloc, config, link_path, progress) catch endFailedPublication(staging_dir);
+        generateRequiredDarwinDebugSymbols(alloc, config, link_path, progress) catch endFailedPublication(maybe_staging);
         debug_symbols_node.succeed();
     }
     // Script builds pass no `manifest_cache`: their caller publishes the
@@ -8671,20 +8693,21 @@ fn compileAndLink(
         defer publish_node.deinit();
         const cache_key_hex = build_cache.recordProgramKeyHex(alloc, inputs.reader, artifacts_dir, known_key_hex) catch |err| {
             std.debug.print("Error: could not record the compile-time inputs in {s}: {s}\n", .{ artifacts_dir, @errorName(err) });
-            endFailedPublication(staging_dir);
+            endFailedPublication(maybe_staging);
         };
         const cached_path = try build_cache.artifactPath(alloc, backend_cache_dir, cache_key_hex, output_filename);
         publish_node.updateCurrentItem(cached_path, "Cache: publishing content-addressed artifact", .{});
         publishManifestArtifactToCache(alloc, config, link_path, cached_path) catch |err| {
             std.debug.print("Error: could not publish manifest artifact cache entry: {s}\n", .{@errorName(err)});
-            endFailedPublication(staging_dir);
+            endFailedPublication(maybe_staging);
         };
         installCachedManifestArtifact(alloc, cached_path, output_path, needsDarwinDebugSymbols(config)) catch |err| {
             std.debug.print("Error: could not install {s}: {s}\n", .{ output_path, @errorName(err) });
-            endFailedPublication(staging_dir);
+            endFailedPublication(maybe_staging);
         };
         run_path = cached_path;
-        if (staging_dir) |dir| try cleanupRequiredPublishedArtifactStaging("manifest", dir);
+        maybe_staging.?.end();
+        maybe_staging = null;
         publish_node.succeed();
 
         var snapshot_node = ScopedProgressNode.start(progress, compile_parent_node, "Snapshot write");
@@ -15531,7 +15554,7 @@ const EmbeddedZigLibSyncRecorder = struct {
                 var staging_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 const staging_path = std.fmt.bufPrint(&staging_path_buffer, "{s}/{s}", .{
                     std.fs.path.dirname(recorder.generation_path).?,
-                    embedded_zig_lib_staging_dir_name,
+                    PrivateTree.staging_dir_name,
                 }) catch |err| return recorder.fail(err);
                 std.Io.Dir.cwd().setFilePermissions(io, staging_path, .fromMode(0o555), .{}) catch |err| return recorder.fail(err);
                 return error.InputOutput;
@@ -15832,7 +15855,7 @@ fn createEmbeddedZigLibTestStore(cache_home_dir: std.Io.Dir) !std.Io.Dir {
 /// Counts what `.staging/` holds. A store without `.staging/` holds nothing
 /// there, since the directory is created only when first needed.
 fn countEmbeddedZigLibStagingEntries(store_dir: std.Io.Dir) !usize {
-    var staging_dir = store_dir.openDir(global_io, embedded_zig_lib_staging_dir_name, .{ .iterate = true }) catch |err| switch (err) {
+    var staging_dir = store_dir.openDir(global_io, PrivateTree.staging_dir_name, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return 0,
         else => return err,
     };
@@ -15846,7 +15869,7 @@ fn countEmbeddedZigLibStagingEntries(store_dir: std.Io.Dir) !usize {
 fn expectNoEmbeddedZigLibPrivateTrees(store_dir: std.Io.Dir) !void {
     const entry_count = try countEmbeddedZigLibStagingEntries(store_dir);
     if (entry_count == 0) return;
-    var staging_dir = try store_dir.openDir(global_io, embedded_zig_lib_staging_dir_name, .{ .iterate = true });
+    var staging_dir = try store_dir.openDir(global_io, PrivateTree.staging_dir_name, .{ .iterate = true });
     defer staging_dir.close(global_io);
     var staging_entries = staging_dir.iterate();
     while (try staging_entries.next(global_io)) |entry| {
@@ -16111,10 +16134,10 @@ test "CD-07: resolving a published generation creates no private tree directory"
     try extractEmbeddedZigLibFixtureForTest(cache_home);
     var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
     defer store_dir.close(global_io);
-    try store_dir.deleteTree(global_io, embedded_zig_lib_staging_dir_name);
+    try store_dir.deleteTree(global_io, PrivateTree.staging_dir_name);
 
     try extractEmbeddedZigLibFixtureForTest(cache_home);
-    try expectEmbeddedZigLibStoreEntry(store_dir, embedded_zig_lib_staging_dir_name, false);
+    try expectEmbeddedZigLibStoreEntry(store_dir, PrivateTree.staging_dir_name, false);
 }
 
 test "CD-07: the store directory name carries its lease-protocol version" {
@@ -16247,25 +16270,6 @@ test "CD-07: a publication that loses the rename to a corrupt generation reports
     var marker_buffer: [128]u8 = undefined;
     try testing.expectEqualStrings("a" ** 64, try store_dir.readFile(global_io, marker_path, &marker_buffer));
     try expectNoEmbeddedZigLibPrivateTrees(store_dir);
-}
-
-test "CD-07: a private tree name already in use is skipped, not reused" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
-    defer store_dir.close(global_io);
-    try store_dir.createDirPath(global_io, embedded_zig_lib_staging_dir_name);
-    const taken_id: EmbeddedZigLibPrivateTreeId = "00112233445566778899aabbccddeeff".*;
-    try store_dir.writeFile(global_io, .{ .sub_path = ".staging/" ++ taken_id ++ embedded_zig_lib_lease_suffix, .data = "" });
-
-    try testing.expect(try EmbeddedZigLibPrivateTree.claimNamed(testing.io, store_dir, &taken_id) == null);
-    // The existing lease was left unlocked for whoever owns that name.
-    const owner = try store_dir.openFile(global_io, ".staging/" ++ taken_id ++ embedded_zig_lib_lease_suffix, .{
-        .lock = .exclusive,
-        .lock_nonblocking = true,
-    });
-    owner.close(global_io);
 }
 
 test "CD-07: the generation is resolved and leased once per process" {
@@ -16486,7 +16490,7 @@ test "CD-07: concurrent zap processes on one fresh cache home publish one genera
     var store_entries = store_dir.iterate();
     while (try store_entries.next(global_io)) |entry| {
         if (entry.kind != .directory) continue;
-        if (embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, "") != null) generation_count += 1;
+        if (PrivateTree.hexNameStem(EmbeddedZigLibDigestHex, entry.name, "") != null) generation_count += 1;
     }
     try testing.expectEqual(@as(usize, 1), generation_count);
     const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
@@ -22487,19 +22491,12 @@ const ShellSingleQuotedWord = struct {
 /// `deleteTree` it whenever its marker is not theirs, which would destroy
 /// every generation stored beneath it.
 const embedded_zig_lib_store_name = "embedded-zig-lib-v1";
-const embedded_zig_lib_staging_dir_name = ".staging";
 const embedded_zig_lib_lease_suffix = ".lease";
 const embedded_zig_lib_extract_lock_suffix = ".extract";
 const embedded_zig_lib_digest_marker_name = ".zap_bundle_digest";
 
 const EmbeddedZigLibDigestHex = [std.crypto.hash.sha2.Sha256.digest_length * 2]u8;
 const EmbeddedZigLibMarkerPath = [@sizeOf(EmbeddedZigLibDigestHex) + std.fs.path.sep_str.len + embedded_zig_lib_digest_marker_name.len]u8;
-
-const embedded_zig_lib_private_tree_id_bytes = 16;
-const EmbeddedZigLibPrivateTreeId = [embedded_zig_lib_private_tree_id_bytes * 2]u8;
-const embedded_zig_lib_staging_prefix = embedded_zig_lib_staging_dir_name ++ std.fs.path.sep_str;
-const EmbeddedZigLibPrivateTreePath = [embedded_zig_lib_staging_prefix.len + @sizeOf(EmbeddedZigLibPrivateTreeId)]u8;
-const EmbeddedZigLibPrivateTreeLeasePath = [@sizeOf(EmbeddedZigLibPrivateTreePath) + embedded_zig_lib_lease_suffix.len]u8;
 
 /// Most flushes one batch keeps in flight at once. Flushing the ~19k entries
 /// of the real archive one at a time is a measurable share of a first run,
@@ -22571,95 +22568,12 @@ fn acquireEmbeddedZigLibLease(
     };
 }
 
-/// A directory under `.staging/` together with the exclusive lease that marks
-/// it as owned by a live process.
-const EmbeddedZigLibPrivateTree = struct {
-    lease: file_lease.Lease,
-    /// `.staging/<id>`, relative to the store.
-    tree_path: EmbeddedZigLibPrivateTreePath,
-    /// `.staging/<id>.lease`, relative to the store.
-    lease_path: EmbeddedZigLibPrivateTreeLeasePath,
-
-    /// Claims a fresh, randomly named private tree, creating `.staging/` on
-    /// first use. Only its lease exists afterwards; the caller creates or
-    /// renames in the tree itself.
-    fn claim(io: Io, store_dir: std.Io.Dir) EmbeddedZigLibError!EmbeddedZigLibPrivateTree {
-        store_dir.createDirPath(io, embedded_zig_lib_staging_dir_name) catch |err| {
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheCreateFailed);
-        };
-        for (0..file_lease.max_attempts) |_| {
-            var id_bytes: [embedded_zig_lib_private_tree_id_bytes]u8 = undefined;
-            io.random(&id_bytes);
-            const id = std.fmt.bytesToHex(id_bytes, .lower);
-            if (try claimNamed(io, store_dir, &id)) |tree| return tree;
-        }
-        return error.EmbeddedZigLibLeaseFailed;
-    }
-
-    /// Claims the private tree `id`, or returns null when the name is not
-    /// free, so `claim` draws another name instead of reusing this one.
-    fn claimNamed(io: Io, store_dir: std.Io.Dir, id: *const EmbeddedZigLibPrivateTreeId) EmbeddedZigLibError!?EmbeddedZigLibPrivateTree {
-        var tree = paths(id);
-        const creation = file_lease.create(io, store_dir, &tree.lease_path, .{ .lock = .exclusive, .wait = false }) catch |err| {
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed);
-        };
-        switch (creation) {
-            .held => |lease| {
-                tree.lease = lease;
-                return tree;
-            },
-            // Another tree's lease has this name, or, where locking is a
-            // separate system call, a reclaimer took the new file for an
-            // abandoned tree before it was locked.
-            .taken, .contended, .retired => return null,
-        }
-    }
-
-    /// Takes over the private tree `id` when its owner is gone. Returns null
-    /// while the owner still holds its lease, or once another run has
-    /// reclaimed it.
-    fn adoptAbandoned(io: Io, store_dir: std.Io.Dir, id: *const EmbeddedZigLibPrivateTreeId) EmbeddedZigLibError!?EmbeddedZigLibPrivateTree {
-        var tree = paths(id);
-        const opening = file_lease.open(io, store_dir, &tree.lease_path, .{ .lock = .exclusive, .wait = false }) catch |err| {
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed);
-        };
-        switch (opening) {
-            .held => |lease| {
-                tree.lease = lease;
-                return tree;
-            },
-            .contended, .missing, .retired => return null,
-        }
-    }
-
-    fn paths(id: *const EmbeddedZigLibPrivateTreeId) EmbeddedZigLibPrivateTree {
-        var tree: EmbeddedZigLibPrivateTree = undefined;
-        _ = std.fmt.bufPrint(&tree.tree_path, "{s}{s}", .{ embedded_zig_lib_staging_prefix, id }) catch unreachable;
-        _ = std.fmt.bufPrint(&tree.lease_path, "{s}{s}", .{ &tree.tree_path, embedded_zig_lib_lease_suffix }) catch unreachable;
-        return tree;
-    }
-
-    /// Deletes whatever the tree holds, then retires its lease. If the delete
-    /// fails, the lease is released instead of retired, so the remainder stays
-    /// an abandoned private tree that a later run reclaims.
-    fn reclaim(tree: *const EmbeddedZigLibPrivateTree, io: Io, store_dir: std.Io.Dir) EmbeddedZigLibError!void {
-        store_dir.deleteTree(io, &tree.tree_path) catch |err| {
-            tree.lease.release(io);
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
-        };
-        tree.lease.retire(io, store_dir, &tree.lease_path) catch |err| {
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
-        };
-    }
-
-    /// Reclaims the tree once the outcome no longer depends on it: the call is
-    /// already failing, or the generation is already published. A tree this
-    /// cannot delete stays an abandoned private tree with a released lease,
-    /// which a later run reclaims, so nothing is lost by not reporting it.
-    fn discard(tree: *const EmbeddedZigLibPrivateTree, io: Io, store_dir: std.Io.Dir) void {
-        tree.reclaim(io, store_dir) catch {};
-    }
-};
+/// `PrivateTree.claim` with the store's error for a tree it cannot have.
+fn claimEmbeddedZigLibPrivateTree(io: Io, store_dir: std.Io.Dir) EmbeddedZigLibError!PrivateTree {
+    return PrivateTree.claim(io, store_dir) catch |err| {
+        return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed);
+    };
+}
 
 fn embeddedZigLibArchiveDigestHex(archive_data: []const u8) EmbeddedZigLibDigestHex {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -22809,7 +22723,7 @@ fn extractAndPublishEmbeddedZigLibGeneration(
     archive_data: []const u8,
     durability: EmbeddedZigLibDurability,
 ) EmbeddedZigLibError!void {
-    const staging = try EmbeddedZigLibPrivateTree.claim(io, store_dir);
+    const staging = try claimEmbeddedZigLibPrivateTree(io, store_dir);
 
     extractEmbeddedZigLibIntoPrivateTree(allocator, io, store_dir, &staging.tree_path, digest_hex, archive_data, durability) catch |err| {
         staging.discard(io, store_dir);
@@ -23066,24 +22980,14 @@ fn reclaimEmbeddedZigLibStore(
     store_dir: std.Io.Dir,
     own_digest_hex: *const EmbeddedZigLibDigestHex,
 ) error{OutOfMemory}!void {
+    try PrivateTree.reclaimAbandoned(allocator, io, store_dir);
+
     // Names are collected before anything is deleted, because a directory
     // must not change while it is being iterated.
-    var abandoned_tree_ids: std.ArrayListUnmanaged(EmbeddedZigLibPrivateTreeId) = .empty;
-    defer abandoned_tree_ids.deinit(allocator);
-    try collectEmbeddedZigLibPrivateTreeIds(allocator, io, store_dir, &abandoned_tree_ids);
-
     var superseded_digests: std.ArrayListUnmanaged(EmbeddedZigLibDigestHex) = .empty;
     defer superseded_digests.deinit(allocator);
     try collectSupersededEmbeddedZigLibDigests(allocator, io, store_dir, own_digest_hex, &superseded_digests);
 
-    for (abandoned_tree_ids.items) |*id| {
-        const adopted = EmbeddedZigLibPrivateTree.adoptAbandoned(io, store_dir, id) catch |err| {
-            try propagateOutOfMemoryOnly(err);
-            continue;
-        };
-        const tree = adopted orelse continue;
-        tree.reclaim(io, store_dir) catch |err| try propagateOutOfMemoryOnly(err);
-    }
     for (superseded_digests.items) |*digest_hex| {
         reclaimSupersededEmbeddedZigLibGeneration(io, store_dir, digest_hex) catch |err| try propagateOutOfMemoryOnly(err);
     }
@@ -23092,24 +22996,6 @@ fn reclaimEmbeddedZigLibStore(
 /// Lets only running out of memory out of a best-effort cleanup step.
 fn propagateOutOfMemoryOnly(err: EmbeddedZigLibError) error{OutOfMemory}!void {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-}
-
-/// Lists the private trees in `.staging/` by their lease files, which outlive
-/// the trees. A directory without one is not a private tree and is never
-/// touched. A store without `.staging/` has none.
-fn collectEmbeddedZigLibPrivateTreeIds(
-    allocator: std.mem.Allocator,
-    io: Io,
-    store_dir: std.Io.Dir,
-    tree_ids: *std.ArrayListUnmanaged(EmbeddedZigLibPrivateTreeId),
-) error{OutOfMemory}!void {
-    var staging_dir = store_dir.openDir(io, embedded_zig_lib_staging_dir_name, .{ .iterate = true }) catch return;
-    defer staging_dir.close(io);
-    var staging_entries = staging_dir.iterate();
-    while (staging_entries.next(io) catch return) |entry| {
-        const tree_id = embeddedZigLibStoreNameStem(EmbeddedZigLibPrivateTreeId, entry.name, embedded_zig_lib_lease_suffix) orelse continue;
-        try tree_ids.append(allocator, tree_id);
-    }
 }
 
 /// Lists every generation in the store other than `own_digest_hex`, whether
@@ -23123,9 +23009,9 @@ fn collectSupersededEmbeddedZigLibDigests(
 ) error{OutOfMemory}!void {
     var store_entries = store_dir.iterate();
     while (store_entries.next(io) catch return) |entry| {
-        const digest_hex = embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, "") orelse
-            embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, embedded_zig_lib_lease_suffix) orelse
-            embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, embedded_zig_lib_extract_lock_suffix) orelse
+        const digest_hex = PrivateTree.hexNameStem(EmbeddedZigLibDigestHex, entry.name, "") orelse
+            PrivateTree.hexNameStem(EmbeddedZigLibDigestHex, entry.name, embedded_zig_lib_lease_suffix) orelse
+            PrivateTree.hexNameStem(EmbeddedZigLibDigestHex, entry.name, embedded_zig_lib_extract_lock_suffix) orelse
             continue;
         if (std.mem.eql(u8, &digest_hex, own_digest_hex)) continue;
         const already_listed = for (digests.items) |listed| {
@@ -23147,7 +23033,7 @@ fn reclaimSupersededEmbeddedZigLibGeneration(
         .wait = false,
     })) orelse return; // Some process still compiles against it.
 
-    const trash = EmbeddedZigLibPrivateTree.claim(io, store_dir) catch |err| {
+    const trash = claimEmbeddedZigLibPrivateTree(io, store_dir) catch |err| {
         generation_lease.release(io);
         return err;
     };
@@ -23176,20 +23062,9 @@ fn reclaimSupersededEmbeddedZigLibGeneration(
         trash.discard(io, store_dir);
         return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
     };
-    try trash.reclaim(io, store_dir);
-}
-
-/// Returns the stem of `name` when `name` is `<stem><suffix>` and the stem is
-/// lowercase hexadecimal of exactly the length of `Stem`.
-fn embeddedZigLibStoreNameStem(comptime Stem: type, name: []const u8, suffix: []const u8) ?Stem {
-    if (name.len != @sizeOf(Stem) + suffix.len) return null;
-    if (!std.mem.endsWith(u8, name, suffix)) return null;
-    const stem = name[0..@sizeOf(Stem)];
-    for (stem) |character| switch (character) {
-        '0'...'9', 'a'...'f' => {},
-        else => return null,
+    trash.reclaim(io, store_dir) catch |err| {
+        return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
     };
-    return stem.*;
 }
 
 fn writeFile(path: []const u8, content: []const u8) !void {

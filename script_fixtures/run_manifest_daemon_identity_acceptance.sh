@@ -585,12 +585,52 @@ two_modes_at_once_without_a_daemon() {
   expect_trapped "the Debug run goes on with its own program"
   ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$interrupted_project" run "$TARGET" -Doptimize=Debug
   expect_trapped "and that is what it has published"
-  output=$(ls -A "$interrupted_project/.zap-cache/staging" 2>&1)
+  expect_nothing_staged "nothing is left of what the builds have linked"
+
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "  SKIP: permissions do not stop root"
+    return
+  fi
+  chmod a-w "$interrupted_project/zap-out/bin"
+  echo "# changed" >>"$interrupted_project/lib/optimize_probe.zap"
+  ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$interrupted_project" build "$TARGET" -Doptimize=ReleaseSmall
+  chmod u+w "$interrupted_project/zap-out/bin"
+  if [ "$code" -eq 1 ] && printf '%s\n' "$output" | grep -qF "could not install zap-out/bin/$TARGET: "; then
+    echo "  PASS: a build that cannot install its program says so"
+  else
+    report_failure "a build that cannot install its program says so" "expected exit 1 and the reason"
+  fi
+  expect_nothing_staged "and nothing is left of what it has linked"
+
+  echo "# changed again" >>"$interrupted_project/lib/optimize_probe.zap"
+  (cd "$interrupted_project" && exec env ZAP_NO_MANIFEST_DAEMON=1 "$ZAP" build "$TARGET" -Doptimize=Debug) \
+    >"$section_dir/killed.log" 2>&1 &
+  debug_pid=$!
+  until ls "$interrupted_project"/.zap-cache/.staging/*.lease >/dev/null 2>&1 || ! kill -0 "$debug_pid" 2>/dev/null; do
+    sleep 0.05
+  done
+  kill -KILL "$debug_pid" 2>/dev/null
+  wait "$debug_pid" 2>/dev/null
+  code=$?
+  debug_pid=""
+  output=$(ls -A "$interrupted_project/.zap-cache/.staging" 2>&1)
+  if [ "$code" -eq 137 ] && [ -n "$output" ]; then
+    ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$interrupted_project" build "$TARGET" -Doptimize=ReleaseSmall
+    expect_nothing_staged "the next build deletes what a killed one has linked"
+  else
+    report_failure "a build is killed while it links" "it was too late"
+  fi
+}
+
+expect_nothing_staged() {
+  # expect_nothing_staged <description> — no build has left the directory in
+  # which it has linked.
+  output=$(ls -A "$interrupted_project/.zap-cache/.staging" 2>&1)
   code=$?
   if [ -z "$output" ]; then
-    echo "  PASS: nothing is left of what the builds have linked"
+    echo "  PASS: $1"
   else
-    report_failure "nothing is left of what the builds have linked" "expected an empty directory"
+    report_failure "$1" "expected an empty directory"
   fi
 }
 
