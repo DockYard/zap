@@ -5146,10 +5146,11 @@ pub fn aliasEdge(instruction: Instruction) ?AliasEdge {
 }
 
 /// The locals of `stream` that hold a closure made there over a value that has
-/// to be released. `make_closure` lends the value to the closure's environment
-/// and the frame goes on owning it, so such a closure is good only while the
-/// frame that made it lives. `needsRelease` tells which captured locals hold
-/// such a value.
+/// to be released, or the pair in which such a closure leaves a branch
+/// (`IrBuilder.LeavingClosures`). `make_closure` lends the value to the
+/// closure's environment and the frame goes on owning it, so such a closure is
+/// good only while the frame that made it lives. `needsRelease` tells which
+/// captured locals hold such a value.
 pub fn collectClosuresOverFrameValues(
     allocator: std.mem.Allocator,
     stream: []const Instruction,
@@ -5157,6 +5158,8 @@ pub fn collectClosuresOverFrameValues(
     comptime needsRelease: fn (@TypeOf(context), LocalId) bool,
 ) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(LocalId, void) {
     const FrameClosures = struct {
+        const Self = @This();
+
         allocator: std.mem.Allocator,
         context: @TypeOf(context),
         closures: std.AutoHashMapUnmanaged(LocalId, void) = .empty,
@@ -5170,15 +5173,77 @@ pub fn collectClosuresOverFrameValues(
             return false;
         }
 
+        fn holdsClosure(self: *const @This(), local: ?LocalId) bool {
+            return self.closures.contains(local orelse return false);
+        }
+
+        /// Whether a `case_break` that leaves `instructions` takes a closure along.
+        fn breaksWithClosure(self: *const @This(), instructions: []const Instruction) bool {
+            const Children = struct {
+                closures: *const Self,
+                found: bool = false,
+
+                fn visit(children: *@This(), child: ChildStream) void {
+                    if (children.closures.breaksWithClosure(child.stream)) children.found = true;
+                }
+            };
+            for (instructions) |*instruction| switch (instruction.*) {
+                .case_break => |case_break| if (self.holdsClosure(case_break.value)) return true,
+                .case_block => {},
+                else => {
+                    var children = Children{ .closures = self };
+                    forEachChildStream(instruction, &children, Children.visit);
+                    if (children.found) return true;
+                },
+            };
+            return false;
+        }
+
         fn visit(self: *@This(), instruction: *const Instruction) void {
             if (self.err != null) return;
-            const closure_local = if (instruction.* == .make_closure) blk: {
-                if (!self.holdsFrameValue(instruction.make_closure.captures)) return;
-                break :blk instruction.make_closure.dest;
-            } else blk: {
-                const alias = aliasEdge(instruction.*) orelse return;
-                if (!self.closures.contains(alias.source)) return;
-                break :blk alias.dest;
+            const closure_local = switch (instruction.*) {
+                .make_closure => |make_closure| blk: {
+                    if (!self.holdsFrameValue(make_closure.captures)) return;
+                    break :blk make_closure.dest;
+                },
+                .tuple_init => |tuple_init| blk: {
+                    for (tuple_init.elements) |element| {
+                        if (self.closures.contains(element)) break :blk tuple_init.dest;
+                    }
+                    return;
+                },
+                .index_get => |index_get| if (index_get.index == 0 and self.closures.contains(index_get.object))
+                    index_get.dest
+                else
+                    return,
+                .if_expr => |if_expr| if (self.holdsClosure(if_expr.then_result) or self.holdsClosure(if_expr.else_result))
+                    if_expr.dest
+                else
+                    return,
+                .switch_literal => |switch_literal| blk: {
+                    if (self.holdsClosure(switch_literal.default_result)) break :blk switch_literal.dest;
+                    for (switch_literal.cases) |case| {
+                        if (self.holdsClosure(case.result)) break :blk switch_literal.dest;
+                    }
+                    return;
+                },
+                .case_block => |case_block| blk: {
+                    if (self.closures.count() == 0) return;
+                    if (self.holdsClosure(case_block.default_result) or
+                        self.breaksWithClosure(case_block.pre_instrs) or
+                        self.breaksWithClosure(case_block.default_instrs)) break :blk case_block.dest;
+                    for (case_block.arms) |arm| {
+                        if (self.holdsClosure(arm.result) or
+                            self.breaksWithClosure(arm.cond_instrs) or
+                            self.breaksWithClosure(arm.body_instrs)) break :blk case_block.dest;
+                    }
+                    return;
+                },
+                else => blk: {
+                    const alias = aliasEdge(instruction.*) orelse return;
+                    if (!self.closures.contains(alias.source)) return;
+                    break :blk alias.dest;
+                },
             };
             const entry = self.closures.getOrPut(self.allocator, closure_local) catch |err| {
                 self.err = err;
@@ -8750,8 +8815,7 @@ pub const IrBuilder = struct {
                 .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
             });
         }
-        try self.propagateOwnedTransfersThroughLocalGets(self.current_instrs.items);
-        var entry_instrs_owner: ?[]const Instruction = try self.current_instrs.toOwnedSlice(self.allocator);
+        var entry_instrs_owner: ?[]const Instruction = try self.takeFinishedInstructions();
         errdefer if (entry_instrs_owner) |entry_instrs| self.allocator.free(entry_instrs);
 
         const local_name = try self.groupLocalSymbolName(group, clause_index);
@@ -9111,8 +9175,7 @@ pub const IrBuilder = struct {
         try self.registerUnionDispatch(group, self.current_struct_prefix);
         try self.lowerGroupDispatch(group, dispatch, params.items, optional_payload_type, optional_payload_type_id);
 
-        try self.propagateOwnedTransfersThroughLocalGets(self.current_instrs.items);
-        var entry_instrs_owner: ?[]const Instruction = try self.current_instrs.toOwnedSlice(self.allocator);
+        var entry_instrs_owner: ?[]const Instruction = try self.takeFinishedInstructions();
         errdefer if (entry_instrs_owner) |entry_instrs| self.allocator.free(entry_instrs);
 
         const local_name = try self.groupLocalSymbolName(group, null);
@@ -9284,8 +9347,7 @@ pub const IrBuilder = struct {
             defer self.try_mode = try_mode_before_variant;
             try self.lowerGroupDispatch(group, dispatch, final_params, optional_payload_type, optional_payload_type_id);
 
-            try self.propagateOwnedTransfersThroughLocalGets(self.current_instrs.items);
-            var try_entry_instrs_owner: ?[]const Instruction = try self.current_instrs.toOwnedSlice(self.allocator);
+            var try_entry_instrs_owner: ?[]const Instruction = try self.takeFinishedInstructions();
             errdefer if (try_entry_instrs_owner) |try_entry_instrs| self.allocator.free(try_entry_instrs);
             const try_entry_block = Block{
                 .label = 0,
@@ -18698,6 +18760,218 @@ pub const IrBuilder = struct {
         return out;
     }
 
+    /// The instructions of the function whose body has been lowered, after the
+    /// steps that look at all of them.
+    fn takeFinishedInstructions(self: *IrBuilder) ![]const Instruction {
+        try self.propagateOwnedTransfersThroughLocalGets(self.current_instrs.items);
+        const lowered = try self.current_instrs.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(lowered);
+        var leaving_closures = LeavingClosures{ .builder = self };
+        defer leaving_closures.made.deinit(self.allocator);
+        const finished = try leaving_closures.rewriteStream(lowered) orelse return lowered;
+        self.allocator.free(lowered);
+        return finished;
+    }
+
+    /// Keeps the values alive that a closure refers to when it leaves the arm of
+    /// a branch in which it was made.
+    ///
+    /// `make_closure` lends the captured values to the closure's environment and
+    /// the frame goes on owning them. An arm releases what it owns at its end,
+    /// so it has to hand those values out together with the closure. Behind the
+    /// branch the frame takes the closure out again and owns the values:
+    ///
+    ///     pair = case_block { ...; made = tuple_init(closure, captured)
+    ///                              case_break(made) }
+    ///     closure = index_get(pair, 0)
+    ///     captured = index_get(pair, 1)
+    ///
+    /// The other ways through such a branch do not get to its end, or leave the
+    /// same closure: every closure that captures something has a type of its own.
+    const LeavingClosures = struct {
+        builder: *IrBuilder,
+        /// The locals that hold a closure which refers to counted values of the
+        /// frame, each with the locals that own these values.
+        made: std.AutoHashMapUnmanaged(LocalId, []const LocalId) = .empty,
+
+        fn rewriteStream(self: *LeavingClosures, stream: []const Instruction) std.mem.Allocator.Error!?[]const Instruction {
+            const allocator = self.builder.allocator;
+            var rewritten: std.ArrayListUnmanaged(Instruction) = .empty;
+            errdefer rewritten.deinit(allocator);
+            for (stream, 0..) |*original, index| {
+                const with_children = try mapChildStreams(allocator, original, self, rewriteChildStream);
+                var instruction = with_children orelse original.*;
+                var ways = WaysOut{ .closures = self };
+                try ways.pairClosures(&instruction);
+                const changed = with_children != null or ways.captured != null;
+                if (changed and rewritten.items.len == 0) try rewritten.appendSlice(allocator, stream[0..index]);
+                if (changed or rewritten.items.len != 0) try rewritten.append(allocator, instruction);
+                if (ways.captured) |captured| {
+                    try self.takeOut(&rewritten, ways.pair.?, ways.dest.?, captured);
+                } else {
+                    try self.follow(instruction);
+                }
+            }
+            if (rewritten.items.len == 0) return null;
+            return try rewritten.toOwnedSlice(allocator);
+        }
+
+        fn rewriteChildStream(self: *LeavingClosures, child: ChildStream) std.mem.Allocator.Error!?[]const Instruction {
+            return self.rewriteStream(child.stream);
+        }
+
+        fn follow(self: *LeavingClosures, instruction: Instruction) !void {
+            const allocator = self.builder.allocator;
+            if (aliasEdge(instruction)) |alias| {
+                if (self.made.get(alias.source)) |captured| try self.made.put(allocator, alias.dest, captured);
+                return;
+            }
+            if (instruction != .make_closure) return;
+            const make_closure = instruction.make_closure;
+            var counted: std.ArrayListUnmanaged(LocalId) = .empty;
+            errdefer counted.deinit(allocator);
+            for (make_closure.captures) |capture| {
+                if (self.builder.isArcManagedLocal(capture)) try counted.append(allocator, capture);
+            }
+            if (counted.items.len == 0) return;
+            try self.made.put(allocator, make_closure.dest, try counted.toOwnedSlice(allocator));
+        }
+
+        /// Behind the branch that leaves `pair`: the closure under the name that
+        /// the branch had for it, and a new owner for each value it refers to.
+        fn takeOut(
+            self: *LeavingClosures,
+            stream: *std.ArrayListUnmanaged(Instruction),
+            pair: LocalId,
+            closure: LocalId,
+            captured: []const LocalId,
+        ) !void {
+            const builder = self.builder;
+            try stream.append(builder.allocator, .{ .index_get = .{ .dest = closure, .object = pair, .index = 0 } });
+            const owners = try builder.allocator.alloc(LocalId, captured.len);
+            for (captured, owners, 1..) |inner, *owner, index| {
+                owner.* = try builder.newLocalLike(inner);
+                try stream.append(builder.allocator, .{ .index_get = .{ .dest = owner.*, .object = pair, .index = @intCast(index) } });
+                // It takes the reference of the pair over.
+                try builder.deep_release_owned_locals.put(builder.allocator, owner.*, {});
+            }
+            try self.made.put(builder.allocator, closure, owners);
+        }
+    };
+
+    /// The ways out of one branch, for `LeavingClosures`.
+    const WaysOut = struct {
+        closures: *LeavingClosures,
+        /// What the closure refers to that one of the ways leaves.
+        captured: ?[]const LocalId = null,
+        /// The new `dest` of the branch, and the one that it had.
+        pair: ?LocalId = null,
+        dest: ?LocalId = null,
+
+        /// Lets the ways that leave such a closure leave a pair, and the branch
+        /// with them.
+        fn pairClosures(self: *WaysOut, branch: *Instruction) !void {
+            const allocator = self.closures.builder.allocator;
+            if (self.closures.made.count() == 0) return;
+            const dest: *LocalId = switch (branch.*) {
+                .if_expr => |*x| blk: {
+                    try self.leaveArm(&x.then_instrs, &x.then_result);
+                    try self.leaveArm(&x.else_instrs, &x.else_result);
+                    break :blk &x.dest;
+                },
+                .switch_literal => |*x| blk: {
+                    const cases = try allocator.dupe(LitCase, x.cases);
+                    for (cases) |*case| try self.leaveArm(&case.body_instrs, &case.result);
+                    x.cases = cases;
+                    try self.leaveArm(&x.default_instrs, &x.default_result);
+                    break :blk &x.dest;
+                },
+                .case_block => |*x| blk: {
+                    if (try self.leaveByBreak(x.pre_instrs)) |stream| x.pre_instrs = stream;
+                    const arms = try allocator.dupe(IrCaseArm, x.arms);
+                    for (arms) |*arm| {
+                        if (try self.leaveByBreak(arm.cond_instrs)) |stream| arm.cond_instrs = stream;
+                        if (try self.leaveByBreak(arm.body_instrs)) |stream| arm.body_instrs = stream;
+                        try self.leaveArm(&arm.body_instrs, &arm.result);
+                    }
+                    x.arms = arms;
+                    if (try self.leaveByBreak(x.default_instrs)) |stream| x.default_instrs = stream;
+                    try self.leaveArm(&x.default_instrs, &x.default_result);
+                    break :blk &x.dest;
+                },
+                else => return,
+            };
+            if (self.captured == null) return;
+            self.dest = dest.*;
+            self.pair = self.closures.builder.newLocal();
+            dest.* = self.pair.?;
+        }
+
+        fn leaveArm(self: *WaysOut, stream: *[]const Instruction, result: *?LocalId) !void {
+            const make_pair = try self.pairFor(result.* orelse return) orelse return;
+            stream.* = try std.mem.concat(self.closures.builder.allocator, Instruction, &.{ stream.*, &.{make_pair} });
+            result.* = make_pair.tuple_init.dest;
+        }
+
+        /// Rewrites the `case_break`s that leave the `case_block`, not those of
+        /// a `case_block` inside of it.
+        fn leaveByBreak(self: *WaysOut, stream: []const Instruction) std.mem.Allocator.Error!?[]const Instruction {
+            const allocator = self.closures.builder.allocator;
+            var rewritten: std.ArrayListUnmanaged(Instruction) = .empty;
+            errdefer rewritten.deinit(allocator);
+            for (stream, 0..) |*original, index| {
+                const make_pair: ?Instruction = if (original.* == .case_break and original.case_break.value != null)
+                    try self.pairFor(original.case_break.value.?)
+                else
+                    null;
+                const with_children = if (original.* == .case_block)
+                    null
+                else
+                    try mapChildStreams(allocator, original, self, leaveChildByBreak);
+                if (make_pair == null and with_children == null) {
+                    if (rewritten.items.len != 0) try rewritten.append(allocator, original.*);
+                    continue;
+                }
+                if (rewritten.items.len == 0) try rewritten.appendSlice(allocator, stream[0..index]);
+                if (make_pair) |tuple_init| {
+                    try rewritten.append(allocator, tuple_init);
+                    try rewritten.append(allocator, .{ .case_break = .{ .value = tuple_init.tuple_init.dest } });
+                } else {
+                    try rewritten.append(allocator, with_children.?);
+                }
+            }
+            if (rewritten.items.len == 0) return null;
+            return try rewritten.toOwnedSlice(allocator);
+        }
+
+        fn leaveChildByBreak(self: *WaysOut, child: ChildStream) std.mem.Allocator.Error!?[]const Instruction {
+            return self.leaveByBreak(child.stream);
+        }
+
+        fn pairFor(self: *WaysOut, result: LocalId) !?Instruction {
+            const captured = self.closures.made.get(result) orelse return null;
+            const builder = self.closures.builder;
+            if (self.captured == null) self.captured = captured;
+            const elements = try std.mem.concat(builder.allocator, LocalId, &.{ &.{result}, captured });
+            return .{ .tuple_init = .{ .dest = builder.newLocal(), .elements = elements } };
+        }
+    };
+
+    fn newLocal(self: *IrBuilder) LocalId {
+        defer self.next_local += 1;
+        return self.next_local;
+    }
+
+    /// A new local for a value of the same kind as the one in `local`.
+    fn newLocalLike(self: *IrBuilder, local: LocalId) !LocalId {
+        const copy = self.newLocal();
+        if (self.known_local_types.get(local)) |zig_type| try self.known_local_types.put(copy, zig_type);
+        if (self.local_hir_types.get(local)) |type_id| try self.local_hir_types.put(copy, type_id);
+        if (self.boxed_existential_locals.contains(local)) try self.boxed_existential_locals.put(self.allocator, copy, {});
+        if (self.param_backed_locals.contains(local)) try self.param_backed_locals.put(copy, {});
+        return copy;
+    }
+
     fn propagateOwnedTransfersThroughLocalGets(self: *IrBuilder, stream: []const Instruction) !void {
         var changed = true;
         while (changed) {
@@ -25114,6 +25388,90 @@ test "IR a closure reads each captured value once, at its entry, and only borrow
     }
     try std.testing.expectEqual(@as(usize, 1), borrowed);
     try std.testing.expectEqual(@as(usize, 1), trivial);
+}
+
+test "IR an arm that leaves a closure hands out the values that the closure refers to" {
+    // The arm releases what it owns at its end, so without this the closure
+    // would refer to a value that is gone.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn literal(h :: Handle, times :: i64) -> Handle {
+        \\    reader = case times {
+        \\      1 -> {
+        \\        kept = h
+        \\        fn(_number :: i64) -> Handle { kept }
+        \\      }
+        \\    }
+        \\    reader(1)
+        \\  }
+        \\
+        \\  pub fn guarded(h :: Handle, times :: i64) -> Handle {
+        \\    reader = case times {
+        \\      more if more > 1 -> {
+        \\        kept = h
+        \\        case more { 2 -> fn(_number :: i64) -> Handle { kept } }
+        \\      }
+        \\    }
+        \\    reader(1)
+        \\  }
+        \\
+        \\  pub fn numbers(times :: i64) -> i64 {
+        \\    reader = case times { 1 -> fn(number :: i64) -> i64 { number + times } }
+        \\    reader(1)
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const Pairs = struct {
+        made: usize = 0,
+        taken: std.ArrayListUnmanaged(LocalId) = .empty,
+        captured: ?LocalId = null,
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            switch (instruction.*) {
+                .make_closure => |make_closure| self.captured = make_closure.captures[0],
+                .tuple_init => |tuple_init| {
+                    self.made += 1;
+                    std.debug.assert(tuple_init.elements.len == 2);
+                },
+                .index_get => |index_get| if (index_get.index == 1) {
+                    self.taken.append(std.testing.allocator, index_get.dest) catch unreachable;
+                },
+                else => {},
+            }
+        }
+    };
+    for ([_]struct { name: []const u8, branches: usize }{
+        .{ .name = "literal", .branches = 1 },
+        // The inner arm hands out the closure, and so does the outer one.
+        .{ .name = "guarded", .branches = 2 },
+        // Nothing to release: the closure leaves as it is.
+        .{ .name = "numbers", .branches = 0 },
+    }) |expected| {
+        errdefer std.debug.print("function {s}\n", .{expected.name});
+        const function = for (program.functions) |*function| {
+            if (std.mem.indexOf(u8, function.name, expected.name) != null and function.captures.len == 0) break function;
+        } else return error.MissingFunction;
+        var pairs = Pairs{};
+        defer pairs.taken.deinit(std.testing.allocator);
+        try forEachInstruction(alloc, function, &pairs, Pairs.visit);
+        try std.testing.expectEqual(expected.branches, pairs.made);
+        try std.testing.expectEqual(expected.branches, pairs.taken.items.len);
+        for (pairs.taken.items) |owner| {
+            try std.testing.expectEqual(OwnershipClass.owned, function.local_ownership[owner]);
+            try std.testing.expect(function.deep_release_owned_locals.contains(owner));
+        }
+    }
 }
 
 test "IR a self-call that passes a closure over this frame's values is no tail call" {
