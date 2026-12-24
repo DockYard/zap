@@ -16329,7 +16329,7 @@ pub fn List(comptime T: type) type {
             while (i < view.len) : (i += 1) {
                 const value = view.slotAtConst(i).*;
                 if (!contains(result, value)) {
-                    result = push(result, ownElement(value));
+                    result = push_owned_unchecked(result, ownElement(value));
                 }
             }
             return result;
@@ -16367,7 +16367,7 @@ pub fn List(comptime T: type) type {
             var result: ?*const Self = null;
             var i: u32 = 0;
             while (i < view.len) : (i += 1) {
-                result = push(result, call1WithOwnedElement(callback, view.slotAtConst(i).*));
+                result = push_owned_unchecked(result, call1WithOwnedElement(callback, view.slotAtConst(i).*));
             }
             return result;
         }
@@ -16379,7 +16379,7 @@ pub fn List(comptime T: type) type {
             while (i < view.len) : (i += 1) {
                 const value = view.slotAtConst(i).*;
                 if (call1WithOwnedElement(predicate, value)) {
-                    result = push(result, ownElement(value));
+                    result = push_owned_unchecked(result, ownElement(value));
                 }
             }
             return result;
@@ -16392,7 +16392,7 @@ pub fn List(comptime T: type) type {
             while (i < view.len) : (i += 1) {
                 const value = view.slotAtConst(i).*;
                 if (!call1WithOwnedElement(predicate, value)) {
-                    result = push(result, ownElement(value));
+                    result = push_owned_unchecked(result, ownElement(value));
                 }
             }
             return result;
@@ -16477,7 +16477,7 @@ pub fn List(comptime T: type) type {
             std.sort.pdq(T, arr, Ctx{ .cmp = comparator_storage }, Ctx.lessThan);
             var result: ?*const Self = null;
             for (arr) |value| {
-                result = push(result, ownElement(value));
+                result = push_owned_unchecked(result, ownElement(value));
             }
             return result;
         }
@@ -16488,7 +16488,7 @@ pub fn List(comptime T: type) type {
             var i: u32 = 0;
             while (i < view.len) : (i += 1) {
                 const inner = call1WithOwnedElement(callback, view.slotAtConst(i).*);
-                result = append(result, inner);
+                result = append_owned_unchecked(result, inner);
                 release(inner);
             }
             return result;
@@ -16558,9 +16558,11 @@ pub fn List(comptime T: type) type {
         //
         // Violating either condition is undefined behavior (UB). The
         // uniqueness verifier in `arc_verifier.zig` enforces both at every
-        // call site by construction. Tests may invoke these directly
-        // for behavioural validation; production callers must always
-        // route through uniqueness.
+        // call site by construction. The runtime's own loops call `push`
+        // and `append` on a list that they build and have not handed out
+        // yet: nobody else can hold it, and a process without refcounts
+        // could not tell. Tests may invoke these directly for behavioural
+        // validation; every other caller must route through uniqueness.
         //
         // Refcount semantics: the receiver enters with rc=1 and
         // returns with rc=1. The unchecked variants never bump or
@@ -17968,7 +17970,7 @@ pub const String = struct {
                 const seg = s[seg_start..pos];
                 const seg_copy = bumpAllocAt(.string_split, seg.len);
                 if (seg_copy.len > 0) @memcpy(seg_copy, seg);
-                result = List([]const u8).push(result, seg_copy);
+                result = List([]const u8).push_owned_unchecked(result, seg_copy);
                 pos += delimiter.len;
                 seg_start = pos;
             } else {
@@ -17978,7 +17980,7 @@ pub const String = struct {
         const last_seg = s[seg_start..];
         const last_copy = bumpAllocAt(.string_split, last_seg.len);
         if (last_copy.len > 0) @memcpy(last_copy, last_seg);
-        result = List([]const u8).push(result, last_copy);
+        result = List([]const u8).push_owned_unchecked(result, last_copy);
         return result;
     }
 
@@ -26340,7 +26342,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
                 // bump under REFCOUNTED) so the two never double-free a shared
                 // eagerly-freed inner — `List.push` consumes its argument and
                 // does not clone, so a bare retain would alias (runtime-3--01).
-                result = List(K).push(result, ownEntryKey(entry.key));
+                result = List(K).push_owned_unchecked(result, ownEntryKey(entry.key));
             }
             return result;
         }
@@ -26360,7 +26362,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
                 // The pushed value is a NEW owner (the result List); OWN it so a
                 // boxed-`Callable` value is an INDEPENDENT inner in the List and
                 // the map-drop + List-drop never double-free it (runtime-3--01).
-                result = List(V).push(result, ownEntryValue(entry.value));
+                result = List(V).push_owned_unchecked(result, ownEntryValue(entry.value));
             }
             return result;
         }
@@ -30080,7 +30082,7 @@ pub const Prim = struct {
         while (index < matches.len) : (index += 1) {
             const copied_path = bumpCopy(matches[index]);
             if (copied_path.len == 0 and matches[index].len != 0) return null;
-            result = List([]const u8).push(result, copied_path);
+            result = List([]const u8).push_owned_unchecked(result, copied_path);
         }
         return result;
     }
