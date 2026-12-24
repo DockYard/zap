@@ -22415,9 +22415,13 @@ fn maxBindingLocalForClauses(
             updateMaxLocalFromIndex(&max_local, binding.local_index);
         }
         // Walk the clause body for `local_set` indices (assignment
-        // bindings allocated via HIR's per-clause `next_local`).
+        // bindings allocated via HIR's per-clause `next_local`), and the
+        // guard, which a macro can give variables of its own.
         const body_max = try maxLocalSetIndexInBlock(allocator, clause.body);
         max_local = @max(max_local, body_max);
+        if (clause.refinement) |guard| {
+            max_local = @max(max_local, try maxLocalSetIndexInExpr(allocator, guard));
+        }
     }
     return max_local;
 }
