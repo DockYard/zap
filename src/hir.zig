@@ -905,19 +905,17 @@ pub fn typeFromParts(
             const tail = block.tail() orelse return null;
             return try context.typeOfPart(tail);
         },
-        // All ways through a branch have one type, so the first that is known
-        // speaks for all. One that ends with nil does not say what else the
-        // value can be.
-        .case => |case_data| for (case_data.arms) |arm| {
-            const tail = arm.body.tail() orelse continue;
-            const tail_type = try context.typeOfPart(tail);
-            if (tail_type != types_mod.TypeStore.NIL and try context.isResolvedType(tail_type)) return tail_type;
+        .case => |case_data| {
+            var arm_types: ArmTypes = .{};
+            for (case_data.arms) |arm| try arm_types.addTail(store, arm.body, context);
+            return arm_types.common();
         },
-        .branch => |branch| for ([_]?*const Block{ branch.then_block, branch.else_block }) |maybe_block| {
-            const block = maybe_block orelse continue;
-            const tail = block.tail() orelse continue;
-            const tail_type = try context.typeOfPart(tail);
-            if (tail_type != types_mod.TypeStore.NIL and try context.isResolvedType(tail_type)) return tail_type;
+        .branch => |branch| {
+            var arm_types: ArmTypes = .{};
+            for ([_]?*const Block{ branch.then_block, branch.else_block }) |maybe_block| {
+                if (maybe_block) |block| try arm_types.addTail(store, block, context);
+            }
+            return arm_types.common();
         },
         .field_get => |read| return try store.structFieldType(try context.typeOfPart(read.object), read.field),
         .tuple_index_get => |read| {
@@ -949,6 +947,37 @@ pub fn typeFromParts(
     }
     return null;
 }
+
+/// Finds the type that all ways through a branch have.
+const ArmTypes = struct {
+    found: ?types_mod.TypeId = null,
+    /// Whether the type of some way is not known.
+    has_unknown: bool = false,
+
+    /// Adds the way that ends with `block`. The first way with a type speaks for
+    /// all, but for nil: beside a list it says that there may be none.
+    fn addTail(self: *ArmTypes, store: *types_mod.TypeStore, block: *const Block, context: anytype) !void {
+        const tail = block.tail() orelse return;
+        const tail_type = try context.typeOfPart(tail);
+        // A way that does not come back has no value.
+        if (tail_type == types_mod.TypeStore.NEVER) return;
+        if (!try context.isResolvedType(tail_type)) {
+            self.has_unknown = true;
+            return;
+        }
+        const found = self.found orelse {
+            self.found = tail_type;
+            return;
+        };
+        self.found = try store.commonType(found, tail_type) orelse found;
+    }
+
+    fn common(self: ArmTypes) ?types_mod.TypeId {
+        // Nil says nothing about a way whose type is not known.
+        if (self.has_unknown and self.found == types_mod.TypeStore.NIL) return null;
+        return self.found;
+    }
+};
 
 // ============================================================
 // Match compilation — Decision trees (spec §17)
@@ -8400,19 +8429,22 @@ pub const HirBuilder = struct {
                 // gets caught downstream as a structural mismatch).
                 const case_type_id: types_mod.TypeId = blk: {
                     var chosen: types_mod.TypeId = types_mod.TypeStore.UNKNOWN;
+                    var has_unknown = false;
                     for (arm_slice) |arm| {
                         const t = arm.body.result_type;
-                        if (t == types_mod.TypeStore.UNKNOWN) continue;
+                        if (t == types_mod.TypeStore.UNKNOWN) {
+                            has_unknown = true;
+                            continue;
+                        }
                         if (chosen == types_mod.TypeStore.UNKNOWN) {
                             chosen = t;
                             continue;
                         }
-                        if (chosen != t) {
-                            chosen = types_mod.TypeStore.UNKNOWN;
-                            break;
-                        }
+                        chosen = try self.type_store.commonType(chosen, t) orelse
+                            break :blk types_mod.TypeStore.UNKNOWN;
                     }
-                    break :blk chosen;
+                    // Nil says nothing about an arm whose type is not known.
+                    break :blk if (has_unknown and chosen == types_mod.TypeStore.NIL) types_mod.TypeStore.UNKNOWN else chosen;
                 };
                 // When a unified type is known, propagate it back into
                 // any arm whose result is structurally compatible but
@@ -8425,7 +8457,7 @@ pub const HirBuilder = struct {
                 if (case_type_id != types_mod.TypeStore.UNKNOWN) {
                     for (arm_slice) |arm| {
                         if (arm.body.result_type == types_mod.TypeStore.UNKNOWN) {
-                            try self.patchEmptyContainerTypes(arm.body, case_type_id);
+                            try self.patchEmptyContainerTypes(arm.body, self.type_store.optionalPayload(case_type_id) orelse case_type_id);
                         }
                     }
                 }
@@ -9289,10 +9321,9 @@ pub const HirBuilder = struct {
         // rescue arms' result types (computed the same way the type checker's
         // `.try_rescue` arm does in src/types.zig). A `NEVER` body type (the
         // body unconditionally raises — its tail is a `Never`-stamped
-        // recoverable raise) or a `NIL`/`UNKNOWN` body type is *absorbable*:
-        // the join settles on the first concrete arm type. This mirrors the
-        // type checker's discharge rule (`result_type == NIL or UNKNOWN ->
-        // adopt clause type`) so HIR and the type checker agree, and — crucially
+        // recoverable raise) or an `UNKNOWN` body type is *absorbable*: the
+        // join settles on the first concrete arm type. This mirrors the type
+        // checker's rule so HIR and the type checker agree, and — crucially
         // — so `lowerTryRescue` receives the true joined type (e.g. `String`)
         // rather than `UNKNOWN`, which it needs to coerce the normal-completion
         // (else) branch of the landing-pad `if` to the same peer type as the
@@ -9309,16 +9340,15 @@ pub const HirBuilder = struct {
             // coerce the divergent arms' dead merge edges.
             if (t == types_mod.TypeStore.UNKNOWN or t == types_mod.TypeStore.NEVER) continue;
             if (result_type == types_mod.TypeStore.UNKNOWN or
-                result_type == types_mod.TypeStore.NIL or
                 result_type == types_mod.TypeStore.NEVER)
             {
                 result_type = t;
                 continue;
             }
-            if (result_type != t) {
+            result_type = try self.type_store.commonType(result_type, t) orelse {
                 result_type = types_mod.TypeStore.UNKNOWN;
                 break;
-            }
+            };
         }
 
         return try self.create(Expr, .{

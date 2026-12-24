@@ -2051,7 +2051,10 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
             hasher.update(std.mem.asBytes(&v.dest));
             hasher.update(v.value);
         },
-        .const_nil => |dest| hasher.update(std.mem.asBytes(&dest)),
+        .const_nil => |v| {
+            hasher.update(std.mem.asBytes(&v.dest));
+            if (v.optional_type) |optional_type| hashZigType(hasher, optional_type);
+        },
         .local_get => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
             hasher.update(std.mem.asBytes(&v.source));
@@ -2956,8 +2959,8 @@ pub const Interpreter = struct {
                 frame.setLocal(ca.dest, .{ .atom = ca.value });
                 return .continued;
             },
-            .const_nil => |dest| {
-                frame.setLocal(dest, .nil);
+            .const_nil => |nil| {
+                frame.setLocal(nil.dest, .nil);
                 return .continued;
             },
 
@@ -6310,7 +6313,7 @@ fn scanMaxLocal(instrs: []const ir.Instruction) u32 {
             .const_string => |cs| max = @max(max, cs.dest),
             .const_bool => |cb| max = @max(max, cb.dest),
             .const_atom => |ca| max = @max(max, ca.dest),
-            .const_nil => |dest| max = @max(max, dest),
+            .const_nil => |nil| max = @max(max, nil.dest),
             .local_get => |lg| max = @max(max, @max(lg.dest, lg.source)),
             .local_set => |ls| max = @max(max, @max(ls.dest, ls.value)),
             .param_get => |pg| max = @max(max, pg.dest),

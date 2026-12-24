@@ -349,7 +349,7 @@ pub const Machine = struct {
             .const_bool => |x| try self.set(frame, x.dest, .{ .bool = x.value }),
             .const_string => |x| try self.set(frame, x.dest, .{ .text = x.value }),
             .const_atom => |x| try self.set(frame, x.dest, .{ .text = x.value }),
-            .const_nil => |dest| try self.set(frame, dest, .nil),
+            .const_nil => |x| try self.set(frame, x.dest, .nil),
             .param_get => |x| try self.set(frame, x.dest, frame.args[x.index]),
             .capture_get => |x| try self.set(frame, x.dest, frame.captures[x.index]),
             .local_get => |x| try self.set(frame, x.dest, try self.get(frame, x.source)),
@@ -1291,6 +1291,18 @@ pub const ProgramMaker = struct {
         try self.write("{s}", .{value});
     }
 
+    /// The first arm of a branch, and what kind of value the others make. One
+    /// that is nil says for the whole branch that its value may be nil, also
+    /// where the others give a list.
+    fn firstArm(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!Kind {
+        if (kind != .maybe or self.random.boolean()) {
+            try self.arm(kind, depth);
+            return kind;
+        }
+        try self.write("nil\n", .{});
+        return if (self.random.boolean()) .list else .maybe;
+    }
+
     /// A `case` whose arms all make a value of one kind.
     fn branch(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
         const count = self.names.items.len;
@@ -1300,13 +1312,13 @@ pub const ProgramMaker = struct {
             0, 1 => {
                 try self.expression(.number, 0);
                 try self.write(" {{\n    1 -> ", .{});
-                try self.arm(kind, depth);
+                const others = try self.firstArm(kind, depth);
                 if (self.random.boolean()) {
                     try self.write("    2 -> ", .{});
-                    try self.arm(kind, depth);
+                    try self.arm(others, depth);
                 }
                 try self.write("    _ -> ", .{});
-                try self.arm(kind, depth);
+                try self.arm(others, depth);
             },
             2 => {
                 try self.expression(.number, 0);
@@ -1314,17 +1326,17 @@ pub const ProgramMaker = struct {
                 try self.write(" {{\n    {s} if ", .{number});
                 try self.expression(.number, depth);
                 try self.write(" > {s} -> ", .{number});
-                try self.arm(kind, depth);
+                const others = try self.firstArm(kind, depth);
                 self.names.shrinkRetainingCapacity(count);
                 try self.write("    _ -> ", .{});
-                try self.arm(kind, depth);
+                try self.arm(others, depth);
             },
             3 => {
                 try self.scrutinee(.list, depth);
                 try self.write(" {{\n    [] -> ", .{});
-                try self.arm(kind, depth);
+                const others = try self.firstArm(kind, depth);
                 try self.write("    [{s} | {s}] -> ", .{ try self.newName(.number), try self.newName(.list) });
-                try self.arm(kind, depth);
+                try self.arm(others, depth);
             },
             4 => {
                 try self.write("{{", .{});
@@ -1332,10 +1344,10 @@ pub const ProgramMaker = struct {
                 try self.write(", ", .{});
                 try self.expression(.list, depth);
                 try self.write("}} {{\n    {{1, {s}}} -> ", .{try self.newName(.list)});
-                try self.arm(kind, depth);
+                const others = try self.firstArm(kind, depth);
                 self.names.shrinkRetainingCapacity(count);
                 try self.write("    {{{s}, _}} -> ", .{try self.newName(.number)});
-                try self.arm(kind, depth);
+                try self.arm(others, depth);
             },
             else => switch (self.anyKind()) {
                 .pair => {
@@ -1351,26 +1363,26 @@ pub const ProgramMaker = struct {
                 .maybe => {
                     try self.scrutinee(.maybe, depth);
                     try self.write(" {{\n    nil -> ", .{});
-                    try self.arm(kind, depth);
+                    const others = try self.firstArm(kind, depth);
                     try self.write("    {s} -> ", .{try self.newName(.list)});
-                    try self.arm(kind, depth);
+                    try self.arm(others, depth);
                 },
                 .cargo => {
                     try self.scrutinee(.cargo, depth);
                     try self.write(" {{\n    Cargo.Load({s}) -> ", .{try self.newName(.list)});
-                    try self.arm(kind, depth);
+                    const others = try self.firstArm(kind, depth);
                     self.names.shrinkRetainingCapacity(count);
                     try self.write("    Cargo.Nothing -> ", .{});
-                    try self.arm(kind, depth);
+                    try self.arm(others, depth);
                 },
                 else => {
                     try self.write("L.next(", .{});
                     try self.expression(.list, depth);
                     try self.write(") {{\n    {{:cont, {s}, {s}}} -> ", .{ try self.newName(.number), try self.newName(.list) });
-                    try self.arm(kind, depth);
+                    const others = try self.firstArm(kind, depth);
                     self.names.shrinkRetainingCapacity(count);
                     try self.write("    {{:done, _, _}} -> ", .{});
-                    try self.arm(kind, depth);
+                    try self.arm(others, depth);
                 },
             },
         }

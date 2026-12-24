@@ -4823,8 +4823,6 @@ pub const MacroEngine = struct {
         });
     }
 
-    /// Convert cond clauses to nested if() calls.
-    /// cond do c1 -> b1; c2 -> b2 end → if(c1, b1, if(c2, b2, nil))
     /// Desugar a `with` expression to nested `case` expressions (Phase
     /// 3.c). Pre-expands the `do`-body and `else`-clause bodies, then
     /// folds the steps from the outside in so the first non-matching step
@@ -4941,12 +4939,19 @@ pub const MacroEngine = struct {
         });
     }
 
+    /// Convert the clauses of a `cond` to nested `case` expressions:
+    /// `c1 -> b1  c2 -> b2` is `if c1 { b1 } else { if c2 { b2 } else { nil } }`,
+    /// and with `true -> b2` it is `if c1 { b1 } else { b2 }`.
     fn condToNestedCase(self: *MacroEngine, clauses: []const ast.CondClause, meta: ast.NodeMeta) anyerror!*const ast.Expr {
         if (clauses.len == 0) {
             return try self.create(ast.Expr, .{ .nil_literal = .{ .meta = meta } });
         }
 
         const clause = clauses[0];
+        // Nothing comes after a last `true ->`, nil included.
+        if (clauses.len == 1 and clause.condition.* == .bool_literal and clause.condition.bool_literal.value) {
+            return try self.create(ast.Expr, .{ .block = .{ .meta = meta, .stmts = clause.body } });
+        }
         const true_pat = try self.create(ast.Pattern, .{ .literal = .{ .bool_lit = .{ .meta = meta, .value = true } } });
         const false_pat = try self.create(ast.Pattern, .{ .literal = .{ .bool_lit = .{ .meta = meta, .value = false } } });
 

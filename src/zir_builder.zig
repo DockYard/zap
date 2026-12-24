@@ -7125,11 +7125,16 @@ pub const ZirDriver = struct {
                 if (ref == error_ref) return error.EmitFailed;
                 try self.setLocal(cb.dest, ref);
             },
-            .const_nil => |dest| {
+            .const_nil => |nil| {
                 // Zap nil maps to Zig's null, not void.
                 // Use the well-known ZIR ref for null_value directly.
-                const ref = @intFromEnum(Zir.Inst.Ref.null_value);
-                try self.setLocal(dest, ref);
+                const null_ref = @intFromEnum(Zir.Inst.Ref.null_value);
+                const ref = if (nil.optional_type) |optional_type|
+                    zir_builder_emit_as(self.handle, try self.emitSignatureTypeRef(optional_type), null_ref)
+                else
+                    null_ref;
+                if (ref == error_ref) return error.EmitFailed;
+                try self.setLocal(nil.dest, ref);
             },
             .const_atom => |ca| {
                 // Intern the atom string via the global atom table at runtime.

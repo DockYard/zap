@@ -1938,7 +1938,7 @@ test "uniqueness: receiver parked via list_cons before mutation is NOT unique" {
     arg_modes[2] = .borrow;
     const instrs = [_]ir.Instruction{
         .{ .map_init = .{ .dest = 0, .entries = &.{} } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .const_int = .{ .dest = 3, .value = 0 } },
         .{ .const_int = .{ .dest = 4, .value = 0 } },
@@ -2932,7 +2932,7 @@ test "uniqueness: tuple stored in list ALs all components after storage (Phase 2
     const instrs = [_]ir.Instruction{
         .{ .map_init = .{ .dest = 0, .entries = &.{} } },
         .{ .tuple_init = .{ .dest = 1, .elements = tuple_elems } },
-        .{ .const_nil = 2 },
+        .{ .const_nil = .{ .dest = 2 } },
         .{ .list_cons = .{ .dest = 3, .head = 1, .tail = 2 } },
         .{ .index_get = .{ .dest = 4, .object = 1, .index = 0 } },
         .{ .const_int = .{ .dest = 5, .value = 0 } },

@@ -282,7 +282,7 @@ pub const GeneralizedEscapeAnalyzer = struct {
             .const_string => |cs| try self.setEscapeAndEnqueue(func_id, cs.dest, .no_escape),
             .const_bool => |cb| try self.setEscapeAndEnqueue(func_id, cb.dest, .no_escape),
             .const_atom => |ca| try self.setEscapeAndEnqueue(func_id, ca.dest, .no_escape),
-            .const_nil => |dest| try self.setEscapeAndEnqueue(func_id, dest, .no_escape),
+            .const_nil => |nil| try self.setEscapeAndEnqueue(func_id, nil.dest, .no_escape),
 
             // Parameters: seed with function_local (may be refined by interprocedural).
             // Ownership defaults to shared; refined by capture ownership if applicable.

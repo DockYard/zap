@@ -2578,7 +2578,7 @@ const LinkCountOptionalDispatchFixture = struct {
             .{ .name = "Link", .kind = .{ .struct_def = .{ .fields = &self.link_fields } } },
         };
         self.nil_instrs = .{
-            .{ .const_nil = 9 },
+            .{ .const_nil = .{ .dest = 9 } },
             .{ .borrow_value = .{ .dest = 10, .source = 0 } },
             .{ .ret = .{ .value = 10 } },
         };

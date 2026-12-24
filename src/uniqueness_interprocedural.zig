@@ -893,7 +893,7 @@ test "uniqueness_interprocedural: parked-then-passed caller demotes wrapper's sl
     call_modes[0] = .move;
     const caller_instrs = [_]ir.Instruction{
         .{ .map_init = .{ .dest = 0, .entries = &.{} } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .move_value = .{ .dest = 3, .source = 0 } },
         .{ .call_named = .{
@@ -997,7 +997,7 @@ test "uniqueness_interprocedural: function taken as a value (make_closure) is NO
     const make_closure_captures = try arena.alloc(ir.LocalId, 0);
     const escaper_instrs = [_]ir.Instruction{
         .{ .map_init = .{ .dest = 0, .entries = &.{} } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .make_closure = .{ .dest = 3, .function = 0, .captures = make_closure_captures } },
         .{ .call_closure = .{
@@ -1376,7 +1376,7 @@ test "uniqueness_interprocedural: mixed callers — one shared, slot demotes" {
     s_modes[0] = .move;
     const caller_shared_instrs = [_]ir.Instruction{
         .{ .map_init = .{ .dest = 0, .entries = &.{} } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .move_value = .{ .dest = 3, .source = 0 } },
         .{ .call_named = .{

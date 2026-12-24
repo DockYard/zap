@@ -601,6 +601,64 @@ pub const TypeStore = struct {
         return id;
     }
 
+    /// What a value of the type `T | nil` is if it is not nil; null for any other
+    /// type.
+    pub fn optionalPayload(self: *const TypeStore, type_id: TypeId) ?TypeId {
+        if (type_id >= self.types.items.len) return null;
+        const optional_type = self.getType(type_id);
+        if (optional_type != .union_type) return null;
+
+        var nil_count: usize = 0;
+        var payload_count: usize = 0;
+        var payload_type_id: TypeId = UNKNOWN;
+        for (optional_type.union_type.members) |member_type_id| {
+            if (member_type_id == NIL) {
+                nil_count += 1;
+            } else {
+                payload_count += 1;
+                payload_type_id = member_type_id;
+            }
+        }
+
+        if (nil_count == 1 and payload_count == 1) return payload_type_id;
+        return null;
+    }
+
+    /// Whether a value of type `actual` may be nil where `expected` knows no nil.
+    /// `typeEquals` takes a union and each of its members for equal.
+    fn losesNil(self: *const TypeStore, actual: TypeId, expected: TypeId) bool {
+        if (self.optionalPayload(actual) == null) return false;
+        return switch (self.getType(expected)) {
+            .union_type => |union_type| std.mem.indexOfScalar(TypeId, union_type.members, NIL) == null,
+            .nil_type, .term_type, .never, .protocol_constraint => false,
+            else => true,
+        };
+    }
+
+    /// The type of a value that has the type `one` on one way through a branch
+    /// and the type `other` on another: what is nil on one way may be nil behind
+    /// the branch. Null if the two have no such type.
+    pub fn commonType(self: *TypeStore, one: TypeId, other: TypeId) TypeGraphError!?TypeId {
+        if (one == other) return one;
+        if (one == NIL) return self.orNil(other);
+        if (other == NIL) return self.orNil(one);
+        if (self.optionalPayload(one) == other) return one;
+        if (self.optionalPayload(other) == one) return other;
+        return null;
+    }
+
+    /// The type `type_id | nil`. Null for a type that is not known yet -- nothing
+    /// replaces the type variables in a union -- and for one without values.
+    fn orNil(self: *TypeStore, type_id: TypeId) TypeGraphError!?TypeId {
+        switch (self.getType(type_id)) {
+            .unknown, .error_type, .never => return null,
+            .union_type => |union_type| if (std.mem.indexOfScalar(TypeId, union_type.members, NIL) != null) return type_id,
+            else => if (try self.containsTypeVars(type_id)) return null,
+        }
+        const members = try self.allocator.dupe(TypeId, &.{ type_id, NIL });
+        return try self.addTypeWithOwnedTypeIds(.{ .union_type = .{ .members = members } }, members);
+    }
+
     /// `addType` for a type that holds `owned_type_ids`, a slice of the store's
     /// allocator. The slice is freed if the store has that type already.
     pub fn addTypeWithOwnedTypeIds(self: *TypeStore, typ: Type, owned_type_ids: ?[]TypeId) TypeGraphError!TypeId {
@@ -3523,25 +3581,12 @@ pub const TypeChecker = struct {
         }
     }
 
-    fn trueOptionalPayloadTypeId(self: *const TypeChecker, optional_type_id: TypeId) ?TypeId {
-        if (optional_type_id >= self.store.types.items.len) return null;
-        const optional_type = self.store.getType(optional_type_id);
-        if (optional_type != .union_type) return null;
-
-        var nil_count: usize = 0;
-        var payload_count: usize = 0;
-        var payload_type_id: TypeId = TypeStore.UNKNOWN;
-        for (optional_type.union_type.members) |member_type_id| {
-            if (member_type_id == TypeStore.NIL) {
-                nil_count += 1;
-            } else {
-                payload_count += 1;
-                payload_type_id = member_type_id;
-            }
-        }
-
-        if (nil_count == 1 and payload_count == 1) return payload_type_id;
-        return null;
+    /// The type of a branch whose ways so far have the type `joined`, with one
+    /// more of the type `way`. The first way whose type is known speaks for all,
+    /// but for nil: beside a list it says that there may be none.
+    fn typeWithWay(self: *TypeChecker, joined: TypeId, way: TypeId) TypeGraphError!TypeId {
+        if (joined == TypeStore.UNKNOWN) return way;
+        return try self.store.commonType(joined, way) orelse joined;
     }
 
     fn casePatternIsTopLevelBind(pattern: *const ast.Pattern) bool {
@@ -9970,7 +10015,8 @@ pub const TypeChecker = struct {
             // `classifyArgLiteralAdoption`, which recurses through control flow,
             // so this single call covers the plain, if-result, and case-result
             // return positions for both int and float literals.
-            const return_matches_declared = self.store.typeEqualsModuloCallable(body_type, declared_return) or
+            const return_matches_declared = (self.store.typeEqualsModuloCallable(body_type, declared_return) and
+                !self.store.losesNil(body_type, declared_return)) or
                 if (last_expr) |expr| try self.acceptsIntegerLiteralForExpectedType(expr, declared_return) else false;
             if (!return_matches_declared) {
                 const expected = try self.typeToString(declared_return);
@@ -10307,6 +10353,7 @@ pub const TypeChecker = struct {
                     try self.restoreOwnershipBindings(&ownership_before_then);
                     try self.mergeMovedOwnershipFromBranch(&then_ownership);
                     try self.mergeMovedOwnershipFromBranch(&else_ownership);
+                    if (try self.store.commonType(then_type, else_type)) |common_type| return common_type;
                     if (self.store.typeEquals(then_type, else_type)) return then_type;
                     return TypeStore.UNKNOWN;
                 }
@@ -10349,7 +10396,7 @@ pub const TypeChecker = struct {
                 }
                 var result_type: TypeId = TypeStore.UNKNOWN;
                 var has_wildcard = false;
-                const optional_payload_type = self.trueOptionalPayloadTypeId(scrutinee_type);
+                const optional_payload_type = self.store.optionalPayload(scrutinee_type);
                 var nil_excluded = false;
                 for (ce.clauses) |clause| {
                     try self.restoreOwnershipBindings(&ownership_before_clauses);
@@ -10364,9 +10411,7 @@ pub const TypeChecker = struct {
                         scrutinee_type;
                     const clause_type = try self.checkCaseClause(clause, scrutinee_type, binding_scrutinee_type, scrutinee_ownership);
                     try clause_ownerships.append(self.allocator, try self.cloneOwnershipBindings());
-                    if (result_type == TypeStore.UNKNOWN) {
-                        result_type = clause_type;
-                    }
+                    result_type = try self.typeWithWay(result_type, clause_type);
                     if (clause.guard == null and casePatternIsNilLiteral(clause.pattern)) {
                         nil_excluded = true;
                     }
@@ -10428,9 +10473,7 @@ pub const TypeChecker = struct {
                         for (clause.body) |stmt| {
                             clause_type = try self.checkStmt(stmt);
                         }
-                        if (result_type == TypeStore.NIL or result_type == TypeStore.UNKNOWN) {
-                            result_type = clause_type;
-                        }
+                        result_type = try self.typeWithWay(result_type, clause_type);
                     }
                 }
                 return result_type;
@@ -10540,9 +10583,7 @@ pub const TypeChecker = struct {
                     for (clause.body) |stmt| {
                         clause_type = try self.checkStmt(stmt);
                     }
-                    if (result_type == TypeStore.NIL or result_type == TypeStore.UNKNOWN) {
-                        result_type = clause_type;
-                    }
+                    result_type = try self.typeWithWay(result_type, clause_type);
                 }
 
                 // Re-record any body-raised error type not covered by a
@@ -17499,6 +17540,36 @@ test "typeIdMangledName preserves mixed structural graph output" {
     try std.testing.expectEqualStrings("Box_Callable_Tuple_Fn_ret_i64", mixed_name);
 }
 
+test "a branch that yields nil on one way has a type that may be nil" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var store = try TypeStore.init(alloc, &interner);
+    defer store.deinit();
+
+    const list = try store.addType(.{ .list = .{ .element = TypeStore.I64 } });
+    const list_or_nil = (try store.commonType(list, TypeStore.NIL)).?;
+    try std.testing.expectEqual(list, store.optionalPayload(list_or_nil).?);
+    for ([_][2]TypeId{
+        .{ TypeStore.NIL, list },
+        .{ list_or_nil, list },
+        .{ list, list_or_nil },
+        .{ list_or_nil, TypeStore.NIL },
+        .{ TypeStore.NIL, list_or_nil },
+    }) |ways| {
+        try std.testing.expectEqual(list_or_nil, (try store.commonType(ways[0], ways[1])).?);
+    }
+
+    // Nothing is known of a way that has no type yet or never comes back.
+    for ([_]TypeId{ TypeStore.UNKNOWN, TypeStore.NEVER, try store.freshVar() }) |unknown| {
+        try std.testing.expectEqual(@as(?TypeId, null), try store.commonType(unknown, TypeStore.NIL));
+    }
+    try std.testing.expectEqual(@as(?TypeId, null), try store.commonType(list, TypeStore.I64));
+}
+
 test "typeIdMangledName includes anonymous union member identities" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -19094,6 +19165,56 @@ fn expectTypeErrorForTest(checker: *const TypeChecker, expected_fragment: []cons
     std.debug.print("expected a diagnostic containing \"{s}\", got:\n", .{expected_fragment});
     for (checker.errors.items) |diagnostic| std.debug.print("  {s}\n", .{diagnostic.message});
     return error.TestExpectedDiagnostic;
+}
+
+test "a function that may give nil has to say so" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub struct Test {{
+        \\  pub fn numbers(seed :: i64) -> {s} {{
+        \\    case seed {{
+        \\      0 -> {s}
+        \\      _ -> {s}
+        \\    }}
+        \\  }}
+        \\}}
+    ;
+    // Whichever arm comes first.
+    inline for (.{ .{ "nil", "[seed]" }, .{ "[seed]", "nil" } }) |arms| {
+        const declared = try std.fmt.allocPrint(arena.allocator(), source, .{ "[i64] | nil", arms[0], arms[1] });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
+        const undeclared = try std.fmt.allocPrint(arena.allocator(), source, .{ "[i64]", arms[0], arms[1] });
+        try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
+    }
+}
+
+test "the value of a branch with nil in it can be used behind a check for nil" {
+    // The type of the first arm says nothing about the others.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Test {
+        \\  pub fn length(items :: [i64]) -> i64 {
+        \\    case items {
+        \\      [] -> 0
+        \\      [first | _] -> first
+        \\    }
+        \\  }
+        \\
+        \\  pub fn run(seed :: i64) -> i64 {
+        \\    maybe = case seed {
+        \\      0 -> nil
+        \\      _ -> [seed]
+        \\    }
+        \\    case maybe {
+        \\      nil -> 0
+        \\      items -> length(items)
+        \\    }
+        \\  }
+        \\}
+    );
+    try expectNoTypeErrorsForTest(checker);
 }
 
 test "where bound: a local function cannot declare bounds" {

@@ -492,7 +492,7 @@ pub const UseDefInfo = struct {
             .const_string => |cs| try info.recordDef(cs.dest, block),
             .const_bool => |cb| try info.recordDef(cb.dest, block),
             .const_atom => |ca| try info.recordDef(ca.dest, block),
-            .const_nil => |dest| try info.recordDef(dest, block),
+            .const_nil => |nil| try info.recordDef(nil.dest, block),
 
             // Local operations.
             .local_get => |lg| {
@@ -1874,7 +1874,7 @@ pub const RegionSolver = struct {
             .const_string => |cs| cs.dest,
             .const_bool => |cb| cb.dest,
             .const_atom => |ca| ca.dest,
-            .const_nil => |dest| dest,
+            .const_nil => |nil| nil.dest,
             .local_get => |lg| lg.dest,
             .local_set => |ls| ls.dest,
             .param_get => |pg| pg.dest,

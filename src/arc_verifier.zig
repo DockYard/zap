@@ -2993,7 +2993,7 @@ test "arc_verifier: uniqueness rejects unchecked Map.put on parked receiver" {
     arg_modes[2] = .borrow;
     const instrs = [_]ir.Instruction{
         .{ .map_init = .{ .dest = 0, .entries = &.{} } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .const_int = .{ .dest = 3, .value = 0 } },
         .{ .const_int = .{ .dest = 4, .value = 0 } },

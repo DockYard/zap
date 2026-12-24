@@ -1228,7 +1228,7 @@ pub const Instruction = union(enum) {
     const_string: ConstString,
     const_bool: ConstBool,
     const_atom: ConstAtom,
-    const_nil: LocalId,
+    const_nil: ConstNil,
 
     // Locals
     local_get: LocalGet,
@@ -1457,7 +1457,6 @@ fn cloneInstruction(allocator: std.mem.Allocator, instruction: Instruction) Clon
             .payload_type = try cloneZigType(allocator, value.payload_type),
         } },
         .const_bool,
-        .const_nil,
         .local_get,
         .local_set,
         .move_value,
@@ -1796,6 +1795,10 @@ fn cloneInstruction(allocator: std.mem.Allocator, instruction: Instruction) Clon
         .typed_undef => |value| .{ .typed_undef = .{
             .dest = value.dest,
             .ty = try cloneZigType(allocator, value.ty),
+        } },
+        .const_nil => |value| .{ .const_nil = .{
+            .dest = value.dest,
+            .optional_type = if (value.optional_type) |optional_type| try cloneZigType(allocator, optional_type) else null,
         } },
         .phi => |value| .{ .phi = .{
             .dest = value.dest,
@@ -3000,6 +3003,14 @@ pub const NumericWiden = struct {
     dest: LocalId,
     source: LocalId,
     dest_type: ZigType,
+};
+
+/// Nil. With `optional_type` it is the nil of that type, for a place where it
+/// meets a value of the type that is there: a list is an optional pointer for
+/// the backend, and beside one a nil without a type becomes an empty list.
+pub const ConstNil = struct {
+    dest: LocalId,
+    optional_type: ?ZigType = null,
 };
 
 /// Payload for the `.typed_undef` instruction. Lowers to `@as(ty, undefined)`
@@ -4970,7 +4981,7 @@ pub fn aliasEdge(instruction: Instruction) ?AliasEdge {
 
 /// The locals of `stream` that hold a closure made there over a value that has
 /// to be released, or the pair in which such a closure leaves a branch
-/// (`IrBuilder.LeavingClosures`). `make_closure` lends the value to the
+/// (`IrBuilder.BranchResults`). `make_closure` lends the value to the
 /// closure's environment and the frame goes on owning it, so such a closure is
 /// good only while the frame that made it lives. `needsRelease` tells which
 /// captured locals hold such a value.
@@ -5789,7 +5800,7 @@ pub fn primaryDefinedLocal(instr: *const Instruction) ?LocalId {
         .const_string => |x| x.dest,
         .const_bool => |x| x.dest,
         .const_atom => |x| x.dest,
-        .const_nil => |dest| dest,
+        .const_nil => |nil| nil.dest,
         .local_get => |x| x.dest,
         .local_set => |x| x.dest,
         .move_value => |x| x.dest,
@@ -7120,24 +7131,7 @@ pub const IrBuilder = struct {
 
     fn trueOptionalPayloadTypeId(self: *const IrBuilder, optional_type_id: types_mod.TypeId) ?types_mod.TypeId {
         const store = self.type_store orelse return null;
-        if (optional_type_id >= store.types.items.len) return null;
-        const optional_type = store.types.items[optional_type_id];
-        if (optional_type != .union_type) return null;
-
-        var nil_count: usize = 0;
-        var payload_count: usize = 0;
-        var payload_type_id: types_mod.TypeId = types_mod.TypeStore.UNKNOWN;
-        for (optional_type.union_type.members) |member_type_id| {
-            if (member_type_id == types_mod.TypeStore.NIL) {
-                nil_count += 1;
-            } else {
-                payload_count += 1;
-                payload_type_id = member_type_id;
-            }
-        }
-
-        if (nil_count == 1 and payload_count == 1) return payload_type_id;
-        return null;
+        return store.optionalPayload(optional_type_id);
     }
 
     fn trueOptionalPayloadTypeIdForLocal(self: *const IrBuilder, local: LocalId) ?types_mod.TypeId {
@@ -10692,7 +10686,7 @@ pub const IrBuilder = struct {
                 }
             },
             .nil => {
-                try self.current_instrs.append(self.allocator, .{ .const_nil = branch_local });
+                try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = branch_local } });
                 try self.known_local_types.put(branch_local, .nil);
                 try self.local_hir_types.put(branch_local, types_mod.TypeStore.NIL);
             },
@@ -13170,7 +13164,7 @@ pub const IrBuilder = struct {
             },
             .nil => {
                 try self.current_instrs.append(self.allocator, .{
-                    .const_nil = default_local,
+                    .const_nil = .{ .dest = default_local },
                 });
             },
             else => {
@@ -13246,7 +13240,7 @@ pub const IrBuilder = struct {
                     .bool_val => |v| try self.current_instrs.append(self.allocator, .{
                         .const_bool = .{ .dest = lit_local, .value = v },
                     }),
-                    .nil => try self.current_instrs.append(self.allocator, .{ .const_nil = lit_local }),
+                    .nil => try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = lit_local } }),
                     else => unreachable,
                 }
                 const cmp_local = self.next_local;
@@ -14302,7 +14296,8 @@ pub const IrBuilder = struct {
     /// joined result type so every arm yields the SAME concrete type to the
     /// multi-arm branch merge (see the call site in `emitRescueArmBody`).
     ///
-    /// The only tail shapes that need coercion are bare integer/float literals,
+    /// The tail shapes that need coercion are a nil beside a value, which is the
+    /// nil of the joined type (`BranchResults`), and bare integer/float literals,
     /// which the `int_lit`/`float_lit` lowering emits UNTYPED (a
     /// `comptime_int`/`comptime_float`) for the default `i64`/`f64`. Such a
     /// comptime-only value cannot flow across the runtime arm-vs-arm `condbr`
@@ -14343,6 +14338,13 @@ pub const IrBuilder = struct {
             return tail;
         }
         const joined_zig = try typeIdToZigTypeWithStore(joined_type, self.type_store);
+        if (joined_zig == .optional) {
+            const tail_type = self.known_local_types.get(tail) orelse return tail;
+            if (tail_type != .nil) return tail;
+            const typed_nil = self.newLocal();
+            try target.append(self.allocator, .{ .const_nil = .{ .dest = typed_nil, .optional_type = joined_zig } });
+            return typed_nil;
+        }
 
         // Always emit the `@as(<joined>, tail)` when the join is a concrete
         // numeric type — do NOT short-circuit on the tail's TRACKED
@@ -18022,20 +18024,22 @@ pub const IrBuilder = struct {
         try self.propagateOwnedTransfersThroughLocalGets(self.current_instrs.items);
         const lowered = try self.current_instrs.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(lowered);
-        var leaving_closures = LeavingClosures{ .builder = self };
-        defer leaving_closures.made.deinit(self.allocator);
-        const finished = try leaving_closures.rewriteStream(lowered) orelse return lowered;
+        var branch_results = BranchResults{ .builder = self };
+        defer branch_results.closures.deinit(self.allocator);
+        const finished = try branch_results.rewriteStream(lowered) orelse return lowered;
         self.allocator.free(lowered);
         return finished;
     }
 
-    /// Keeps the values alive that a closure refers to when it leaves the arm of
-    /// a branch in which it was made.
+    /// Settles what the arms of the branches in a function hand over, once all of
+    /// the function is lowered.
     ///
-    /// `make_closure` lends the captured values to the closure's environment and
-    /// the frame goes on owning them. An arm releases what it owns at its end,
-    /// so it has to hand those values out together with the closure. Behind the
-    /// branch the frame takes the closure out again and owns the values:
+    /// A closure that leaves the arm in which it was made keeps the values alive
+    /// that it refers to. `make_closure` lends the captured values to the
+    /// closure's environment and the frame goes on owning them. An arm releases
+    /// what it owns at its end, so it has to hand those values out together with
+    /// the closure. Behind the branch the frame takes the closure out again and
+    /// owns the values:
     ///
     ///     pair = case_block { ...; made = tuple_init(closure, captured)
     ///                              case_break(made) }
@@ -18044,26 +18048,35 @@ pub const IrBuilder = struct {
     ///
     /// The other ways through such a branch do not get to its end, or leave the
     /// same closure: every closure that captures something has a type of its own.
-    const LeavingClosures = struct {
+    ///
+    /// A nil that leaves an arm becomes the nil of what the branch yields. The
+    /// backend finds one type for the values that meet behind a branch, and it
+    /// has a list as an optional pointer. Beside one, a nil without a type is the
+    /// null of that pointer, an empty list.
+    const BranchResults = struct {
         builder: *IrBuilder,
         /// The locals that hold a closure which refers to counted values of the
         /// frame, each with the locals that own these values.
-        made: std.AutoHashMapUnmanaged(LocalId, []const LocalId) = .empty,
+        closures: std.AutoHashMapUnmanaged(LocalId, []const LocalId) = .empty,
 
-        fn rewriteStream(self: *LeavingClosures, stream: []const Instruction) std.mem.Allocator.Error!?[]const Instruction {
+        fn rewriteStream(self: *BranchResults, stream: []const Instruction) TypeWalkError!?[]const Instruction {
             const allocator = self.builder.allocator;
             var rewritten: std.ArrayListUnmanaged(Instruction) = .empty;
             errdefer rewritten.deinit(allocator);
             for (stream, 0..) |*original, index| {
-                const with_children = try mapChildStreams(allocator, original, self, rewriteChildStream);
-                var instruction = with_children orelse original.*;
-                var ways = WaysOut{ .closures = self };
-                try ways.pairClosures(&instruction);
-                const changed = with_children != null or ways.captured != null;
+                var instruction = original.*;
+                // From the outside in: an arm that is a branch itself learns what
+                // it has to yield. A closure leaves from the inside out.
+                const has_typed_nils = try self.typeNils(&instruction);
+                const with_children = try mapChildStreams(allocator, &instruction, self, rewriteChildStream);
+                if (with_children) |with_rewritten_children| instruction = with_rewritten_children;
+                const closure = try self.pairClosure(&instruction);
+
+                const changed = has_typed_nils or with_children != null or closure != null;
                 if (changed and rewritten.items.len == 0) try rewritten.appendSlice(allocator, stream[0..index]);
                 if (changed or rewritten.items.len != 0) try rewritten.append(allocator, instruction);
-                if (ways.captured) |captured| {
-                    try self.takeOut(&rewritten, ways.pair.?, ways.dest.?, captured);
+                if (closure) |left| {
+                    try self.takeOut(&rewritten, left);
                 } else {
                     try self.follow(instruction);
                 }
@@ -18072,14 +18085,14 @@ pub const IrBuilder = struct {
             return try rewritten.toOwnedSlice(allocator);
         }
 
-        fn rewriteChildStream(self: *LeavingClosures, child: ChildStream) std.mem.Allocator.Error!?[]const Instruction {
+        fn rewriteChildStream(self: *BranchResults, child: ChildStream) TypeWalkError!?[]const Instruction {
             return self.rewriteStream(child.stream);
         }
 
-        fn follow(self: *LeavingClosures, instruction: Instruction) !void {
+        fn follow(self: *BranchResults, instruction: Instruction) !void {
             const allocator = self.builder.allocator;
             if (aliasEdge(instruction)) |alias| {
-                if (self.made.get(alias.source)) |captured| try self.made.put(allocator, alias.dest, captured);
+                if (self.closures.get(alias.source)) |captured| try self.closures.put(allocator, alias.dest, captured);
                 return;
             }
             if (instruction != .make_closure) return;
@@ -18090,127 +18103,194 @@ pub const IrBuilder = struct {
                 if (self.builder.isArcManagedLocal(capture)) try counted.append(allocator, capture);
             }
             if (counted.items.len == 0) return;
-            try self.made.put(allocator, make_closure.dest, try counted.toOwnedSlice(allocator));
+            try self.closures.put(allocator, make_closure.dest, try counted.toOwnedSlice(allocator));
         }
 
-        /// Behind the branch that leaves `pair`: the closure under the name that
-        /// the branch had for it, and a new owner for each value it refers to.
-        fn takeOut(
-            self: *LeavingClosures,
-            stream: *std.ArrayListUnmanaged(Instruction),
+        /// A closure that a branch hands over in a pair with what it refers to.
+        const LeavingClosure = struct {
             pair: LocalId,
             closure: LocalId,
             captured: []const LocalId,
-        ) !void {
+        };
+
+        /// Lets the ways that leave such a closure leave a pair, and `branch` with
+        /// them.
+        fn pairClosure(self: *BranchResults, branch: *Instruction) !?LeavingClosure {
+            if (self.closures.count() == 0) return null;
+            const dest = branchDest(branch) orelse return null;
+            var pairs = ClosurePairs{ .results = self };
+            var ways = WaysOut(ClosurePairs){ .allocator = self.builder.allocator, .results = &pairs };
+            try ways.rewrite(branch);
+            const captured = pairs.captured orelse return null;
+            const left: LeavingClosure = .{ .pair = self.builder.newLocal(), .closure = dest.*, .captured = captured };
+            dest.* = left.pair;
+            return left;
+        }
+
+        const ClosurePairs = struct {
+            results: *BranchResults,
+            /// What the closure refers to that one of the ways leaves.
+            captured: ?[]const LocalId = null,
+
+            fn replacement(self: *ClosurePairs, _: []const Instruction, result: LocalId) !?Instruction {
+                const captured = self.results.closures.get(result) orelse return null;
+                const builder = self.results.builder;
+                if (self.captured == null) self.captured = captured;
+                const elements = try std.mem.concat(builder.allocator, LocalId, &.{ &.{result}, captured });
+                return .{ .tuple_init = .{ .dest = builder.newLocal(), .elements = elements } };
+            }
+        };
+
+        /// Behind the branch that leaves a pair: the closure under the name that
+        /// the branch had for it, and a new owner for each value it refers to.
+        fn takeOut(self: *BranchResults, stream: *std.ArrayListUnmanaged(Instruction), left: LeavingClosure) !void {
             const builder = self.builder;
-            try stream.append(builder.allocator, .{ .index_get = .{ .dest = closure, .object = pair, .index = 0 } });
-            const owners = try builder.allocator.alloc(LocalId, captured.len);
+            try stream.append(builder.allocator, .{ .index_get = .{ .dest = left.closure, .object = left.pair, .index = 0 } });
+            const owners = try builder.allocator.alloc(LocalId, left.captured.len);
             // Nothing releases the pair, so each owner takes a reference over.
-            for (captured, owners, 1..) |inner, *owner, index| {
+            for (left.captured, owners, 1..) |inner, *owner, index| {
                 owner.* = try builder.newLocalLike(inner);
-                try stream.append(builder.allocator, .{ .index_get = .{ .dest = owner.*, .object = pair, .index = @intCast(index) } });
+                try stream.append(builder.allocator, .{ .index_get = .{ .dest = owner.*, .object = left.pair, .index = @intCast(index) } });
             }
-            try self.made.put(builder.allocator, closure, owners);
+            try self.closures.put(builder.allocator, left.closure, owners);
         }
+
+        /// Gives the nils that leave `branch` the type of its value, if that may
+        /// be nil. Returns whether there are any.
+        fn typeNils(self: *BranchResults, branch: *Instruction) !bool {
+            const builder = self.builder;
+            const dest = branchDest(branch) orelse return false;
+            const type_id = builder.local_hir_types.get(dest.*) orelse return false;
+            if (builder.trueOptionalPayloadTypeId(type_id) == null) return false;
+            const zig_type = try typeIdToZigTypeWithStore(type_id, builder.type_store);
+            if (zig_type != .optional or zig_type.optional.* == .any) return false;
+            var nils = TypedNils{ .builder = builder, .type_id = type_id, .zig_type = zig_type };
+            var ways = WaysOut(TypedNils){ .allocator = builder.allocator, .results = &nils };
+            try ways.rewrite(branch);
+            return ways.changed;
+        }
+
+        const TypedNils = struct {
+            builder: *IrBuilder,
+            type_id: types_mod.TypeId,
+            zig_type: ZigType,
+
+            fn replacement(self: *TypedNils, stream: []const Instruction, result: LocalId) !?Instruction {
+                // A block that ends with nil is one too, and so is the result of
+                // a function that returns `Nil`.
+                if (self.builder.local_hir_types.get(result) != types_mod.TypeStore.NIL) return null;
+                for (stream) |*instruction| {
+                    if (primaryDefinedLocal(instruction) != result or !isBranch(instruction.*)) continue;
+                    // Its own arms have to yield that type.
+                    try self.builder.local_hir_types.put(result, self.type_id);
+                    try self.builder.known_local_types.put(result, self.zig_type);
+                    return null;
+                }
+                return .{ .const_nil = .{ .dest = self.builder.newLocal(), .optional_type = self.zig_type } };
+            }
+        };
     };
 
-    /// The ways out of one branch, for `LeavingClosures`.
-    const WaysOut = struct {
-        closures: *LeavingClosures,
-        /// What the closure refers to that one of the ways leaves.
-        captured: ?[]const LocalId = null,
-        /// The new `dest` of the branch, and the one that it had.
-        pair: ?LocalId = null,
-        dest: ?LocalId = null,
+    fn isBranch(instruction: Instruction) bool {
+        return switch (instruction) {
+            .if_expr, .switch_literal, .case_block => true,
+            else => false,
+        };
+    }
 
-        /// Lets the ways that leave such a closure leave a pair, and the branch
-        /// with them.
-        fn pairClosures(self: *WaysOut, branch: *Instruction) !void {
-            const allocator = self.closures.builder.allocator;
-            if (self.closures.made.count() == 0) return;
-            const dest: *LocalId = switch (branch.*) {
-                .if_expr => |*x| blk: {
-                    try self.leaveArm(&x.then_instrs, &x.then_result);
-                    try self.leaveArm(&x.else_instrs, &x.else_result);
-                    break :blk &x.dest;
-                },
-                .switch_literal => |*x| blk: {
-                    const cases = try allocator.dupe(LitCase, x.cases);
-                    for (cases) |*case| try self.leaveArm(&case.body_instrs, &case.result);
-                    x.cases = cases;
-                    try self.leaveArm(&x.default_instrs, &x.default_result);
-                    break :blk &x.dest;
-                },
-                .case_block => |*x| blk: {
-                    if (try self.leaveByBreak(x.pre_instrs)) |stream| x.pre_instrs = stream;
-                    const arms = try allocator.dupe(IrCaseArm, x.arms);
-                    for (arms) |*arm| {
-                        if (try self.leaveByBreak(arm.cond_instrs)) |stream| arm.cond_instrs = stream;
-                        if (try self.leaveByBreak(arm.body_instrs)) |stream| arm.body_instrs = stream;
-                        try self.leaveArm(&arm.body_instrs, &arm.result);
+    /// Where `branch` says which local takes what its arms hand over; null if it
+    /// is none.
+    fn branchDest(branch: *Instruction) ?*LocalId {
+        return switch (branch.*) {
+            .if_expr => |*x| &x.dest,
+            .switch_literal => |*x| &x.dest,
+            .case_block => |*x| &x.dest,
+            else => null,
+        };
+    }
+
+    /// The ways out of one branch. `results.replacement` makes what a way hands
+    /// over instead of `result`, which the instructions of the way have made, or
+    /// returns null to leave it as it is.
+    fn WaysOut(comptime Results: type) type {
+        return struct {
+            const Self = @This();
+
+            allocator: std.mem.Allocator,
+            results: *Results,
+            changed: bool = false,
+
+            fn rewrite(self: *Self, branch: *Instruction) !void {
+                switch (branch.*) {
+                    .if_expr => |*x| {
+                        try self.leaveArm(&x.then_instrs, &x.then_result);
+                        try self.leaveArm(&x.else_instrs, &x.else_result);
+                    },
+                    .switch_literal => |*x| {
+                        const cases = try self.allocator.dupe(LitCase, x.cases);
+                        for (cases) |*case| try self.leaveArm(&case.body_instrs, &case.result);
+                        x.cases = cases;
+                        try self.leaveArm(&x.default_instrs, &x.default_result);
+                    },
+                    .case_block => |*x| {
+                        if (try self.leaveByBreak(x.pre_instrs)) |stream| x.pre_instrs = stream;
+                        const arms = try self.allocator.dupe(IrCaseArm, x.arms);
+                        for (arms) |*arm| {
+                            if (try self.leaveByBreak(arm.cond_instrs)) |stream| arm.cond_instrs = stream;
+                            if (try self.leaveByBreak(arm.body_instrs)) |stream| arm.body_instrs = stream;
+                            try self.leaveArm(&arm.body_instrs, &arm.result);
+                        }
+                        x.arms = arms;
+                        if (try self.leaveByBreak(x.default_instrs)) |stream| x.default_instrs = stream;
+                        try self.leaveArm(&x.default_instrs, &x.default_result);
+                    },
+                    else => {},
+                }
+            }
+
+            fn leaveArm(self: *Self, stream: *[]const Instruction, result: *?LocalId) !void {
+                const replacement = try self.results.replacement(stream.*, result.* orelse return) orelse return;
+                stream.* = try std.mem.concat(self.allocator, Instruction, &.{ stream.*, &.{replacement} });
+                result.* = primaryDefinedLocal(&replacement);
+                self.changed = true;
+            }
+
+            /// Rewrites the `case_break`s that leave the `case_block`, not those of
+            /// a `case_block` inside of it.
+            fn leaveByBreak(self: *Self, stream: []const Instruction) std.mem.Allocator.Error!?[]const Instruction {
+                var rewritten: std.ArrayListUnmanaged(Instruction) = .empty;
+                errdefer rewritten.deinit(self.allocator);
+                for (stream, 0..) |*original, index| {
+                    const replacement: ?Instruction = if (original.* == .case_break and original.case_break.value != null)
+                        try self.results.replacement(stream[0..index], original.case_break.value.?)
+                    else
+                        null;
+                    const with_children = if (original.* == .case_block)
+                        null
+                    else
+                        try mapChildStreams(self.allocator, original, self, leaveChildByBreak);
+                    if (replacement == null and with_children == null) {
+                        if (rewritten.items.len != 0) try rewritten.append(self.allocator, original.*);
+                        continue;
                     }
-                    x.arms = arms;
-                    if (try self.leaveByBreak(x.default_instrs)) |stream| x.default_instrs = stream;
-                    try self.leaveArm(&x.default_instrs, &x.default_result);
-                    break :blk &x.dest;
-                },
-                else => return,
-            };
-            if (self.captured == null) return;
-            self.dest = dest.*;
-            self.pair = self.closures.builder.newLocal();
-            dest.* = self.pair.?;
-        }
-
-        fn leaveArm(self: *WaysOut, stream: *[]const Instruction, result: *?LocalId) !void {
-            const make_pair = try self.pairFor(result.* orelse return) orelse return;
-            stream.* = try std.mem.concat(self.closures.builder.allocator, Instruction, &.{ stream.*, &.{make_pair} });
-            result.* = make_pair.tuple_init.dest;
-        }
-
-        /// Rewrites the `case_break`s that leave the `case_block`, not those of
-        /// a `case_block` inside of it.
-        fn leaveByBreak(self: *WaysOut, stream: []const Instruction) std.mem.Allocator.Error!?[]const Instruction {
-            const allocator = self.closures.builder.allocator;
-            var rewritten: std.ArrayListUnmanaged(Instruction) = .empty;
-            errdefer rewritten.deinit(allocator);
-            for (stream, 0..) |*original, index| {
-                const make_pair: ?Instruction = if (original.* == .case_break and original.case_break.value != null)
-                    try self.pairFor(original.case_break.value.?)
-                else
-                    null;
-                const with_children = if (original.* == .case_block)
-                    null
-                else
-                    try mapChildStreams(allocator, original, self, leaveChildByBreak);
-                if (make_pair == null and with_children == null) {
-                    if (rewritten.items.len != 0) try rewritten.append(allocator, original.*);
-                    continue;
+                    if (rewritten.items.len == 0) try rewritten.appendSlice(self.allocator, stream[0..index]);
+                    if (replacement) |instruction| {
+                        try rewritten.append(self.allocator, instruction);
+                        try rewritten.append(self.allocator, .{ .case_break = .{ .value = primaryDefinedLocal(&instruction) } });
+                    } else {
+                        try rewritten.append(self.allocator, with_children.?);
+                    }
                 }
-                if (rewritten.items.len == 0) try rewritten.appendSlice(allocator, stream[0..index]);
-                if (make_pair) |tuple_init| {
-                    try rewritten.append(allocator, tuple_init);
-                    try rewritten.append(allocator, .{ .case_break = .{ .value = tuple_init.tuple_init.dest } });
-                } else {
-                    try rewritten.append(allocator, with_children.?);
-                }
+                if (rewritten.items.len == 0) return null;
+                self.changed = true;
+                return try rewritten.toOwnedSlice(self.allocator);
             }
-            if (rewritten.items.len == 0) return null;
-            return try rewritten.toOwnedSlice(allocator);
-        }
 
-        fn leaveChildByBreak(self: *WaysOut, child: ChildStream) std.mem.Allocator.Error!?[]const Instruction {
-            return self.leaveByBreak(child.stream);
-        }
-
-        fn pairFor(self: *WaysOut, result: LocalId) !?Instruction {
-            const captured = self.closures.made.get(result) orelse return null;
-            const builder = self.closures.builder;
-            if (self.captured == null) self.captured = captured;
-            const elements = try std.mem.concat(builder.allocator, LocalId, &.{ &.{result}, captured });
-            return .{ .tuple_init = .{ .dest = builder.newLocal(), .elements = elements } };
-        }
-    };
+            fn leaveChildByBreak(self: *Self, child: ChildStream) std.mem.Allocator.Error!?[]const Instruction {
+                return self.leaveByBreak(child.stream);
+            }
+        };
+    }
 
     fn newLocal(self: *IrBuilder) LocalId {
         defer self.next_local += 1;
@@ -19964,7 +20044,7 @@ pub const IrBuilder = struct {
                 try self.known_local_types.put(dest, .bool_type);
             },
             .nil_lit => {
-                try self.current_instrs.append(self.allocator, .{ .const_nil = dest });
+                try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = dest } });
                 try self.known_local_types.put(dest, .nil);
             },
             .local_get => |idx| {
@@ -20802,7 +20882,7 @@ pub const IrBuilder = struct {
                         .local_set = .{ .dest = dest, .value = ll },
                     });
                 } else {
-                    try self.current_instrs.append(self.allocator, .{ .const_nil = dest });
+                    try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = dest } });
                 }
             },
             .struct_init => |si| {
@@ -20990,7 +21070,7 @@ pub const IrBuilder = struct {
                         if (union_has_payload_variant) {
                             const void_payload_local = self.next_local;
                             self.next_local += 1;
-                            try self.current_instrs.append(self.allocator, .{ .const_nil = void_payload_local });
+                            try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = void_payload_local } });
                             try self.current_instrs.append(self.allocator, .{
                                 .union_init = .{
                                     .dest = dest,
@@ -21264,7 +21344,7 @@ pub const IrBuilder = struct {
                     .span = expr.span,
                     .help = "this is a compiler bug: HIR must lower pattern matches to `case` before IR is built",
                 });
-                try self.current_instrs.append(self.allocator, .{ .const_nil = dest });
+                try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = dest } });
             },
         }
 
@@ -26736,7 +26816,7 @@ test "P4J2 function record append rollback frees owned construction fields" {
     };
 
     const instructions = try alloc.alloc(Instruction, 1);
-    instructions[0] = .{ .const_nil = 0 };
+    instructions[0] = .{ .const_nil = .{ .dest = 0 } };
     const body = try alloc.alloc(Block, 1);
     body[0] = .{ .label = 0, .instructions = instructions };
 
@@ -29271,6 +29351,45 @@ test "what a call through a box returns in a tuple has an owner" {
     try std.testing.expectEqual(OwnershipClass.owned, owner);
 }
 
+test "a nil that leaves an arm is the nil of what the branch yields" {
+    // Without a type it would be the null of the list beside it, an empty list.
+    // The same for a nil under a name.
+    const source =
+        \\pub struct Shelf {
+        \\  pub fn numbers(seed :: i64) -> [i64] | nil {
+        \\    nothing = nil
+        \\    found = case seed {
+        \\      0 -> nil
+        \\      1 -> nothing
+        \\      _ -> [seed]
+        \\    }
+        \\    found
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const TypedNils = struct {
+        count: usize = 0,
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            if (instruction.* != .const_nil) return;
+            const optional_type = instruction.const_nil.optional_type orelse return;
+            if (optional_type == .optional and optional_type.optional.* == .list) self.count += 1;
+        }
+    };
+    var typed_nils = TypedNils{};
+    try forEachInstruction(alloc, &program.functions[0], &typed_nils, TypedNils.visit);
+    try std.testing.expectEqual(@as(usize, 2), typed_nils.count);
+}
+
 test "protocol_dispatch Nil return leaves destination ownership trivial" {
     // Regression for `Enumerable.dispose/1`: protocol dispatch carries both a
     // Zig ABI return type and HIR ownership metadata. A method returning `Nil`
@@ -29601,9 +29720,9 @@ test "forEachChildStream yields union_switch.else_instrs after the cases when ha
     // prong. The enumerator MUST yield every case body (in order) and then
     // the else prong — the exact region every consumer historically
     // skipped (audit findings arc-*--01 / uniqueness--01).
-    const case0_body = [_]Instruction{.{ .const_nil = 10 }};
-    const case1_body = [_]Instruction{ .{ .const_nil = 11 }, .{ .const_nil = 12 } };
-    const else_body = [_]Instruction{.{ .const_nil = 13 }};
+    const case0_body = [_]Instruction{.{ .const_nil = .{ .dest = 10 } }};
+    const case1_body = [_]Instruction{ .{ .const_nil = .{ .dest = 11 } }, .{ .const_nil = .{ .dest = 12 } } };
+    const else_body = [_]Instruction{.{ .const_nil = .{ .dest = 13 } }};
 
     const cases = [_]UnionCase{
         .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body },
@@ -29645,7 +29764,7 @@ test "forEachChildStream yields union_switch.else_instrs after the cases when ha
 }
 
 test "forEachChildStream omits union_switch.else_instrs when has_else is false" {
-    const case0_body = [_]Instruction{.{ .const_nil = 10 }};
+    const case0_body = [_]Instruction{.{ .const_nil = .{ .dest = 10 } }};
     const cases = [_]UnionCase{
         .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body },
     };
@@ -29676,15 +29795,15 @@ test "countInstructionRecords counts every instruction including the union_switc
     // Total instruction count = 1 (scrutinee) + 1 (union_switch) + 1
     // (case A body) + 2 (case B body) + 1 (else body) = 6. A walker that
     // skipped else_instrs would count 5 and desync.
-    const case0_body = [_]Instruction{.{ .const_nil = 10 }};
-    const case1_body = [_]Instruction{ .{ .const_nil = 11 }, .{ .const_nil = 12 } };
-    const else_body = [_]Instruction{.{ .const_nil = 13 }};
+    const case0_body = [_]Instruction{.{ .const_nil = .{ .dest = 10 } }};
+    const case1_body = [_]Instruction{ .{ .const_nil = .{ .dest = 11 } }, .{ .const_nil = .{ .dest = 12 } } };
+    const else_body = [_]Instruction{.{ .const_nil = .{ .dest = 13 } }};
     const cases = [_]UnionCase{
         .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body },
         .{ .variant_name = "B", .field_bindings = &.{}, .body_instrs = &case1_body },
     };
     const block_instrs = [_]Instruction{
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .union_switch = .{
             .dest = 0,
             .scrutinee = 1,
@@ -29723,7 +29842,7 @@ test "forEachInstruction handles 16k nested child streams without native recursi
     const allocator = std.testing.allocator;
     const depth: usize = 16 * 1024;
 
-    const instructions = try buildDeepGuardInstructionStream(allocator, depth, .{ .const_nil = @intCast(depth) });
+    const instructions = try buildDeepGuardInstructionStream(allocator, depth, .{ .const_nil = .{ .dest = @intCast(depth) } });
     defer allocator.free(instructions);
 
     const blocks = [_]Block{.{ .label = 0, .instructions = instructions[0..1] }};
@@ -29822,15 +29941,15 @@ test "streamAtPath navigates into a case_block arm body rather than the top-leve
     // block with instr_index=1 (the perceus-region--02 bug) would grab the
     // case_block itself; the path-walking resolver must reach the arm body.
     const arm0_body = [_]Instruction{
-        .{ .const_nil = 20 },
+        .{ .const_nil = .{ .dest = 20 } },
         .{ .tuple_init = .{ .dest = 21, .elements = &.{} } },
     };
-    const default_body = [_]Instruction{.{ .const_nil = 30 }};
+    const default_body = [_]Instruction{.{ .const_nil = .{ .dest = 30 } }};
     const arms = [_]IrCaseArm{
         .{ .cond_instrs = &.{}, .condition = 0, .body_instrs = &arm0_body, .result = null },
     };
     const block_instrs = [_]Instruction{
-        .{ .const_nil = 2 },
+        .{ .const_nil = .{ .dest = 2 } },
         .{ .case_block = .{
             .dest = 0,
             .pre_instrs = &.{},
@@ -29856,12 +29975,12 @@ test "instructionAtPath rejects an out-of-range nested index instead of mis-inde
     // The nested arm body has length 1, but the recorded instr_index is 5.
     // The resolver must return null (coordinate does not match the IR
     // shape), NOT silently fall back to the top-level block.
-    const arm0_body = [_]Instruction{.{ .const_nil = 20 }};
+    const arm0_body = [_]Instruction{.{ .const_nil = .{ .dest = 20 } }};
     const arms = [_]IrCaseArm{
         .{ .cond_instrs = &.{}, .condition = 0, .body_instrs = &arm0_body, .result = null },
     };
     const block_instrs = [_]Instruction{
-        .{ .const_nil = 2 },
+        .{ .const_nil = .{ .dest = 2 } },
         .{ .case_block = .{
             .dest = 0,
             .pre_instrs = &.{},
@@ -29877,8 +29996,8 @@ test "instructionAtPath rejects an out-of-range nested index instead of mis-inde
 }
 
 test "childStreamAtSlot resolves union_switch.else_instrs only when has_else" {
-    const case0_body = [_]Instruction{.{ .const_nil = 10 }};
-    const else_body = [_]Instruction{ .{ .const_nil = 11 }, .{ .const_nil = 12 } };
+    const case0_body = [_]Instruction{.{ .const_nil = .{ .dest = 10 } }};
+    const else_body = [_]Instruction{ .{ .const_nil = .{ .dest = 11 } }, .{ .const_nil = .{ .dest = 12 } } };
     const cases = [_]UnionCase{
         .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body },
     };
@@ -29918,7 +30037,7 @@ test "InstructionIdentity survives a stream mutation between coordinate capture 
     // coordinate is stale), and the fingerprint comparison detects the
     // drift. Re-resolving the SHIFTED position matches the fingerprint.
     const original = [_]Instruction{
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .tuple_init = .{ .dest = 42, .elements = &.{} } },
     };
     const captured_index: u32 = 1;
@@ -29931,7 +30050,7 @@ test "InstructionIdentity survives a stream mutation between coordinate capture 
     const mutated = [_]Instruction{
         .{ .release = .{ .value = 7 } },
         .{ .release = .{ .value = 8 } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .tuple_init = .{ .dest = 42, .elements = &.{} } },
     };
 
@@ -33026,11 +33145,11 @@ const Task474BinaryArtifacts = struct {
                     &context.overflow,
                 );
             },
-            .const_nil => |destination| task474RecordArtifact(
+            .const_nil => |nil| task474RecordArtifact(
                 LocalId,
                 &context.definition_destinations,
                 &context.definition_destination_count,
-                destination,
+                nil.dest,
                 &context.overflow,
             ),
             inline else => |payload| {

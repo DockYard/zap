@@ -7484,7 +7484,7 @@ test "arc_ownership: emits move_value for local_get whose dest's only use is a l
 
     const instrs = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .local_get = .{ .dest = 2, .source = 0 } },
         .{ .list_cons = .{ .dest = 3, .head = 2, .tail = 1 } },
         .{ .ret = .{ .value = null } },
@@ -9361,7 +9361,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites leaves Map.put unchanged wh
     arg_modes[2] = .borrow;
     const instrs = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
         .{ .map_init = .{ .dest = 0, .entries = &.{} } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .const_int = .{ .dest = 3, .value = 0 } },
         .{ .const_int = .{ .dest = 4, .value = 0 } },
@@ -11170,7 +11170,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses share dest with inte
         .{ .param_get = .{ .dest = 0, .index = 0 } },
         .{ .share_value = .{ .dest = 1, .source = 0 } },
         .{ .retain = .{ .value = 1, .kind = .normal } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .call_named = .{
             .dest = 2,
             .name = "Mod__target__1",

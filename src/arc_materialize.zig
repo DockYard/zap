@@ -1513,7 +1513,7 @@ test "materializeAnalysisArcOps emits refcount ops under REFCOUNT_V1" {
 test "resolveAnchorIndex re-locates a shifted anchor by fingerprint" {
     // Anchor: a tuple_init defining local 42, recorded at index 1.
     const recorded = [_]ir.Instruction{
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .tuple_init = .{ .dest = 42, .elements = &.{} } },
         .{ .ret = .{ .value = 42 } },
     };
@@ -1528,7 +1528,7 @@ test "resolveAnchorIndex re-locates a shifted anchor by fingerprint" {
     const mutated = [_]ir.Instruction{
         .{ .release = .{ .value = 7 } },
         .{ .release = .{ .value = 8 } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .tuple_init = .{ .dest = 42, .elements = &.{} } },
         .{ .ret = .{ .value = 42 } },
     };
@@ -1536,7 +1536,7 @@ test "resolveAnchorIndex re-locates a shifted anchor by fingerprint" {
 
     // Anchor deleted entirely: no instruction matches → null (skip).
     const deleted = [_]ir.Instruction{
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .ret = .{ .value = 1 } },
     };
     try std.testing.expectEqual(@as(?u32, null), resolveAnchorIndex(&deleted, 1, anchor_identity));
