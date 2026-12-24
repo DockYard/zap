@@ -20,12 +20,14 @@
 #      so what was saved meanwhile counted as compiled.
 #   3) The same with the daemon, whose session outlives a build and does not
 #      compile again what has not changed. Here the build itself notices: it
-#      looks at the inputs when it gets the daemon's program.
+#      looks at the inputs when it gets the daemon's program. A directory
+#      without sources may go away, too: the session used to look for sources
+#      in it in every build, and all of them failed.
 #   4) A program that the daemon has compiled and cannot store. The session
 #      goes on with it, and used to forget what macros had read for it.
 #   5) A watch session compiles what is saved while it is compiling.
-#   6) A new directory is no reason for it to run the program again. The first
-#      build makes one itself.
+#   6) A new directory is no reason for it to run the program again, nor is one
+#      without sources that gets another name. The first build makes one itself.
 #   7) Scripts and single test files, which have a cache of their own.
 #   8) to 13) Memory managers, whose backends the Zig compiler reads by itself: of
 #      a project, also one that the target refuses, of a project with a daemon,
@@ -103,8 +105,9 @@ expect_line() {
 expect_cached() {
   # expect_cached <description> — the program ran, and by its snapshot nothing
   # had changed. "[cached]" would not say so: zap prints it also for a program
-  # that the daemon has just compiled.
-  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -q 'manifest-snapshot result=hit '; then
+  # that the daemon has just compiled, whose snapshot holds after a first miss.
+  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -q 'manifest-snapshot result=hit ' &&
+    ! printf '%s\n' "$output" | grep -q 'manifest-snapshot result=miss '; then
     echo "  PASS: $1"
   else
     report_failure "$1" "expected exit 0 and a snapshot that still holds"
@@ -397,6 +400,7 @@ await_idle_daemon() {
 
 changes_under_a_daemon() {
   copy_project cached_inputs_project
+  mkdir "$project/lib/templates" "$project/dep/lib/templates"
   export ZAP_PROFILE=1
   run_with_change_under_daemon replace_version_2
   expect_line "a source that is saved while a new daemon builds is compiled" "source: 2"
@@ -430,6 +434,17 @@ changes_under_a_daemon() {
   rm "$project/lib/neighbor.zap"
   run_project
   expect_line "the program runs without that file" "source: 6"
+
+  await_idle_daemon
+  mv "$project/lib/templates" "$project/lib/pages"
+  run_project
+  expect_cached "a directory without sources gets another name"
+  mv "$project/dep/lib/templates" "$project/dep/lib/pages"
+  run_project
+  expect_cached "and one of a dependency"
+  save_version 7
+  run_project
+  expect_line "the daemon goes on without them" "source: 7"
 }
 
 a_program_that_cannot_be_stored() {
@@ -484,9 +499,11 @@ new_directories_under_a_watch_session() {
   # The first build makes a directory itself: zap-out.
   local runs
   copy_project cached_inputs_project
+  mkdir "$project/lib/templates"
   start_watch_session
   expect_watch_line "the program runs" "sheets: 1"
   mkdir -p "$project/coverage" "$project/lib/empty"
+  mv "$project/lib/templates" "$project/lib/pages"
   # Time to look at them.
   sleep 3
   save_version 2
