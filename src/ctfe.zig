@@ -11159,6 +11159,110 @@ test "CtValue.hash consistency" {
     try testing.expect(try s1.hash(testing.allocator) != try s3.hash(testing.allocator));
 }
 
+test "two calls do not share a result when only the ends of their arguments' parts differ" {
+    const first_argument = ir.Function{
+        .id = 0,
+        .name = "first_argument",
+        .scope_id = 0,
+        .arity = 2,
+        .params = &.{ .{ .name = "first", .type_expr = .any }, .{ .name = "second", .type_expr = .any } },
+        .return_type = .any,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
+                .{ .ret = .{ .value = 0 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 1,
+    };
+    const functions = [_]ir.Function{first_argument};
+    const program = makeTestProgram(&functions);
+    var interp = try Interpreter.init(testing.allocator, &program);
+    defer interp.deinit();
+
+    const one = CtValue{ .int = 1 };
+    const two = CtValue{ .int = 2 };
+    const no_items = CtValue{ .list = .{ .alloc_id = 0, .elems = &.{} } };
+    const one_item = CtValue{ .list = .{ .alloc_id = 0, .elems = &.{one} } };
+    const no_parts = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &.{} } };
+    const one_part = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &.{one} } };
+    const no_entries = CtValue{ .map = .{ .alloc_id = 0, .entries = &.{} } };
+    const one_entry = CtValue{ .map = .{ .alloc_id = 0, .entries = &.{.{ .key = two, .value = one }} } };
+    const captured_nothing = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 0, .captures = &.{} } };
+    const captured_one = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 0, .captures = &.{one} } };
+    const none = CtValue{ .optional = .{ .value = null } };
+    const string_tag = [_]u8{@intFromEnum(std.meta.Tag(CtValue).string)};
+    const atom_tag = [_]u8{@intFromEnum(std.meta.Tag(CtValue).atom)};
+    const Calls = [2][2]CtValue;
+    var wrong_results: usize = 0;
+    for ([_]Calls{
+        .{
+            .{ .{ .list = .{ .alloc_id = 0, .elems = &.{no_items} } }, .{ .list = .{ .alloc_id = 0, .elems = &.{one_item} } } },
+            .{ no_items, .{ .list = .{ .alloc_id = 0, .elems = &.{ no_items, one_item } } } },
+        },
+        .{
+            .{ .{ .tuple = .{ .alloc_id = 0, .elems = &.{ one, one_part } } }, no_parts },
+            .{ one_part, .{ .tuple = .{ .alloc_id = 0, .elems = &.{ one, no_parts } } } },
+        },
+        .{
+            .{ .{ .map = .{ .alloc_id = 0, .entries = &.{.{ .key = one, .value = one_entry }} } }, no_entries },
+            .{ .{ .map = .{ .alloc_id = 0, .entries = &.{ .{ .key = one, .value = no_entries }, .{ .key = two, .value = one } } } }, no_entries },
+        },
+        .{
+            .{ .{ .optional = .{ .value = &none } }, one },
+            .{ none, .{ .optional = .{ .value = &one } } },
+        },
+        .{
+            .{ .{ .string = "a" ++ string_tag ++ "b" }, .{ .string = "c" } },
+            .{ .{ .string = "a" }, .{ .string = "b" ++ string_tag ++ "c" } },
+        },
+        .{
+            .{ .{ .atom = "a" ++ atom_tag ++ "b" }, .{ .atom = "c" } },
+            .{ .{ .atom = "a" }, .{ .atom = "b" ++ atom_tag ++ "c" } },
+        },
+        .{
+            .{ .{ .enum_val = .{ .type_name = "Color", .variant = "DarkRed" } }, one },
+            .{ .{ .enum_val = .{ .type_name = "ColorDark", .variant = "Red" } }, one },
+        },
+    }) |calls| {
+        for (calls) |arguments| {
+            const result = try interp.evalFunction(0, &arguments);
+            if (!try result.eql(arguments[0])) wrong_results += 1;
+        }
+    }
+    // A closure is equal to nothing, so here the number of items has to tell.
+    for ([_][]const CtValue{ &.{captured_one}, &.{ captured_nothing, one } }) |items| {
+        const result = try interp.evalFunction(0, &.{ .{ .list = .{ .alloc_id = 0, .elems = items } }, one });
+        if (result.list.elems.len != items.len) wrong_results += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), wrong_results);
+}
+
+test "the hash of a manifest's result holds where each of its parts ends" {
+    var hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer hashes.deinit(testing.allocator);
+    const values = [_]ConstValue{
+        .{ .string = "ab" },
+        .{ .atom = "ab" },
+        .{ .list = &.{.{ .string = "ab" }} },
+        .{ .list = &.{ .{ .string = "a" }, .{ .string = "b" } } },
+        .{ .tuple = &.{ .{ .string = "a" }, .{ .string = "b" } } },
+        .{ .list = &.{ .{ .list = &.{.{ .string = "a" }} }, .{ .string = "b" } } },
+        .{ .map = &.{.{ .key = .{ .string = "a" }, .value = .{ .string = "b" } }} },
+        .{ .struct_val = .{ .type_name = "a", .fields = &.{.{ .name = "b", .value = .nil }} } },
+        .{ .struct_val = .{ .type_name = "a", .fields = &.{.{ .name = "", .value = .{ .string = "b" } }} } },
+        .{ .list = &.{} },
+        .{ .string = "" },
+        .nil,
+        .void,
+    };
+    for (values) |value| try hashes.put(testing.allocator, try Interpreter.hashConstValue(testing.allocator, value), {});
+    try testing.expectEqual(values.len, hashes.count());
+}
+
 test "capability enforcement: File.read without read_file" {
     var arena = testArena();
     defer arena.deinit();
