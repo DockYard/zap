@@ -29,6 +29,8 @@ logs=$lane_dir/logs
 zap=$lane_dir/install/bin/zap
 slot_dir=$build_root/slots
 slot_count=$(nproc)
+spare_slots=8 # see cores_are_idle
+complete_run_slots=6 # see take_slots
 unit=zapjob-$(basename "$lane_dir")-$ZAP_JOB
 scratch=/dev/shm/zapjob-$ZAP_JOB # short, because socket paths have a limit
 
@@ -51,15 +53,19 @@ start_job() { # start_job <time limit of `run`> <lease> <command> [arguments]
     exit 2
   fi
   mkdir "$job_dir/started" 2> /dev/null || return 0 # asked again, because our answer got lost
-  local limits=()
+  local limits=(-p MemoryMax=64G) cores
   touch "$job_dir/out" "$job_dir/err" "$job_dir/alive"
-  # All commands together leave a third of the memory to other projects, and
-  # `run` gets no more cores than it says.
+  # All commands together leave a third of the memory to other projects. `run`
+  # gets no more cores than it says, and memory for them: a program under test
+  # that never stops allocating must not take everybody else's.
   systemctl --user set-property --runtime zapjobs.slice MemoryMax=80G
-  [ "$3" != run ] || limits=(-p "CPUQuota=$((100 * $(cores_of_run "${@:4}")))%")
+  if [ "$3" = run ]; then
+    cores=$(cores_of_run "${@:4}")
+    limits=(-p "CPUQuota=$((100 * cores))%" -p "MemoryMax=$((4 + 8 * cores))G")
+  fi
   # Beyond the limits, the settings give a command what a login gives it.
   systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" --slice=zapjobs.slice "${limits[@]}" \
-    -p MemoryMax=64G -p MemorySwapMax=0 -p OOMPolicy=continue -p KillSignal=SIGKILL \
+    -p MemorySwapMax=0 -p OOMPolicy=continue -p KillSignal=SIGKILL \
     -p IgnoreSIGPIPE=no -p LimitNOFILE=500000 -p LimitMEMLOCK=infinity \
     -p "StandardOutput=append:$job_dir/out" -p "StandardError=append:$job_dir/err" \
     -p "ExecStopPost=$BASH $copy/scripts/remote-worker.sh --finish" \
@@ -127,24 +133,33 @@ use_toolchain() {
 # overloading the machine, which makes tests with a time limit fail.
 #
 # One process at a time collects slots: two that need several could otherwise
-# wait for each other. The many parts of a long command, say all suites, have a
-# queue of their own (ZAP_LONG_COMMAND), or a short command would wait behind
-# them. No command gets more than half of the slots, so these two never wait for
-# each other either.
+# wait for each other. Short commands do it in the order in which they came. The
+# many parts of a long command, say all suites, have a queue of their own
+# (ZAP_LONG_COMMAND), or a short command would wait behind them. No command gets
+# more than half of the slots, so these two never wait for each other either.
+#
+# A part of a long command gives its core back after a minute or two, and a short
+# command can keep several for half an hour. So while a part of a long command
+# waits, the first slots are only for them. Otherwise a complete run, which every
+# landing needs, gets one or two cores of twenty.
 held_slots=()
 take_slots() { # take_slots <count>
-  local collecting queue=commands slot descriptor stamps=() start=$SECONDS
+  local collecting queue=commands slot descriptor stamps=() start=$SECONDS turn="" ticket="" usable first
   local announced=${ZAP_LONG_COMMAND:-}
   if [ "$1" -gt $((slot_count / 2)) ]; then
     echo "error: a command gets at most $((slot_count / 2)) of the $slot_count cores" >&2
     return 2
   fi
-  [ -z "${ZAP_LONG_COMMAND:-}" ] || queue=collecting
+  if [ -n "${ZAP_LONG_COMMAND:-}" ]; then queue=collecting; else wait_for_turn "$1"; fi
   exec {collecting}> "$slot_dir/$queue"
   until flock --timeout 20 "$collecting"; do announce_wait "$1"; done
   until [ ${#held_slots[@]} = "$1" ] && enough_memory "$1"; do
     [ ${#held_slots[@]} -lt "$1" ] || sleep 1
-    for ((slot = 0; slot < slot_count && ${#held_slots[@]} < $1; slot++)); do
+    usable=$slot_count
+    ! cores_are_idle || usable=$((slot_count + spare_slots))
+    first=0
+    [ "$queue" = collecting ] || flock --nonblock "$slot_dir/collecting" true || first=$complete_run_slots
+    for ((slot = first; slot < usable && ${#held_slots[@]} < $1; slot++)); do
       exec {descriptor}> "$slot_dir/$slot"
       if flock --nonblock "$descriptor"; then
         held_slots+=("$descriptor")
@@ -158,11 +173,51 @@ take_slots() { # take_slots <count>
   done
   touch "${stamps[@]}"
   exec {collecting}>&-
+  if [ -n "$ticket" ]; then rm "$ticket" && exec {turn}>&-; fi
+}
+
+# Every waiting command has a ticket, a file with the time of its arrival as its
+# name, and holds a lock on it. A ticket that nobody holds is of a command that
+# was ended.
+wait_for_turn() { # wait_for_turn <count>: sets `turn` and `ticket` of take_slots
+  local line=$slot_dir/line tickets
+  mkdir -p "$line"
+  ticket=$line/$(date +%s%N)-$BASHPID
+  exec {turn}> "$slot_dir/ticket-$BASHPID"
+  flock "$turn"
+  mv "$slot_dir/ticket-$BASHPID" "$ticket" # it joins the line with its lock on
+  while tickets=("$line"/*) && [ "${tickets[0]}" != "$ticket" ]; do
+    if flock --nonblock "${tickets[0]}" true; then
+      rm -f "${tickets[0]}"
+    else
+      [ $((SECONDS - start)) -lt 20 ] || announce_wait "$1"
+      sleep 1
+    fi
+  done
 }
 
 announce_wait() { # announce_wait <count>: once for each time that slots are taken
   [ -n "$announced" ] || echo "waiting for $1 of the build machine's $slot_count cores, or for memory" >&2
   announced=yes
+}
+
+# A slot that is taken is not always a busy core: a command that needs seven of
+# them holds the first six until the last one is free, and many builds wait for
+# each other. So there are spare slots, which count only while the machine has at
+# least four idle cores, beyond those that what has just started will need.
+sampled_idle=0 sampled_total=0 idle_cores=0
+cores_are_idle() {
+  local user nice system idle iowait irq softirq steal total started
+  read -r _ user nice system idle iowait irq softirq steal _ < /proc/stat
+  idle=$((idle + iowait))
+  total=$((user + nice + system + idle + irq + softirq + steal)) # in 1/100 s, of all cores
+  if [ "$sampled_total" = 0 ] || [ $((total - sampled_total)) -ge $((300 * slot_count)) ]; then
+    [ "$sampled_total" = 0 ] || idle_cores=$((slot_count * (idle - sampled_idle) / (total - sampled_total)))
+    sampled_idle=$idle sampled_total=$total
+  fi
+  [ "$idle_cores" -ge 4 ] || return 1
+  started=$(find "$slot_dir" -name '*.started' -newermt '20 seconds ago' | wc -l)
+  [ $((idle_cores - started)) -ge 4 ]
 }
 
 # Memory can run out before the cores do: a build takes up to 4 GB, a build
@@ -482,12 +537,12 @@ build_toolchain() {
 
 taken_slots() {
   local slot taken=0
-  for ((slot = 0; slot < slot_count; slot++)); do flock --nonblock "$slot_dir/$slot" true || taken=$((taken + 1)); done
+  for ((slot = 0; slot < slot_count + spare_slots; slot++)); do flock --nonblock "$slot_dir/$slot" true || taken=$((taken + 1)); done
   echo "$taken"
 }
 
 show_status() {
-  echo "load $(cut -d' ' -f1-3 /proc/loadavg) on $slot_count cores, $(taken_slots) of them taken; memory $(free -g | awk 'NR==2 {print $7}') GB free; disk $(df -h --output=avail "$build_root" | tail -1 | tr -d ' ') free"
+  echo "load $(cut -d' ' -f1-3 /proc/loadavg) on $slot_count cores, $(taken_slots) of $slot_count to $((slot_count + spare_slots)) slots taken; memory $(free -g | awk 'NR==2 {print $7}') GB free; disk $(df -h --output=avail "$build_root" | tail -1 | tr -d ' ') free"
   echo "running: $(systemctl --user list-units --type=service --no-legend --plain 'zapjob-*' | awk '{print $1}' | grep -vxF "$unit.service" | paste -sd' ' || true)"
   du -sh "$build_root"/lanes/* "$build_root"/toolchains | sed "s#$build_root/##"
 }
@@ -517,11 +572,19 @@ esac
 disown
 mkdir -p "$scratch" "$logs" "$slot_dir" "$tree"
 
-# A process that is ended for lack of memory looks like one that crashes.
+# A process that is ended for lack of memory looks like one that crashes. The
+# events of a group count `oom` for its own limit only.
 report_lack_of_memory() {
-  local ended
-  ended=$(awk '$1 == "oom_kill" { print $2 }' "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.events")
-  [ "$ended" = 0 ] || echo "warning: the build machine ran out of memory and ended processes of this command ($ended); do not blame the code for what failed" >&2
+  local group ended
+  group=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+  ended=$(awk '$1 == "oom_kill" { print $2 }' "$group/memory.events")
+  if [ "$ended" = 0 ]; then
+    return
+  elif grep -qx 'oom 0' "$group/memory.events"; then
+    echo "warning: the build machine ran out of memory and ended processes of this command ($ended); do not blame the code for what failed" >&2
+  else
+    echo "warning: this command took more than its $(awk '{ print $1 / 2^30 }' "$group/memory.max") GB of memory, so processes of it were ended ($ended)" >&2
+  fi
 }
 trap report_lack_of_memory EXIT
 
@@ -548,19 +611,24 @@ case $command in
     flock --shared 8
     update=(rsync --archive --omit-dir-times --delete --exclude-from="$copy/scripts/remote-excludes.txt" "$copy/" "$tree/")
     announced=""
-    while [ -n "$("${update[@]}" --dry-run --itemize-changes)" ]; do
-      if flock --nonblock 8; then
-        # Every build of the fork calls itself 0.16.0, so zig takes what another
-        # one compiled for its own.
-        if [ "$(fork_commit "$copy")" != "$(fork_commit "$tree" 2> /dev/null)" ]; then
-          for cache in "$lane_dir/cache" "$lane_dir/home/.cache" "$tree/.zig-cache"; do remove "$cache"; done
-        fi
-        "${update[@]}"
-      else
+    while compared=$SECONDS && [ -n "$("${update[@]}" --dry-run --itemize-changes)" ]; do
+      if ! flock --nonblock 8; then
         [ -n "$announced" ] || echo "waiting for this worktree's running commands before updating its tree" >&2
         announced=yes
-        sleep 1
+        # Two commands that compare at the same time keep each other from the
+        # lock. This one holds nothing while it waits, for a little longer than a
+        # comparison takes, so it gets the lock when the other one lets go.
+        if ! flock --timeout $((SECONDS - compared + 5)) 8; then
+          flock --shared 8
+          continue
+        fi
       fi
+      # Every build of the fork calls itself 0.16.0, so zig takes what another
+      # one compiled for its own.
+      if [ "$(fork_commit "$copy")" != "$(fork_commit "$tree" 2> /dev/null)" ]; then
+        for cache in "$lane_dir/cache" "$lane_dir/home/.cache" "$tree/.zig-cache"; do remove "$cache"; done
+      fi
+      "${update[@]}"
       flock --shared 8
     done
     use_toolchain

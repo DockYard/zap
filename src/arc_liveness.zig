@@ -1925,21 +1925,22 @@ const Analyzer = struct {
     /// retain-on-ret discipline must fire, the destroy is genuine).
     ///
     /// Today the rejection case is "this local is a non-owning alias
-    /// of a borrowed param". Canonical parameter lowering emits one
-    /// `param_get` per formal and later reads flow through alias
-    /// instructions, so checking only the returned local's defining
-    /// instruction would miss `local_get` / `local_set` chains. When
-    /// per-callee borrow / consume metadata lands (Phase H+), more
+    /// of a value that is owned outside the function": a borrowed param,
+    /// or a value that the closure captured. Canonical lowering emits one
+    /// `param_get` / `capture_get` per such value and later reads flow
+    /// through alias instructions, so checking only the returned local's
+    /// defining instruction would miss `local_get` / `local_set` chains.
+    /// When per-callee borrow / consume metadata lands (Phase H+), more
     /// rejections may apply.
     fn canElideReturnSource(self: *const Analyzer, local: ir.LocalId) bool {
-        return !self.localAliasesBorrowedParameter(local);
+        return !self.localAliasesOuterValue(local);
     }
 
-    fn localAliasesBorrowedParameter(self: *const Analyzer, local: ir.LocalId) bool {
+    fn localAliasesOuterValue(self: *const Analyzer, local: ir.LocalId) bool {
         var current = local;
         var remaining_steps = self.records.items.len + 1;
         while (remaining_steps > 0) : (remaining_steps -= 1) {
-            if (self.borrowedParameterIndexForLocal(current) != null) return true;
+            if (self.localReadsOuterValue(current)) return true;
             const source = self.nonOwningAliasSource(current) orelse return false;
             if (source == current) return false;
             current = source;
@@ -1947,16 +1948,24 @@ const Analyzer = struct {
         return false;
     }
 
-    fn borrowedParameterIndexForLocal(self: *const Analyzer, local: ir.LocalId) ?u32 {
+    /// Whether `local` is where the function reads a value that its caller or
+    /// the environment of the closure owns: a param of `.borrowed` convention
+    /// or a captured value.
+    fn localReadsOuterValue(self: *const Analyzer, local: ir.LocalId) bool {
+        const param_conventions = self.function.param_conventions;
         for (self.records.items) |rec| {
-            if (rec.instr.* != .param_get) continue;
-            const pg = rec.instr.param_get;
-            if (pg.dest != local) continue;
-            if (pg.index >= self.function.param_conventions.len) return null;
-            if (self.function.param_conventions[pg.index] != .borrowed) return null;
-            return pg.index;
+            switch (rec.instr.*) {
+                .param_get => |pg| {
+                    if (pg.dest != local) continue;
+                    return pg.index < param_conventions.len and param_conventions[pg.index] == .borrowed;
+                },
+                .capture_get => |cg| {
+                    if (cg.dest == local) return true;
+                },
+                else => {},
+            }
         }
-        return null;
+        return false;
     }
 
     fn nonOwningAliasSource(self: *const Analyzer, local: ir.LocalId) ?ir.LocalId {
