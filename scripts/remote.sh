@@ -20,8 +20,10 @@
 #   zir-test [FILTER]       the ZIR integration tests, one per core at a time;
 #                           `log zir-test/N` shows test N
 #   accept [NAME...]        acceptance scripts, script_fixtures/run_NAME.sh
-#   run CMD...              any command, in the copied tree; what it leaves in
-#                           $TMPDIR is deleted when it ends
+#   run [-j CORES] CMD...   any command, in the copied tree. It gets as many
+#                           cores as it says, 1 by default, and waits until they
+#                           are free. What it leaves in $TMPDIR is deleted when
+#                           it ends.
 #   log [NAME]              print a log of the last runs, or list them
 #   mac zap                 build Zap for macOS there, copy it to tmp/mac/
 #   mac kernel              build the tests of the kernel and of the runtime's
@@ -218,6 +220,10 @@ case $command in
         exit 2
       fi
       set -- --record "$(git rev-parse --short=12 HEAD)"
+    fi
+    if [ "$command" = run ] && [ "${1:-}" = -j ] && ! [[ ${2:-} =~ ^[1-9][0-9]*$ ]]; then
+      echo "error: 'run -j' needs a number of cores" >&2
+      exit 2
     fi
     run_job "$command" "$@"
     ;;
