@@ -91,8 +91,8 @@ pub const BoxedImplMethodSpec = struct {
     impl_module: []const u8,
     /// The specialized method's published local symbol inside
     /// `impl_module`'s file: the specialization-mangled group name packed
-    /// by `ir.qualifiedFunctionSymbol` (`List_next__i64` at arity 1 is
-    /// `List__next____i64__1`), exactly as the IR names the group.
+    /// by `ir.qualifiedFunctionSymbol` (`List:next__i64` at arity 1 is
+    /// `List_colonnext____i64__1`), exactly as the IR names the group.
     local_symbol: []const u8,
     /// The specialized method's concrete return TypeId — the impl
     /// side of the adapter's return-bridging comparison.
@@ -139,6 +139,22 @@ pub const FunctionGroup = struct {
     /// function, so a program with no per-spawn model specializations lowers
     /// byte-for-byte as today.
     reclamation_model: ?ReclamationModel = null,
+    /// The source function name of a group the monomorphizer derived from
+    /// another group — a type specialization (`Mapper_pick_first__i64`) or a
+    /// memory-model clone (`worker__mm_bulk_or_never`): the origin group's
+    /// source name (`pick_first`, `worker`), which crash traces and the
+    /// symbol sidecar print. `name` stays the derived name, which the group's
+    /// native symbol is packed from. Null for a group named by its source.
+    source_name: ?ast.StringId = null,
+    /// The struct that declares the origin group of a group the
+    /// monomorphizer derived from another group (the group `source_name`
+    /// names): `Mapper` for a specialization of `Mapper.pick_first`. The
+    /// monomorphizer places a cross-struct specialization in its calling
+    /// struct, which does not declare it, so crash traces and the symbol
+    /// sidecar print this struct, never the one holding the group. Null for
+    /// a group named by its source, and for one derived from a top-level
+    /// function.
+    source_struct: ?ast.StructName = null,
 };
 
 pub const Capture = struct {
@@ -673,6 +689,10 @@ pub const CallArg = struct {
 };
 
 pub const NamedCall = struct {
+    /// The full name of the struct or protocol that qualifies the call, as its
+    /// packed symbol prefix (`ast.StructName.symbolPrefix`); null for a call
+    /// written without a qualifier. Only the declaration of that name answers
+    /// to it, whatever longer names end in it.
     struct_name: ?[]const u8,
     name: []const u8,
     clause_index: ?u32 = null,
@@ -3996,66 +4016,6 @@ pub const HirBuilder = struct {
         });
     }
 
-    /// Ambiguity guard for bare struct references (P1-02-A
-    /// alias-capture class): a single-segment qualifier that matches
-    /// MULTIPLE structs by terminal leaf must never resolve by
-    /// discovery order. Returns the matching struct names joined for
-    /// the diagnostic, or null when the qualifier is qualified (has an
-    /// exact full-name match) or matches at most one leaf.
-    fn ambiguousBareStructReference(self: *const HirBuilder, qualifier: []const u8) !?[]const u8 {
-        // A qualifier that exactly names a struct OR protocol by its
-        // full canonical name is unambiguous — the reference targets
-        // that entity, not the leaf matches (e.g. the `Error` protocol
-        // named exactly "Error", distinct from structs `Framer.Error`
-        // and `Socket.Error`).
-        for (self.graph.structs.items) |struct_entry| {
-            if ((try self.structNameMatchesText(struct_entry.name, qualifier))) return null;
-        }
-        for (self.graph.protocols.items) |protocol_entry| {
-            if ((try self.structNameMatchesText(protocol_entry.name, qualifier))) return null;
-        }
-        var matches: std.ArrayListUnmanaged(u8) = .empty;
-        defer matches.deinit(self.allocator);
-        var count: usize = 0;
-        for (self.graph.structs.items) |struct_entry| {
-            if (struct_entry.name.parts.len == 0) continue;
-            const last_part = self.interner.get(struct_entry.name.parts[struct_entry.name.parts.len - 1]);
-            if (!std.mem.eql(u8, last_part, qualifier)) continue;
-            count += 1;
-            if (count > 1) {
-                if (matches.items.len == 0) {
-                    // Recover the FIRST match's full name for the message.
-                    for (self.graph.structs.items) |first_entry| {
-                        if (first_entry.name.parts.len == 0) continue;
-                        const first_leaf = self.interner.get(first_entry.name.parts[first_entry.name.parts.len - 1]);
-                        if (!std.mem.eql(u8, first_leaf, qualifier)) continue;
-                        const first_full = try first_entry.name.joinedWith(self.allocator, self.interner, ".");
-                        try matches.appendSlice(self.allocator, first_full);
-                        break;
-                    }
-                }
-                const full = try struct_entry.name.joinedWith(self.allocator, self.interner, ".");
-                try matches.appendSlice(self.allocator, " and ");
-                try matches.appendSlice(self.allocator, full);
-            }
-        }
-        if (count <= 1) return null;
-        return try matches.toOwnedSlice(self.allocator);
-    }
-
-    fn addAmbiguousBareStructReferenceError(self: *HirBuilder, qualifier: []const u8, candidates: []const u8, span: ast.SourceSpan) !void {
-        try self.errors.append(self.allocator, .{
-            .message = try std.fmt.allocPrint(
-                self.allocator,
-                "`{s}` is ambiguous — it matches both {s}; qualify the reference with the full dotted struct name",
-                .{ qualifier, candidates },
-            ),
-            .span = span,
-            .label = "ambiguous struct reference",
-            .help = "write the full canonical name, e.g. `Foo.Bar` instead of `Bar`",
-        });
-    }
-
     fn enterPatternLoweringBudget(
         self: *HirBuilder,
         budget: *HirPatternLoweringBudget,
@@ -4428,9 +4388,7 @@ pub const HirBuilder = struct {
         // call sites with `Map(K_v, V_v)` propagated as `local_types`
         // — masked downstream by monomorphize but still wrong.
         for (self.graph.structs.items) |mod_entry| {
-            if (mod_entry.name.parts.len == 0) continue;
-            const last_part = self.interner.get(mod_entry.name.parts[mod_entry.name.parts.len - 1]);
-            if (!std.mem.eql(u8, last_part, mod_name)) continue;
+            if (!mod_entry.name.symbolPrefixEquals(self.interner, mod_name)) continue;
             const name_id = self.interner.lookupExisting(func_name) orelse continue;
             const fam_id = self.graph.resolveFamily(mod_entry.scope_id, name_id, arity) orelse continue;
             const family = self.graph.getFamily(fam_id);
@@ -4580,15 +4538,9 @@ pub const HirBuilder = struct {
     }
 
     /// Resolve a function's return type within a specific struct
-    /// (for cross-struct calls).
-    fn resolveFunctionReturnTypeInStruct(self: *const HirBuilder, struct_simple: []const u8, func_name: []const u8, arity: u32) anyerror!types_mod.TypeId {
-        // A bare reference matching multiple structs by leaf fails
-        // closed — discovery order never participates (P1-02-A
-        // alias-capture class).
-        if (try self.ambiguousBareStructReference(struct_simple)) |candidates| {
-            try @constCast(self).addAmbiguousBareStructReferenceError(struct_simple, candidates, .{ .start = 0, .end = 0 });
-            return types_mod.TypeStore.UNKNOWN;
-        }
+    /// (for cross-struct calls), named by a call's qualifier
+    /// (`NamedCall.struct_name`).
+    fn resolveFunctionReturnTypeInStruct(self: *const HirBuilder, struct_name: []const u8, func_name: []const u8, arity: u32) anyerror!types_mod.TypeId {
         // Find the matching struct's scope, then look up the family
         // via the scope's `function_families` map. The map covers
         // both functions declared inside the struct AND impl
@@ -4600,13 +4552,8 @@ pub const HirBuilder = struct {
         // via the registered map entry.
         const func_name_id = self.interner.lookupExisting(func_name) orelse return types_mod.TypeStore.UNKNOWN;
         const key = scope_mod.FamilyKey{ .name = func_name_id, .arity = arity };
-        if (try self.ambiguousBareStructReference(struct_simple)) |candidates| {
-            try @constCast(self).addAmbiguousBareStructReferenceError(struct_simple, candidates, .{ .start = 0, .end = 0 });
-            return types_mod.TypeStore.UNKNOWN;
-        }
         for (self.graph.structs.items) |struct_entry| {
-            if (struct_entry.name.parts.len == 0) continue;
-            if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_simple))) continue;
+            if (!struct_entry.name.symbolPrefixEquals(self.interner, struct_name)) continue;
             const struct_scope = self.graph.getScope(struct_entry.scope_id);
             const fam_id = struct_scope.function_families.get(key) orelse continue;
             const family = self.graph.getFamily(fam_id);
@@ -4626,18 +4573,14 @@ pub const HirBuilder = struct {
 
     fn resolveProtocolFunctionReturnType(
         self: *const HirBuilder,
-        protocol_simple: []const u8,
+        protocol_name: []const u8,
         func_name: []const u8,
         arity: u32,
         call_args: []const CallArg,
     ) anyerror!types_mod.TypeId {
         const func_name_id = self.interner.lookupExisting(func_name) orelse return types_mod.TypeStore.UNKNOWN;
-        if (try self.ambiguousBareStructReference(protocol_simple)) |candidates| {
-            try @constCast(self).addAmbiguousBareStructReferenceError(protocol_simple, candidates, .{ .start = 0, .end = 0 });
-            return types_mod.TypeStore.UNKNOWN;
-        }
         for (self.graph.protocols.items) |protocol_entry| {
-            if (!(try self.structNameMatchesCallQualifier(protocol_entry.name, protocol_simple))) continue;
+            if (!protocol_entry.name.symbolPrefixEquals(self.interner, protocol_name)) continue;
             for (protocol_entry.decl.functions) |*signature| {
                 if (signature.name != func_name_id or signature.params.len != arity) continue;
                 return try self.substituteProtocolReturnTypeFromArgs(signature, call_args);
@@ -4756,7 +4699,8 @@ pub const HirBuilder = struct {
         arity: u32,
     ) anyerror!?[]const Ownership {
         for (self.graph.protocols.items) |entry| {
-            if (!(try self.structNameMatchesText(entry.name, protocol_name))) continue;
+            // `protocol_name` is a call qualifier: a packed symbol prefix.
+            if (!entry.name.symbolPrefixEquals(self.interner, protocol_name)) continue;
             for (entry.decl.functions) |function_sig| {
                 if (!std.mem.eql(u8, self.interner.get(function_sig.name), function_name)) continue;
                 if (function_sig.params.len != arity) continue;
@@ -4902,25 +4846,9 @@ pub const HirBuilder = struct {
         return total;
     }
 
-    fn resolveCallInStruct(self: *HirBuilder, struct_name: []const u8, name: ast.StringId, arity: u32, args: []const CallArg) anyerror!?ResolvedFunctionCall {
-        const struct_scope = (try self.callQualifierScope(struct_name)) orelse return null;
+    fn resolveCallInStruct(self: *HirBuilder, struct_name: ast.StructName, name: ast.StringId, arity: u32, args: []const CallArg) anyerror!?ResolvedFunctionCall {
+        const struct_scope = self.graph.findStructScope(struct_name) orelse return null;
         return try self.resolveCallInScope(struct_scope, name, arity, args);
-    }
-
-    /// The scope of the struct a call's qualifier names. A bare reference
-    /// matching multiple structs by leaf fails closed — discovery order never
-    /// participates in which function runs (P1-02-A alias-capture class).
-    fn callQualifierScope(self: *HirBuilder, struct_name: []const u8) anyerror!?scope_mod.ScopeId {
-        if (try self.ambiguousBareStructReference(struct_name)) |candidates| {
-            try self.addAmbiguousBareStructReferenceError(struct_name, candidates, .{ .start = 0, .end = 0 });
-            return null;
-        }
-        for (self.graph.structs.items) |struct_entry| {
-            if (struct_entry.name.parts.len == 0) continue;
-            if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_name))) continue;
-            return struct_entry.scope_id;
-        }
-        return null;
     }
 
     /// The call info for the clause the type checker selected for
@@ -7628,13 +7556,16 @@ pub const HirBuilder = struct {
                     else
                         rhs_expr.type_id;
                     if (operand_type != types_mod.TypeStore.UNKNOWN) {
-                        if (self.type_store.typeToStructName(operand_type, self.interner)) |struct_name| {
-                            if ((try self.hasImplByText(op_meta.protocol, struct_name)) != null) {
+                        if (self.type_store.typeToStructName(operand_type, self.interner)) |operand_type_name| {
+                            if (try self.hasImplByText(op_meta.protocol, operand_type_name)) |impl_target| {
+                                // A call qualifier is the struct's packed
+                                // symbol prefix, like every other named call.
+                                const struct_name = try self.structNameToString(impl_target);
                                 var args: std.ArrayList(CallArg) = .empty;
                                 try args.append(self.allocator, .{ .expr = lhs_expr, .mode = .share });
                                 try args.append(self.allocator, .{ .expr = rhs_expr, .mode = .share });
                                 const selected_call_info = if (self.interner.lookupExisting(op_meta.method)) |method_id|
-                                    try self.resolveCallInStruct(struct_name, method_id, 2, args.items)
+                                    try self.resolveCallInStruct(impl_target, method_id, 2, args.items)
                                 else
                                     null;
 
@@ -7851,13 +7782,12 @@ pub const HirBuilder = struct {
                     const fr = call.callee.function_ref;
                     const lookup_arity = fr.arity;
                     if (fr.struct_name) |struct_name| {
-                        const struct_name_text = try self.structNameToString(struct_name);
-                        selected_call_info = if (try self.callQualifierScope(struct_name_text)) |struct_scope|
+                        selected_call_info = if (self.graph.findStructScope(struct_name)) |struct_scope|
                             try self.selectedCallInScope(struct_scope, fr.function, @intCast(call.args.len), expr, args.items)
                         else
                             null;
                         break :blk .{ .named = .{
-                            .struct_name = struct_name_text,
+                            .struct_name = try self.structNameToString(struct_name),
                             .name = self.interner.get(fr.function),
                             .clause_index = if (selected_call_info) |info| info.clause_index else null,
                         } };
@@ -7904,7 +7834,6 @@ pub const HirBuilder = struct {
                     if (fa.object.* == .struct_ref) {
                         const func_name = self.interner.get(fa.field);
                         const written_struct_name = fa.object.struct_ref.name;
-                        const initial_mod = try self.structNameToString(written_struct_name);
                         // Protocol-call dispatch: rewrite `Protocol.method(arg, ...)`
                         // to `Impl.method(arg, ...)` when the first arg's type has
                         // a matching impl. Mirrors the binary_op dispatch path so
@@ -7912,15 +7841,19 @@ pub const HirBuilder = struct {
                         // type-driven lookup. Falls through to the literal struct
                         // name when the call isn't protocol-qualified or the type
                         // is UNKNOWN.
-                        const dispatched_mod = if (args.items.len > 0)
-                            (try self.protocolDispatchStruct(written_struct_name, args.items[0].expr.type_id)) orelse initial_mod
+                        const dispatched_struct = if (args.items.len > 0)
+                            (try self.protocolDispatchStruct(written_struct_name, args.items[0].expr.type_id)) orelse written_struct_name
                         else
-                            initial_mod;
-                        selected_call_info = if (try self.callQualifierScope(dispatched_mod)) |struct_scope|
+                            written_struct_name;
+                        selected_call_info = if (self.graph.findStructScope(dispatched_struct)) |struct_scope|
                             try self.selectedCallInScope(struct_scope, fa.field, @intCast(call.args.len), expr, args.items)
                         else
                             null;
-                        break :blk .{ .named = .{ .struct_name = dispatched_mod, .name = func_name, .clause_index = if (selected_call_info) |info| info.clause_index else null } };
+                        break :blk .{ .named = .{
+                            .struct_name = try self.structNameToString(dispatched_struct),
+                            .name = func_name,
+                            .clause_index = if (selected_call_info) |info| info.clause_index else null,
+                        } };
                     }
                     // :zig.function() or :zig.Struct.function() — bridge to Zig runtime
                     if (fa.object.* == .atom_literal) {
@@ -9461,9 +9394,9 @@ pub const HirBuilder = struct {
             // raising closure aborted at the raise instead of returning
             // `error.ZapRaise` for the enclosing `rescue` to discharge.
             if (self.containerStructNameForScope(sid)) |struct_name| {
-                const joined = try struct_name.joinedWith(self.allocator, self.interner, ".");
-                struct_prefix_buf = joined;
-                struct_prefix = joined;
+                const packed_prefix = try struct_name.symbolPrefix(self.allocator, self.interner);
+                struct_prefix_buf = packed_prefix;
+                struct_prefix = packed_prefix;
                 break;
             }
             scope_cursor = self.graph.getScope(sid).parent;
@@ -10547,20 +10480,6 @@ pub const HirBuilder = struct {
         return std.mem.eql(u8, dotted, text);
     }
 
-    fn structNameMatchesCallQualifier(self: *const HirBuilder, name: ast.StructName, qualifier: []const u8) !bool {
-        if (name.parts.len == 0) return false;
-
-        const last_part = self.interner.get(name.parts[name.parts.len - 1]);
-        if (std.mem.eql(u8, last_part, qualifier)) return true;
-        if (name.parts.len == 1) return false;
-
-        const prefix = try name.joinedWith(self.allocator, self.interner, "_");
-        defer self.allocator.free(prefix);
-        if (std.mem.eql(u8, prefix, qualifier)) return true;
-
-        return try self.structNameMatchesText(name, qualifier);
-    }
-
     /// Build the canonical `.applied { base, args }` TypeId for a
     /// parametric struct literal like `%Box(i64){...}`. Each `type_arg`
     /// AST node is resolved via `resolveTypeExpr` so nested
@@ -11258,12 +11177,11 @@ pub const HirBuilder = struct {
         self: *const HirBuilder,
         protocol_name: ast.StructName,
         first_arg_type: types_mod.TypeId,
-    ) anyerror!?[]const u8 {
+    ) anyerror!?ast.StructName {
         if (!self.isProtocolName(protocol_name)) return null;
         if (first_arg_type == types_mod.TypeStore.UNKNOWN) return null;
         const target_struct = self.type_store.typeToStructName(first_arg_type, self.interner) orelse return null;
-        const impl_target = (try self.hasImpl(protocol_name, target_struct)) orelse return null;
-        return try self.structNameToString(impl_target);
+        return try self.hasImpl(protocol_name, target_struct);
     }
 
     fn resolveNominalStructRefType(self: *HirBuilder, struct_name: ast.StructName) !?types_mod.TypeId {
@@ -12925,9 +12843,7 @@ test "multi-segment struct matching distinguishes no match from OutOfMemory" {
     defer builder.deinit();
 
     try std.testing.expect(!(try builder.structNameMatchesText(struct_name, "Outer.Other")));
-    try std.testing.expect(!(try builder.structNameMatchesCallQualifier(struct_name, "Other")));
     try std.testing.expect(try builder.structNameMatchesText(struct_name, "Outer.Inner"));
-    try std.testing.expect(try builder.structNameMatchesCallQualifier(struct_name, "Outer_Inner"));
 
     var text_failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var text_failing_builder = HirBuilder.init(text_failing_allocator.allocator(), &interner, &graph, &store);
@@ -12935,14 +12851,6 @@ test "multi-segment struct matching distinguishes no match from OutOfMemory" {
     try std.testing.expectError(
         error.OutOfMemory,
         text_failing_builder.structNameMatchesText(struct_name, "Outer.Inner"),
-    );
-
-    var qualifier_failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var qualifier_failing_builder = HirBuilder.init(qualifier_failing_allocator.allocator(), &interner, &graph, &store);
-    defer qualifier_failing_builder.deinit();
-    try std.testing.expectError(
-        error.OutOfMemory,
-        qualifier_failing_builder.structNameMatchesCallQualifier(struct_name, "Outer"),
     );
 }
 
@@ -16939,6 +16847,74 @@ test "HIR infers applied TypeId for %Box{...} from function return type" {
     const typ = checker.store.getType(result_expr.type_id);
     try std.testing.expect(typ == .applied);
     try std.testing.expectEqual(types_mod.TypeStore.I64, typ.applied.args[0]);
+}
+
+test "HIR resolves a generic return type through a dotted, underscored call qualifier" {
+    // A named call's qualifier is the struct's packed prefix
+    // (`Util.Pick__Mapper` for `Util.Pick_Mapper`). Comparing it with the
+    // raw last segment (`Pick_Mapper`) never matches, so the generic's
+    // return type was never substituted from the arguments.
+    const source =
+        \\pub struct Util.Pick_Mapper {
+        \\  pub fn pick_first(value :: element, _other :: element) -> element { value }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
+    defer builder.deinit();
+    _ = try builder.buildProgram(&program);
+
+    const int_arg = Expr{ .kind = .{ .int_lit = 7 }, .type_id = types_mod.TypeStore.I64, .span = .{ .start = 0, .end = 0 } };
+    const call_args = [_]CallArg{ .{ .expr = &int_arg }, .{ .expr = &int_arg } };
+    const resolved = try builder.resolveGenericReturnType(
+        "Util.Pick__Mapper",
+        "pick_first",
+        2,
+        &call_args,
+        types_mod.TypeStore.UNKNOWN,
+    );
+    try std.testing.expectEqual(types_mod.TypeStore.I64, resolved);
+}
+
+test "a call has the result type of the struct its qualifier names in full" {
+    // The first struct's name ends in the second one's, which the call names
+    // in full. A lookup that took a struct by its last name part gave the call
+    // the first struct's result type.
+    inline for (.{ "Pla_in", "Plain" }) |name| {
+        const source = "pub struct Zoo." ++ name ++ " {\n" ++
+            "  pub fn run(_value :: i64) -> i64 { 1 }\n" ++
+            "}\n\n" ++
+            "pub struct " ++ name ++ " {\n" ++
+            "  pub fn run(_value :: i64) -> String { \"own\" }\n" ++
+            "}\n\n" ++
+            "pub struct Demo {\n" ++
+            "  pub fn demo() -> String { " ++ name ++ ".run(1) }\n" ++
+            "}\n";
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const built = try hirBuildForTest(arena.allocator(), source);
+        try std.testing.expectEqual(@as(usize, 0), built.builder.errors.items.len);
+        const body = built.program.structs[2].functions[0].clauses[0].body;
+        const tail = body.stmts[body.stmts.len - 1];
+        try std.testing.expect(tail == .expr and tail.expr.kind == .call);
+        try std.testing.expectEqual(types_mod.TypeStore.STRING, tail.expr.type_id);
+    }
 }
 
 test "HIR substitutes field-access type for applied parametric struct receiver" {

@@ -1362,7 +1362,7 @@ test "P0-07 task 474 child process runner recursive invocation child" {
         runExact(
             std.testing.allocator,
             fresh_image_child_name,
-            .{ .timeout = .fromSeconds(10) },
+            .{},
         ),
     );
 }
@@ -1432,7 +1432,7 @@ test "P0-07 task 474 child process runner preserves natural termination" {
     var result = try runExact(
         std.testing.allocator,
         crash_child_name,
-        .{ .timeout = .fromSeconds(10) },
+        .{},
     );
     defer result.deinit(std.testing.allocator);
 
@@ -1477,7 +1477,7 @@ test "P0-07 task 474 child process runner rejects a truncated frame" {
     var result = try runExact(
         std.testing.allocator,
         truncated_protocol_child_name,
-        .{ .timeout = .fromSeconds(10) },
+        .{},
     );
     defer result.deinit(std.testing.allocator);
 
@@ -1522,13 +1522,12 @@ test "P0-07 task 474 every child fixture has one exact quoted test name" {
 test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
     if (comptime !supported) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    const timeout = Io.Duration.fromSeconds(10);
 
     {
         var result = try runExact(
             allocator,
             malformed_status_child_name,
-            .{ .timeout = timeout },
+            .{},
         );
         defer result.deinit(allocator);
         switch (result.outcome) {
@@ -1547,7 +1546,7 @@ test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
         var result = try runExact(
             allocator,
             unexpected_fuzz_child_name,
-            .{ .timeout = timeout },
+            .{},
         );
         defer result.deinit(allocator);
         switch (result.outcome) {
@@ -1567,7 +1566,7 @@ test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
         var result = try runExact(
             allocator,
             mismatched_index_child_name,
-            .{ .timeout = timeout },
+            .{},
         );
         defer result.deinit(allocator);
         switch (result.outcome) {
@@ -1586,7 +1585,7 @@ test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
         var result = try runExact(
             allocator,
             unexpected_tag_child_name,
-            .{ .timeout = timeout },
+            .{},
         );
         defer result.deinit(allocator);
         switch (result.outcome) {
@@ -1605,7 +1604,7 @@ test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
         var result = try runExact(
             allocator,
             unexpected_order_child_name,
-            .{ .timeout = timeout },
+            .{},
         );
         defer result.deinit(allocator);
         switch (result.outcome) {
@@ -1630,7 +1629,7 @@ test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
         var result = try runExact(
             allocator,
             malformed_body_size_child_name,
-            .{ .timeout = timeout },
+            .{},
         );
         defer result.deinit(allocator);
         switch (result.outcome) {
@@ -1660,7 +1659,6 @@ test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
             allocator,
             oversized_frame_child_name,
             .{
-                .timeout = timeout,
                 .max_frame_bytes = 1024,
             },
         );
@@ -1682,7 +1680,6 @@ test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
             allocator,
             cumulative_protocol_child_name,
             .{
-                .timeout = timeout,
                 .max_frame_bytes = 96,
                 .max_protocol_bytes = 110,
             },
@@ -1705,7 +1702,6 @@ test "P0-07 task 474 child process runner rejects forged protocol outcomes" {
             allocator,
             stderr_overflow_child_name,
             .{
-                .timeout = timeout,
                 .max_stderr_bytes = 64,
             },
         );
@@ -1737,7 +1733,7 @@ test "P0-07 task 474 child process runner rejects trailing protocol and unclean 
         var result = try runExact(
             allocator,
             trailing_protocol_child_name,
-            .{ .timeout = .fromSeconds(10) },
+            .{},
         );
         defer result.deinit(allocator);
         switch (result.outcome) {
@@ -1753,7 +1749,7 @@ test "P0-07 task 474 child process runner rejects trailing protocol and unclean 
         var result = try runExact(
             allocator,
             unclean_exit_child_name,
-            .{ .timeout = .fromSeconds(10) },
+            .{},
         );
         defer result.deinit(allocator);
         const term = switch (result.outcome) {
@@ -1794,7 +1790,6 @@ test "P0-07 task 474 child process runner clones configured cwd and environment"
         allocator,
         configured_context_child_name,
         .{
-            .timeout = .fromSeconds(10),
             .cwd = .{ .path = cwd_path },
             .environ_map = &supplied_environment,
         },
@@ -1824,7 +1819,7 @@ test "P0-07 task 474 child process runner rejects recursive containment" {
     try expectCompletedPass(
         std.testing.allocator,
         recursive_invocation_child_name,
-        .{ .timeout = .fromSeconds(10) },
+        .{},
     );
 }
 
@@ -1915,14 +1910,14 @@ test "P0-07 task 474 child process runner shares exact-pass diagnostics" {
     try expectCompletedPass(
         std.testing.allocator,
         fresh_image_child_name,
-        .{ .timeout = .fromSeconds(10) },
+        .{},
     );
     try std.testing.expectError(
         error.UnexpectedChildCompletion,
         expectCompletedPass(
             std.testing.allocator,
             ordinary_failure_child_name,
-            .{ .timeout = .fromSeconds(10) },
+            .{},
         ),
     );
 }

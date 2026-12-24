@@ -2445,57 +2445,121 @@ pub fn liveAllocationStats() LiveAllocationStats {
 /// from its Zig type name, evaluated at comptime so the result is a
 /// `.rodata` string the leak record can borrow for the process lifetime.
 ///
-/// `@typeName(T)` is the compiler-chosen, module-qualified Zig name
-/// (`user_module.User`, `zap_runtime.ProtocolBox(user_module.Inner)`,
-/// `*user_module.Node`). This is NOT a hardcoded type table — the name
-/// flows from the type the compiler actually instantiated; we only
-/// normalize its presentation:
-///
-///   * strip a leading `*` (the heap slot's pointer-to-T name);
-///   * unwrap one `ProtocolBox(<Inner>)` layer to the boxed inner type —
-///     a leaked `cause: Option(Error)` box should read as the concrete
-///     error it carries, not as the transport shape;
-///   * drop the module-qualifier prefix (everything up to and including
-///     the last `.` of the relevant segment), leaving the bare Zap type
-///     identifier the user wrote.
+/// The name flows from the type the compiler actually instantiated, never from
+/// a table of types. For a type declared in Zap it is the source name
+/// (`Net.Error_Case`). For any other it is the Zig name (`zap_runtime.List(i64)`)
+/// without what the type is declared in (`List(i64)`), and the Zap types among
+/// its arguments keep their source names (`List(Net.Error_Case)`). A pointer
+/// (the heap slot is named `*T`), an optional and one `ProtocolBox(<Inner>)`
+/// are named by what they hold: a leaked `cause: Option(Error)` box should read
+/// as the concrete error it carries, not as the transport shape.
 ///
 /// The renderer wraps the result as `` `%Name{}` `` (Zap struct-literal
 /// notation) so the report reads "Leaked 1 `%Inner{}` (40 B), …".
 fn zapTypeDisplayName(comptime T: type) []const u8 {
     comptime {
-        // The std string scans below (`indexOf`, `lastIndexOfScalar`,
-        // `startsWith`) iterate per byte of the type name; a long module-
-        // qualified name plus the `ProtocolBox(` search can exceed the
-        // default 1000-branch comptime budget. Lift it — this runs once
-        // per distinct `T` at comptime and emits no runtime code.
-        @setEvalBranchQuota(10_000);
-        var name: []const u8 = @typeName(T);
-        // Strip pointer prefixes (`*`, `*const `, `?*`, etc.) — the heap
-        // slot is named `*T`, but we want the pointee's type.
-        while (name.len > 0 and (name[0] == '*' or name[0] == '?')) {
-            name = name[1..];
-            if (std.mem.startsWith(u8, name, "const ")) name = name["const ".len..];
+        var Held = T;
+        while (true) switch (@typeInfo(Held)) {
+            .pointer => |pointer| if (pointer.size == .one) {
+                Held = pointer.child;
+            } else break,
+            .optional => |optional| Held = optional.child,
+            else => break,
+        };
+        const zig_name = @typeName(Held);
+        // The scans below visit each byte of the name a few times; this runs
+        // once per distinct `T` and emits no runtime code.
+        @setEvalBranchQuota(10_000 + 100 * zig_name.len);
+        // A struct is named by its module alone, so a struct `Net.Net` is not
+        // the union `Net` in the module `Net`.
+        if (@typeInfo(Held) == .@"struct") {
+            if (sourceNameOfModule(zig_name)) |source_name| return source_name;
         }
-        // Unwrap a single `ProtocolBox(<Inner>)` layer to the inner type.
-        // `@typeName` renders the parametric box as
-        // `…ProtocolBox(<inner-type-name>)`; find the `ProtocolBox(`
-        // opener anywhere in the (possibly module-qualified) head and
-        // take the parenthesized inner, dropping the trailing `)`.
         const box_marker = "ProtocolBox(";
-        if (std.mem.indexOf(u8, name, box_marker)) |idx| {
-            const inner_start = idx + box_marker.len;
-            if (name.len > inner_start and name[name.len - 1] == ')') {
-                name = name[inner_start .. name.len - 1];
+        if (std.mem.indexOf(u8, zig_name, box_marker)) |index| {
+            if (zig_name[zig_name.len - 1] == ')') {
+                return displayNameOfZigName(zig_name[index + box_marker.len .. zig_name.len - 1]);
             }
         }
-        // Drop the module qualifier: keep the segment after the last '.'.
-        if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
-            name = name[dot + 1 ..];
+        return displayNameOfZigName(zig_name);
+    }
+}
+
+/// `zapTypeDisplayName` of a type of which only the Zig name is at hand.
+fn displayNameOfZigName(comptime zig_name: []const u8) []const u8 {
+    comptime {
+        if (declaredTypeSourceName(zig_name)) |source_name| return source_name;
+        // Leave out what the type is declared in: everything up to the last
+        // `.` outside its arguments. A type declared in a function carries the
+        // function's name, whose brackets need not pair up.
+        var name_start: usize = 0;
+        var depth: usize = 0;
+        for (zig_name, 0..) |byte, index| switch (byte) {
+            '(', '{', '[' => depth += 1,
+            ')', '}', ']' => depth -|= 1,
+            '.' => if (depth == 0) {
+                name_start = index + 1;
+            },
+            else => {},
+        };
+        var display_name: []const u8 = "";
+        var position = name_start;
+        while (position < zig_name.len) {
+            const start = position;
+            while (position < zig_name.len and isQualifiedNameByte(zig_name[position])) position += 1;
+            if (position == start) {
+                position += 1;
+                display_name = display_name ++ zig_name[start..position];
+            } else {
+                const argument_name = zig_name[start..position];
+                display_name = display_name ++ (declaredTypeSourceName(argument_name) orelse
+                    argument_name[if (std.mem.lastIndexOfScalar(u8, argument_name, '.')) |dot| dot + 1 else 0..]);
+            }
         }
-        // Defensive: an empty result (pathological type name) degrades to
-        // the raw Zig type name so the report is never blank.
-        if (name.len == 0) return @typeName(T);
-        return name;
+        // A name is never blank, whatever the type is called.
+        return if (display_name.len == 0) zig_name else display_name;
+    }
+}
+
+fn isQualifiedNameByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '.';
+}
+
+/// The source name of the type declared in Zap whose Zig name is `zig_name`,
+/// or null when that names no such type. The compiler gives each declared type
+/// a module (`ast.nativeModuleName`): a struct is the module's root type and has
+/// the module's name (`Net.Error__Case`), a union is a declaration of the
+/// module's name inside it (`Net.Recv.Net.Recv`).
+fn declaredTypeSourceName(comptime zig_name: []const u8) ?[]const u8 {
+    comptime {
+        const half = zig_name.len / 2;
+        const is_declaration_in_module = zig_name.len % 2 == 1 and zig_name[half] == '.' and
+            std.mem.eql(u8, zig_name[0..half], zig_name[half + 1 ..]);
+        return sourceNameOfModule(if (is_declaration_in_module) zig_name[0..half] else zig_name);
+    }
+}
+
+/// The source name (`Net.Error_Case`) that the compiler encodes to the module
+/// name `module_name` (`Net.Error__Case`), or null when it encodes none to it:
+/// it doubles every `_` (`ast.nativeModuleName`), and each part of a declared
+/// type's name starts with a capital letter or an underscore.
+fn sourceNameOfModule(comptime module_name: []const u8) ?[]const u8 {
+    comptime {
+        var source_name: []const u8 = "";
+        var at_part_start = true;
+        var position: usize = 0;
+        while (position < module_name.len) : (position += 1) {
+            const byte = module_name[position];
+            if (at_part_start and byte != '_' and !std.ascii.isUpper(byte)) return null;
+            if (!isQualifiedNameByte(byte)) return null;
+            if (byte == '_') {
+                position += 1;
+                if (position == module_name.len or module_name[position] != '_') return null;
+            }
+            at_part_start = byte == '.';
+            source_name = source_name ++ module_name[position .. position + 1];
+        }
+        return if (at_part_start) null else source_name;
     }
 }
 
@@ -5778,7 +5842,7 @@ fn requireCurrentProcessHandle() *anyopaque {
 /// silently truncated.
 fn unsendableMessageTypeError(comptime MessageType: type) noreturn {
     @compileError(
-        "Process.send: message type `" ++ @typeName(MessageType) ++ "` is not sendable. " ++
+        "Process.send: message type `" ++ zapTypeDisplayName(MessageType) ++ "` is not sendable. " ++
             "Sendable message types are scalars (i64, u64, f64, Bool, Atom), String, List/Map of sendable " ++
             "elements, by-value structs of those, bare function values (`fn(..) -> R` — a code address, " ++
             "identical in every process of this binary), and Blob as the TOP-LEVEL message (a Blob is shared by " ++
@@ -6168,7 +6232,7 @@ fn isSocketHandleStruct(comptime T: type) bool {
 /// transfer; it consumes the sender's handle.
 fn socketMoveOnlyCopySendError(comptime MessageType: type) noreturn {
     @compileError(
-        "Process.send: `" ++ @typeName(MessageType) ++ "` is a MOVE-ONLY socket handle and cannot be COPY-sent " ++
+        "Process.send: `" ++ zapTypeDisplayName(MessageType) ++ "` is a MOVE-ONLY socket handle and cannot be COPY-sent " ++
             "(two processes owning one fd is a data race). Transfer it with Process.send_move — the single-owner " ++
             "move that hands the socket to the receiver.",
     );
@@ -18229,16 +18293,19 @@ pub const Backtrace = extern struct {
 // `src/runtime.zig` is injected into Zap binaries as standalone source with
 // no sibling files in the emission cache, so it cannot `@import` the
 // canonical `src/zap_symbol_table.zig`. This is a self-contained read-only
-// decoder for the SAME frozen `ZSYM` v1 format. The canonical *builder* and
+// decoder for the SAME `ZSYM` v2 format. The canonical *builder* and
 // the authoritative format documentation live in `zap_symbol_table.zig`;
 // `tools/zap_symbol_abi_drift_test.zig` asserts the two stay in lockstep on
 // the format constants below.
 // ---------------------------------------------------------------------------
 
 const ZSYM_MAGIC: [4]u8 = .{ 'Z', 'S', 'Y', 'M' };
-const ZSYM_FORMAT_VERSION: u32 = 1;
-/// Bytes per packed entry: seven little-endian u32 fields.
-const ZSYM_PACKED_ENTRY_SIZE: usize = @sizeOf(u32) * 7;
+const ZSYM_FORMAT_VERSION: u32 = 2;
+/// Bytes per packed entry: nine little-endian u32 fields. The crash printer
+/// reads the first seven (mangled name, declaring struct, function source
+/// name, arity); the last two name the module the symbol is emitted in,
+/// which only the compiler's incremental sidecar merge reads.
+const ZSYM_PACKED_ENTRY_SIZE: usize = @sizeOf(u32) * 9;
 /// Header: 4-byte magic + (version, entry_count, blob_size) u32s.
 const ZSYM_HEADER_SIZE: usize = ZSYM_MAGIC.len + @sizeOf(u32) * 3;
 
@@ -18266,15 +18333,25 @@ const ZapSymbolReader = struct {
         if (version != ZSYM_FORMAT_VERSION) return null;
         const entry_count = std.mem.readInt(u32, bytes[ZSYM_MAGIC.len + 4 ..][0..4], .little);
         const blob_size = std.mem.readInt(u32, bytes[ZSYM_MAGIC.len + 8 ..][0..4], .little);
-        const entries_offset = ZSYM_HEADER_SIZE + blob_size;
-        const entries_bytes: usize = @as(usize, entry_count) * ZSYM_PACKED_ENTRY_SIZE;
-        if (bytes.len < entries_offset + entries_bytes) return null;
+        const entries = entriesRange(usize, blob_size, entry_count) orelse return null;
+        if (bytes.len < entries.end) return null;
         return .{
             .bytes = bytes,
             .entry_count = entry_count,
-            .string_blob = bytes[ZSYM_HEADER_SIZE..entries_offset],
-            .entries_offset = entries_offset,
+            .string_blob = bytes[ZSYM_HEADER_SIZE..entries.start],
+            .entries_offset = entries.start,
         };
+    }
+
+    /// Where the packed entries behind a header with these counts start and
+    /// end, or null when that does not fit in `Size`, the target's `usize`.
+    /// The counts are untrusted, and a 32-bit `usize` (`wasm32`) that wrapped
+    /// here would pass the bounds check.
+    fn entriesRange(comptime Size: type, blob_size: u32, entry_count: u32) ?struct { start: Size, end: Size } {
+        const start = std.math.add(Size, ZSYM_HEADER_SIZE, blob_size) catch return null;
+        const entries_bytes = std.math.mul(Size, entry_count, ZSYM_PACKED_ENTRY_SIZE) catch return null;
+        const end = std.math.add(Size, start, entries_bytes) catch return null;
+        return .{ .start = start, .end = end };
     }
 
     // os-seam--01 (audit RT-08): kept byte-identical to the canonical
@@ -35660,11 +35737,13 @@ test "Kernel integer arithmetic: wrapping modes wrap on overflow (non-trapping o
 // Crash-reporter unit tests (Phase 2.a)
 // ---------------------------------------------------------------------------
 
-/// Build a minimal `ZSYM` v1 blob with the SAME byte layout the canonical
+/// Build a minimal `ZSYM` v2 blob with the SAME byte layout the canonical
 /// `zap_symbol_table.Builder.encode` produces, so the runtime's read-only
 /// `ZapSymbolReader` can be exercised in isolation. Entries must be passed
 /// pre-sorted by mangled name (the canonical builder sorts; this helper does
-/// not, to keep the test's intent explicit). Returns an owned blob.
+/// not, to keep the test's intent explicit). Each entry is written as
+/// emitted in the struct that declares it, so its module is its struct.
+/// Returns an owned blob.
 fn buildTestZsymBlob(
     allocator: std.mem.Allocator,
     entries: []const ZapSymbolEntry,
@@ -35692,6 +35771,8 @@ fn buildTestZsymBlob(
         zap_local_offset: u32,
         zap_local_length: u32,
         zap_arity: u32,
+        zap_module_offset: u32,
+        zap_module_length: u32,
     };
     var packed_entries = try allocator.alloc(PackedEntry, entries.len);
     defer allocator.free(packed_entries);
@@ -35708,6 +35789,8 @@ fn buildTestZsymBlob(
             .zap_local_offset = l_off,
             .zap_local_length = @intCast(e.zap_local.len),
             .zap_arity = e.zap_arity,
+            .zap_module_offset = s_off,
+            .zap_module_length = s_len,
         };
     }
 
@@ -35724,7 +35807,7 @@ fn buildTestZsymBlob(
     return out;
 }
 
-test "ZapSymbolReader decodes a ZSYM v1 blob and finds entries by mangled name" {
+test "ZapSymbolReader decodes a ZSYM v2 blob and finds entries by mangled name" {
     const allocator = std.testing.allocator;
     // Pre-sorted by mangled name: "Demo.deeper__0" < "Demo.main__1" < "main".
     const entries = [_]ZapSymbolEntry{
@@ -35777,6 +35860,29 @@ test "ZapSymbolReader.init rejects bad magic, wrong version, truncated blob" {
     try std.testing.expect(ZapSymbolReader.init(&truncated) == null);
 }
 
+test "ZapSymbolReader refuses a header whose counts do not fit a 32-bit usize" {
+    // Header counts whose table would end past 4 GiB: the start of the entries
+    // wraps, then their size, then the sum of both.
+    const wrapping_counts = [_]struct { blob_size: u32, entry_count: u32 }{
+        .{ .blob_size = std.math.maxInt(u32), .entry_count = 0 },
+        .{ .blob_size = 0, .entry_count = std.math.maxInt(u32) / ZSYM_PACKED_ENTRY_SIZE + 1 },
+        .{ .blob_size = std.math.maxInt(u32) - ZSYM_HEADER_SIZE - ZSYM_PACKED_ENTRY_SIZE + 1, .entry_count = 1 },
+    };
+    for (wrapping_counts) |counts| {
+        try std.testing.expect(ZapSymbolReader.entriesRange(u32, counts.blob_size, counts.entry_count) == null);
+        var header: [ZSYM_HEADER_SIZE]u8 = undefined;
+        @memcpy(header[0..ZSYM_MAGIC.len], &ZSYM_MAGIC);
+        std.mem.writeInt(u32, header[ZSYM_MAGIC.len..][0..4], ZSYM_FORMAT_VERSION, .little);
+        std.mem.writeInt(u32, header[ZSYM_MAGIC.len + 4 ..][0..4], counts.entry_count, .little);
+        std.mem.writeInt(u32, header[ZSYM_MAGIC.len + 8 ..][0..4], counts.blob_size, .little);
+        try std.testing.expect(ZapSymbolReader.init(&header) == null);
+    }
+
+    const largest = ZapSymbolReader.entriesRange(u32, std.math.maxInt(u32) - ZSYM_HEADER_SIZE - ZSYM_PACKED_ENTRY_SIZE, 1).?;
+    try std.testing.expectEqual(std.math.maxInt(u32) - ZSYM_PACKED_ENTRY_SIZE, largest.start);
+    try std.testing.expectEqual(std.math.maxInt(u32), largest.end);
+}
+
 test "ZapSymbolReader decodes from a misaligned buffer" {
     const allocator = std.testing.allocator;
     const entries = [_]ZapSymbolEntry{
@@ -35827,6 +35933,44 @@ test "zapTypeDisplayName derives a clean Zap type name from @typeName" {
     try std.testing.expectEqualStrings("Node", comptime zapTypeDisplayName(ProtocolBoxTestNs.ProtocolBox(Node)));
     // Optional-pointer: strip `?*`, keep the bare name.
     try std.testing.expectEqualStrings("User", comptime zapTypeDisplayName(?*User));
+    try std.testing.expectEqualStrings("[]const u8", comptime zapTypeDisplayName([]const u8));
+}
+
+test "module-naming: a type declared in Zap is shown by its source name" {
+    // The Zig names the compiler gives declared types (`ast.nativeModuleName`):
+    // a struct's is its module's, a union's its module's twice. Reports showed
+    // the encoded name, without the parts before the last `.`: two types named
+    // `Error_Case` in different namespaces were both `%Error__Case{}`.
+    @setEvalBranchQuota(100_000);
+    const cases = .{
+        .{ "Inner", "Inner" },
+        .{ "Net__Inner", "Net_Inner" },
+        .{ "Net.Inner", "Net.Inner" },
+        .{ "Net.Error__Case", "Net.Error_Case" },
+        .{ "Disk.Error__Case", "Disk.Error_Case" },
+        .{ "Double____Underscore", "Double__Underscore" },
+        .{ "____closure__0", "__closure_0" },
+        .{ "Option__Net.Error__Case", "Option_Net.Error_Case" },
+        .{ "Recv.Recv", "Recv" },
+        .{ "Net.Recv.Net.Recv", "Net.Recv" },
+        .{ "Net.Recv__Closed.Net.Recv__Closed", "Net.Recv_Closed" },
+        // Zap types among the arguments of a runtime type, in a tuple and
+        // behind a pointer.
+        .{ "zap_runtime.List(Net.Error__Case)", "List(Net.Error_Case)" },
+        .{ "zap_runtime.Map([]const u8,Net.Recv.Net.Recv)", "Map([]const u8,Net.Recv)" },
+        .{ "zap_runtime.List(?*const Room__Message)", "List(?*const Room_Message)" },
+        .{ "struct { u32, Room.Message__Kind }", "struct { u32, Room.Message_Kind }" },
+        // Types that Zap does not declare.
+        .{ "zap_runtime.ProtocolBox", "ProtocolBox" },
+        .{ "zap_runtime.List(i64)", "List(i64)" },
+        .{ "zap_runtime.List(i64).Cell", "Cell" },
+        .{ "Net.Error__Case.__ClosureEnv_3", "__ClosureEnv_3" },
+        .{ "runtime.test.a) one-sided bracket.Node", "Node" },
+        .{ "[]const u8", "[]const u8" },
+    };
+    inline for (cases) |case| {
+        try std.testing.expectEqualStrings(case[1], comptime displayNameOfZigName(case[0]));
+    }
 }
 
 /// Test-only namespace holding a GENERIC `ProtocolBox` so its `@typeName`

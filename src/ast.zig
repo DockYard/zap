@@ -404,12 +404,28 @@ pub const StructName = struct {
 
     /// The packed native symbol prefix of this struct
     /// (`structSymbolPrefix` over the part texts): `Tool.Entry_Point` is
-    /// `Tool.Entry__Point`. The caller owns the returned slice.
+    /// `Tool.Entry__Point`. It is also the struct's native module name
+    /// (`nativeModuleName` of its dotted name). The caller owns the returned
+    /// slice.
     pub fn symbolPrefix(self: StructName, alloc: std.mem.Allocator, interner: *const StringInterner) std.mem.Allocator.Error![]const u8 {
         const segments = try alloc.alloc([]const u8, self.parts.len);
         defer alloc.free(segments);
         for (self.parts, segments) |part, *segment| segment.* = interner.get(part);
         return structSymbolPrefix(alloc, segments);
+    }
+
+    /// True when `text` is this struct's packed symbol prefix (`symbolPrefix`,
+    /// its native module name), compared without allocating.
+    pub fn symbolPrefixEquals(self: StructName, interner: *const StringInterner, text: []const u8) bool {
+        var position: usize = 0;
+        for (self.parts, 0..) |part, index| {
+            if (index > 0) {
+                if (position >= text.len or text[position] != '.') return false;
+                position += 1;
+            }
+            position = matchEscapedSegment(text, position, interner.get(part)) orelse return false;
+        }
+        return self.parts.len > 0 and position == text.len;
     }
 
     /// Intern the dotted spelling of this name (`Foo.Bar`). A one-part name is
@@ -2046,6 +2062,50 @@ pub fn escapeUnderscoresForSymbol(allocator: std.mem.Allocator, text: []const u8
     return try buf.toOwnedSlice(allocator);
 }
 
+/// The position in `text` just past `segment` written in its escaped form
+/// (`escapeUnderscoresForSymbol`) starting at `position`, or null when the
+/// escaped segment does not appear there.
+fn matchEscapedSegment(text: []const u8, position: usize, segment: []const u8) ?usize {
+    var cursor = position;
+    for (segment) |c| {
+        if (c == '_') {
+            if (cursor + 2 > text.len or text[cursor] != '_' or text[cursor + 1] != '_') return null;
+            cursor += 2;
+        } else {
+            if (cursor >= text.len or text[cursor] != c) return null;
+            cursor += 1;
+        }
+    }
+    return cursor;
+}
+
+/// The native module name of the declaration (struct, union, enum, opaque,
+/// protocol) or synthesized type (a parametric specialization, a protocol
+/// vtable or vtable instance) whose IR type name is `type_name`: every `_`
+/// doubles (`escapeUnderscoresForSymbol`) and every `.` stays. This is the
+/// ONE module-name encoding, for every module kind. A struct's module name
+/// is its packed symbol prefix (`structSymbolPrefix`: `Tool.Entry_Point` is
+/// `Tool.Entry__Point`), so a struct's functions and its type live in one
+/// module, and names that differ only by `.` versus `_` never share a
+/// module (`Foo.Bar` stays `Foo.Bar`, `Foo_Bar` is `Foo__Bar`). It is
+/// injective because the escape is: each underscore run of a module name is
+/// twice the run it came from. Module names keep their dots because the
+/// fork's module registry takes any name (an `@import` operand that does not
+/// end in `.zig` is a module lookup), as struct function modules always
+/// have. The caller owns the returned slice.
+pub fn nativeModuleName(allocator: std.mem.Allocator, type_name: []const u8) std.mem.Allocator.Error![]const u8 {
+    const escaped = try escapeUnderscoresForSymbol(allocator, type_name);
+    if (escaped.ptr == type_name.ptr) return allocator.dupe(u8, type_name);
+    return escaped;
+}
+
+/// True when `module_name` is the native module name (`nativeModuleName`) of
+/// the IR type name `type_name`, compared without allocating.
+pub fn isNativeModuleNameOf(module_name: []const u8, type_name: []const u8) bool {
+    const end = matchEscapedSegment(module_name, 0, type_name) orelse return false;
+    return end == module_name.len;
+}
+
 /// The packed native symbol prefix of the struct whose name segments are
 /// `segments` (`Zap.Doc.Runner` is `.{ "Zap", "Doc", "Runner" }`): each
 /// segment's underscores escape through `escapeUnderscoresForSymbol` and the
@@ -2068,7 +2128,8 @@ pub fn structSymbolPrefix(allocator: std.mem.Allocator, segments: []const []cons
 }
 
 /// The dotted source name (`Tool.Entry_Point`) of the struct whose packed
-/// symbol prefix is `prefix` (`Tool.Entry__Point`): the inverse of
+/// symbol prefix is `prefix` (`Tool.Entry__Point`), and of the type whose
+/// native module that is (`nativeModuleName`): the inverse of
 /// `structSymbolPrefix`. Segments never contain `.`, and the escape doubles
 /// every underscore, so a prefix splits on `.` and each run of underscores
 /// halves; a run of odd length was never produced by `structSymbolPrefix`
@@ -2115,6 +2176,70 @@ test "P1-02-A: structSourceNameFromSymbolPrefix inverts structSymbolPrefix" {
     }
     try std.testing.expectError(error.InvalidStructSymbolPrefix, structSourceNameFromSymbolPrefix(allocator, "Foo_Bar"));
     try std.testing.expectError(error.InvalidStructSymbolPrefix, structSourceNameFromSymbolPrefix(allocator, "Foo___Bar"));
+}
+
+test "module-naming: nativeModuleName is one injective encoding for every module kind" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { type_name: []const u8, module_name: []const u8 }{
+        .{ .type_name = "App", .module_name = "App" },
+        // A dotted name and the underscored name it flattens to keep
+        // distinct modules: the dot stays, the underscore doubles.
+        .{ .type_name = "Foo.Bar", .module_name = "Foo.Bar" },
+        .{ .type_name = "Foo_Bar", .module_name = "Foo__Bar" },
+        .{ .type_name = "Tool.Entry_Point", .module_name = "Tool.Entry__Point" },
+        .{ .type_name = "__closure_0", .module_name = "____closure__0" },
+        // Synthesized names: a protocol vtable, a vtable instance and a
+        // parametric specialization go through the same encoding.
+        .{ .type_name = "Socket.StreamVTable", .module_name = "Socket.StreamVTable" },
+        .{ .type_name = "Socket_StreamVTable", .module_name = "Socket__StreamVTable" },
+        .{ .type_name = "LabelVTable_for_Foo.Bar", .module_name = "LabelVTable__for__Foo.Bar" },
+        .{ .type_name = "Option_Socket.Error", .module_name = "Option__Socket.Error" },
+    };
+    for (cases) |case| {
+        const module_name = try nativeModuleName(allocator, case.type_name);
+        defer allocator.free(module_name);
+        try std.testing.expectEqualStrings(case.module_name, module_name);
+        try std.testing.expect(isNativeModuleNameOf(case.module_name, case.type_name));
+    }
+    try std.testing.expect(!isNativeModuleNameOf("Foo_Bar", "Foo_Bar"));
+    try std.testing.expect(!isNativeModuleNameOf("Foo.Bar", "Foo_Bar"));
+    try std.testing.expect(!isNativeModuleNameOf("Foo__Bar", "Foo.Bar"));
+    try std.testing.expect(!isNativeModuleNameOf("Foo__Bar2", "Foo_Bar"));
+
+    // A struct's module name is its packed symbol prefix, the module its
+    // functions are emitted into.
+    const struct_cases = [_][]const []const u8{
+        &.{"App"},
+        &.{ "Foo", "Bar" },
+        &.{"Foo_Bar"},
+        &.{ "Tool", "Entry_Point" },
+        &.{"__closure_0"},
+    };
+    var interner = StringInterner.init(allocator);
+    defer interner.deinit();
+    for (struct_cases) |segments| {
+        const prefix = try structSymbolPrefix(allocator, segments);
+        defer allocator.free(prefix);
+        const dotted = try std.mem.join(allocator, ".", segments);
+        defer allocator.free(dotted);
+        const module_name = try nativeModuleName(allocator, dotted);
+        defer allocator.free(module_name);
+        try std.testing.expectEqualStrings(prefix, module_name);
+
+        var parts: [2]StringId = undefined;
+        for (segments, 0..) |segment, index| parts[index] = try interner.intern(segment);
+        const name = StructName{ .parts = parts[0..segments.len], .span = .{ .start = 0, .end = 0 } };
+        try std.testing.expect(name.symbolPrefixEquals(&interner, prefix));
+    }
+    const dotted_name = StructName{ .parts = &.{ try interner.intern("Foo"), try interner.intern("Bar") }, .span = .{ .start = 0, .end = 0 } };
+    try std.testing.expect(dotted_name.symbolPrefixEquals(&interner, "Foo.Bar"));
+    try std.testing.expect(!dotted_name.symbolPrefixEquals(&interner, "Foo_Bar"));
+    try std.testing.expect(!dotted_name.symbolPrefixEquals(&interner, "Foo__Bar"));
+    try std.testing.expect(!dotted_name.symbolPrefixEquals(&interner, "Foo.Bar.Baz"));
+    const underscored_name = StructName{ .parts = &.{try interner.intern("Foo_Bar")}, .span = .{ .start = 0, .end = 0 } };
+    try std.testing.expect(underscored_name.symbolPrefixEquals(&interner, "Foo__Bar"));
+    try std.testing.expect(!underscored_name.symbolPrefixEquals(&interner, "Foo_Bar"));
+    try std.testing.expect(!underscored_name.symbolPrefixEquals(&interner, "Foo.Bar"));
 }
 
 test "P1-02-A: structSymbolPrefix escapes every segment's underscores and joins the segments with dots" {

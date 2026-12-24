@@ -932,6 +932,11 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         });
+        // The daemon tests read the symbol table that a build installs beside
+        // its binary.
+        installed_zap_tests_module.addAnonymousImport("zap_symbol_table", .{
+            .root_source_file = b.path("src/zap_symbol_table.zig"),
+        });
         for (testNames(b, test_file)) |test_name| {
             const installed_zap_test = b.addTest(.{
                 .root_module = installed_zap_tests_module,
