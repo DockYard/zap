@@ -545,6 +545,8 @@ pub const Reader = struct {
     /// here for that long. On it goes all that the part asks for, also what
     /// has been read before.
     witness: ?*std.ArrayListUnmanaged(Dependency) = null,
+    /// The files that the Zig compiler says it has read for this build.
+    paths_from_compiler: std.StringArrayHashMapUnmanaged(void) = .empty,
 
     const FileRead = struct {
         /// Null when there was no such file.
@@ -587,9 +589,20 @@ pub const Reader = struct {
         reader.* = undefined;
     }
 
-    /// Forgets everything, so that another build reads it anew.
+    /// Forgets everything, so that another build reads it anew. That begins
+    /// with the files that the Zig compiler has read for the last build. The
+    /// next one can always be certain of what the compiler finds in a file that
+    /// it has read before (`ZigReport.findings`), and nobody else can name them.
     pub fn restart(reader: *Reader, cache_directory: []const u8) InitError!void {
-        const restarted: Reader = try .init(reader.arena.child_allocator, reader.io, cache_directory);
+        var restarted: Reader = try .init(reader.arena.child_allocator, reader.io, cache_directory);
+        errdefer restarted.deinit();
+        for (reader.paths_from_compiler.keys()) |path| {
+            _ = restarted.readFile(path, .unlimited) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The next build may do without it.
+                else => {},
+            };
+        }
         reader.deinit();
         reader.* = restarted;
     }
@@ -1016,6 +1029,7 @@ pub const ZigReport = struct {
         var dependencies: std.ArrayListUnmanaged(Dependency) = try .initCapacity(allocator, report.paths.count());
         var maybe_uncertain_path: ?[]const u8 = null;
         for (report.paths.keys()) |path| {
+            try reader.paths_from_compiler.put(allocator, path, {});
             const was_read_before = reader.files.contains(path);
             _ = reader.readFile(path, .unlimited) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir => {},

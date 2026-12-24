@@ -555,6 +555,13 @@ fn resolveScriptCacheRoot(alloc: std.mem.Allocator) ![]const u8 {
     return alloc.dupe(u8, tmp);
 }
 
+fn scriptCacheRootOrExit(alloc: std.mem.Allocator) []const u8 {
+    return resolveScriptCacheRoot(alloc) catch |err| {
+        std.debug.print("Error: could not resolve the script cache directory: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
 /// The directory that holds the script artifacts, one directory per key:
 /// `<resolveScriptCacheRoot()>/zap/scripts`. It is process-shared and
 /// stable: two invocations with the same key resolve to the SAME
@@ -735,11 +742,13 @@ test "a build deletes the directories of builds that were killed, and no others"
 fn readerForKeptScript(allocator: std.mem.Allocator, script_cache_root: []const u8) build_inputs.Reader {
     return build_inputs.Reader.init(allocator, global_io, script_cache_root) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => .initUnkept(allocator, global_io),
-        else => {
-            std.debug.print("Error: could not write to {s}: {s}\n", .{ script_cache_root, @errorName(err) });
-            std.process.exit(1);
-        },
+        else => exitForUnwritableCache(script_cache_root, err),
     };
+}
+
+fn exitForUnwritableCache(cache_directory: []const u8, err: anyerror) noreturn {
+    std.debug.print("Error: could not write to {s}: {s}\n", .{ cache_directory, @errorName(err) });
+    std.process.exit(1);
 }
 
 /// Enforce the single-file script contract on the parsed script. D1:
@@ -1720,7 +1729,10 @@ fn cmdRunScript(
         }
     }
 
-    try buildAgainForChangedInputs(runScript, .{
+    const script_cache_root = scriptCacheRootOrExit(alloc);
+    var reader = readerForKeptScript(allocator, script_cache_root);
+    defer reader.deinit();
+    try buildAgainForChangedInputs(runScript, &reader, script_cache_root, .{
         allocator,
         script_path,
         zap_lib_dir_override,
@@ -1732,6 +1744,8 @@ fn cmdRunScript(
 /// Runs the script with these arguments, and compiles it first unless there is
 /// a kept artifact of it. Ends this process with the script's exit code.
 fn runScript(
+    reader: *build_inputs.Reader,
+    script_cache_root: []const u8,
     allocator: std.mem.Allocator,
     script_path: []const u8,
     zap_lib_dir_override: ?[]const u8,
@@ -1743,12 +1757,6 @@ fn runScript(
     const alloc = arena.allocator();
 
     // ----- Read the script ------------------------------------------------
-    const script_cache_root = resolveScriptCacheRoot(alloc) catch |err| {
-        std.debug.print("Error: could not resolve the script cache directory: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    var reader = readerForKeptScript(allocator, script_cache_root);
-    defer reader.deinit();
     const script_source = reader.readFile(script_path, build_inputs.source_file_limit) catch |err| {
         std.debug.print("Error: could not read script '{s}': {}\n", .{ script_path, err });
         std.process.exit(1);
@@ -1810,7 +1818,7 @@ fn runScript(
     try source_roots.append(alloc, .{ .name = "zap_stdlib", .path = zap_lib });
     {
         const zap_subdir = try std.fs.path.join(alloc, &.{ zap_lib, "zap" });
-        _ = try appendOptionalSourceRoot(alloc, &reader, &source_roots, "zap_stdlib", zap_subdir);
+        _ = try appendOptionalSourceRoot(alloc, reader, &source_roots, "zap_stdlib", zap_subdir);
     }
 
     // ----- Assemble source units: ALL stdlib + the ONE synthetic unit ----
@@ -1819,7 +1827,7 @@ fn runScript(
     // hoisted into the reserved `__ZapScriptMain` wrapper while its
     // own structs/protocols/impls compile as normal modules.
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    zap.builder.readStdlibSourceUnits(alloc, &reader, zap_lib, &source_units) catch |err| {
+    zap.builder.readStdlibSourceUnits(alloc, reader, zap_lib, &source_units) catch |err| {
         std.debug.print("Error: could not read Zap stdlib sources: {}\n", .{err});
         std.process.exit(1);
     };
@@ -1858,7 +1866,7 @@ fn runScript(
     // change to ANY input yields a distinct directory (no stale-binary
     // false hit). Identity-digest failures are HARD errors: a silent zero
     // digest would collapse distinct stdlibs/compilers into one key.
-    const stdlib_identity_digest = hashStdlibIdentity(alloc, &reader, zap_lib) catch |err| {
+    const stdlib_identity_digest = hashStdlibIdentity(alloc, reader, zap_lib) catch |err| {
         std.debug.print("Error: could not hash Zap stdlib identity for the script cache key: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -1908,7 +1916,7 @@ fn runScript(
         },
         .run_args = run_args,
     };
-    try kept.runIfPresent(allocator, alloc, &reader);
+    try kept.runIfPresent(allocator, alloc, reader);
 
     // ----- Miss: compile into a PRIVATE staging dir, then publish -------
     // Concurrent identical runs race to produce the same content key;
@@ -1931,7 +1939,7 @@ fn runScript(
     // one-struct-per-file validation by never running that loop here
     // (D1).
     const artifact = compileAndLinkOrIce(allocator, alloc, "Z9100", .{
-        .reader = &reader,
+        .reader = reader,
         .config = config,
         .source_roots = source_roots.items,
         .source_units = source_units.items,
@@ -1965,7 +1973,7 @@ fn runScript(
         std.process.exit(1);
     }
 
-    try kept.publishAndRun(allocator, alloc, &reader, artifact.path, staging);
+    try kept.publishAndRun(allocator, alloc, reader, artifact.path, staging);
 }
 
 const LeakReportEnvPropagationError = error{
@@ -2257,7 +2265,10 @@ fn cmdTestScript(
         parsed.run_args,
     );
 
-    try buildAgainForChangedInputs(runTestFile, .{
+    const script_cache_root = scriptCacheRootOrExit(alloc);
+    var reader = readerForKeptScript(allocator, script_cache_root);
+    defer reader.deinit();
+    try buildAgainForChangedInputs(runTestFile, &reader, script_cache_root, .{
         allocator,
         test_path,
         parsed.zap_lib_dir,
@@ -2269,6 +2280,8 @@ fn cmdTestScript(
 
 /// `runScript` for a file with tests.
 fn runTestFile(
+    reader: *build_inputs.Reader,
+    script_cache_root: []const u8,
     allocator: std.mem.Allocator,
     test_path: []const u8,
     zap_lib_dir_override: ?[]const u8,
@@ -2280,12 +2293,6 @@ fn runTestFile(
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const script_cache_root = resolveScriptCacheRoot(alloc) catch |err| {
-        std.debug.print("Error: could not resolve the script cache directory: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    var reader = readerForKeptScript(allocator, script_cache_root);
-    defer reader.deinit();
     const test_source = reader.readFile(test_path, build_inputs.source_file_limit) catch |err| {
         std.debug.print("Error: could not read test file '{s}': {}\n", .{ test_path, err });
         std.process.exit(1);
@@ -2313,11 +2320,11 @@ fn runTestFile(
     try source_roots.append(alloc, .{ .name = "zap_stdlib", .path = zap_lib });
     {
         const zap_subdir = try std.fs.path.join(alloc, &.{ zap_lib, "zap" });
-        _ = try appendOptionalSourceRoot(alloc, &reader, &source_roots, "zap_stdlib", zap_subdir);
+        _ = try appendOptionalSourceRoot(alloc, reader, &source_roots, "zap_stdlib", zap_subdir);
     }
 
     var source_units: std.ArrayListUnmanaged(compiler.SourceUnit) = .empty;
-    zap.builder.readStdlibSourceUnits(alloc, &reader, zap_lib, &source_units) catch |err| {
+    zap.builder.readStdlibSourceUnits(alloc, reader, zap_lib, &source_units) catch |err| {
         std.debug.print("Error: could not read Zap stdlib sources: {}\n", .{err});
         std.process.exit(1);
     };
@@ -2339,7 +2346,7 @@ fn runTestFile(
     applyBuildOverrides(&config, overrides);
     const test_optimize_policy = optimizePolicyForBuildConfig(config.optimize);
 
-    const stdlib_identity_digest = hashStdlibIdentity(alloc, &reader, zap_lib) catch |err| {
+    const stdlib_identity_digest = hashStdlibIdentity(alloc, reader, zap_lib) catch |err| {
         std.debug.print("Error: could not hash Zap stdlib identity for the test cache key: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -2385,7 +2392,7 @@ fn runTestFile(
         },
         .run_args = run_args,
     };
-    try kept.runIfPresent(allocator, alloc, &reader);
+    try kept.runIfPresent(allocator, alloc, reader);
 
     const staging = beginScriptStaging(alloc) catch |err| {
         std.debug.print("Error: could not create test staging directory: {s}\n", .{@errorName(err)});
@@ -2393,7 +2400,7 @@ fn runTestFile(
     };
 
     const artifact = compileAndLinkOrIce(allocator, alloc, "Z9102", .{
-        .reader = &reader,
+        .reader = reader,
         .config = config,
         .source_roots = source_roots.items,
         .source_units = source_units.items,
@@ -2424,7 +2431,7 @@ fn runTestFile(
         std.process.exit(1);
     }
 
-    try kept.publishAndRun(allocator, alloc, &reader, artifact.path, staging);
+    try kept.publishAndRun(allocator, alloc, reader, artifact.path, staging);
 }
 
 fn buildPipelineRunArgs(
@@ -7462,7 +7469,10 @@ fn buildTarget(
     collect_arc_stats: bool,
     zap_lib_dir_override: ?[]const u8,
 ) !BuildArtifact {
-    return buildAgainForChangedInputs(buildTargetOnce, .{
+    var reader = build_inputs.Reader.init(allocator, global_io, project_cache_directory) catch |err|
+        exitForUnwritableCache(project_cache_directory, err);
+    defer reader.deinit();
+    return buildAgainForChangedInputs(buildTargetOnce, &reader, project_cache_directory, .{
         allocator,
         project_root,
         target_name,
@@ -7473,19 +7483,28 @@ fn buildTarget(
     });
 }
 
+/// Where a project keeps its caches.
+const project_cache_directory = ".zap-cache";
+
 /// How often one command builds again because a file that the Zig compiler
 /// reads itself was saved meanwhile.
 const max_builds_of_changing_inputs = 3;
 
-/// Calls `buildOnce`, and calls it again when such a file was saved during the
-/// build. Each build reads everything anew, and has said which file it was.
+/// Calls `buildOnce` with `reader`, `cache_directory` and `arguments`, and calls
+/// it again when such a file was saved during the build. Each build reads
+/// everything anew, and has said which file it was.
 fn buildAgainForChangedInputs(
     comptime buildOnce: anytype,
+    reader: *build_inputs.Reader,
+    cache_directory: []const u8,
     arguments: anytype,
 ) @typeInfo(@TypeOf(buildOnce)).@"fn".return_type.? {
     for (0..max_builds_of_changing_inputs) |_| {
-        return @call(.auto, buildOnce, arguments) catch |err| switch (err) {
-            error.InputChangedDuringBuild => continue,
+        return @call(.auto, buildOnce, .{ reader, cache_directory } ++ arguments) catch |err| switch (err) {
+            error.InputChangedDuringBuild => {
+                reader.restart(cache_directory) catch |restart_err| exitForUnwritableCache(cache_directory, restart_err);
+                continue;
+            },
             else => |build_err| return build_err,
         };
     }
@@ -7494,6 +7513,8 @@ fn buildAgainForChangedInputs(
 }
 
 fn buildTargetOnce(
+    reader: *build_inputs.Reader,
+    backend_cache_dir: []const u8,
     allocator: std.mem.Allocator,
     project_root: []const u8,
     target_name: []const u8,
@@ -7516,13 +7537,6 @@ fn buildTargetOnce(
     defer plan_node.deinit();
     plan_node.updateCurrentItem(target_name, "Planning target :{s}", .{target_name});
     plan_node.succeed();
-
-    const backend_cache_dir = ".zap-cache";
-    var reader = build_inputs.Reader.init(allocator, global_io, backend_cache_dir) catch |err| {
-        std.debug.print("Error: could not write to {s}: {s}\n", .{ backend_cache_dir, @errorName(err) });
-        std.process.exit(1);
-    };
-    defer reader.deinit();
 
     // Read build.zap
     var read_manifest_node = ScopedProgressNode.start(progress_reporter, progress_root, "Read manifest");
@@ -7666,7 +7680,7 @@ fn buildTargetOnce(
     manifest_eval_node.updateCurrentItem(manifest_eval_cache_path, "Manifest: evaluating build.zap", .{});
     const manifest_eval = storedOrNewManifestEval(
         alloc,
-        &reader,
+        reader,
         manifest_eval_cache_path,
         manifest_invocation_identity,
         build_source,
@@ -7696,14 +7710,14 @@ fn buildTargetOnce(
     defer sources_node.deinit();
     var source_roots_node = ScopedProgressNode.start(progress_reporter, sources_node.node, "Source roots");
     defer source_roots_node.deinit();
-    const source_roots = resolveManifestSourceRoots(alloc, &reader, project_root, config, zap_lib_dir, .{}) catch |err| {
+    const source_roots = resolveManifestSourceRoots(alloc, reader, project_root, config, zap_lib_dir, .{}) catch |err| {
         std.debug.print("Error: source-root resolution failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
     source_roots_node.succeed();
     var source_discovery_node = ScopedProgressNode.start(progress_reporter, sources_node.node, "Discover sources");
     defer source_discovery_node.deinit();
-    var manifest_sources = discoverManifestSources(alloc, &reader, project_root, config, source_roots, progress_reporter) catch |err| {
+    var manifest_sources = discoverManifestSources(alloc, reader, project_root, config, source_roots, progress_reporter) catch |err| {
         std.debug.print("Error: source discovery failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -7714,7 +7728,7 @@ fn buildTargetOnce(
     var compile_tail_node = ScopedProgressNode.start(progress_reporter, progress_root, "Compile/link");
     defer compile_tail_node.deinit();
     const artifact = try compileAndLinkOrIce(allocator, alloc, "Z9101", .{
-        .reader = &reader,
+        .reader = reader,
         .config = config,
         .source_roots = manifest_sources.source_roots,
         .source_units = manifest_sources.source_units,
