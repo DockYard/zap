@@ -22,6 +22,9 @@
 #      looks at the inputs when it gets the daemon's program.
 #   4) A watch session compiles what is saved while it is compiling.
 #   5) Scripts and single test files, which have a cache of their own.
+#   6) Two targets whose programs have the same name (#541). Their daemons used
+#      to link in the same directory, so one could keep what the other had
+#      linked for the program of its own target.
 #
 # A compiler that is to have an input changed under it is stopped (SIGSTOP)
 # once it has read the input, and goes on after the change. If it has finished
@@ -447,11 +450,39 @@ scripts_and_single_tests() {
   check_file "test file" test cached_inputs_test.zap
 }
 
+# ---------------------------------------------------------------------------
+# 6) targets with one program name
+# ---------------------------------------------------------------------------
+
+linking_directories() {
+  # linking_directories — where the daemons keep the object that they link
+  # their program from.
+  find "$project/.zap-cache" -name 'twin_zcu.o' -exec dirname {} \; | sort -u
+}
+
+two_targets_with_one_program_name() {
+  local target
+  rm -rf "$project"
+  cp -R "$repo_root/script_fixtures/twin_targets_project" "$project"
+  for target in one two; do
+    output=$(cd "$project" && "$ZAP" run "$target" 2>&1)
+    code=$?
+    expect_line "target $target has its own program" "$target"
+  done
+  output=$(linking_directories)
+  if [ "$(printf '%s\n' "$output" | grep -c .)" -eq 2 ]; then
+    echo "  PASS: the daemons of the two targets link in different directories"
+  else
+    report_failure "the daemons of the two targets link in different directories" "expected two directories"
+  fi
+}
+
 start_section changes_between_builds
 start_section changes_during_a_build
 start_section changes_under_a_daemon
 start_section changes_under_a_watch_session
 start_section scripts_and_single_tests
+start_section two_targets_with_one_program_name
 
 failed_sections=0
 for index in "${!section_names[@]}"; do
