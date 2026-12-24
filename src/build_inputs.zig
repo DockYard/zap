@@ -551,8 +551,10 @@ pub const Reader = struct {
     };
 
     const SourceRoot = struct {
-        /// The Zap files, relative to the root and in the order of the names.
-        file_names: []const []const u8,
+        /// Every Zap file, and everything that can lead to one, relative to the
+        /// root and in the order of the names.
+        entries: []const Io.Dir.Entry,
+        /// Holds the hash of `entries`.
         dependency: Dependency,
     };
 
@@ -730,23 +732,34 @@ pub const Reader = struct {
     /// order of the names. Whoever wants the ones behind a link has to name them.
     pub fn sourceFiles(reader: *Reader, path: []const u8, extent: SourceExtent) ListError![]const []const u8 {
         const allocator = reader.arena.allocator();
-        const root = try reader.sourceRoot(path, extent);
-        // Says why there is none, if so.
-        _ = try reader.directoryEntries(path);
-        const source_files = try allocator.alloc([]const u8, root.file_names.len);
-        for (source_files, root.file_names) |*source_file, name| source_file.* = try std.fs.path.join(allocator, &.{ path, name });
-        return source_files;
+        const root = try reader.presentSourceRoot(path, extent);
+        var source_files: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (root.entries) |entry| {
+            if (entry.kind == .file) try source_files.append(allocator, try std.fs.path.join(allocator, &.{ path, entry.name }));
+        }
+        return source_files.items;
     }
 
-    /// The directories in the source root at `path`. The build does not depend
-    /// on which there are, only on the Zap files in them.
+    /// The directories in the source root at `path` that hold a Zap file, or
+    /// something that can lead to one, at any depth. The build depends on those
+    /// and not on others, so whoever keeps this list notices when it changes.
     pub fn sourceDirectories(reader: *Reader, path: []const u8) ListError![]const []const u8 {
-        _ = try reader.sourceFiles(path, .tree);
+        const root = try reader.presentSourceRoot(path, .tree);
         var names: std.ArrayListUnmanaged([]const u8) = .empty;
-        for (try reader.directoryEntries(path)) |entry| {
-            if (entry.kind == .directory and !isHidden(entry.name)) try names.append(reader.arena.allocator(), entry.name);
+        for (root.entries) |entry| {
+            const name = entry.name[0 .. std.mem.indexOfScalar(u8, entry.name, std.fs.path.sep) orelse continue];
+            // The entries of a directory follow each other.
+            if (names.items.len > 0 and std.mem.eql(u8, name, names.getLast())) continue;
+            try names.append(reader.arena.allocator(), name);
         }
         return names.items;
+    }
+
+    /// `sourceRoot`, or the reason why there is none.
+    fn presentSourceRoot(reader: *Reader, path: []const u8, extent: SourceExtent) ListError!SourceRoot {
+        const root = try reader.sourceRoot(path, extent);
+        _ = try reader.directoryEntries(path);
+        return root;
     }
 
     /// What this build has found in the source root at `path`, on which it
@@ -760,18 +773,17 @@ pub const Reader = struct {
             return root;
         }
 
-        var file_names: std.ArrayListUnmanaged([]const u8) = .empty;
-        var hasher = std.hash.Wyhash.init(0);
-        const exists = if (reader.appendSources(&file_names, &hasher, path, "", extent)) true else |err| switch (err) {
+        var entries: std.ArrayListUnmanaged(Io.Dir.Entry) = .empty;
+        const exists = if (reader.appendSources(&entries, path, "", extent)) true else |err| switch (err) {
             error.FileNotFound, error.NotDir => false,
             else => |list_err| return list_err,
         };
         const root: SourceRoot = .{
-            .file_names = file_names.items,
+            .entries = entries.items,
             .dependency = .{ .source_files = .{
                 .path = key,
                 .extent = extent,
-                .names_hash = if (exists) hasher.final() else null,
+                .names_hash = if (exists) hashEntries(entries.items) else null,
             } },
         };
         try roots.put(allocator, key, root);
@@ -780,12 +792,11 @@ pub const Reader = struct {
         return root;
     }
 
-    /// Finds what is in the directory `directory_name` of the source root. The
-    /// hash gets the name of everything that is a Zap file or can lead to one.
+    /// Finds everything in the directory `directory_name` of the source root
+    /// that is a Zap file or can lead to one.
     fn appendSources(
         reader: *Reader,
-        file_names: *std.ArrayListUnmanaged([]const u8),
-        hasher: *std.hash.Wyhash,
+        sources: *std.ArrayListUnmanaged(Io.Dir.Entry),
         root_path: []const u8,
         directory_name: []const u8,
         extent: SourceExtent,
@@ -795,7 +806,7 @@ pub const Reader = struct {
             if (isHidden(entry.name)) continue;
             const name = try std.fs.path.join(allocator, &.{ directory_name, entry.name });
             if (entry.kind == .directory) {
-                if (extent == .tree) reader.appendSources(file_names, hasher, root_path, name, extent) catch |err| switch (err) {
+                if (extent == .tree) reader.appendSources(sources, root_path, name, extent) catch |err| switch (err) {
                     // Somebody has just deleted it.
                     error.FileNotFound, error.NotDir => {},
                     else => |list_err| return list_err,
@@ -804,9 +815,7 @@ pub const Reader = struct {
             }
             const can_be_directory = entry.kind == .sym_link or entry.kind == .unknown;
             if (!isZapFile(name) and !(can_be_directory and extent == .tree)) continue;
-            hasher.update(&.{@intFromEnum(entry.kind)});
-            hashName(hasher, name);
-            if (entry.kind == .file) try file_names.append(allocator, name);
+            try sources.append(allocator, .{ .name = name, .kind = entry.kind, .inode = entry.inode });
         }
     }
 
