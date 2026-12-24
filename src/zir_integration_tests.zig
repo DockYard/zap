@@ -6841,7 +6841,9 @@ test "closure: captured values are there for every call, whatever the memory man
     // holds the body to that with the default manager; here every manager that
     // frees single values has to agree with those that never do. Under
     // Memory.Tracking a captured box used to be dropped before the first call,
-    // and a captured list was changed in place by `List.push`.
+    // and a captured list was changed in place by `List.push`. The same goes for
+    // what an arm of a branch makes, and for the closure that leaves one
+    // (`test/branch_values_test.zap`).
     const source =
         \\pub protocol Labelled {
         \\  fn label(labelled) -> String
@@ -6933,12 +6935,51 @@ test "closure: captured values are there for every call, whatever the memory man
         \\
         \\    walk([1], 5) * 10 + List.length(captured)
         \\  }
+        \\
+        \\  pub fn left(first :: i64) -> i64 {
+        \\    reader = if first == 1 {
+        \\      captured = [first, 5, 9]
+        \\      fn(number :: i64) -> i64 { number + List.get(captured, 1) }
+        \\    } else {
+        \\      raise "no reader"
+        \\    }
+        \\    many(reader, 5)
+        \\  }
+        \\
+        \\  pub fn left_box(name :: String) -> i64 {
+        \\    reader = case String.length(name) {
+        \\      3 -> {
+        \\        captured = labelled(name)
+        \\        fn(number :: i64) -> i64 { number + String.length(Labelled.label(captured)) }
+        \\      }
+        \\      _ -> raise "no reader"
+        \\    }
+        \\    many(reader, 5)
+        \\  }
+        \\
+        \\  pub fn in_arms(times :: i64) -> i64 {
+        \\    if times == 0 {
+        \\      0
+        \\    } else {
+        \\      held = [times, 2]
+        \\      one = case times {
+        \\        3 -> List.push(held, 7)
+        \\        _ -> {
+        \\          made = [times]
+        \\          List.append(made, held)
+        \\        }
+        \\      }
+        \\      name = if times == 2 { "two " <> Integer.to_string(times) } else { "none" }
+        \\      List.length(one) + List.length(held) + String.length(name) + in_arms(times - 1)
+        \\    }
+        \\  }
         \\}
         \\
         \\fn main(_args :: [String]) -> u8 {
         \\  IO.puts("list #{Probe.list(1)} map #{Probe.map(1)} tree #{Probe.tree(1)} box #{Probe.box("ann")}")
         \\  IO.puts("pushed #{Probe.pushed(1)} held #{Probe.held(1)} replaced #{Probe.replaced(fn(number :: i64) -> i64 { number }, 3)}")
         \\  IO.puts("named #{Probe.named([1, 2, 3])} passed on #{Probe.passed_on([1, 2, 3])}")
+        \\  IO.puts("left #{Probe.left(1)} left box #{Probe.left_box("ann")} in arms #{Probe.in_arms(5)}")
         \\  0
         \\}
     ;
@@ -6946,6 +6987,7 @@ test "closure: captured values are there for every call, whatever the memory man
         \\list 20 map 25 tree 20 box 30
         \\pushed 2003 held 30 replaced 2
         \\named 443 passed on 33
+        \\left 40 left box 30 in arms 46
         \\
     ;
     const allocator = std.testing.allocator;
