@@ -18288,15 +18288,20 @@ test "a manifest daemon that hangs ends when its endpoint is gone" {
     defer Scene.end();
     try startManifestDaemonForTest(Scene.launchGatedDaemon);
 
-    // A request whose file is a pipe into which nobody writes.
+    // A request whose file is a pipe into which nobody writes. The daemon can
+    // open it only once somebody holds the other end, and then waits for more.
     const request_path = try manifestDaemonRequestPath(testing.allocator, Scene.identity, 1);
     defer testing.allocator.free(request_path);
     const request_path_z = try testing.allocator.dupeZ(u8, request_path);
     defer testing.allocator.free(request_path_z);
     try testing.expectEqual(@as(c_int, 0), mkfifo(request_path_z.ptr, 0o600));
     try notifyManifestDaemon(Scene.endpoint_path, request_path);
-    while (!try manifestDaemonEndpointIsRead(request_path)) VirtualTimeForTest.yield();
-    const write_fd = try openManifestDaemonEndpointForWrite(request_path);
+    const write_fd = while (true) : (VirtualTimeForTest.yield()) {
+        break openManifestDaemonEndpointForWrite(request_path) catch |err| {
+            if (!isBenignManifestDaemonEndpointOpenError(err)) return err;
+            continue;
+        };
+    };
     defer closeFd(write_fd, true);
 
     try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
