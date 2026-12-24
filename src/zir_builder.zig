@@ -6980,6 +6980,78 @@ pub const ZirDriver = struct {
     }
 
     fn emitInstruction(self: *ZirDriver, instr: ir.Instruction) BuildError!void {
+        try self.emitInstructionAlone(instr);
+        const result: ir.LocalId = switch (instr) {
+            .index_get => |read| read.dest,
+            // A struct lends its box. Who takes it over gets a copy
+            // (`IrBuilder.cloneConsumedBoxFieldExtraction`).
+            .field_get => |read| if (self.fieldType(read) == .protocol_box) return else read.dest,
+            .variant_payload_get => |read| read.dest,
+            .optional_unwrap => |read| read.dest,
+            .list_get => |read| read.dest,
+            .list_head => |read| read.dest,
+            .map_get => |read| read.dest,
+            .call_direct => |call| call.dest,
+            .call_named => |call| call.dest,
+            .call_closure => |call| call.dest,
+            .call_builtin => |call| call.dest,
+            .call_dispatch => |call| call.dest,
+            .protocol_dispatch => |call| call.dest,
+            .unwrap_error_union => |unwrap| unwrap.dest,
+            else => return,
+        };
+        if (self.isUncounted(result) and mayHoldReferences(self.resultType(instr))) try self.expectUncounted(result);
+    }
+
+    fn isUncounted(self: *const ZirDriver, local: ir.LocalId) bool {
+        return self.localOwnershipClass(local) == .trivial and !self.arc_managed_locals.contains(local);
+    }
+
+    /// Stops the program's compilation if the runtime counts something in the
+    /// value of `local`, a part of another value or the result of a call that
+    /// the IR does not count. The two have to agree, or nobody knows who gives
+    /// the reference back.
+    fn expectUncounted(self: *ZirDriver, local: ir.LocalId) BuildError!void {
+        const check_fn = try self.emitRuntimeHelper("expectUncounted");
+        const args = [_]u32{try self.refForValueLocal(local)};
+        if (zir_builder_emit_call_ref(self.handle, check_fn, &args, 1) == error_ref) return error.EmitFailed;
+    }
+
+    /// The type of what `instr` yields, as far as the IR says it.
+    fn resultType(self: *const ZirDriver, instr: ir.Instruction) ir.ZigType {
+        switch (instr) {
+            .list_get => |read| return read.element_type,
+            .list_head => |read| return read.element_type,
+            .map_get => |read| return read.value_type,
+            .call_closure => |call| return call.return_type,
+            .call_builtin => |call| return call.result_type,
+            .protocol_dispatch => |call| return call.return_type,
+            .unwrap_error_union => |unwrap| return unwrap.payload_type,
+            .call_direct => |call| if (self.findFunctionById(call.function)) |function| return function.return_type,
+            .call_named => |call| if (self.findFunctionByName(call.name)) |function| return function.return_type,
+            .field_get => |read| return self.fieldType(read),
+            else => {},
+        }
+        return .any;
+    }
+
+    /// The type that the field in `read` is declared with, `any` if the IR does
+    /// not say of which struct it is.
+    fn fieldType(self: *const ZirDriver, read: ir.FieldGet) ir.ZigType {
+        const struct_def = self.findStructDef(read.struct_type orelse return .any) orelse return .any;
+        const field = findFieldDef(struct_def, read.field) orelse return .any;
+        return field.type_expr;
+    }
+
+    fn mayHoldReferences(zig_type: ir.ZigType) bool {
+        return switch (zig_type) {
+            .any, .term, .tuple, .list, .map, .struct_ref, .tagged_union, .ptr, .protocol_box => true,
+            .optional => |payload_type| mayHoldReferences(payload_type.*),
+            else => false,
+        };
+    }
+
+    fn emitInstructionAlone(self: *ZirDriver, instr: ir.Instruction) BuildError!void {
         switch (instr) {
             // Constants
             .const_int => |ci| {
@@ -11737,6 +11809,7 @@ pub const ZirDriver = struct {
             }
 
             const prong = try self.emitSwitchProngBody(
+                case.field_bindings,
                 case.body_instrs,
                 null,
                 &all_body_insts,
@@ -11752,6 +11825,7 @@ pub const ZirDriver = struct {
         var else_is_noreturn: u32 = 0;
         if (us.has_else) {
             const prong = try self.emitSwitchProngBody(
+                &.{},
                 us.else_instrs,
                 us.else_result,
                 &all_body_insts,
@@ -11795,7 +11869,8 @@ pub const ZirDriver = struct {
     /// Emit one switch prong / else body with body_tracking OFF, appending
     /// the body's instruction indices to `out_insts`. Returns the number of
     /// instructions emitted, the prong's result Ref, and whether the body
-    /// ends in a noreturn instruction.
+    /// ends in a noreturn instruction. `payload` names what the prong takes
+    /// out of the union.
     ///
     /// A prong body is a decision stream (see `emitDecisionStream`): a
     /// `union_switch` is how decision-tree lowering matches a tagged-union
@@ -11829,6 +11904,7 @@ pub const ZirDriver = struct {
     /// prong body contained a call.
     fn emitSwitchProngBody(
         self: *ZirDriver,
+        payload: []const ir.FieldBinding,
         instrs: []const ir.Instruction,
         explicit_result: ?ir.LocalId,
         out_insts: *std.ArrayListUnmanaged(u32),
@@ -11837,6 +11913,9 @@ pub const ZirDriver = struct {
         var capture_open = true;
         errdefer if (capture_open) self.discardCapture();
 
+        for (payload) |binding| {
+            if (self.isUncounted(binding.local_index)) try self.expectUncounted(binding.local_index);
+        }
         const is_noreturn = try self.emitDecisionStream(instrs);
         // Resolved inside the capture: materializing the result may emit
         // instructions, which belong to the prong body.

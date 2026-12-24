@@ -24214,6 +24214,21 @@ pub const Term = union(enum) {
     }
 };
 
+/// Stops the compilation if `value` holds something that this runtime counts.
+/// Generated code calls it with the values that the compiler does not count
+/// (`isArcManagedTypeId` in `src/ir.zig`). If the two did not agree on a type,
+/// one of them would keep a reference that the other gives back.
+pub inline fn expectUncounted(value: anytype) void {
+    const Value = @TypeOf(value);
+    // A closure in no box only refers to what the function that made it owns.
+    if (comptime isZapClosure(Value)) return;
+    // A large function has thousands of these values.
+    @setEvalBranchQuota(100_000_000);
+    if (comptime ArcRuntime.typeHasArcChildren(Value)) @compileError(
+        "the compiler does not count the references in a value of type " ++ @typeName(Value),
+    );
+}
+
 /// Coerce a value of any type back to the type produced by
 /// `Term.ToCoercedResult(@TypeOf(default))`. When the value is itself a
 /// `Term`, unwraps via `Term.toCoerced`. When the value is already
