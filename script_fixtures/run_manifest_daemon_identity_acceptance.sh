@@ -11,9 +11,13 @@
 #      link into the shared zap-out/bin path; a later request for a mode
 #      whose daemon was already warm then published, installed and executed
 #      the binary another daemon had linked there.
-#   3) Stopping the daemons leaves no daemon process, endpoint or private
+#      A copy of that project works like a fresh one, also when it is copied
+#      over another project whose daemon runs (#112). The copied pid file used
+#      to name the daemon of the original, which then got the signal, and
+#      every build of the copy failed.
+#      Stopping the daemons leaves no daemon process, endpoint or private
 #      link directory behind.
-#   4) A watch session never publishes another identity's binary. A Debug
+#   3) A watch session never publishes another identity's binary. A Debug
 #      watch session runs while a foreground ReleaseSmall build installs its
 #      binary at zap-out/bin; saving a source file without changing it (a
 #      touch) then triggers a watch rebuild with nothing to relink. The watch
@@ -25,22 +29,18 @@
 #      and removes the directory when it stops. The installed binary's
 #      .zap-symbols sidecar travels with it: publish and install carry it,
 #      so it matches the cache entry rather than the foreground build's.
-#   5) Two builds of one project at once share one daemon (#487, #112). The
+#   4) Two builds of one project at once share one daemon (#487, #112). The
 #      second one used to give up on the daemon that was busy with the first
 #      one's build, end it, and fail with a bare DaemonTerminationFailed.
-#   6) A daemon that cannot start is reported with its log, not with the name
+#   5) A daemon that cannot start is reported with its log, not with the name
 #      of a Zig error (#487).
-#   7) A daemon outlives the zap binary it was started from (#495): it goes on
+#   6) A daemon outlives the zap binary it was started from (#495): it goes on
 #      when the same zap is installed again, and a different zap gets a daemon
 #      of its own. The daemon used to look its binary up again whenever it set
 #      up its session, for example after a source file was added, and on Linux
 #      every such build then failed with CompilerExecutableCanonicalizationFailed.
-#      A cross build goes on as well: it starts Clang's assembler from the zap
-#      that is running, not from what is at its path by then.
-#   8) A project directory that is copied works like a fresh one, also when it
-#      is copied over another project whose daemon runs (#112). The copied pid
-#      file used to name the daemon of the original, which then got the signal,
-#      and every build of the copy failed.
+#   7) A cross build outlives it as well: it starts Clang's assembler from the
+#      zap that is running, not from what is at its path by then.
 #
 # The discriminator is emitted code (CD-21): the runtime's integer-overflow
 # policy switches on Zig's `builtin.mode` of the compiled program, so an
@@ -55,6 +55,7 @@ set -u
 cd "$(dirname "$0")/.."
 repo_root=$(pwd)
 . script_fixtures/manifest_daemons.sh
+. script_fixtures/sections.sh
 
 ZAP=${ZAP:-./zig-out/bin/zap}
 case "$ZAP" in
@@ -65,33 +66,25 @@ export ZAP_LIB_DIR="$repo_root/lib"
 unset ZAP_NO_MANIFEST_DAEMON ZAP_ZEST_NO_ISOLATE ZAP_ERROR_FORMAT ZAP_LEAKS_FATAL
 
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-manifest-daemon-identity.XXXXXX")
-project_dirs=()
-watch_pids=()
 
 cleanup() {
-  local project_dir pid
-  for pid in "${watch_pids[@]+"${watch_pids[@]}"}"; do
-    kill -KILL "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-  done
-  for project_dir in "${project_dirs[@]+"${project_dirs[@]}"}"; do
-    [ -d "$project_dir" ] && stop_project_daemons "$project_dir"
+  local daemon_dir
+  stop_sections
+  for daemon_dir in "$scratch_dir"/*/*/.zap-cache/daemon; do
+    [ -d "$daemon_dir" ] && stop_project_daemons "${daemon_dir%/.zap-cache/daemon}"
   done
   rm -rf "$scratch_dir"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM INT
 
 WRAPPED_VALUE=-9223372036854775808
 TRAP_MESSAGE="(arithmetic_error) integer overflow"
 TARGET=optimize_probe
 
-fail=0
-output=""
-code=0
-
 new_project() {
   # new_project <name> — a fresh copy of the probe project; prints its path.
-  local project_dir="$scratch_dir/$1"
+  local project_dir="$section_dir/$1"
   cp -R script_fixtures/optimize_probe_project "$project_dir"
   echo "$project_dir"
 }
@@ -109,13 +102,6 @@ run_installed_binary() {
   # run_installed_binary <project dir> — executes zap-out/bin/<target>.
   output=$(cd "$1" && "./zap-out/bin/$TARGET" 2>&1)
   code=$?
-}
-
-report_failure() {
-  # report_failure <description> <reason>
-  echo "  FAIL: $1 ($2, exit $code)"
-  printf '%s\n' "$output" | tail -n 25 | sed 's/^/    | /'
-  fail=1
 }
 
 expect_wrapped() {
@@ -251,195 +237,211 @@ expect_output() {
   fi
 }
 
-echo "== 1) ZAP_NO_MANIFEST_DAEMON opts out of the daemon on every path =="
-opt_out_project=$(new_project opt_out)
-project_dirs+=("$opt_out_project")
-ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$opt_out_project" run "$TARGET" -Doptimize=ReleaseSmall
-expect_wrapped "opted-out fresh build runs its own mode"
-expect_no_daemon "no daemon after an opted-out fresh build" "$opt_out_project"
-ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$opt_out_project" run "$TARGET" -Doptimize=ReleaseSmall
-expect_wrapped "opted-out cached build runs its own mode"
-expect_no_daemon "no daemon after an opted-out cached build" "$opt_out_project"
-stop_project_daemons "$opt_out_project"
+one_project_opted_out_of_the_daemon() {
+  opt_out_project=$(new_project opt_out)
+  ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$opt_out_project" run "$TARGET" -Doptimize=ReleaseSmall
+  expect_wrapped "opted-out fresh build runs its own mode"
+  expect_no_daemon "no daemon after an opted-out fresh build" "$opt_out_project"
+  ZAP_NO_MANIFEST_DAEMON=1 run_in_project "$opt_out_project" run "$TARGET" -Doptimize=ReleaseSmall
+  expect_wrapped "opted-out cached build runs its own mode"
+  expect_no_daemon "no daemon after an opted-out cached build" "$opt_out_project"
+  stop_project_daemons "$opt_out_project"
+}
 
-echo "== 2) daemon on: alternating optimize modes in one project =="
-shared_project=$(new_project shared)
-project_dirs+=("$shared_project")
-run_in_project "$shared_project" run "$TARGET" -Doptimize=Debug
-expect_trapped "first Debug run traps"
-run_in_project "$shared_project" run "$TARGET" -Doptimize=ReleaseSmall
-expect_wrapped "first ReleaseSmall run wraps"
-run_in_project "$shared_project" run "$TARGET" -Doptimize=Debug
-expect_trapped "Debug run after a ReleaseSmall run traps"
-run_in_project "$shared_project" run "$TARGET" -Doptimize=ReleaseSmall
-expect_wrapped "ReleaseSmall run after a Debug run wraps"
-run_in_project "$shared_project" build "$TARGET" -Doptimize=Debug
-if [ "$code" -ne 0 ]; then
-  report_failure "Debug build after the run sequence" "build failed"
-else
-  run_installed_binary "$shared_project"
-  expect_trapped "installed binary of a Debug build traps"
-  expect_installed_symbols_match_cache \
-    "a daemon-served Debug build installs its own symbol table sidecar" "$shared_project"
-fi
-
-echo "== 8) a project directory that is copied works like a fresh one =="
-original_daemons=$(running_daemons_in "$shared_project")
-copied_project="$scratch_dir/copied"
-project_dirs+=("$copied_project")
-cp -a "$shared_project" "$copied_project"
-run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
-expect_wrapped "the copy runs"
-wait_for_daemon "$copied_project"
-cp -a "$shared_project/." "$copied_project/"
-printf '# A comment.\n' >>"$copied_project/lib/optimize_probe.zap"
-run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
-expect_wrapped "a project that was copied over it runs"
-printf '# Another comment.\n' >>"$copied_project/lib/optimize_probe.zap"
-run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
-expect_wrapped "and runs once more after a change"
-output=$(running_daemons_in "$shared_project")
-if [ -n "$output" ] && [ "$output" = "$original_daemons" ]; then
-  echo "  PASS: the daemons of the original still run"
-else
-  report_failure "the daemons of the original still run" "expected ${original_daemons:-some}"
-fi
-stop_project_daemons "$copied_project"
-
-echo "== 3) stopping the daemons leaves nothing behind =="
-shutdown_project_daemons "$shared_project"
-expect_no_daemon "no daemon process, endpoint or link directory after shutdown" "$shared_project"
-
-echo "== 4) a watch session never publishes another identity's binary =="
-watch_project=$(new_project watch)
-project_dirs+=("$watch_project")
-watch_log="$scratch_dir/watch.log"
-(cd "$watch_project" && exec "$ZAP" run "$TARGET" -Doptimize=Debug --watch) >"$watch_log" 2>&1 &
-watch_pid=$!
-watch_pids+=("$watch_pid")
-if ! wait_for_watch_builds "$watch_log" "$watch_pid" 1; then
-  output=$(cat "$watch_log")
-  code=1
-  report_failure "Debug watch session finishes its initial build" "no initial build"
-else
-  # The watch session reports a program's exit code only in its output.
-  output=$(watch_build_output "$watch_log" 1)
-  code=1
-  expect_trapped "initial watch build runs a Debug binary"
-  run_in_project "$watch_project" build "$TARGET" -Doptimize=ReleaseSmall
+one_project_with_two_optimize_modes() {
+  shared_project=$(new_project shared)
+  run_in_project "$shared_project" run "$TARGET" -Doptimize=Debug
+  expect_trapped "first Debug run traps"
+  run_in_project "$shared_project" run "$TARGET" -Doptimize=ReleaseSmall
+  expect_wrapped "first ReleaseSmall run wraps"
+  run_in_project "$shared_project" run "$TARGET" -Doptimize=Debug
+  expect_trapped "Debug run after a ReleaseSmall run traps"
+  run_in_project "$shared_project" run "$TARGET" -Doptimize=ReleaseSmall
+  expect_wrapped "ReleaseSmall run after a Debug run wraps"
+  run_in_project "$shared_project" build "$TARGET" -Doptimize=Debug
   if [ "$code" -ne 0 ]; then
-    report_failure "foreground ReleaseSmall build during the watch session" "build failed"
+    report_failure "Debug build after the run sequence" "build failed"
+  else
+    run_installed_binary "$shared_project"
+    expect_trapped "installed binary of a Debug build traps"
+    expect_installed_symbols_match_cache \
+      "a daemon-served Debug build installs its own symbol table sidecar" "$shared_project"
   fi
-  # Let any rebuild the foreground build might trigger finish before counting.
-  sleep 2
-  builds_before_save=$(watch_builds_in "$watch_log")
-  # A save that changes no content still changes the watched directory
-  # listing, so the session rebuilds, but it has nothing to relink. (A
-  # comment edit relinks: the frontend invalidates the edited struct.)
-  touch "$watch_project/lib/optimize_probe.zap"
-  if ! wait_for_watch_builds "$watch_log" "$watch_pid" $((builds_before_save + 1)); then
+
+  echo "a project directory that is copied works like a fresh one"
+  original_daemons=$(running_daemons_in "$shared_project")
+  copied_project="$section_dir/copied"
+  cp -a "$shared_project" "$copied_project"
+  run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
+  expect_wrapped "the copy runs"
+  wait_for_daemon "$copied_project"
+  cp -a "$shared_project/." "$copied_project/"
+  printf '# A comment.\n' >>"$copied_project/lib/optimize_probe.zap"
+  run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
+  expect_wrapped "a project that was copied over it runs"
+  printf '# Another comment.\n' >>"$copied_project/lib/optimize_probe.zap"
+  run_in_project "$copied_project" run "$TARGET" -Doptimize=ReleaseSmall
+  expect_wrapped "and runs once more after a change"
+  output=$(running_daemons_in "$shared_project")
+  if [ -n "$output" ] && [ "$output" = "$original_daemons" ]; then
+    echo "  PASS: the daemons of the original still run"
+  else
+    report_failure "the daemons of the original still run" "expected ${original_daemons:-some}"
+  fi
+  stop_project_daemons "$copied_project"
+
+  echo "stopping the daemons leaves nothing behind"
+  shutdown_project_daemons "$shared_project"
+  expect_no_daemon "no daemon process, endpoint or link directory after shutdown" "$shared_project"
+}
+
+a_watch_session_beside_another_build() {
+  watch_project=$(new_project watch)
+  watch_log="$section_dir/watch.log"
+  watch_pid=""
+  trap '[ -z "$watch_pid" ] || kill -KILL "$watch_pid" 2>/dev/null' EXIT
+  (cd "$watch_project" && exec "$ZAP" run "$TARGET" -Doptimize=Debug --watch) >"$watch_log" 2>&1 &
+  watch_pid=$!
+  if ! wait_for_watch_builds "$watch_log" "$watch_pid" 1; then
     output=$(cat "$watch_log")
     code=1
-    report_failure "watch session rebuilds after an unchanged save" "no rebuild"
+    report_failure "Debug watch session finishes its initial build" "no initial build"
   else
-    output=$(watch_build_output "$watch_log" $((builds_before_save + 1)))
+    # The watch session reports a program's exit code only in its output.
+    output=$(watch_build_output "$watch_log" 1)
     code=1
-    if printf '%s\n' "$output" | grep -qxF -- "$WRAPPED_VALUE"; then
-      report_failure "watch rebuild runs a Debug binary" "the rebuild ran a wrapping binary"
-    else
-      expect_trapped "watch rebuild runs a Debug binary"
+    expect_trapped "initial watch build runs a Debug binary"
+    run_in_project "$watch_project" build "$TARGET" -Doptimize=ReleaseSmall
+    if [ "$code" -ne 0 ]; then
+      report_failure "foreground ReleaseSmall build during the watch session" "build failed"
     fi
-    run_installed_binary "$watch_project"
-    expect_trapped "installed binary after the watch rebuild traps"
-    expect_installed_symbols_match_cache \
-      "the watch rebuild installs its own symbol table sidecar" "$watch_project"
+    # Let any rebuild the foreground build might trigger finish before counting.
+    sleep 2
+    builds_before_save=$(watch_builds_in "$watch_log")
+    # The session builds again after every save, also after one that changes no
+    # content, but then it has nothing to relink. (A comment edit relinks: the
+    # frontend invalidates the edited struct.)
+    touch "$watch_project/lib/optimize_probe.zap"
+    if ! wait_for_watch_builds "$watch_log" "$watch_pid" $((builds_before_save + 1)); then
+      output=$(cat "$watch_log")
+      code=1
+      report_failure "watch session rebuilds after an unchanged save" "no rebuild"
+    else
+      output=$(watch_build_output "$watch_log" $((builds_before_save + 1)))
+      code=1
+      if printf '%s\n' "$output" | grep -qxF -- "$WRAPPED_VALUE"; then
+        report_failure "watch rebuild runs a Debug binary" "the rebuild ran a wrapping binary"
+      else
+        expect_trapped "watch rebuild runs a Debug binary"
+      fi
+      run_installed_binary "$watch_project"
+      expect_trapped "installed binary after the watch rebuild traps"
+      expect_installed_symbols_match_cache \
+        "the watch rebuild installs its own symbol table sidecar" "$watch_project"
+    fi
   fi
-fi
-kill -TERM "$watch_pid" 2>/dev/null
-wait "$watch_pid" 2>/dev/null
-watch_status=$?
-if [ "$watch_status" -eq 143 ]; then
-  echo "  PASS: SIGTERM ends the watch session with the signal's status"
-else
-  echo "  FAIL: SIGTERM ends the watch session with the signal's status (status $watch_status, expected 143)"
-  fail=1
-fi
-expect_no_watch_link_directory "stopping the watch session removes its link directory" "$watch_project"
-run_in_project "$watch_project" run "$TARGET" -Doptimize=Debug
-expect_trapped "Debug run after the watch session traps"
-stop_project_daemons "$watch_project"
+  kill -TERM "$watch_pid" 2>/dev/null
+  wait "$watch_pid" 2>/dev/null
+  watch_status=$?
+  watch_pid=""
+  if [ "$watch_status" -eq 143 ]; then
+    echo "  PASS: SIGTERM ends the watch session with the signal's status"
+  else
+    echo "  FAIL: SIGTERM ends the watch session with the signal's status (status $watch_status, expected 143)"
+    fail=1
+  fi
+  expect_no_watch_link_directory "stopping the watch session removes its link directory" "$watch_project"
+  run_in_project "$watch_project" run "$TARGET" -Doptimize=Debug
+  expect_trapped "Debug run after the watch session traps"
+  stop_project_daemons "$watch_project"
+}
 
-echo "== 5) two builds at once share one daemon =="
-together_project=$(new_project together)
-project_dirs+=("$together_project")
-build_pids=()
-for build in first second; do
-  (cd "$together_project" && exec "$ZAP" build "$TARGET") >"$scratch_dir/$build.log" 2>&1 &
-  build_pids+=("$!")
-done
-seen_daemons="$scratch_dir/seen_daemons"
-while kill -0 "${build_pids[@]}" 2>/dev/null; do
+two_builds_at_once() {
+  together_project=$(new_project together)
+  build_pids=()
+  for build in first second; do
+    (cd "$together_project" && exec "$ZAP" build "$TARGET") >"$section_dir/$build.log" 2>&1 &
+    build_pids+=("$!")
+  done
+  seen_daemons="$section_dir/seen_daemons"
+  while kill -0 "${build_pids[@]}" 2>/dev/null; do
+    running_daemons_in "$together_project" >>"$seen_daemons"
+    sleep 0.2
+  done
+  for build in first second; do
+    wait "${build_pids[0]}"
+    code=$?
+    build_pids=("${build_pids[@]:1}")
+    output=$(cat "$section_dir/$build.log")
+    if [ "$code" -eq 0 ]; then
+      echo "  PASS: the $build of two builds at once succeeds"
+    else
+      report_failure "the $build of two builds at once succeeds" "expected exit 0"
+    fi
+  done
   running_daemons_in "$together_project" >>"$seen_daemons"
-  sleep 0.2
-done
-for build in first second; do
-  wait "${build_pids[0]}"
-  code=$?
-  build_pids=("${build_pids[@]:1}")
-  output=$(cat "$scratch_dir/$build.log")
-  if [ "$code" -eq 0 ]; then
-    echo "  PASS: the $build of two builds at once succeeds"
+  output=$(sort -u "$seen_daemons")
+  if [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]; then
+    echo "  PASS: one daemon served both"
   else
-    report_failure "the $build of two builds at once succeeds" "expected exit 0"
+    report_failure "one daemon served both" "expected one process number"
   fi
-done
-running_daemons_in "$together_project" >>"$seen_daemons"
-output=$(sort -u "$seen_daemons")
-if [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]; then
-  echo "  PASS: one daemon served both"
-else
-  report_failure "one daemon served both" "expected one process number"
-fi
-stop_project_daemons "$together_project"
+  stop_project_daemons "$together_project"
+}
 
-echo "== 6) a daemon that cannot start is reported with its log =="
-blocked_project=$(new_project blocked)
-project_dirs+=("$blocked_project")
-run_in_project "$blocked_project" build "$TARGET"
-[ "$code" -eq 0 ] || report_failure "build before the daemon directory is blocked" "build failed"
-stop_project_daemons "$blocked_project"
-if [ "$(id -u)" -eq 0 ]; then
-  echo "  SKIP: permissions do not stop root"
-else
-  # The daemon can create no files, so it ends before it is ready.
-  chmod a-w "$blocked_project/.zap-cache/daemon"
+a_daemon_that_cannot_start() {
+  blocked_project=$(new_project blocked)
   run_in_project "$blocked_project" build "$TARGET"
-  chmod u+w "$blocked_project/.zap-cache/daemon"
-  if [ "$code" -ne 0 ] && printf '%s\n' "$output" | grep -q 'incremental daemon ended with exit code 2' &&
-    printf '%s\n' "$output" | grep -q '\.zap-cache/daemon/[0-9a-f]*\.log' &&
-    printf '%s\n' "$output" | grep -q 'could not create \.zap-cache/daemon/[0-9a-f]*\.pid'; then
-    echo "  PASS: the error names the daemon, its log and what the log says"
+  [ "$code" -eq 0 ] || report_failure "build before the daemon directory is blocked" "build failed"
+  stop_project_daemons "$blocked_project"
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "  SKIP: permissions do not stop root"
   else
-    report_failure "the error names the daemon, its log and what the log says" "unexpected message"
+    # The daemon can create no files, so it ends before it is ready.
+    chmod a-w "$blocked_project/.zap-cache/daemon"
+    run_in_project "$blocked_project" build "$TARGET"
+    chmod u+w "$blocked_project/.zap-cache/daemon"
+    if [ "$code" -ne 0 ] && printf '%s\n' "$output" | grep -q 'incremental daemon ended with exit code 2' &&
+      printf '%s\n' "$output" | grep -q '\.zap-cache/daemon/[0-9a-f]*\.log' &&
+      printf '%s\n' "$output" | grep -q 'could not create \.zap-cache/daemon/[0-9a-f]*\.pid'; then
+      echo "  PASS: the error names the daemon, its log and what the log says"
+    else
+      report_failure "the error names the daemon, its log and what the log says" "unexpected message"
+    fi
+    run_in_project "$blocked_project" run "$TARGET"
+    expect_trapped "the project builds again once the daemon can start"
   fi
-  run_in_project "$blocked_project" run "$TARGET"
-  expect_trapped "the project builds again once the daemon can start"
-fi
-stop_project_daemons "$blocked_project"
+  stop_project_daemons "$blocked_project"
+}
 
-echo "== 7) a daemon outlives the zap binary it was started from =="
-# An installation of its own, so that this zap finds its standard library
-# beside its binary, as an installed one does.
-installation="$scratch_dir/installation"
-mkdir -p "$installation/bin" "$installation/src/runtime"
-cp "$ZAP" "$installation/bin/zap"
-cp -R lib "$installation/lib"
-cp -R src/memory "$installation/src/memory"
-cp -R src/runtime/concurrency "$installation/src/runtime/concurrency"
+install_zap() {
+  # install_zap — an installation of the section's own, so that this zap finds
+  # its standard library beside its binary, as an installed one does.
+  installation="$section_dir/installation"
+  mkdir -p "$installation/bin" "$installation/src/runtime"
+  cp "$ZAP" "$installation/bin/zap"
+  cp -R lib "$installation/lib"
+  cp -R src/memory "$installation/src/memory"
+  cp -R src/runtime/concurrency "$installation/src/runtime/concurrency"
+}
 
 install_again() {
   # install_again <zap binary> — replaces the installed binary in one step.
   cp "$1" "$installation/bin/zap.new" && mv "$installation/bin/zap.new" "$installation/bin/zap"
+}
+
+make_other_zap() {
+  # make_other_zap — the same compiler in a file with other bytes.
+  other_zap="$section_dir/other_zap"
+  cp "$ZAP" "$other_zap"
+  if command -v codesign >/dev/null; then
+    codesign --force --sign - --identifier other-zap "$other_zap" 2>/dev/null
+  else
+    printf 'other' >>"$other_zap"
+  fi
+  if cmp -s "$ZAP" "$other_zap"; then
+    report_failure "a different zap for the test" "it is identical"
+  fi
 }
 
 run_installed_zap() {
@@ -467,79 +469,81 @@ pub struct Addend {
   }
 }
 ADDEND
-  sed "s/value + .*/value + Addend.number()/" "$replaced_project/lib/optimize_probe.zap" >"$scratch_dir/edited.zap"
-  mv "$scratch_dir/edited.zap" "$replaced_project/lib/optimize_probe.zap"
+  sed "s/value + .*/value + Addend.number()/" "$replaced_project/lib/optimize_probe.zap" >"$section_dir/edited.zap"
+  mv "$section_dir/edited.zap" "$replaced_project/lib/optimize_probe.zap"
 }
 
-replaced_project=$(new_project replaced)
-project_dirs+=("$replaced_project")
-run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
-expect_output "the program runs before zap is replaced" "$WRAPPED_VALUE"
-first_daemon=$(running_daemons_in "$replaced_project")
+zap_installed_again() {
+  install_zap
+  make_other_zap
+  replaced_project=$(new_project replaced)
+  run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
+  expect_output "the program runs before zap is replaced" "$WRAPPED_VALUE"
+  first_daemon=$(running_daemons_in "$replaced_project")
 
-install_again "$ZAP"
-add_from_other_file 2
-run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
-expect_output "a changed program builds after the same zap was installed again" -9223372036854775807
-output=$(running_daemons_in "$replaced_project")
-if [ -n "$output" ] && [ "$output" = "$first_daemon" ]; then
-  echo "  PASS: the first daemon built it"
-else
-  report_failure "the first daemon built it" "expected process ${first_daemon:-number missing}"
-fi
+  install_again "$ZAP"
+  add_from_other_file 2
+  run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
+  expect_output "a changed program builds after the same zap was installed again" -9223372036854775807
+  output=$(running_daemons_in "$replaced_project")
+  if [ -n "$output" ] && [ "$output" = "$first_daemon" ]; then
+    echo "  PASS: the first daemon built it"
+  else
+    report_failure "the first daemon built it" "expected process ${first_daemon:-number missing}"
+  fi
 
-# The same compiler in a file with other bytes.
-cp "$ZAP" "$scratch_dir/other_zap"
-if command -v codesign >/dev/null; then
-  codesign --force --sign - --identifier other-zap "$scratch_dir/other_zap" 2>/dev/null
-else
-  printf 'other' >>"$scratch_dir/other_zap"
-fi
-if cmp -s "$ZAP" "$scratch_dir/other_zap"; then
-  output=""
-  code=1
-  report_failure "a different zap for the test" "it is identical"
-fi
-install_again "$scratch_dir/other_zap"
-add_from_other_file 3
-run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
-expect_output "a changed program builds after a different zap was installed" -9223372036854775806
-output=$(running_daemons_in "$replaced_project" | grep -vxF -- "${first_daemon:-none}")
-if [ -n "$output" ]; then
-  echo "  PASS: a daemon of its own built it"
-else
-  report_failure "a daemon of its own built it" "only process ${first_daemon:-number missing} runs"
-fi
-stop_project_daemons "$replaced_project"
+  install_again "$other_zap"
+  add_from_other_file 3
+  run_installed_zap run "$TARGET" -Doptimize=ReleaseSmall
+  expect_output "a changed program builds after a different zap was installed" -9223372036854775806
+  output=$(running_daemons_in "$replaced_project" | grep -vxF -- "${first_daemon:-none}")
+  if [ -n "$output" ]; then
+    echo "  PASS: a daemon of its own built it"
+  else
+    report_failure "a daemon of its own built it" "only process ${first_daemon:-number missing} runs"
+  fi
+  stop_project_daemons "$replaced_project"
+}
 
-# The first build for a target makes the objects that every program starts
-# with, some of them from assembly. The build is stopped before that, and zap
-# is installed again.
-cross_project=$(new_project cross)
-project_dirs+=("$cross_project")
-(cd "$cross_project" && exec env -u ZAP_LIB_DIR ZAP_NO_MANIFEST_DAEMON=1 \
-  "$installation/bin/zap" build "$TARGET" -Dtarget=aarch64-linux-gnu) >"$scratch_dir/cross.log" 2>&1 &
-cross_pid=$!
-until [ -d "$cross_project/.zap-cache/toolchain" ] || ! kill -0 "$cross_pid" 2>/dev/null; do
-  sleep 0.05
-done
-kill -STOP "$cross_pid" 2>/dev/null
-backend_has_started=no
-[ -d "$cross_project/.zap-cache/zap_trusted" ] && backend_has_started=yes
-install_again "$scratch_dir/other_zap"
-kill -CONT "$cross_pid" 2>/dev/null
-wait "$cross_pid"
-code=$?
-output=$(cat "$scratch_dir/cross.log")
-if [ "$backend_has_started" = yes ]; then
-  report_failure "zap is installed again before the cross build needs it" "it was too late"
-elif [ "$code" -eq 0 ] && [ -f "$cross_project/zap-out/bin/$TARGET" ]; then
-  echo "  PASS: a cross build goes on when zap is installed again"
-else
-  report_failure "a cross build goes on when zap is installed again" "expected exit 0 and a program"
-fi
+a_cross_build_while_zap_is_installed_again() {
+  install_zap
+  make_other_zap
+  # The first build for a target makes the objects that every program starts
+  # with, some of them from assembly. The build is stopped before that, and zap
+  # is installed again.
+  cross_project=$(new_project cross)
+  (cd "$cross_project" && exec env -u ZAP_LIB_DIR ZAP_NO_MANIFEST_DAEMON=1 \
+    "$installation/bin/zap" build "$TARGET" -Dtarget=aarch64-linux-gnu) >"$section_dir/cross.log" 2>&1 &
+  cross_pid=$!
+  until [ -d "$cross_project/.zap-cache/toolchain" ] || ! kill -0 "$cross_pid" 2>/dev/null; do
+    sleep 0.05
+  done
+  kill -STOP "$cross_pid" 2>/dev/null
+  backend_has_started=no
+  [ -d "$cross_project/.zap-cache/zap_trusted" ] && backend_has_started=yes
+  install_again "$other_zap"
+  kill -CONT "$cross_pid" 2>/dev/null
+  wait "$cross_pid"
+  code=$?
+  output=$(cat "$section_dir/cross.log")
+  if [ "$backend_has_started" = yes ]; then
+    report_failure "zap is installed again before the cross build needs it" "it was too late"
+  elif [ "$code" -eq 0 ] && [ -f "$cross_project/zap-out/bin/$TARGET" ]; then
+    echo "  PASS: a cross build goes on when zap is installed again"
+  else
+    report_failure "a cross build goes on when zap is installed again" "expected exit 0 and a program"
+  fi
+}
 
-if [ "$fail" -ne 0 ]; then
+start_section one_project_opted_out_of_the_daemon
+start_section one_project_with_two_optimize_modes
+start_section a_watch_session_beside_another_build
+start_section two_builds_at_once
+start_section a_daemon_that_cannot_start
+start_section zap_installed_again
+start_section a_cross_build_while_zap_is_installed_again
+
+if ! finish_sections; then
   echo "manifest-daemon identity acceptance: FAIL"
   exit 1
 fi
