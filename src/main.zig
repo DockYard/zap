@@ -118,12 +118,19 @@ extern "c" fn zap_fork_run_subtool(
     argv: [*]const [*:0]const u8,
 ) callconv(.c) c_int;
 
+/// Tell the embedded Zig compiler how this executable is started again, for
+/// the subcommands that it runs as processes of their own. See
+/// `zap_fork_set_self_exe_path` in the Zig fork.
+extern "c" fn zap_fork_set_self_exe_path(path: [*:0]const u8) callconv(.c) void;
+
 pub fn main(init: std.process.Init) !void {
     // Use Io and allocator from Init — no manual setup needed.
     global_io = init.io;
     // As early as possible, because zap can be installed again at any time.
     // If it fails, whoever needs the executable fails too, and says so.
-    _ = running_executable.get(global_io) catch {};
+    if (running_executable.get(global_io)) |executable| {
+        zap_fork_set_self_exe_path(executable.pathToStartAgain());
+    } else |_| {}
     // Phase 4.c: capture the live env map so `zap run` can thread the
     // leak-report knobs into the child binary it spawns (see
     // `propagateLeakReportEnv` / `runBinary`).
