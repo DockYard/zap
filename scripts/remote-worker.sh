@@ -548,19 +548,24 @@ case $command in
     flock --shared 8
     update=(rsync --archive --omit-dir-times --delete --exclude-from="$copy/scripts/remote-excludes.txt" "$copy/" "$tree/")
     announced=""
-    while [ -n "$("${update[@]}" --dry-run --itemize-changes)" ]; do
-      if flock --nonblock 8; then
-        # Every build of the fork calls itself 0.16.0, so zig takes what another
-        # one compiled for its own.
-        if [ "$(fork_commit "$copy")" != "$(fork_commit "$tree" 2> /dev/null)" ]; then
-          for cache in "$lane_dir/cache" "$lane_dir/home/.cache" "$tree/.zig-cache"; do remove "$cache"; done
-        fi
-        "${update[@]}"
-      else
+    while compared=$SECONDS && [ -n "$("${update[@]}" --dry-run --itemize-changes)" ]; do
+      if ! flock --nonblock 8; then
         [ -n "$announced" ] || echo "waiting for this worktree's running commands before updating its tree" >&2
         announced=yes
-        sleep 1
+        # Two commands that compare at the same time keep each other from the
+        # lock. This one holds nothing while it waits, for a little longer than a
+        # comparison takes, so it gets the lock when the other one lets go.
+        if ! flock --timeout $((SECONDS - compared + 5)) 8; then
+          flock --shared 8
+          continue
+        fi
       fi
+      # Every build of the fork calls itself 0.16.0, so zig takes what another
+      # one compiled for its own.
+      if [ "$(fork_commit "$copy")" != "$(fork_commit "$tree" 2> /dev/null)" ]; then
+        for cache in "$lane_dir/cache" "$lane_dir/home/.cache" "$tree/.zig-cache"; do remove "$cache"; done
+      fi
+      "${update[@]}"
       flock --shared 8
     done
     use_toolchain
