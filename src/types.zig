@@ -827,6 +827,29 @@ pub const TypeStore = struct {
         return self.types.items[id];
     }
 
+    /// The type of the field `field_name` of a value of type `object_type`, with
+    /// the arguments of a parametric struct in place of its parameters. Null if
+    /// that is no struct or has no such field.
+    pub fn structFieldType(self: *TypeStore, object_type: TypeId, field_name: ast.StringId) TypeGraphError!?TypeId {
+        const base_type, const args: []const TypeId = switch (self.getType(object_type)) {
+            .applied => |applied| .{ self.getType(applied.base), applied.args },
+            else => |typ| .{ typ, &.{} },
+        };
+        if (base_type != .struct_type) return null;
+        const struct_type = base_type.struct_type;
+        const field_type = for (struct_type.fields) |field| {
+            if (field.name == field_name) break field.type_id;
+        } else return null;
+        if (args.len == 0) return field_type;
+        var substitutions = SubstitutionMap.init(self.allocator);
+        defer substitutions.deinit();
+        const count = @min(struct_type.type_params.len, args.len);
+        for (struct_type.type_params[0..count], args[0..count]) |param, arg| {
+            if (self.getType(param) == .type_var) try substitutions.bind(self.getType(param).type_var, arg);
+        }
+        return try substitutions.applyToType(self, field_type);
+    }
+
     /// Phase 3.b — the canonical `inferred_raises` key for a function
     /// identified by its owning struct's packed symbol prefix
     /// (`ast.StructName.symbolPrefix`: `Zap.ListTest`, `Foo__Bar`; null for

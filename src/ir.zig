@@ -7315,14 +7315,14 @@ pub const IrBuilder = struct {
                 if (try self.usableContextType(return_type) != null) fallback = return_type;
             }
         }
+        if (self.current_expected_type) |context| {
+            if (try self.shouldPreferContextType(fallback, context)) return context;
+        }
         // Ownership classification goes by the type of a local. With the type
         // from before the called functions were specialized it would take a
         // tuple that holds a list for a value without counted parts.
         if (!try self.isResolvedType(fallback)) {
-            if (try self.typeFromParts(expr)) |resolved| fallback = resolved;
-        }
-        if (self.current_expected_type) |context| {
-            if (try self.shouldPreferContextType(fallback, context)) return context;
+            if (try self.typeFromParts(expr)) |resolved| return resolved;
         }
         return fallback;
     }

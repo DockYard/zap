@@ -2161,30 +2161,6 @@ const MonomorphContext = struct {
                     }
                 }
             },
-            .field_get => |fg| {
-                // A field read whose own stamp never resolved: its OBJECT
-                // was bound from a then-unresolved generic call (`tracked =
-                // List.at(handlers, index)` — return type still a type var
-                // when HIR stamped the nodes), so the checker stamped the
-                // read UNKNOWN. Recover through the object's EFFECTIVE type
-                // (which consults the local/param/call tracking above,
-                // recursively), then read the field's declared type off the
-                // resolved struct. Without this arm a generic call whose
-                // argument is a DIRECT field access —
-                // `Process.kill(tracked.pid)` — binds no type arguments:
-                // the call site is left unrewritten, the un-instantiated
-                // generic is dropped, and the dangling `call_named`
-                // misroutes through the ZIR builtin fallback as
-                // `zap_runtime.<Struct>.<fn>` (a Sema "no member" failure).
-                if (!(try self.isConcreteRuntimeType(type_id))) {
-                    const object_type = try self.effectiveExprType(fg.object);
-                    if (object_type != types_mod.TypeStore.UNKNOWN) {
-                        if (try self.structFieldDeclaredType(object_type, fg.field)) |field_type| {
-                            type_id = field_type;
-                        }
-                    }
-                }
-            },
             .block => |block_value| {
                 // A macro expansion in binding position — e.g.
                 // `task = Task.async(...)` (P5-J4), whose expansion is a
@@ -2220,47 +2196,6 @@ const MonomorphContext = struct {
 
     pub fn isResolvedType(self: *const MonomorphContext, type_id: TypeId) TypeWalkError!bool {
         return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
-    }
-
-    /// The declared type of field `field_name` on `object_type`, resolved
-    /// through the store: a plain `struct_type` reads the field directly;
-    /// an `applied` instantiation substitutes the struct's formal type
-    /// parameters with the application's arguments before answering.
-    /// Returns null when the object is not a struct or carries no such
-    /// field — callers then keep their conservative UNKNOWN.
-    fn structFieldDeclaredType(
-        self: *const MonomorphContext,
-        object_type: TypeId,
-        field_name: ast.StringId,
-    ) TypeWalkError!?TypeId {
-        switch (self.store.getType(object_type)) {
-            .struct_type => |struct_type| {
-                for (struct_type.fields) |field| {
-                    if (field.name == field_name) return field.type_id;
-                }
-                return null;
-            },
-            .applied => |applied| {
-                const base = self.store.getType(applied.base);
-                if (base != .struct_type) return null;
-                const struct_type = base.struct_type;
-                var subs = SubstitutionMap.init(self.allocator);
-                defer subs.deinit();
-                for (struct_type.type_params, 0..) |param_type, index| {
-                    if (index >= applied.args.len) break;
-                    const param = self.store.getType(param_type);
-                    if (param != .type_var) continue;
-                    try subs.bind(param.type_var, applied.args[index]);
-                }
-                for (struct_type.fields) |field| {
-                    if (field.name == field_name) {
-                        return try subs.applyToType(self.store, field.type_id);
-                    }
-                }
-                return null;
-            },
-            else => return null,
-        }
     }
 
     fn cloneLocalTypes(self: *const MonomorphContext) !std.AutoHashMap(u32, TypeId) {

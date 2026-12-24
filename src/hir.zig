@@ -888,7 +888,8 @@ pub const LocalSet = struct {
 /// so the types of the locals that hold the results. An expression around such
 /// a call or local keeps the type from before, which can still name the type
 /// variables of the called function: `{first, 1}` behind
-/// `{first, _} = both(items, 2)`, or a `case` with such a call in an arm.
+/// `{first, _} = both(items, 2)`, `tracked.pid` behind
+/// `tracked = List.at(handlers, 0)`, or a `case` with such a call in an arm.
 ///
 /// `context` knows the types of calls and locals: `typeOfPart` tells the type
 /// of an expression in `expr`, and `isResolvedType` whether a type is free of
@@ -905,18 +906,20 @@ pub fn typeFromParts(
             return try context.typeOfPart(tail);
         },
         // All ways through a branch have one type, so the first that is known
-        // speaks for all.
+        // speaks for all. One that ends with nil does not say what else the
+        // value can be.
         .case => |case_data| for (case_data.arms) |arm| {
             const tail = arm.body.tail() orelse continue;
             const tail_type = try context.typeOfPart(tail);
-            if (try context.isResolvedType(tail_type)) return tail_type;
+            if (tail_type != types_mod.TypeStore.NIL and try context.isResolvedType(tail_type)) return tail_type;
         },
         .branch => |branch| for ([_]?*const Block{ branch.then_block, branch.else_block }) |maybe_block| {
             const block = maybe_block orelse continue;
             const tail = block.tail() orelse continue;
             const tail_type = try context.typeOfPart(tail);
-            if (try context.isResolvedType(tail_type)) return tail_type;
+            if (tail_type != types_mod.TypeStore.NIL and try context.isResolvedType(tail_type)) return tail_type;
         },
+        .field_get => |read| return try store.structFieldType(try context.typeOfPart(read.object), read.field),
         .tuple_index_get => |read| {
             const tuple = store.getType(try context.typeOfPart(read.object));
             if (tuple != .tuple or read.index >= tuple.tuple.elements.len) return null;
