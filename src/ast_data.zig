@@ -4362,6 +4362,13 @@ fn isDeclarationOfFunction(args: CtValue) bool {
     return args == .list and args.list.elems.len != 0 and nodeArguments(args.list.elems[0], "->", 2) != null;
 }
 
+/// Whether `value` declares a function.
+pub fn declaresFunction(value: CtValue) bool {
+    if (value != .tuple or value.tuple.elems.len != 3) return false;
+    const form = value.tuple.elems[0];
+    return form == .atom and std.mem.eql(u8, form.atom, "fn") and isDeclarationOfFunction(value.tuple.elems[2]);
+}
+
 /// The options of a function's clause, see `functionDeclToCtValue`.
 const DecodedClauseOptions = struct {
     return_type: ?*const ast.TypeExpr = null,
@@ -4563,7 +4570,7 @@ fn ctValueToStmtBudgeted(
             }
         }
         if (form == .atom) {
-            if (std.mem.eql(u8, form.atom, "fn") and isDeclarationOfFunction(args_val)) {
+            if (declaresFunction(value)) {
                 return .{ .function_decl = try ctValueToFunctionDeclBudgeted(alloc, interner, value, budget) };
             }
             if (std.mem.eql(u8, form.atom, "macro")) {

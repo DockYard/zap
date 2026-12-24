@@ -1945,6 +1945,30 @@ pub const MacroEngine = struct {
         };
     }
 
+    /// The expression that the call of a macro stands for. `elements` are those
+    /// of the macro's quote, or the one value that the macro computed, which is
+    /// the same for a quote of one element. A single expression is what the
+    /// call means, and a single function is declared and called. Statements get
+    /// a block, where what they introduce has a scope to live in.
+    fn expansionToExpr(
+        self: *MacroEngine,
+        elements: []const ctfe.CtValue,
+        meta: ast.NodeMeta,
+        span: ast.SourceSpan,
+    ) !*const ast.Expr {
+        if (elements.len == 1 and ast_data.declaresFunction(elements[0])) return self.ctValueToMacroExpr(elements[0], span);
+
+        const stmts = try self.allocator.alloc(ast.Stmt, elements.len);
+        errdefer self.allocator.free(stmts);
+        for (elements, stmts) |element, *stmt| stmt.* = try self.ctValueToMacroStmt(element, span);
+        if (stmts.len == 1 and stmts[0] == .expr) {
+            const only = stmts[0].expr;
+            self.allocator.free(stmts);
+            return only;
+        }
+        return try self.create(ast.Expr, .{ .block = .{ .meta = meta, .stmts = stmts } });
+    }
+
     fn ctValueToMacroStructItem(
         self: *MacroEngine,
         value: ctfe.CtValue,
@@ -2938,11 +2962,8 @@ pub const MacroEngine = struct {
                 try temporary_values.adopt(result);
             }
 
-            // Convert the result back to ast.Expr
             if (result != .nil) {
-                // If the result is a function declaration form, register it in
-                // the scope graph so calls to the generated function can resolve.
-                const expanded = try self.ctValueToMacroExpr(result, call.meta.span);
+                const expanded = try self.expansionToExpr(&.{result}, call.meta, call.meta.span);
                 try stampExpansionOnExpr(self.allocator, &self.errors, expanded, expansion_info, call.meta.span);
                 return expanded;
             }
@@ -3015,7 +3036,7 @@ pub const MacroEngine = struct {
         result = try ast_data.flipScopeOnIdentifiers(self.allocator, store, result, use_scope);
         try temporary_values.adopt(result);
 
-        const expanded = try self.ctValueToMacroExpr(result, call.meta.span);
+        const expanded = try self.expansionToExpr(&.{result}, call.meta, call.meta.span);
         try stampExpansionOnExpr(self.allocator, &self.errors, expanded, expansion_info, call.meta.span);
         return expanded;
     }
@@ -3140,30 +3161,7 @@ pub const MacroEngine = struct {
             flipped_vals[index] = flipped;
         }
 
-        // Convert back to ast.Stmt. Every element of a quote body sits
-        // in statement position, so it must decode as a statement:
-        // decoding an assignment as an expression yields only the value
-        // side and silently loses the binding the template introduced.
-        const stmts = try self.allocator.alloc(ast.Stmt, flipped_vals.len);
-        errdefer self.allocator.free(stmts);
-        for (flipped_vals, 0..) |val, index| {
-            stmts[index] = try self.ctValueToMacroStmt(val, diagnostic_span);
-        }
-
-        // A lone expression statement is its own value, so it needs no
-        // block. A lone binding form still does: the block is what gives
-        // the introduced binding a scope to live in.
-        if (stmts.len == 1 and stmts[0] == .expr) {
-            const only = stmts[0].expr;
-            self.allocator.free(stmts);
-            return only;
-        }
-        return try self.create(ast.Expr, .{
-            .block = .{
-                .meta = quote.meta,
-                .stmts = stmts,
-            },
-        });
+        return self.expansionToExpr(flipped_vals, quote.meta, diagnostic_span);
     }
 
     /// Walk a CtValue tree, replacing {:unquote, _, [name]} nodes with
@@ -3759,7 +3757,7 @@ pub const MacroEngine = struct {
                 }
 
                 if (body_vals.items.len == 1) {
-                    return try self.ctValueToMacroExpr(body_vals.items[0], meta.span);
+                    return try self.expansionToExpr(body_vals.items, meta, meta.span);
                 }
             }
         }
@@ -3797,7 +3795,7 @@ pub const MacroEngine = struct {
             }
 
             if (result != .nil) {
-                return try self.ctValueToMacroExpr(result, meta.span);
+                return try self.expansionToExpr(&.{result}, meta, meta.span);
             }
         }
 
