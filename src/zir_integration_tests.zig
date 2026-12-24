@@ -5259,18 +5259,14 @@ test "boxed consuming dispatch: container inner disposed exactly once under Memo
     try std.testing.expect(std.mem.indexOf(u8, r.stderr, "memory leak:") == null);
 }
 
-test "boxed dispatch tuple: excluded box component not swept into aggregate release under Memory.Tracking" {
+test "boxed dispatch tuple: a box taken out of a tuple beside a list is released once under Memory.Tracking" {
     // Regression (Job 4-R1 gap analysis): a MULTI-FORMAL parametric protocol
     // whose dispatch returns a tuple carrying BOTH an ARC container ([b])
-    // AND the boxed next state (Pairing(a, b)) used to double-claim the box.
-    // The tuple-component-release DISCOVERY pass correctly excluded the box
-    // component (it is a fresh owner in `deep_release_owned_locals`), but the
-    // SCHEDULE pass re-derived membership from ARC-managedness alone — the
-    // list component registered the aggregate, and the box was swept into the
-    // balancing `aggregate_component` release while still moving into the
-    // callee: the next dispatch read a freed cell (SIGSEGV in the adapter
-    // under `Memory.Tracking`; masked by slab reuse under `Memory.ARC`).
-    // `activateExtraction` now honors the discovery pass's exclusion set.
+    // AND the boxed next state (Pairing(a, b)) used to double-claim the box:
+    // the release of the tuple's parts took the box along while it still
+    // moved into the callee, and the next dispatch read a freed cell (SIGSEGV
+    // in the adapter under `Memory.Tracking`; masked by slab reuse under
+    // `Memory.ARC`).
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();

@@ -11449,14 +11449,6 @@ fn runArcScopeExitDropInsertion(
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = ownership.get(function.id) orelse continue;
         zap.arc_drop_insertion.insertScopeExitDrops(alloc, function, fn_ownership) catch return error.OutOfMemory;
-        // Phase 2.7: component-release insertion is wired after
-        // scope-exit drops so `insertScopeExitDrops` can consume the
-        // pre-rewrite InstructionIds in `fn_ownership`. The component
-        // pass recomputes aggregate last-use over the current stream
-        // and uses `fn_ownership.arc_managed_locals` only for ARC
-        // classification, which remains stable after the scope-exit
-        // rewrite.
-        zap.arc_drop_insertion.insertTupleComponentReleases(alloc, function, fn_ownership) catch return error.OutOfMemory;
         // Phase 1.2.5.d: re-tag every release whose target local is a
         // known protocol existential so the ZIR backend lowers it
         // through the synthetic `<Protocol>VTable.drop(box)` helper

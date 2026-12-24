@@ -601,6 +601,20 @@ pub const TypeStore = struct {
         return id;
     }
 
+    /// `addType` for a type that holds `owned_type_ids`, a slice of the store's
+    /// allocator. The slice is freed if the store has that type already.
+    pub fn addTypeWithOwnedTypeIds(self: *TypeStore, typ: Type, owned_type_ids: ?[]TypeId) TypeGraphError!TypeId {
+        errdefer if (owned_type_ids) |items| self.allocator.free(items);
+        const previous_type_count = self.types.items.len;
+        const new_type_id = try self.addType(typ);
+        if (owned_type_ids) |items| {
+            if (new_type_id < previous_type_count) {
+                self.allocator.free(items);
+            }
+        }
+        return new_type_id;
+    }
+
     /// Parse a canonical `u<bits>`/`i<bits>` type name into its descriptor, or
     /// null when the name is not a canonical arbitrary-width integer spelling.
     fn parseCanonicalIntegerTypeName(name: []const u8) ?Type.IntType {
@@ -2063,18 +2077,6 @@ pub const SubstitutionMap = struct {
         maybe_new_items.*.?[index] = new_type_id;
     }
 
-    fn addTypeWithOwnedTypeIds(store: *TypeStore, typ: Type, owned_type_ids: ?[]TypeId) TypeGraphError!TypeId {
-        errdefer if (owned_type_ids) |items| store.allocator.free(items);
-        const previous_type_count = store.types.items.len;
-        const new_type_id = try store.addType(typ);
-        if (owned_type_ids) |items| {
-            if (new_type_id < previous_type_count) {
-                store.allocator.free(items);
-            }
-        }
-        return new_type_id;
-    }
-
     /// Apply all substitutions to a type, recursively replacing type variables
     /// with their bound types. Returns a new TypeId for compound types where
     /// substitutions occurred; returns the original TypeId for primitives or
@@ -2126,7 +2128,7 @@ pub const SubstitutionMap = struct {
                 }
                 const elements = new_elements orelse return type_id;
                 new_elements = null;
-                return try addTypeWithOwnedTypeIds(store, .{ .tuple = .{ .elements = elements } }, elements);
+                return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = elements } }, elements);
             },
             .function => |function_type| {
                 var changed = false;
@@ -2163,7 +2165,7 @@ pub const SubstitutionMap = struct {
                 const owned_params = new_params;
                 const params = owned_params orelse function_type.params;
                 new_params = null;
-                return try addTypeWithOwnedTypeIds(store, .{
+                return try store.addTypeWithOwnedTypeIds(.{
                     .function = .{
                         .params = params,
                         .return_type = new_return,
@@ -2198,7 +2200,7 @@ pub const SubstitutionMap = struct {
                 }
                 const params = new_params orelse return type_id;
                 new_params = null;
-                return try addTypeWithOwnedTypeIds(store, .{ .protocol_constraint = .{
+                return try store.addTypeWithOwnedTypeIds(.{ .protocol_constraint = .{
                     .protocol_name = pc.protocol_name,
                     .type_params = params,
                 } }, params);
@@ -2221,7 +2223,7 @@ pub const SubstitutionMap = struct {
                 }
                 const args = new_args orelse return type_id;
                 new_args = null;
-                return try addTypeWithOwnedTypeIds(store, .{ .applied = .{
+                return try store.addTypeWithOwnedTypeIds(.{ .applied = .{
                     .base = applied_type.base,
                     .args = args,
                 } }, args);
@@ -2303,7 +2305,7 @@ pub const SubstitutionMap = struct {
                 }
                 const elements = new_elements orelse return type_id;
                 new_elements = null;
-                return try addTypeWithOwnedTypeIds(store, .{ .tuple = .{ .elements = elements } }, elements);
+                return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = elements } }, elements);
             },
             .function => |function_type| {
                 var changed = false;
@@ -2336,7 +2338,7 @@ pub const SubstitutionMap = struct {
                 const owned_params = new_params;
                 const params = owned_params orelse function_type.params;
                 new_params = null;
-                return try addTypeWithOwnedTypeIds(store, .{ .function = .{
+                return try store.addTypeWithOwnedTypeIds(.{ .function = .{
                     .params = params,
                     .return_type = new_return,
                     .param_ownerships = function_type.param_ownerships,
@@ -2366,7 +2368,7 @@ pub const SubstitutionMap = struct {
                 }
                 const params = new_params orelse return type_id;
                 new_params = null;
-                return try addTypeWithOwnedTypeIds(store, .{ .protocol_constraint = .{
+                return try store.addTypeWithOwnedTypeIds(.{ .protocol_constraint = .{
                     .protocol_name = pc.protocol_name,
                     .type_params = params,
                 } }, params);
@@ -2385,7 +2387,7 @@ pub const SubstitutionMap = struct {
                 }
                 const args = new_args orelse return type_id;
                 new_args = null;
-                return try addTypeWithOwnedTypeIds(store, .{ .applied = .{
+                return try store.addTypeWithOwnedTypeIds(.{ .applied = .{
                     .base = applied_type.base,
                     .args = args,
                 } }, args);

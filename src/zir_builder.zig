@@ -1082,11 +1082,6 @@ pub const ZirDriver = struct {
     /// `.no_escape` / `.function_local` would leak (or, with
     /// path-copy structures whose cells get recycled, cause UAF).
     arc_managed_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
-    /// Original ZIR refs captured immediately before a persistent retain
-    /// rebinds a local to its independent owner. Aggregate-component releases
-    /// must drop that original component owner, while later scope releases drop
-    /// the current local binding.
-    aggregate_component_original_refs: std.AutoHashMapUnmanaged(ir.LocalId, u32) = .empty,
     /// Forward-propagating set of locals whose value originated from a
     /// function parameter. When such a local is used as a call_closure callee,
     /// the runtime value may be either a bare function pointer or a closure
@@ -1170,7 +1165,6 @@ pub const ZirDriver = struct {
         self.closure_function_map.deinit(self.allocator);
         self.arc_share_skipped.deinit(self.allocator);
         self.arc_managed_locals.deinit(self.allocator);
-        self.aggregate_component_original_refs.deinit(self.allocator);
         self.param_derived_closure_locals.deinit(self.allocator);
         self.capture_closure_function_map.deinit(self.allocator);
         self.capture_param_derived_closure_map.deinit(self.allocator);
@@ -1929,10 +1923,6 @@ pub const ZirDriver = struct {
     fn arcReleaseRefForLocal(self: *ZirDriver, local: ir.LocalId) BuildError!?u32 {
         const value_ref = (try self.arcReleaseValueRefForLocal(local)) orelse return null;
         return try self.materializeValueRef(value_ref);
-    }
-
-    fn aggregateComponentOriginalRefForLocal(self: *const ZirDriver, local: ir.LocalId) ?u32 {
-        return self.aggregate_component_original_refs.get(local);
     }
 
     fn refForParamIndex(self: *ZirDriver, param_index: u32) BuildError!u32 {
@@ -5741,7 +5731,6 @@ pub const ZirDriver = struct {
         // into this function's release-emission filter.
         self.arc_share_skipped.clearRetainingCapacity();
         self.arc_managed_locals.clearRetainingCapacity();
-        self.aggregate_component_original_refs.clearRetainingCapacity();
         // `shouldSkipArc` must know the counted locals: they are never
         // stack-eligible (see the field doc on `arc_managed_locals`).
         if (self.arc_ownership) |ownership| {
@@ -10471,7 +10460,6 @@ pub const ZirDriver = struct {
                     const share_args = [_]u32{box_ref};
                     const shared_ref = zir_builder_emit_call_ref(self.handle, share_helper, &share_args, 1);
                     if (shared_ref == error_ref) return error.EmitFailed;
-                    try self.aggregate_component_original_refs.put(self.allocator, ret.value, box_ref);
                     try self.setLocal(ret.value, shared_ref);
                     self.unmarkShareSkippedForClone(ret.value);
                     return;
@@ -10549,7 +10537,6 @@ pub const ZirDriver = struct {
                             const args = [_]u32{val_ref};
                             const shared_ref = zir_builder_emit_call_ref(self.handle, share_fn, &args, 1);
                             if (shared_ref == error_ref) return error.EmitFailed;
-                            try self.aggregate_component_original_refs.put(self.allocator, ret.value, val_ref);
                             try self.setLocal(ret.value, shared_ref);
                             // Under `clone_on_share_active` a `.persistent` retain
                             // emits a REAL `shareAnyPersistent` clone (above), so
@@ -10574,7 +10561,7 @@ pub const ZirDriver = struct {
                 }
             },
             .release => |rel| {
-                if (rel.kind != .aggregate_component and self.isReleaseSuppressed(rel.value)) return;
+                if (self.isReleaseSuppressed(rel.value)) return;
                 // Phase 1.2.5.d / G-box: protocol-existential drops route
                 // through the per-protocol synthetic `<Protocol>VTable.drop(box)`
                 // helper rather than the generic `releaseAny` dispatcher.
@@ -10595,7 +10582,7 @@ pub const ZirDriver = struct {
                 // would otherwise have its scope-exit drop silently
                 // dropped — the construction-site `allocAny` inner leaks
                 // for every box passed by value. (G-box, round 2.)
-                if (rel.kind == .protocol_box_drop or (rel.kind == .aggregate_component and rel.protocol_name != null)) {
+                if (rel.kind == .protocol_box_drop) {
                     const protocol_name = rel.protocol_name orelse return error.EmitFailed;
                     const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
 
@@ -10607,11 +10594,7 @@ pub const ZirDriver = struct {
                     );
                     if (drop_fn == error_ref) return error.EmitFailed;
 
-                    const box_ref = if (rel.kind == .aggregate_component)
-                        self.aggregateComponentOriginalRefForLocal(rel.value) orelse
-                            ((try self.arcReleaseRefForLocal(rel.value)) orelse return)
-                    else
-                        try self.refForLocal(rel.value);
+                    const box_ref = try self.refForLocal(rel.value);
                     const drop_args = [_]u32{box_ref};
                     const drop_ref = zir_builder_emit_call_ref(self.handle, drop_fn, &drop_args, 1);
                     if (drop_ref == error_ref) return error.EmitFailed;
@@ -10650,27 +10633,13 @@ pub const ZirDriver = struct {
                 // emission too keeps the ZIR free of any `releaseAny` call site
                 // and guarantees zero refcount overhead). Under REFCOUNTED the
                 // `shouldSkipArc` path below handles the release.
-                const release_walk_kind = rel.kind == .release or rel.kind == .aggregate_component;
                 const emit_deep_walk_under_no_refcount = self.reclamationModel() == .individual_no_refcount and
-                    release_walk_kind and
                     self.arc_managed_locals.contains(rel.value);
                 if (!self.shouldSkipArc(rel.value) or emit_deep_walk_under_no_refcount) {
-                    // Phase 2 Class B: dispatch on the IR-level kind
-                    // enum rather than every release-emission site
-                    // re-deciding between runtime helpers. The
-                    // `.release` and `.aggregate_component` kinds lower
-                    // to `releaseAny` (full ARC release: decrement
-                    // refcount, deep-walk children on zero-transition,
-                    // free).
-                    const helper_name: []const u8 = switch (rel.kind) {
-                        .release, .aggregate_component => "releaseAny",
-                        .protocol_box_drop => unreachable, // handled above
-                    };
-                    const val_ref = if (rel.kind == .aggregate_component)
-                        self.aggregateComponentOriginalRefForLocal(rel.value) orelse
-                            ((try self.arcReleaseRefForLocal(rel.value)) orelse return)
-                    else
-                        (try self.arcReleaseRefForLocal(rel.value)) orelse return;
+                    // `releaseAny` decrements the count, and on the way to
+                    // zero releases the children and frees the value.
+                    const helper_name = "releaseAny";
+                    const val_ref = (try self.arcReleaseRefForLocal(rel.value)) orelse return;
 
                     const alloc_ref = try self.emitAllocatorRef();
 
@@ -10678,7 +10647,7 @@ pub const ZirDriver = struct {
                     if (rt_import == error_ref) return error.EmitFailed;
                     const arc_runtime = emitRuntimeNamespaceField(self.handle, rt_import, runtime_ns.arc_runtime);
                     if (arc_runtime == error_ref) return error.EmitFailed;
-                    const release_fn = zir_builder_emit_field_val(self.handle, arc_runtime, helper_name.ptr, @intCast(helper_name.len));
+                    const release_fn = zir_builder_emit_field_val(self.handle, arc_runtime, helper_name, helper_name.len);
                     if (release_fn == error_ref) return error.EmitFailed;
 
                     const args = [_]u32{ alloc_ref, val_ref };
@@ -16318,31 +16287,6 @@ test "ZirDriver.arcReleaseValueRefForLocal skips trivial locals and trusts arc-m
         .inst => |ref| try std.testing.expectEqual(value_ref, ref),
         .decl => return error.UnexpectedDeclRef,
     }
-}
-
-test "ZirDriver.aggregateComponentOriginalRefForLocal preserves pre-rebind component ref" {
-    const original_ref = @intFromEnum(Zir.Inst.Ref.one);
-    const rebound_ref = @intFromEnum(Zir.Inst.Ref.zero);
-
-    var driver = ZirDriver{
-        .handle = undefined,
-        .local_refs = .empty,
-        .param_refs = .empty,
-        .allocator = std.testing.allocator,
-        .program = null,
-    };
-    defer driver.local_refs.deinit(driver.allocator);
-    defer driver.aggregate_component_original_refs.deinit(driver.allocator);
-
-    try driver.local_refs.put(driver.allocator, 0, .{ .inst = rebound_ref });
-    try driver.aggregate_component_original_refs.put(driver.allocator, 0, original_ref);
-
-    try std.testing.expectEqual(
-        original_ref,
-        driver.aggregateComponentOriginalRefForLocal(0).?,
-    );
-    try std.testing.expectEqual(rebound_ref, driver.local_refs.get(0).?.inst);
-    try std.testing.expect(driver.aggregateComponentOriginalRefForLocal(1) == null);
 }
 
 test "StructEmissionScope restores driver state and destroys unconsumed temporary handle" {

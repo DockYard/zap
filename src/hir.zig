@@ -851,6 +851,16 @@ pub const CaptureValue = struct {
 pub const Block = struct {
     stmts: []const Stmt,
     result_type: TypeId,
+
+    /// The expression whose value is the value of the block, if it ends with
+    /// one.
+    pub fn tail(self: *const Block) ?*const Expr {
+        if (self.stmts.len == 0) return null;
+        return switch (self.stmts[self.stmts.len - 1]) {
+            .expr => |expr| expr,
+            else => null,
+        };
+    }
 };
 
 pub const Stmt = union(enum) {
@@ -871,6 +881,63 @@ pub const LocalSet = struct {
     /// for this slot.
     name: ?ast.StringId = null,
 };
+
+/// The type of `expr` by what it is made of, or null if that does not tell.
+///
+/// Whoever specializes generic functions learns the types of their calls, and
+/// so the types of the locals that hold the results. An expression around such
+/// a call or local keeps the type from before, which can still name the type
+/// variables of the called function: `{first, 1}` behind
+/// `{first, _} = both(items, 2)`, or a `case` with such a call in an arm.
+///
+/// `context` knows the types of calls and locals: `typeOfPart` tells the type
+/// of an expression in `expr`, and `isResolvedType` whether a type is free of
+/// such variables.
+pub fn typeFromParts(
+    comptime Error: type,
+    store: *types_mod.TypeStore,
+    expr: *const Expr,
+    context: anytype,
+) Error!?types_mod.TypeId {
+    switch (expr.kind) {
+        .block => |block| {
+            const tail = block.tail() orelse return null;
+            return try context.typeOfPart(tail);
+        },
+        // All ways through a branch have one type, so the first that is known
+        // speaks for all.
+        .case => |case_data| for (case_data.arms) |arm| {
+            const tail = arm.body.tail() orelse continue;
+            const tail_type = try context.typeOfPart(tail);
+            if (try context.isResolvedType(tail_type)) return tail_type;
+        },
+        .branch => |branch| for ([_]?*const Block{ branch.then_block, branch.else_block }) |maybe_block| {
+            const block = maybe_block orelse continue;
+            const tail = block.tail() orelse continue;
+            const tail_type = try context.typeOfPart(tail);
+            if (try context.isResolvedType(tail_type)) return tail_type;
+        },
+        .tuple_index_get => |read| {
+            const tuple = store.getType(try context.typeOfPart(read.object));
+            if (tuple != .tuple or read.index >= tuple.tuple.elements.len) return null;
+            return tuple.tuple.elements[read.index];
+        },
+        .tuple_init => |elements| {
+            const element_types = try store.allocator.alloc(types_mod.TypeId, elements.len);
+            {
+                errdefer store.allocator.free(element_types);
+                for (element_types, elements) |*element_type, element| element_type.* = try context.typeOfPart(element);
+            }
+            return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = element_types } }, element_types);
+        },
+        .list_init => |elements| for (elements) |element| {
+            const element_type = try context.typeOfPart(element);
+            if (try context.isResolvedType(element_type)) return try store.addType(.{ .list = .{ .element = element_type } });
+        },
+        else => {},
+    }
+    return null;
+}
 
 // ============================================================
 // Match compilation — Decision trees (spec §17)

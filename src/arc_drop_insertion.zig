@@ -22,6 +22,9 @@ const elision = @import("memory/elision.zig");
 //     branch meet behind it. Each way releases what it owns beyond the
 //     others: what it made for itself, and what another way has given away.
 //     An arm of a `switch_return` returns from the function at its end.
+//   * `tuples_done_after`, behind the last read of a tuple that the function
+//     takes apart. Where that takes all components out, they take the tuple's
+//     references over instead, and the retains in `handed_over` go away.
 //
 // A function that returns a value it does not own -- a borrowed parameter, or
 // what its closure captured -- retains it for the caller first
@@ -53,108 +56,6 @@ const elision = @import("memory/elision.zig");
 // `allocator.free(...)` on the original slice — the builder's arena
 // owns it and the pass is not the rightful site to free it.
 // ============================================================
-
-/// Phase 2.6.3 — insert per-component releases at the last-use of
-/// every non-ARC aggregate that holds ARC-managed components. Runs
-/// in a separate pass from `insertScopeExitDrops` because:
-///
-///   * The non-ARC aggregate (tuple, struct) is not in
-///     `arc_managed_locals`, so the inserted releases are not
-///     ordinary scope-exit drops. The pass computes insertion sites
-///     over the current depth-first instruction stream while using
-///     `ArcOwnership.arc_managed_locals` only to classify extracted
-///     component locals.
-///   * The releases inserted here are RUNTIME refcount decrements,
-///     not analyzer last-use markers. They balance the retains the
-///     IR builder emits at `index_get + retain` destructure sites,
-///     bringing the destructured cells back to rc=1 before any
-///     downstream `*_owned_unchecked` site fires.
-///
-/// The pass is sound and idempotent. It is a no-op for any function
-/// whose body contains no non-ARC aggregates with ARC-managed
-/// components.
-///
-/// Without this pass, after items 2.6.1 and 2.6.2 promote callee
-/// param conventions to `.owned`, the post-rewrite IR runs
-/// `*_owned_unchecked` against rc=2 cells (one ref from the parent
-/// tuple, one from the destructure retain) and asserts at runtime.
-///
-/// `allocator` must outlive the resulting IR; in production usage
-/// it is the same allocator the IR builder used to build `function`.
-pub fn insertTupleComponentReleases(
-    allocator: std.mem.Allocator,
-    function: *ir.Function,
-    ownership: *const arc_liveness.ArcOwnership,
-) !void {
-    // Step 1: collect every non-ARC aggregate's dest and its
-    // ARC-managed extracted locals. Walk every instruction in the
-    // function (across nested streams) to find:
-    //   * aggregate objects absent from `ownership.arc_managed_locals`
-    //     (the aggregate is non-ARC).
-    //   * Subsequent `index_get(parent, _)` /
-    //     `field_get(parent, _)` whose dest is present in
-    //     `ownership.arc_managed_locals`.
-    var collector: ComponentReleaseCollector = .{
-        .allocator = allocator,
-        .function = function,
-        .ownership = ownership,
-        .non_arc_aggregates = .empty,
-        .extractions_by_aggregate = .empty,
-        .excluded_extractions = .empty,
-        .last_use_by_aggregate = .empty,
-    };
-    defer collector.deinit();
-    try collector.collect();
-
-    if (collector.last_use_by_aggregate.count() > 0 and std.c.getenv("ZAP_DEBUG_TUPLE_COMP_RELEASE") != null) {
-        std.debug.print("[debug-2.6.3] fn={s}\n", .{function.name});
-        var lu = collector.last_use_by_aggregate.iterator();
-        while (lu.next()) |e| {
-            std.debug.print("  aggregate={d} last_use_ids=[", .{e.key_ptr.*});
-            for (e.value_ptr.items, 0..) |last_use_id, index| {
-                if (index > 0) std.debug.print(", ", .{});
-                std.debug.print("{d}", .{last_use_id});
-            }
-            std.debug.print("]\n", .{});
-            if (collector.extractions_by_aggregate.get(e.key_ptr.*)) |list| {
-                for (list.items) |comp| {
-                    std.debug.print("    extract={d}\n", .{comp});
-                }
-            }
-        }
-    }
-
-    if (collector.last_use_by_aggregate.count() == 0) return;
-
-    // Step 2: rewrite streams to insert releases right after the
-    // last-use instruction of each tracked aggregate. The releases
-    // for an aggregate's components fire at the same site (the
-    // last-use instruction id), so we group by id.
-    var by_last_use: std.AutoHashMapUnmanaged(arc_liveness.InstructionId, std.ArrayListUnmanaged(ir.LocalId)) = .empty;
-    defer {
-        var iter = by_last_use.valueIterator();
-        while (iter.next()) |list_ptr| list_ptr.deinit(allocator);
-        by_last_use.deinit(allocator);
-    }
-    try collector.scheduleComponentReleases(&by_last_use);
-
-    if (by_last_use.count() == 0) return;
-
-    var rebuilder = ComponentReleaseRebuilder{
-        .allocator = allocator,
-        .by_last_use = &by_last_use,
-        .next_id = 0,
-    };
-
-    for (function.body, 0..) |_, block_index| {
-        const block_ptr: *ir.Block = @constCast(&function.body[block_index]);
-        const original = block_ptr.instructions;
-        const rebuilt = try rebuilder.rebuildStream(original);
-        if (rebuilt) |new_slice| {
-            block_ptr.instructions = new_slice;
-        }
-    }
-}
 
 const explicit_walk_inline_frame_capacity = 64;
 const explicit_walk_inline_child_capacity = 16;
@@ -323,615 +224,6 @@ const ExplicitInstructionWalker = struct {
             child_index -= 1;
             try self.frames.append(self.allocator, .{ .stream = self.child_streams.get(child_index).stream });
         }
-    }
-};
-
-/// Phase 2.6.3 — collect the metadata `insertTupleComponentReleases`
-/// needs from a forward walk over the function. The walk mirrors
-/// `arc_liveness.flattenInstructions` so the `InstructionId`
-/// numbering aligns with downstream consumers.
-///
-/// Discovery strategy: track every `index_get(object, _) -> dest` /
-/// `field_get(object, _) -> dest` pair where `object` is absent from
-/// `ownership.arc_managed_locals` and `dest` is present in it. The
-/// `object` LocalId is the aggregate whose components need balancing
-/// releases. The aggregate may originate from a `tuple_init` /
-/// `struct_init` instruction OR from a call return value — both
-/// shapes are valid and both leak the same way without the balancing
-/// release.
-///
-/// Two passes:
-///   1. Discovery pass — enumerate extraction pairs and record
-///      aggregates and their extracted locals.
-///   2. Last-use pass — walk again, tracking the highest
-///      InstructionId where each aggregate is used. This is the
-///      site where balancing releases get inserted.
-const ComponentReleaseCollector = struct {
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    ownership: *const arc_liveness.ArcOwnership,
-    /// Set of LocalIds that act as non-ARC aggregates whose
-    /// extracted ARC components need balancing releases. Populated
-    /// during the discovery pass.
-    non_arc_aggregates: std.AutoHashMapUnmanaged(ir.LocalId, void),
-    /// For each tracked aggregate, the list of ARC-managed extracted
-    /// locals (the dest of every `index_get`/`field_get` whose
-    /// `object` is the aggregate AND whose own dest is ARC-managed).
-    extractions_by_aggregate: std.AutoHashMapUnmanaged(ir.LocalId, std.ArrayListUnmanaged(ir.LocalId)),
-    /// Extracted dest locals the discovery pass EXCLUDED from component
-    /// releases (`hasIndependentExtractionRelease` — a fresh-owner boxed
-    /// existential in `deep_release_owned_locals` with no persistent
-    /// retain). The schedule pass must honor the same exclusion: an
-    /// aggregate registered for ANOTHER component's balancing release
-    /// (a list sitting next to a consumed box in one dispatch-result
-    /// tuple) must not sweep the excluded box into its release set —
-    /// that second release freed the still-live box cell out from under
-    /// the callee it was moved into (the multi-formal parametric-box
-    /// use-after-free).
-    excluded_extractions: std.AutoHashMapUnmanaged(ir.LocalId, void),
-    /// For each aggregate dest, every path-sensitive InstructionId
-    /// where the aggregate is at last-use. Branches can produce more
-    /// than one terminal site for the same aggregate; every such site
-    /// needs a balancing component release on its own control path.
-    last_use_by_aggregate: std.AutoHashMapUnmanaged(ir.LocalId, std.ArrayListUnmanaged(arc_liveness.InstructionId)),
-
-    fn deinit(self: *ComponentReleaseCollector) void {
-        self.non_arc_aggregates.deinit(self.allocator);
-        var iter = self.extractions_by_aggregate.valueIterator();
-        while (iter.next()) |list_ptr| list_ptr.deinit(self.allocator);
-        self.extractions_by_aggregate.deinit(self.allocator);
-        self.excluded_extractions.deinit(self.allocator);
-        var last_use_iter = self.last_use_by_aggregate.valueIterator();
-        while (last_use_iter.next()) |list_ptr| list_ptr.deinit(self.allocator);
-        self.last_use_by_aggregate.deinit(self.allocator);
-    }
-
-    fn collect(self: *ComponentReleaseCollector) error{OutOfMemory}!void {
-        // Pass 1: discover aggregates and their extractions. Walks
-        // the structural region tree in the same order as
-        // `arc_liveness.flattenInstructions` but does not need to
-        // assign IDs (the discovery doesn't depend on instruction
-        // identity).
-        for (self.function.body) |block| {
-            try self.discoverStream(block.instructions);
-        }
-
-        // Pass 2: compute every path-sensitive last-use of each
-        // tracked aggregate over the current stream. The production
-        // pipeline runs this pass after scope-exit drop insertion, so
-        // this deliberately does not read ArcOwnership.last_use_sites:
-        // those ids describe an earlier IR shape. We only reuse
-        // ArcOwnership for stable ARC-local classification.
-        if (self.non_arc_aggregates.count() == 0) return;
-        try self.computePathSensitiveLastUses();
-    }
-
-    fn discoverStream(
-        self: *ComponentReleaseCollector,
-        stream: []const ir.Instruction,
-    ) error{OutOfMemory}!void {
-        const Ctx = struct {
-            collector: *ComponentReleaseCollector,
-
-            fn visit(ctx: *@This(), instr: *const ir.Instruction) error{OutOfMemory}!ExplicitWalkControl {
-                switch (instr.*) {
-                    .index_get => |ig| {
-                        // Non-ARC aggregate `object` with ARC-managed
-                        // extracted `dest` is the canonical destructure-
-                        // then-uniqueness pattern. Record both sides. An
-                        // independently-released extraction is recorded in
-                        // `excluded_extractions` so the SCHEDULE pass makes
-                        // the same call when the aggregate gets registered
-                        // for a sibling component.
-                        if (!ctx.collector.isArcManagedLocal(ig.object) and ctx.collector.isArcManagedLocal(ig.dest)) {
-                            const has_independent_release = try ctx.collector.hasIndependentExtractionRelease(ig.dest);
-                            if (!has_independent_release) {
-                                try ctx.collector.non_arc_aggregates.put(ctx.collector.allocator, ig.object, {});
-                                const gop = try ctx.collector.extractions_by_aggregate.getOrPut(ctx.collector.allocator, ig.object);
-                                if (!gop.found_existing) gop.value_ptr.* = .empty;
-                                try gop.value_ptr.append(ctx.collector.allocator, ig.dest);
-                            } else {
-                                try ctx.collector.excluded_extractions.put(ctx.collector.allocator, ig.dest, {});
-                            }
-                        }
-                    },
-                    .field_get => |fg| {
-                        if (!ctx.collector.isArcManagedLocal(fg.object) and ctx.collector.isArcManagedLocal(fg.dest)) {
-                            const has_independent_release = try ctx.collector.hasIndependentExtractionRelease(fg.dest);
-                            if (!has_independent_release) {
-                                try ctx.collector.non_arc_aggregates.put(ctx.collector.allocator, fg.object, {});
-                                const gop = try ctx.collector.extractions_by_aggregate.getOrPut(ctx.collector.allocator, fg.object);
-                                if (!gop.found_existing) gop.value_ptr.* = .empty;
-                                try gop.value_ptr.append(ctx.collector.allocator, fg.dest);
-                            } else {
-                                try ctx.collector.excluded_extractions.put(ctx.collector.allocator, fg.dest, {});
-                            }
-                        }
-                    },
-                    else => {},
-                }
-                return .keep_walking;
-            }
-        };
-
-        var walker = ExplicitInstructionWalker.init(self.allocator);
-        defer walker.deinit();
-        var ctx = Ctx{ .collector = self };
-        _ = try walker.walkStream(stream, &ctx, Ctx.visit);
-    }
-
-    fn computePathSensitiveLastUses(self: *ComponentReleaseCollector) error{OutOfMemory}!void {
-        var aggregate_to_index: std.AutoHashMapUnmanaged(ir.LocalId, u32) = .empty;
-        defer aggregate_to_index.deinit(self.allocator);
-        var aggregates = self.non_arc_aggregates.keyIterator();
-        while (aggregates.next()) |aggregate| {
-            try aggregate_to_index.put(self.allocator, aggregate.*, aggregate_to_index.count());
-        }
-
-        var ids = try local_liveness.numberInstructions(self.allocator, self.function);
-        defer ids.deinit(self.allocator);
-        var liveness = try local_liveness.LocalLiveness.compute(self.allocator, self.function, &aggregate_to_index, &ids);
-        defer liveness.deinit();
-        var instructions = ids.iterator();
-        while (instructions.next()) |entry| {
-            var uses = arc_liveness.UseList{};
-            defer uses.deinit(self.allocator);
-            try arc_liveness.collectUses(self.allocator, entry.key_ptr.*.*, &uses);
-            for (uses.slice()) |local| {
-                if (liveness.isLastUse(entry.value_ptr.*, local)) try self.recordLastUse(local, entry.value_ptr.*);
-            }
-        }
-    }
-
-    fn recordLastUse(
-        self: *ComponentReleaseCollector,
-        local: ir.LocalId,
-        my_id: arc_liveness.InstructionId,
-    ) error{OutOfMemory}!void {
-        if (!self.non_arc_aggregates.contains(local)) return;
-        const gop = try self.last_use_by_aggregate.getOrPut(self.allocator, local);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        for (gop.value_ptr.items) |existing_id| {
-            if (existing_id == my_id) return;
-        }
-        try gop.value_ptr.append(self.allocator, my_id);
-    }
-
-    fn isArcManagedLocal(self: *const ComponentReleaseCollector, local: ir.LocalId) bool {
-        return self.ownership.arc_managed_locals.contains(local);
-    }
-
-    /// Extractions recorded in `deep_release_owned_locals` usually have their
-    /// own release path outside tuple component release. Fresh boxed-Callable
-    /// clones returned by iterator `next` are the canonical case: the extracted
-    /// local owns the component outright, so releasing the tuple component too
-    /// would double-release the same owner.
-    ///
-    /// A persistently retained extraction is different. Under clone-on-share
-    /// managers, the retain may rebind the extracted local to an independent
-    /// clone, leaving the original value still owned by the aggregate. That
-    /// original must still be released by the aggregate-component path even if
-    /// the retained clone later moves through a `unique` call.
-    fn hasIndependentExtractionRelease(self: *const ComponentReleaseCollector, dest: ir.LocalId) error{OutOfMemory}!bool {
-        if (!self.function.deep_release_owned_locals.contains(dest)) return false;
-        return !(try self.localHasPersistentRetain(dest));
-    }
-
-    fn localHasPersistentRetain(self: *const ComponentReleaseCollector, local: ir.LocalId) error{OutOfMemory}!bool {
-        for (self.function.body) |block| {
-            if (try streamHasPersistentRetain(self.allocator, block.instructions, local)) return true;
-        }
-        return false;
-    }
-
-    fn streamHasPersistentRetain(
-        allocator: std.mem.Allocator,
-        stream: []const ir.Instruction,
-        local: ir.LocalId,
-    ) error{OutOfMemory}!bool {
-        const Ctx = struct {
-            local: ir.LocalId,
-            found: bool = false,
-
-            fn visit(ctx: *@This(), instr: *const ir.Instruction) error{OutOfMemory}!ExplicitWalkControl {
-                if (instr.* == .retain and instr.retain.value == ctx.local and instr.retain.kind == .persistent) {
-                    ctx.found = true;
-                    return .stop;
-                }
-                return .keep_walking;
-            }
-        };
-
-        var walker = ExplicitInstructionWalker.init(allocator);
-        defer walker.deinit();
-        var ctx = Ctx{ .local = local };
-        _ = try walker.walkStream(stream, &ctx, Ctx.visit);
-        return ctx.found;
-    }
-
-    fn scheduleComponentReleases(
-        self: *ComponentReleaseCollector,
-        by_last_use: *std.AutoHashMapUnmanaged(arc_liveness.InstructionId, std.ArrayListUnmanaged(ir.LocalId)),
-    ) error{OutOfMemory}!void {
-        var pointer_to_id = try local_liveness.numberInstructions(self.allocator, self.function);
-        defer pointer_to_id.deinit(self.allocator);
-
-        var active = ActiveExtractions{ .allocator = self.allocator, .by_aggregate = .empty };
-        defer active.deinit();
-        for (self.function.body) |block| {
-            try self.scheduleStream(block.instructions, &pointer_to_id, &active, by_last_use);
-        }
-    }
-
-    fn scheduleStream(
-        self: *ComponentReleaseCollector,
-        stream: []const ir.Instruction,
-        pointer_to_id: *const local_liveness.InstructionIds,
-        active: *ActiveExtractions,
-        by_last_use: *std.AutoHashMapUnmanaged(arc_liveness.InstructionId, std.ArrayListUnmanaged(ir.LocalId)),
-    ) error{OutOfMemory}!void {
-        var walker = ComponentReleaseScheduleWalker{
-            .allocator = self.allocator,
-            .collector = self,
-            .pointer_to_id = pointer_to_id,
-            .by_last_use = by_last_use,
-        };
-        defer walker.deinit();
-        try walker.walk(stream, active);
-    }
-
-    fn activateExtraction(
-        self: *ComponentReleaseCollector,
-        instr: ir.Instruction,
-        active: *ActiveExtractions,
-    ) error{OutOfMemory}!void {
-        // `excluded_extractions` carries the discovery pass's verdict for
-        // extractions with their OWN release path (fresh-owner boxed
-        // existentials). The schedule pass must not re-derive membership
-        // from ARC-managedness alone: an aggregate registered because a
-        // SIBLING component needs a balancing release would otherwise
-        // sweep the excluded box into its release set and double-claim
-        // the one +1 the box owns.
-        switch (instr) {
-            .index_get => |index_get| {
-                if (self.non_arc_aggregates.contains(index_get.object) and
-                    self.isArcManagedLocal(index_get.dest) and
-                    !self.excluded_extractions.contains(index_get.dest))
-                {
-                    try active.add(index_get.object, index_get.dest);
-                }
-            },
-            .field_get => |field_get| {
-                if (self.non_arc_aggregates.contains(field_get.object) and
-                    self.isArcManagedLocal(field_get.dest) and
-                    !self.excluded_extractions.contains(field_get.dest))
-                {
-                    try active.add(field_get.object, field_get.dest);
-                }
-            },
-            else => {},
-        }
-    }
-
-    fn scheduleInstructionReleases(
-        self: *ComponentReleaseCollector,
-        instr: ir.Instruction,
-        id: arc_liveness.InstructionId,
-        active: *const ActiveExtractions,
-        by_last_use: *std.AutoHashMapUnmanaged(arc_liveness.InstructionId, std.ArrayListUnmanaged(ir.LocalId)),
-    ) error{OutOfMemory}!void {
-        var uses = arc_liveness.UseList{};
-        defer uses.deinit(self.allocator);
-        try arc_liveness.collectUses(self.allocator, instr, &uses);
-        for (uses.slice()) |local| {
-            const last_use_ids = self.last_use_by_aggregate.get(local) orelse continue;
-            if (!containsInstructionId(last_use_ids.items, id)) continue;
-            const active_components = active.by_aggregate.get(local) orelse continue;
-            const gop = try by_last_use.getOrPut(self.allocator, id);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            for (active_components.items) |component_local| {
-                try appendUniqueLocal(self.allocator, gop.value_ptr, component_local);
-            }
-        }
-    }
-};
-
-const ActiveExtractions = struct {
-    allocator: std.mem.Allocator,
-    by_aggregate: std.AutoHashMapUnmanaged(ir.LocalId, std.ArrayListUnmanaged(ir.LocalId)),
-
-    fn deinit(self: *ActiveExtractions) void {
-        var iter = self.by_aggregate.valueIterator();
-        while (iter.next()) |list_ptr| list_ptr.deinit(self.allocator);
-        self.by_aggregate.deinit(self.allocator);
-    }
-
-    fn clone(self: *const ActiveExtractions) error{OutOfMemory}!ActiveExtractions {
-        var result = ActiveExtractions{ .allocator = self.allocator, .by_aggregate = .empty };
-        errdefer result.deinit();
-        var iter = self.by_aggregate.iterator();
-        while (iter.next()) |entry| {
-            var list: std.ArrayListUnmanaged(ir.LocalId) = .empty;
-            errdefer list.deinit(self.allocator);
-            try list.appendSlice(self.allocator, entry.value_ptr.items);
-            try result.by_aggregate.put(self.allocator, entry.key_ptr.*, list);
-        }
-        return result;
-    }
-
-    fn add(self: *ActiveExtractions, aggregate: ir.LocalId, component: ir.LocalId) error{OutOfMemory}!void {
-        const gop = try self.by_aggregate.getOrPut(self.allocator, aggregate);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try appendUniqueLocal(self.allocator, gop.value_ptr, component);
-    }
-};
-
-const ComponentReleaseScheduleFrame = struct {
-    stream: []const ir.Instruction,
-    next_index: usize = 0,
-    active: *ActiveExtractions,
-    owns_active: bool = false,
-
-    fn deinit(self: *ComponentReleaseScheduleFrame, allocator: std.mem.Allocator) void {
-        if (!self.owns_active) return;
-        self.active.deinit();
-        allocator.destroy(self.active);
-    }
-};
-
-const ComponentReleaseScheduleWalker = struct {
-    allocator: std.mem.Allocator,
-    collector: *ComponentReleaseCollector,
-    pointer_to_id: *const local_liveness.InstructionIds,
-    by_last_use: *std.AutoHashMapUnmanaged(arc_liveness.InstructionId, std.ArrayListUnmanaged(ir.LocalId)),
-    frames: ExplicitInlineStack(ComponentReleaseScheduleFrame, explicit_walk_inline_frame_capacity) = .{},
-    child_streams: ExplicitInlineStack(ir.ChildStream, explicit_walk_inline_child_capacity) = .{},
-
-    fn deinit(self: *ComponentReleaseScheduleWalker) void {
-        while (self.frames.len() != 0) {
-            var frame = self.frames.pop();
-            frame.deinit(self.allocator);
-        }
-        self.frames.deinit(self.allocator);
-        self.child_streams.deinit(self.allocator);
-    }
-
-    fn walk(
-        self: *ComponentReleaseScheduleWalker,
-        root_stream: []const ir.Instruction,
-        root_active: *ActiveExtractions,
-    ) error{OutOfMemory}!void {
-        if (root_stream.len == 0) return;
-        try self.pushFrame(root_stream, root_active, false);
-
-        while (self.frames.len() != 0) {
-            const frame = self.frames.topPtr();
-            if (frame.next_index >= frame.stream.len) {
-                var finished = self.frames.pop();
-                finished.deinit(self.allocator);
-                continue;
-            }
-
-            const instr = &frame.stream[frame.next_index];
-            const active = frame.active;
-            frame.next_index += 1;
-
-            const id = self.pointer_to_id.get(instr).?;
-            try self.collector.activateExtraction(instr.*, active);
-            try self.collector.scheduleInstructionReleases(instr.*, id, active, self.by_last_use);
-            try self.pushInstructionChildren(instr, active);
-        }
-    }
-
-    fn pushInstructionChildren(
-        self: *ComponentReleaseScheduleWalker,
-        instr: *const ir.Instruction,
-        active: *ActiveExtractions,
-    ) error{OutOfMemory}!void {
-        self.child_streams.clearRetainingCapacity();
-
-        const ChildCollector = struct {
-            walker: *ComponentReleaseScheduleWalker,
-            err: ?error{OutOfMemory} = null,
-
-            fn onStream(ctx: *@This(), child: ir.ChildStream) void {
-                if (ctx.err != null) return;
-                ctx.walker.child_streams.append(ctx.walker.allocator, child) catch |err| {
-                    ctx.err = err;
-                };
-            }
-        };
-
-        var collector = ChildCollector{ .walker = self };
-        ir.forEachChildStream(instr, &collector, ChildCollector.onStream);
-        if (collector.err) |err| return err;
-
-        var child_index = self.child_streams.len();
-        while (child_index > 0) {
-            child_index -= 1;
-            const child = self.child_streams.get(child_index);
-
-            if (child.kind == .case_pre) {
-                if (child.stream.len != 0) try self.pushFrame(child.stream, active, false);
-                continue;
-            }
-
-            const branch_active = try self.cloneActive(active);
-            if (child.stream.len == 0) {
-                branch_active.deinit();
-                self.allocator.destroy(branch_active);
-                continue;
-            }
-            try self.pushFrame(child.stream, branch_active, true);
-        }
-    }
-
-    fn cloneActive(
-        self: *ComponentReleaseScheduleWalker,
-        active: *const ActiveExtractions,
-    ) error{OutOfMemory}!*ActiveExtractions {
-        const branch_active = try self.allocator.create(ActiveExtractions);
-        errdefer self.allocator.destroy(branch_active);
-        branch_active.* = try active.clone();
-        return branch_active;
-    }
-
-    fn pushFrame(
-        self: *ComponentReleaseScheduleWalker,
-        stream: []const ir.Instruction,
-        active: *ActiveExtractions,
-        owns_active: bool,
-    ) error{OutOfMemory}!void {
-        errdefer if (owns_active) {
-            active.deinit();
-            self.allocator.destroy(active);
-        };
-        try self.frames.append(self.allocator, .{
-            .stream = stream,
-            .active = active,
-            .owns_active = owns_active,
-        });
-    }
-};
-
-fn containsInstructionId(items: []const arc_liveness.InstructionId, needle: arc_liveness.InstructionId) bool {
-    for (items) |item| {
-        if (item == needle) return true;
-    }
-    return false;
-}
-
-fn appendUniqueLocal(
-    allocator: std.mem.Allocator,
-    list: *std.ArrayListUnmanaged(ir.LocalId),
-    local: ir.LocalId,
-) error{OutOfMemory}!void {
-    for (list.items) |existing| {
-        if (existing == local) return;
-    }
-    try list.append(allocator, local);
-}
-
-/// Phase 2.6.3 — stream rebuilder that injects per-component
-/// releases right AFTER the instruction whose `id` is a tracked
-/// aggregate's last-use. Mirrors the `flattenInstructions`
-/// traversal exactly for stable id numbering.
-const ComponentReleaseRebuilder = struct {
-    allocator: std.mem.Allocator,
-    by_last_use: *const std.AutoHashMapUnmanaged(arc_liveness.InstructionId, std.ArrayListUnmanaged(ir.LocalId)),
-    next_id: arc_liveness.InstructionId,
-
-    fn rebuildStream(
-        self: *ComponentReleaseRebuilder,
-        stream: []const ir.Instruction,
-    ) error{OutOfMemory}!?[]const ir.Instruction {
-        var any_change = false;
-        const StreamOutcome = struct {
-            id: arc_liveness.InstructionId,
-            rebuilt_instr: ?ir.Instruction,
-            // Releases that should fire AFTER this stream position.
-            // These are accumulated from the source-position
-            // (`my_id`) for the by_last_use lookup, then
-            // re-scheduled to AFTER any immediately-following retain
-            // pair so the cell isn't briefly decremented past its
-            // matching retain (the destructure idiom emits
-            // `index_get + retain` consecutively; placing the
-            // release between them would briefly hit rc=0 and could
-            // free the cell pre-retain).
-            releases_after: std.ArrayListUnmanaged(ir.LocalId),
-        };
-        var outcomes: std.ArrayListUnmanaged(StreamOutcome) = .empty;
-        defer {
-            for (outcomes.items) |*outcome| outcome.releases_after.deinit(self.allocator);
-            outcomes.deinit(self.allocator);
-        }
-
-        for (stream) |*instr| {
-            const my_id = self.next_id;
-            self.next_id += 1;
-            const child_rebuilt = try self.rebuildChildren(instr);
-            try outcomes.append(self.allocator, .{
-                .id = my_id,
-                .rebuilt_instr = child_rebuilt,
-                .releases_after = .empty,
-            });
-            if (child_rebuilt != null) any_change = true;
-        }
-
-        // Phase 2.6.3 — schedule releases by source-position id, but
-        // hop forward over any immediately-following retain
-        // instruction whose target is one of the to-be-released
-        // locals. This keeps the destructure pair `index_get + retain`
-        // intact and ensures the cell never momentarily flickers
-        // past its matching retain.
-        for (outcomes.items, 0..) |*outcome, idx| {
-            const source_releases = self.by_last_use.get(outcome.id) orelse continue;
-            if (source_releases.items.len == 0) continue;
-
-            // Build a quick lookup of locals to release.
-            var pending_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
-            defer pending_locals.deinit(self.allocator);
-            for (source_releases.items) |comp_local| {
-                try pending_locals.put(self.allocator, comp_local, {});
-            }
-
-            // Find the latest stream position to land the releases:
-            // start at idx, then walk forward over any retain whose
-            // value is one of `pending_locals`.
-            var land_idx: usize = idx;
-            while (land_idx + 1 < outcomes.items.len) {
-                const next_instr = stream[land_idx + 1];
-                if (next_instr != .retain) break;
-                if (!pending_locals.contains(next_instr.retain.value)) break;
-                land_idx += 1;
-            }
-
-            for (source_releases.items) |comp_local| {
-                try outcomes.items[land_idx].releases_after.append(self.allocator, comp_local);
-            }
-            any_change = true;
-        }
-
-        if (!any_change) return null;
-
-        var total_len: usize = 0;
-        for (outcomes.items) |outcome| {
-            total_len += 1;
-            total_len += outcome.releases_after.items.len;
-        }
-
-        const buf = try self.allocator.alloc(ir.Instruction, total_len);
-        var write_idx: usize = 0;
-        for (outcomes.items, 0..) |outcome, idx| {
-            buf[write_idx] = outcome.rebuilt_instr orelse stream[idx];
-            write_idx += 1;
-            for (outcome.releases_after.items) |comp_local| {
-                buf[write_idx] = ir.Instruction{ .release = .{
-                    .value = comp_local,
-                    .kind = .aggregate_component,
-                } };
-                write_idx += 1;
-            }
-        }
-        return buf;
-    }
-
-    /// Rebuild every child stream via `ir.mapChildStreams` — the
-    /// canonical transformer that visits sub-streams in the same order
-    /// `arc_liveness.flattenChildren` numbers them and writes back
-    /// `union_switch.else_instrs` (previously skipped here).
-    fn rebuildChildren(
-        self: *ComponentReleaseRebuilder,
-        instr: *const ir.Instruction,
-    ) error{OutOfMemory}!?ir.Instruction {
-        return ir.mapChildStreams(self.allocator, instr, self, rebuildChildStream);
-    }
-
-    fn rebuildChildStream(
-        self: *ComponentReleaseRebuilder,
-        child: ir.ChildStream,
-    ) error{OutOfMemory}!?[]const ir.Instruction {
-        return self.rebuildStream(child.stream);
     }
 };
 
@@ -1411,15 +703,20 @@ const StreamRebuilder = struct {
             });
             const retains = try self.retainsForTerminator(instr);
 
+            const drops_after = try self.releasesOf(self.ownership.tuples_done_after.get(my_id));
+            const is_needless = self.ownership.handed_over.contains(my_id);
+
             const outcome: InstructionOutcome = .{
                 .original_ptr = instr,
                 .rebuilt_instruction = child_result.rebuilt,
                 .drops_before = drops,
                 .retains_before = retains,
+                .drops_after = drops_after,
+                .is_needless = is_needless,
             };
             try outcomes.append(self.allocator, outcome);
 
-            if (child_result.rebuilt != null or drops.len != 0 or retains.len != 0) {
+            if (child_result.rebuilt != null or drops.len != 0 or retains.len != 0 or drops_after.len != 0 or is_needless) {
                 any_change = true;
             }
         }
@@ -1429,7 +726,8 @@ const StreamRebuilder = struct {
         // Compute final size and allocate.
         var total: usize = 0;
         for (outcomes.items) |outcome| {
-            total += outcome.drops_before.len + outcome.retains_before.len + 1;
+            total += outcome.drops_before.len + outcome.retains_before.len + outcome.drops_after.len;
+            if (!outcome.is_needless) total += 1;
         }
 
         const new_slice = try self.allocator.alloc(ir.Instruction, total);
@@ -1451,11 +749,14 @@ const StreamRebuilder = struct {
                 new_slice[write_index] = retain_instr;
                 write_index += 1;
             }
-            new_slice[write_index] = if (outcome.rebuilt_instruction) |built|
-                built
-            else
-                outcome.original_ptr.*;
-            write_index += 1;
+            if (!outcome.is_needless) {
+                new_slice[write_index] = outcome.rebuilt_instruction orelse outcome.original_ptr.*;
+                write_index += 1;
+            }
+            for (outcome.drops_after) |drop| {
+                new_slice[write_index] = drop;
+                write_index += 1;
+            }
         }
         std.debug.assert(write_index == total);
 
@@ -1626,6 +927,9 @@ const InstructionOutcome = struct {
     rebuilt_instruction: ?ir.Instruction,
     drops_before: []ir.Instruction,
     retains_before: []ir.Instruction,
+    drops_after: []ir.Instruction,
+    /// A retain that is left out.
+    is_needless: bool,
 };
 
 // ============================================================
@@ -1699,7 +1003,7 @@ pub fn rewriteProtocolBoxReleases(
     // into a `local_set` once, up front, then consult it per retain.
     var binding_targets: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
     defer binding_targets.deinit(allocator);
-    try collectLocalSetValueLocals(allocator, function, &binding_targets);
+    try collectBoundLocals(allocator, function, &binding_targets);
 
     // The binding-target set alone under-approximates the genuine new
     // owners. A box value is ALSO a genuine second owner when it is
@@ -1733,11 +1037,11 @@ pub fn rewriteProtocolBoxReleases(
 }
 
 /// Collect every local that appears as the `value` operand of a `local_set`
-/// anywhere in the function body (walking nested control-flow
-/// streams). Used by `rewriteProtocolBoxReleases` to recognise a box value
-/// that becomes a named binding (a genuine new owner) versus a transient
-/// borrow consumed in place.
-fn collectLocalSetValueLocals(
+/// or was taken out of a tuple, anywhere in the function body (walking nested
+/// control-flow streams). Used by `rewriteProtocolBoxReleases` to recognise a
+/// box value that becomes a named binding, or that the tuple releases as well
+/// (a genuine new owner), versus a transient borrow consumed in place.
+fn collectBoundLocals(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     out: *std.AutoHashMapUnmanaged(ir.LocalId, void),
@@ -1748,8 +1052,13 @@ fn collectLocalSetValueLocals(
         err: ?std.mem.Allocator.Error = null,
 
         fn visit(self: *@This(), instr: *const ir.Instruction) void {
-            if (self.err != null or instr.* != .local_set) return;
-            self.out.put(self.allocator, instr.local_set.value, {}) catch |err| {
+            if (self.err != null) return;
+            const bound = switch (instr.*) {
+                .local_set => |local_set| local_set.value,
+                .index_get => |index_get| index_get.dest,
+                else => return,
+            };
+            self.out.put(self.allocator, bound, {}) catch |err| {
                 self.err = err;
             };
         }
@@ -1766,7 +1075,7 @@ fn collectLocalSetValueLocals(
 /// receiver-consuming protocol dispatch's receiver. Used by
 /// `rewriteProtocolBoxReleases` to recognise a `.persistent` box retain whose
 /// value is a genuine SECOND OWNER because a move-consumer frees its inner —
-/// the complement of `collectLocalSetValueLocals` (a value bound to a named
+/// the complement of `collectBoundLocals` (a value bound to a named
 /// local). A box value that is only BORROWED (a `.share`/`.borrow` receiver)
 /// is neither and stays a transient `.protocol_box_retain`.
 fn collectMoveConsumedLocals(
@@ -1831,14 +1140,11 @@ fn rewriteProtocolBoxReleasesInStream(
             const instr_ptr: *ir.Instruction = @constCast(instr);
             switch (instr_ptr.*) {
                 .release => |rel| {
-                    if (rel.kind == .release or rel.kind == .aggregate_component) {
+                    if (rel.kind == .release) {
                         if (self.function.protocol_box_locals.get(rel.value)) |protocol_name| {
                             instr_ptr.* = .{ .release = .{
                                 .value = rel.value,
-                                .kind = if (rel.kind == .aggregate_component)
-                                    .aggregate_component
-                                else
-                                    .protocol_box_drop,
+                                .kind = .protocol_box_drop,
                                 .protocol_name = protocol_name,
                             } };
                         }
@@ -2187,41 +1493,6 @@ test "rewriteProtocolBoxReleases walks deep nested child streams iteratively" {
     try std.testing.expectEqualStrings("Callable", chain.leaf[0].retain.protocol_name orelse return error.TestUnexpectedResult);
     try std.testing.expectEqual(ir.ReleaseKind.protocol_box_drop, chain.leaf[2].release.kind);
     try std.testing.expectEqualStrings("Callable", chain.leaf[2].release.protocol_name orelse return error.TestUnexpectedResult);
-}
-
-test "insertTupleComponentReleases propagates explicit traversal stack OOM" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const chain = try buildDeepGuardChain(arena, explicit_walk_inline_frame_capacity + 96, 1);
-    chain.leaf[0] = .{ .const_int = .{ .dest = 0, .value = 1 } };
-
-    const blocks = try arena.alloc(ir.Block, 1);
-    blocks[0] = .{ .label = 0, .instructions = chain.root };
-
-    var function = ir.Function{
-        .id = 0,
-        .name = "tuple_component_deep_stack_oom",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .void,
-        .body = blocks,
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
-    };
-
-    var ownership: arc_liveness.ArcOwnership = .{};
-    defer ownership.deinit(std.testing.allocator);
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        insertTupleComponentReleases(failing_allocator.allocator(), &function, &ownership),
-    );
-    try std.testing.expect(failing_allocator.has_induced_failure);
 }
 
 test "arc_drop_insertion: function with no ARC locals is unchanged" {
@@ -2886,136 +2157,14 @@ test "arc_drop_insertion: flat case_block releases branch temporaries before cas
     try std.testing.expect(saw_branch_temp_release);
 }
 
-test "Phase 2.6.3: insertTupleComponentReleases is no-op when no non-ARC tuples are present" {
-    // A function with no aggregate construction is unchanged by the
-    // component-release pass.
-    const source =
-        \\pub struct Test {
-        \\  opaque Handle = String
-        \\
-        \\  pub fn id(h :: Handle) -> Handle { h }
-        \\}
-    ;
-    var suite = try DropTestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const id_func = suite.findFunctionByName("id") orelse return error.MissingFunction;
-    var ownership = try arc_liveness.computeArcOwnership(
-        std.testing.allocator,
-        id_func,
-        suite.typeStore(),
-        arc_liveness.defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    const releases_before = try countReleases(id_func);
-    try insertTupleComponentReleases(suite.irAllocator(), id_func, &ownership);
-    try std.testing.expectEqual(releases_before, try countReleases(id_func));
-}
-
-test "Phase 2.6.3: insertTupleComponentReleases emits release for ARC component at tuple last-use" {
-    // The destructure-then-uniqueness idiom that fannkuch's main_loop uses:
-    //
-    //   pp_flips = make_pair(h, h2)        ; ARC component pp + Bool flag
-    //   {pp, _flag} = pp_flips             ; index_get + retain on pp
-    //   ; pp is now at rc=2 — one ref from pp_flips, one from retain.
-    //   ; Phase 2.6.3 must emit `release{pp}` at pp_flips's last-use
-    //   ; (the second index_get, which is also pp_flips's last
-    //   ; reference). After the release, pp is at rc=1 — ready for a
-    //   ; downstream `*_owned_unchecked`.
-    //   pp                                  ; return pp (or use it)
-    //
-    // The `Handle` type stands in for an ARC-managed list-like value (avoids the
-    // `@native_type` scope plumbing). Phase 2.6.3's pass should insert
-    // exactly one release whose value matches the destructured `pp`
-    // local.
-    const source =
-        \\pub struct Test {
-        \\  opaque Handle = String
-        \\
-        \\  fn make_pair(h :: Handle, b :: Bool) -> {Handle, Bool} { {h, b} }
-        \\
-        \\  pub fn run(h :: Handle, b :: Bool) -> Handle {
-        \\    pp_flips = Test.make_pair(h, b)
-        \\    {pp, _flag} = pp_flips
-        \\    pp
-        \\  }
-        \\}
-    ;
-    var suite = try DropTestSuite.init(std.testing.allocator, source);
-    defer suite.deinit();
-
-    const run_func = suite.findFunctionByName("run") orelse return error.MissingFunction;
-    var ownership = try arc_liveness.computeArcOwnership(
-        std.testing.allocator,
-        run_func,
-        suite.typeStore(),
-        arc_liveness.defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    const releases_before = try countReleases(run_func);
-    try insertTupleComponentReleases(suite.irAllocator(), run_func, &ownership);
-    const releases_after = try countReleases(run_func);
-
-    // Exactly ONE release was emitted: the destructured ARC handle
-    // local. The Bool component is NOT ARC-managed, so no release
-    // for it.
-    try std.testing.expectEqual(releases_before + 1, releases_after);
-
-    // The new release is positioned right after the second index_get
-    // (the last-use of pp_flips). Locate it by walking the rebuilt
-    // stream and checking that one of the inserted releases names
-    // the dest of an `index_get` on the tuple's local.
-    var saw_release_for_extracted = false;
-    for (run_func.body) |block| {
-        for (block.instructions, 0..) |instr, i| {
-            if (instr != .release or instr.release.kind != .aggregate_component) continue;
-            // Walk backward to find the closest preceding
-            // index_get whose dest matches this release's value.
-            var j: usize = i;
-            while (j > 0) {
-                j -= 1;
-                if (block.instructions[j] == .index_get and
-                    block.instructions[j].index_get.dest == instr.release.value)
-                {
-                    saw_release_for_extracted = true;
-                    break;
-                }
-            }
-            if (saw_release_for_extracted) break;
-        }
-        if (saw_release_for_extracted) break;
-    }
-    try std.testing.expect(saw_release_for_extracted);
-}
-
-test "Phase 2.7: insertTupleComponentReleases uses ArcOwnership classification for extracted component" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const tuple_elements = try arena.alloc(ir.LocalId, 1);
-    tuple_elements[0] = 0;
-
-    const stream = try arena.alloc(ir.Instruction, 5);
-    stream[0] = .{ .const_string = .{ .dest = 0, .value = "component" } };
-    stream[1] = .{ .tuple_init = .{ .dest = 1, .elements = tuple_elements } };
-    stream[2] = .{ .index_get = .{ .dest = 2, .object = 1, .index = 0 } };
-    stream[3] = .{ .retain = .{ .value = 2 } };
-    stream[4] = .{ .ret = .{ .value = 2 } };
-
+/// A function without parameters that runs `instructions` and has gone through
+/// drop insertion.
+fn withDrops(arena: std.mem.Allocator, instructions: []const ir.Instruction, classes: []const ir.OwnershipClass) !ir.Function {
     const blocks = try arena.alloc(ir.Block, 1);
-    blocks[0] = .{ .label = 0, .instructions = stream };
-
-    const local_ownership = try arena.alloc(ir.OwnershipClass, 3);
-    local_ownership[0] = .owned;
-    local_ownership[1] = .trivial;
-    local_ownership[2] = .borrowed;
-
+    blocks[0] = .{ .label = 0, .instructions = instructions };
     var function = ir.Function{
         .id = 0,
-        .name = "tuple_component_release_classification",
+        .name = "with_drops",
         .scope_id = 0,
         .arity = 0,
         .params = &.{},
@@ -3023,192 +2172,128 @@ test "Phase 2.7: insertTupleComponentReleases uses ArcOwnership classification f
         .body = blocks,
         .is_closure = false,
         .captures = &.{},
-        .local_count = 3,
-        .param_conventions = &.{},
-        .local_ownership = local_ownership,
+        .local_count = @intCast(classes.len),
+        .local_ownership = try arena.dupe(ir.OwnershipClass, classes),
         .result_convention = .owned,
     };
-
-    var dummy_type_store: types_mod.TypeStore = undefined;
-    var ownership = try arc_liveness.computeArcOwnership(
-        std.testing.allocator,
-        &function,
-        &dummy_type_store,
-        arc_liveness.defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(ir.OwnershipClass.borrowed, function.local_ownership[2]);
-    try std.testing.expect(ownership.arc_managed_locals.contains(2));
-
-    const releases_before = try countReleases(&function);
-    try insertTupleComponentReleases(arena, &function, &ownership);
-    const releases_after = try countReleases(&function);
-    try std.testing.expectEqual(releases_before + 1, releases_after);
-
-    var saw_release_after_retain = false;
-    for (function.body[0].instructions, 0..) |instr, idx| {
-        if (instr != .retain or instr.retain.value != 2) continue;
-        if (idx + 1 < function.body[0].instructions.len and
-            function.body[0].instructions[idx + 1] == .release and
-            function.body[0].instructions[idx + 1].release.value == 2 and
-            function.body[0].instructions[idx + 1].release.kind == .aggregate_component)
-        {
-            saw_release_after_retain = true;
-        }
-    }
-    try std.testing.expect(saw_release_after_retain);
+    try insertDropsAsAnalyzed(arena, &function);
+    return function;
 }
 
-test "Phase 2.7: persistent retained ownership-transfer extraction still releases aggregate component" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
+const take_out_first = [_]ir.Instruction{
+    .{ .index_get = .{ .dest = 2, .object = 1, .index = 0 } },
+    .{ .retain = .{ .value = 2, .kind = .persistent } },
+};
 
-    const tuple_elements = try arena.alloc(ir.LocalId, 1);
-    tuple_elements[0] = 0;
+test "arc_drop_insertion: a tuple is released behind the last time it is taken apart" {
+    // From there on `2` has the only reference to what the tuple held.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(arena_state.allocator(), &(.{
+        ir.Instruction{ .const_string = .{ .dest = 0, .value = "component" } },
+        ir.Instruction{ .tuple_init = .{ .dest = 1, .elements = &.{0} } },
+    } ++ take_out_first ++ .{
+        ir.Instruction{ .const_int = .{ .dest = 3, .value = 1 } },
+        ir.Instruction{ .ret = .{ .value = 2 } },
+    }), &.{ .owned, .owned, .owned, .trivial });
 
-    const stream = try arena.alloc(ir.Instruction, 6);
-    stream[0] = .{ .const_string = .{ .dest = 0, .value = "component" } };
-    stream[1] = .{ .tuple_init = .{ .dest = 1, .elements = tuple_elements } };
-    stream[2] = .{ .index_get = .{ .dest = 2, .object = 1, .index = 0 } };
-    stream[3] = .{ .retain = .{ .value = 2, .kind = .persistent } };
-    stream[4] = .{ .move_value = .{ .dest = 3, .source = 2 } };
-    stream[5] = .{ .ret = .{ .value = 3 } };
-
-    const blocks = try arena.alloc(ir.Block, 1);
-    blocks[0] = .{ .label = 0, .instructions = stream };
-
-    const local_ownership = try arena.alloc(ir.OwnershipClass, 4);
-    local_ownership[0] = .owned;
-    local_ownership[1] = .trivial;
-    local_ownership[2] = .owned;
-    local_ownership[3] = .owned;
-
-    var function = ir.Function{
-        .id = 0,
-        .name = "tuple_component_release_persistent_transfer",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .string,
-        .body = blocks,
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 4,
-        .param_conventions = &.{},
-        .local_ownership = local_ownership,
-        .result_convention = .owned,
-    };
-    try function.deep_release_owned_locals.put(arena, 2, {});
-
-    var dummy_type_store: types_mod.TypeStore = undefined;
-    var ownership = try arc_liveness.computeArcOwnership(
-        std.testing.allocator,
-        &function,
-        &dummy_type_store,
-        arc_liveness.defaultArcManagedTypeId,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    const releases_before = try countReleases(&function);
-    try insertTupleComponentReleases(arena, &function, &ownership);
-    const releases_after = try countReleases(&function);
-    try std.testing.expectEqual(releases_before + 1, releases_after);
-
-    var saw_component_release = false;
-    for (function.body[0].instructions) |instr| {
-        if (instr == .release and
-            instr.release.value == 2 and
-            instr.release.kind == .aggregate_component)
-        {
-            saw_component_release = true;
-            break;
-        }
-    }
-    try std.testing.expect(saw_component_release);
+    const body = function.body[0].instructions;
+    try std.testing.expectEqual(@as(usize, 7), body.len);
+    try std.testing.expect(body[3] == .retain);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 1 } }, body[4]);
 }
 
-test "Phase 2.7: insertTupleComponentReleases releases aggregate components on every branch last-use" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
+test "arc_drop_insertion: a tuple with a second name is released behind the last read of both" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(arena_state.allocator(), &(.{
+        ir.Instruction{ .const_string = .{ .dest = 0, .value = "component" } },
+        ir.Instruction{ .tuple_init = .{ .dest = 1, .elements = &.{0} } },
+        ir.Instruction{ .borrow_value = .{ .dest = 3, .source = 1 } },
+    } ++ take_out_first ++ .{
+        ir.Instruction{ .index_get = .{ .dest = 4, .object = 3, .index = 0 } },
+        ir.Instruction{ .retain = .{ .value = 4, .kind = .persistent } },
+        ir.Instruction{ .ret = .{ .value = 2 } },
+    }), &.{ .owned, .owned, .owned, .borrowed, .owned });
 
-    const tuple_elements = try arena.alloc(ir.LocalId, 1);
-    tuple_elements[0] = 0;
+    const body = function.body[0].instructions;
+    try std.testing.expectEqual(@as(usize, 10), body.len);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 1 } }, body[7]);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 4 } }, body[8]);
+}
 
-    const then_instrs = try arena.alloc(ir.Instruction, 2);
-    then_instrs[0] = .{ .index_get = .{ .dest = 3, .object = 1, .index = 0 } };
-    then_instrs[1] = .{ .retain = .{ .value = 3 } };
+/// Makes the tuple 2 of 0 and 1, and takes both parts out as 3 and 4.
+const take_out_both = [_]ir.Instruction{
+    .{ .const_string = .{ .dest = 0, .value = "first" } },
+    .{ .const_string = .{ .dest = 1, .value = "second" } },
+    .{ .tuple_init = .{ .dest = 2, .elements = &.{ 0, 1 } } },
+    .{ .index_get = .{ .dest = 3, .object = 2, .index = 0, .arity = 2 } },
+    .{ .retain = .{ .value = 3, .kind = .persistent } },
+    .{ .index_get = .{ .dest = 4, .object = 2, .index = 1, .arity = 2 } },
+    .{ .retain = .{ .value = 4, .kind = .persistent } },
+};
 
-    const else_instrs = try arena.alloc(ir.Instruction, 2);
-    else_instrs[0] = .{ .index_get = .{ .dest = 4, .object = 1, .index = 0 } };
-    else_instrs[1] = .{ .retain = .{ .value = 4 } };
-
-    const stream = try arena.alloc(ir.Instruction, 4);
-    stream[0] = .{ .const_string = .{ .dest = 0, .value = "component" } };
-    stream[1] = .{ .tuple_init = .{ .dest = 1, .elements = tuple_elements } };
-    stream[2] = .{ .const_bool = .{ .dest = 2, .value = true } };
-    stream[3] = .{ .if_expr = .{
-        .dest = 5,
-        .condition = 2,
-        .then_instrs = then_instrs,
-        .then_result = 3,
-        .else_instrs = else_instrs,
-        .else_result = 4,
-    } };
-
-    const blocks = try arena.alloc(ir.Block, 1);
-    blocks[0] = .{ .label = 0, .instructions = stream };
-
-    const local_ownership = try arena.alloc(ir.OwnershipClass, 6);
-    for (local_ownership) |*ownership_class| ownership_class.* = .trivial;
-    local_ownership[0] = .owned;
-    local_ownership[3] = .owned;
-    local_ownership[4] = .owned;
-    local_ownership[5] = .owned;
-
-    var function = ir.Function{
-        .id = 0,
-        .name = "tuple_component_release_branch_last_use",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .string,
-        .body = blocks,
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 6,
-        .param_conventions = &.{},
-        .local_ownership = local_ownership,
-        .result_convention = .owned,
-    };
-
-    var dummy_type_store: types_mod.TypeStore = undefined;
-    var ownership = try arc_liveness.computeArcOwnership(
-        std.testing.allocator,
-        &function,
-        &dummy_type_store,
-        arc_liveness.defaultArcManagedTypeId,
+test "arc_drop_insertion: a tuple that ends with all its parts taken out hands them over" {
+    // Neither a reference for each part nor a release of the tuple.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(
+        arena_state.allocator(),
+        &(take_out_both ++ .{ir.Instruction{ .ret = .{ .value = 3 } }}),
+        &.{ .owned, .owned, .owned, .owned, .owned },
     );
-    defer ownership.deinit(std.testing.allocator);
 
-    try std.testing.expect(ownership.isLastUseAt(1, 4));
-    try std.testing.expect(ownership.isLastUseAt(1, 6));
+    const body = function.body[0].instructions;
+    try std.testing.expectEqual(@as(usize, 7), body.len);
+    try std.testing.expectEqual(@as(ir.LocalId, 3), body[3].index_get.dest);
+    try std.testing.expectEqual(@as(ir.LocalId, 4), body[4].index_get.dest);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 4 } }, body[5]);
+}
 
-    const releases_before = try countReleases(&function);
-    try insertTupleComponentReleases(arena, &function, &ownership);
-    try std.testing.expectEqual(releases_before + 2, try countReleases(&function));
-
-    const rewritten_if = function.body[0].instructions[3].if_expr;
-    try std.testing.expectEqual(
-        ir.Instruction{ .release = .{ .value = 3, .kind = .aggregate_component } },
-        rewritten_if.then_instrs[2],
+test "arc_drop_insertion: a tuple that is read again keeps its parts" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(
+        arena_state.allocator(),
+        &(take_out_both ++ .{
+            ir.Instruction{ .const_int = .{ .dest = 6, .value = 1 } },
+            ir.Instruction{ .index_get = .{ .dest = 5, .object = 2, .index = 0, .arity = 2 } },
+            ir.Instruction{ .retain = .{ .value = 5, .kind = .persistent } },
+            ir.Instruction{ .ret = .{ .value = 3 } },
+        }),
+        &.{ .owned, .owned, .owned, .owned, .owned, .owned, .trivial },
     );
-    try std.testing.expectEqual(
-        ir.Instruction{ .release = .{ .value = 4, .kind = .aggregate_component } },
-        rewritten_if.else_instrs[2],
-    );
+
+    const body = function.body[0].instructions;
+    try std.testing.expectEqual(@as(usize, 14), body.len);
+    try std.testing.expect(body[4] == .retain and body[6] == .retain and body[9] == .retain);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 2 } }, body[10]);
+}
+
+test "arc_drop_insertion: a way that does not take the tuple apart releases it too" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(arena_state.allocator(), &.{
+        .{ .const_string = .{ .dest = 0, .value = "component" } },
+        .{ .tuple_init = .{ .dest = 1, .elements = &.{0} } },
+        .{ .const_bool = .{ .dest = 3, .value = true } },
+        .{ .if_expr = .{
+            .dest = 5,
+            .condition = 3,
+            .then_instrs = &take_out_first,
+            .then_result = 2,
+            .else_instrs = &.{.{ .const_string = .{ .dest = 4, .value = "other" } }},
+            .else_result = 4,
+        } },
+        .{ .ret = .{ .value = 5 } },
+    }, &.{ .owned, .owned, .owned, .trivial, .owned, .owned });
+
+    const branch = function.body[0].instructions[3].if_expr;
+    try std.testing.expectEqual(@as(usize, 3), branch.then_instrs.len);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 1 } }, branch.then_instrs[2]);
+    try std.testing.expectEqual(@as(usize, 2), branch.else_instrs.len);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 1 } }, branch.else_instrs[1]);
+    try std.testing.expectEqual(@as(usize, 5), function.body[0].instructions.len);
 }
 
 test "arc-drop-verify--02: protocol_box_drop is NOT relocated above an if_expr that uses the box in an arm" {

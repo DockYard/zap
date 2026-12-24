@@ -284,6 +284,18 @@ pub const ArcOwnership = struct {
     /// and is not among them.
     owned_at_case_break: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
 
+    /// Tuples that the function takes apart and has read for the last time, by
+    /// the id of the instruction behind which it releases them. Not at the end
+    /// of the function: what was taken out of a tuple can be changed in place
+    /// only while nothing else has a reference to it.
+    tuples_done_after: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
+
+    /// The retains of components that take the reference of their tuple over,
+    /// by id. The function takes all of the tuple's components out and does
+    /// not read it again, so that neither the retains nor the release of the
+    /// tuple are needed.
+    handed_over: std.AutoHashMapUnmanaged(InstructionId, void) = .empty,
+
     /// Total number of instruction records the analyzer flattened for
     /// this function — i.e. the count of every instruction (top-level
     /// and nested) in canonical flatten order. Every id-mirroring
@@ -320,6 +332,12 @@ pub const ArcOwnership = struct {
             set_ptr.deinit(allocator);
         }
         self.owned_at_case_break.deinit(allocator);
+        var done_iter = self.tuples_done_after.valueIterator();
+        while (done_iter.next()) |set_ptr| {
+            set_ptr.deinit(allocator);
+        }
+        self.tuples_done_after.deinit(allocator);
+        self.handed_over.deinit(allocator);
     }
 
     /// Pack a `(LocalId, InstructionId)` pair into a `u64` key for
@@ -578,7 +596,6 @@ pub fn computeArcOwnershipWithProgram(
     try analyzer.computeLiveness();
     try analyzer.classifyLastUses(&ownership);
     try analyzer.recordReturnSources(&ownership);
-    try analyzer.recordNonArcAggregateLastUses(&ownership);
     try analyzer.computeOwnedAtRet(&ownership);
 
     if (std.debug.runtime_safety) {
@@ -630,6 +647,8 @@ const Analyzer = struct {
     /// Which of the ARC-managed locals is read after each instruction
     /// (`computeLiveness`).
     liveness: ?LocalLiveness = null,
+
+    tuples: Tuples = .{},
 
     /// Phase 4 (dense Map) — alias group bookkeeping for `.owned`
     /// parameter slots.
@@ -698,6 +717,7 @@ const Analyzer = struct {
         self.param_alias_group.deinit(self.allocator);
         self.owned_param_slot_by_local.deinit(self.allocator);
         if (self.liveness) |*liveness| liveness.deinit();
+        self.tuples.deinit(self.allocator);
     }
 
     // ----------------------------------------------------------
@@ -1136,64 +1156,6 @@ const Analyzer = struct {
         }
     }
 
-    fn recordNonArcAggregateLastUses(self: *Analyzer, ownership: *ArcOwnership) !void {
-        var aggregate_to_index: std.AutoHashMapUnmanaged(ir.LocalId, u32) = .empty;
-        defer aggregate_to_index.deinit(self.allocator);
-
-        try self.collectNonArcAggregateLastUseCandidates(ownership, &aggregate_to_index);
-        if (aggregate_to_index.count() == 0) return;
-
-        var liveness = try LocalLiveness.compute(self.allocator, self.function, &aggregate_to_index, &self.pointer_to_id);
-        defer liveness.deinit();
-        for (self.records.items, 0..) |rec, idx| {
-            const id: InstructionId = @intCast(idx);
-            var uses = UseList{};
-            defer uses.deinit(self.allocator);
-            try collectUses(self.allocator, rec.instr.*, &uses);
-            for (uses.slice()) |local| {
-                if (!liveness.isLastUse(id, local)) continue;
-                try ownership.last_use_sites.put(self.allocator, ArcOwnership.lastUseKey(local, id), {});
-            }
-        }
-    }
-
-    fn collectNonArcAggregateLastUseCandidates(
-        self: *Analyzer,
-        ownership: *const ArcOwnership,
-        aggregate_to_index: *std.AutoHashMapUnmanaged(ir.LocalId, u32),
-    ) error{OutOfMemory}!void {
-        for (self.records.items) |rec| {
-            switch (rec.instr.*) {
-                .index_get => |index_get| try self.addNonArcAggregateLastUseCandidate(
-                    ownership,
-                    aggregate_to_index,
-                    index_get.object,
-                    index_get.dest,
-                ),
-                .field_get => |field_get| try self.addNonArcAggregateLastUseCandidate(
-                    ownership,
-                    aggregate_to_index,
-                    field_get.object,
-                    field_get.dest,
-                ),
-                else => {},
-            }
-        }
-    }
-
-    fn addNonArcAggregateLastUseCandidate(
-        self: *Analyzer,
-        ownership: *const ArcOwnership,
-        aggregate_to_index: *std.AutoHashMapUnmanaged(ir.LocalId, u32),
-        object: ir.LocalId,
-        dest: ir.LocalId,
-    ) error{OutOfMemory}!void {
-        if (ownership.arc_managed_locals.contains(object)) return;
-        if (!ownership.arc_managed_locals.contains(dest)) return;
-        if (aggregate_to_index.contains(object)) return;
-        try aggregate_to_index.put(self.allocator, object, aggregate_to_index.count());
-    }
-
     /// Records the returned locals whose reference goes to the caller. A name
     /// for a value that is owned outside the function -- a `.borrowed` param,
     /// or a value that the closure captured -- has none to give.
@@ -1320,8 +1282,124 @@ const Analyzer = struct {
         }
     };
 
+    /// The tuples that the function takes apart, but for those that a closure
+    /// refers to.
+    const Tuples = struct {
+        /// The local that owns each one.
+        owners: std.ArrayListUnmanaged(ir.LocalId) = .empty,
+        /// Every name of a tuple, with the index of its owner. All names of
+        /// one tuple share a bit of `liveness`: it is read as long as any of
+        /// them is.
+        names: std.AutoHashMapUnmanaged(ir.LocalId, u32) = .empty,
+        liveness: ?LocalLiveness = null,
+
+        fn deinit(self: *Tuples, allocator: std.mem.Allocator) void {
+            if (self.liveness) |*liveness| liveness.deinit();
+            self.owners.deinit(allocator);
+            self.names.deinit(allocator);
+        }
+    };
+
+    fn findTuples(self: *Analyzer) error{OutOfMemory}!void {
+        // A borrow is one more name for what its source names.
+        var borrowed_from: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty;
+        defer borrowed_from.deinit(self.allocator);
+        for (self.records.items) |rec| {
+            const alias = ir.aliasEdge(rec.instr.*) orelse continue;
+            if (self.isOwner(alias.dest) or !self.local_to_arc_index.contains(alias.dest)) continue;
+            try borrowed_from.put(self.allocator, alias.dest, alias.source);
+        }
+        // A closure refers to what it captured as long as it lives.
+        var captured: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
+        defer captured.deinit(self.allocator);
+        for (self.records.items) |rec| {
+            if (rec.instr.* != .make_closure) continue;
+            for (rec.instr.make_closure.captures) |capture| {
+                var owner = capture;
+                while (borrowed_from.get(owner)) |source| owner = source;
+                try captured.put(self.allocator, owner, {});
+            }
+        }
+        const tuples = &self.tuples;
+        for (self.records.items) |rec| {
+            if (rec.instr.* != .index_get) continue;
+            var owner = rec.instr.index_get.object;
+            while (borrowed_from.get(owner)) |source| owner = source;
+            if (!self.isOwner(owner) or captured.contains(owner) or tuples.names.contains(owner)) continue;
+            try tuples.names.put(self.allocator, owner, @intCast(tuples.owners.items.len));
+            try tuples.owners.append(self.allocator, owner);
+        }
+        if (tuples.owners.items.len == 0) return;
+        var borrows = borrowed_from.keyIterator();
+        while (borrows.next()) |name| {
+            var owner = name.*;
+            while (borrowed_from.get(owner)) |source| owner = source;
+            if (tuples.names.get(owner)) |index| try tuples.names.put(self.allocator, name.*, index);
+        }
+        tuples.liveness = try LocalLiveness.compute(self.allocator, self.function, &tuples.names, &self.pointer_to_id);
+    }
+
+    fn isOwner(self: *const Analyzer, local: ir.LocalId) bool {
+        if (!self.local_to_arc_index.contains(local)) return false;
+        const classes = self.function.local_ownership;
+        return local < classes.len and classes[local] == .owned;
+    }
+
+    /// Ends the tuples that nothing reads behind instruction `k` of `stream`.
+    fn endTuples(
+        self: *Analyzer,
+        stream: []const ir.Instruction,
+        k: usize,
+        id: InstructionId,
+        owners: *Owners,
+        ownership: *ArcOwnership,
+    ) error{OutOfMemory}!void {
+        if (self.tuples.owners.items.len == 0) return;
+        // What was just taken out gets its own reference first.
+        if (stream[k] == .index_get and k + 1 < stream.len and stream[k + 1] == .retain and
+            stream[k + 1].retain.value == stream[k].index_get.dest) return;
+        var done = try LocalSet.init(self.allocator, owners.locals.bit_count);
+        defer done.deinit(self.allocator);
+        for (self.tuples.owners.items, 0..) |owner, tuple| {
+            const bit = self.local_to_arc_index.get(owner).?;
+            if (!owners.locals.contains(bit) or self.tuples.liveness.?.isLiveAfter(id, owner)) continue;
+            owners.locals.unset(bit);
+            if (self.takesApart(stream[0 .. k + 1], @intCast(tuple))) |start| {
+                for (start..k + 1) |index| {
+                    if (stream[index] == .retain) try ownership.handed_over.put(self.allocator, self.idForStreamInstruction(stream, index), {});
+                }
+            } else done.set(bit);
+        }
+        if (!done.isEmpty()) try self.recordLocals(&ownership.tuples_done_after, id, &done);
+    }
+
+    /// Where the last instructions of `stream` begin that take every component
+    /// out of a tuple, each of them once; null if they do not.
+    fn takesApart(self: *const Analyzer, stream: []const ir.Instruction, tuple: u32) ?usize {
+        var taken: u64 = 0;
+        var index = stream.len;
+        while (index > 0) {
+            index -= 1;
+            switch (stream[index]) {
+                .retain => |retain| if (index == 0 or stream[index - 1] != .index_get or
+                    stream[index - 1].index_get.dest != retain.value) return null,
+                .index_get => |index_get| {
+                    if (self.tuples.names.get(index_get.object) != tuple or index_get.coerce_term_to != .any) return null;
+                    if (index_get.arity == 0 or index_get.arity > 64) return null;
+                    const component = @as(u64, 1) << @intCast(index_get.index);
+                    if (taken & component != 0) return null;
+                    taken |= component;
+                    if (@popCount(taken) == index_get.arity) return index;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
     fn computeOwnedAtRet(self: *Analyzer, ownership: *ArcOwnership) !void {
         if (self.arc_locals.items.len == 0) return;
+        try self.findTuples();
         var owners = Owners{
             .locals = try .init(self.allocator, @intCast(self.arc_locals.items.len)),
             .consumed_slots = undefined,
@@ -1356,6 +1434,7 @@ const Analyzer = struct {
                 try self.recordLocals(&ownership.owned_at_ret, id, &owners.locals);
             }
             if (isTerminator(instr.*)) return false;
+            try self.endTuples(stream, k, id, owners, ownership);
         }
         return true;
     }
@@ -5647,107 +5726,6 @@ test "arc_liveness: flat case_block keeps branch-owned locals out of outer ret" 
     }
     try std.testing.expect(case_break_releases_temp);
     try std.testing.expect(!case_break_releases_result);
-}
-
-test "arc_liveness: Phase 2.7 records non-ARC aggregate last-use through ARC-managed extraction" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const tuple_elements = try arena.alloc(ir.LocalId, 1);
-    tuple_elements[0] = 0;
-
-    const stream = try arena.alloc(ir.Instruction, 5);
-    stream[0] = .{ .const_string = .{ .dest = 0, .value = "component" } };
-    stream[1] = .{ .tuple_init = .{ .dest = 1, .elements = tuple_elements } };
-    stream[2] = .{ .index_get = .{ .dest = 2, .object = 1, .index = 0 } };
-    stream[3] = .{ .retain = .{ .value = 2 } };
-    stream[4] = .{ .ret = .{ .value = 2 } };
-
-    const blocks = try arena.alloc(ir.Block, 1);
-    blocks[0] = .{ .label = 0, .instructions = stream };
-
-    const local_ownership = try arena.alloc(ir.OwnershipClass, 3);
-    local_ownership[0] = .owned;
-    local_ownership[1] = .trivial;
-    local_ownership[2] = .borrowed;
-
-    const function = ir.Function{
-        .id = 0,
-        .name = "phase_2_7_non_arc_aggregate",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .string,
-        .body = blocks,
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 3,
-        .param_conventions = &.{},
-        .local_ownership = local_ownership,
-        .result_convention = .owned,
-    };
-
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        &function,
-        suite_dummy_type_store_for_h6,
-        arc_managed_for_h6,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    try std.testing.expect(!ownership.arc_managed_locals.contains(1));
-    try std.testing.expect(ownership.arc_managed_locals.contains(2));
-    try std.testing.expect(ownership.isLastUseAt(1, 2));
-    try std.testing.expect(!ownership.last_use_map.contains(1));
-}
-
-test "arc_liveness: Phase 2.7 ignores non-ARC aggregate without ARC-managed extraction" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const tuple_elements = try arena.alloc(ir.LocalId, 1);
-    tuple_elements[0] = 0;
-
-    const stream = try arena.alloc(ir.Instruction, 4);
-    stream[0] = .{ .const_int = .{ .dest = 0, .value = 42 } };
-    stream[1] = .{ .tuple_init = .{ .dest = 1, .elements = tuple_elements } };
-    stream[2] = .{ .index_get = .{ .dest = 2, .object = 1, .index = 0 } };
-    stream[3] = .{ .ret = .{ .value = null } };
-
-    const blocks = try arena.alloc(ir.Block, 1);
-    blocks[0] = .{ .label = 0, .instructions = stream };
-
-    const local_ownership = try arena.alloc(ir.OwnershipClass, 3);
-    for (local_ownership) |*ownership_class| ownership_class.* = .trivial;
-
-    const function = ir.Function{
-        .id = 0,
-        .name = "phase_2_7_trivial_aggregate",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .void,
-        .body = blocks,
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 3,
-        .param_conventions = &.{},
-        .local_ownership = local_ownership,
-        .result_convention = .trivial,
-    };
-
-    var ownership = try computeArcOwnership(
-        std.testing.allocator,
-        &function,
-        suite_dummy_type_store_for_h6,
-        arc_managed_for_h6,
-    );
-    defer ownership.deinit(std.testing.allocator);
-
-    try std.testing.expect(!ownership.isLastUseAt(1, 2));
-    try std.testing.expectEqual(@as(u32, 0), ownership.last_use_sites.size);
 }
 
 test "arc_liveness: switch_return arm-local struct_init return value enters return_source_locals" {

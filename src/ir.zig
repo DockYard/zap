@@ -1053,14 +1053,6 @@ pub const Function = struct {
     /// pointer) so the post-drop rewrite is a single map lookup
     /// per release with no extra indirection.
     protocol_box_locals: std.AutoHashMapUnmanaged(LocalId, []const u8) = .empty,
-    /// FCC unified model: locals extracted from a temporary scrutinee tuple
-    /// (`{:cont, value, next_state}` over a `[fn(..) -> ..]`) that own a fresh
-    /// clone bearing eagerly-freed boxed `Callable` children (the boxed head and
-    /// the `List(Callable)` tail). Each already gets its own scope-exit deep
-    /// release, so the aggregate-component-release pass excludes them
-    /// (`ComponentReleaseCollector.isOwnedBoxExtraction`) to avoid a double-free.
-    deep_release_owned_locals: std.AutoHashMapUnmanaged(LocalId, void) = .empty,
-
     /// The source name (`Foo_Bar`, `Tool.Entry_Point`) of the struct this
     /// function belongs to, or null for a top-level function. `struct_name`
     /// is the struct's packed symbol prefix (`Foo__Bar`, `Tool.Entry__Point`),
@@ -1124,12 +1116,6 @@ fn cloneFunction(allocator: std.mem.Allocator, function: Function) CloneError!Fu
         .local_ownership = try cloneMutableSlice(OwnershipClass, allocator, function.local_ownership),
         .result_convention = function.result_convention,
         .protocol_box_locals = try cloneProtocolBoxLocals(allocator, function.protocol_box_locals),
-        .deep_release_owned_locals = blk: {
-            var out: std.AutoHashMapUnmanaged(LocalId, void) = .empty;
-            var iter = function.deep_release_owned_locals.iterator();
-            while (iter.next()) |entry| try out.put(allocator, entry.key_ptr.*, {});
-            break :blk out;
-        },
     };
 }
 
@@ -1908,14 +1894,6 @@ fn deinitConstructedProtocolBoxLocals(
     protocol_box_locals.* = .empty;
 }
 
-fn deinitConstructedLocalIdSet(
-    allocator: std.mem.Allocator,
-    local_id_set: *std.AutoHashMapUnmanaged(LocalId, void),
-) void {
-    local_id_set.deinit(allocator);
-    local_id_set.* = .empty;
-}
-
 fn deinitConstructedFunction(allocator: std.mem.Allocator, function: *Function) void {
     const local_name_aliases_name =
         function.local_name.len == function.name.len and function.local_name.ptr == function.name.ptr;
@@ -1932,7 +1910,6 @@ fn deinitConstructedFunction(allocator: std.mem.Allocator, function: *Function) 
     allocator.free(function.param_conventions);
     allocator.free(function.local_ownership);
     deinitConstructedProtocolBoxLocals(allocator, &function.protocol_box_locals);
-    deinitConstructedLocalIdSet(allocator, &function.deep_release_owned_locals);
 }
 
 pub const ConstInt = struct {
@@ -2417,6 +2394,10 @@ pub const IndexGet = struct {
     dest: LocalId,
     object: LocalId,
     index: u32,
+    /// How many components the tuple has, or 0 if the builder did not know.
+    /// When all of them are taken out at the tuple's end, each hands its
+    /// reference over (`ArcOwnership.handed_over`).
+    arity: u32 = 0,
     /// When set, the extracted slot's runtime type is `zap_runtime.Term`
     /// but the IR's static expected type is concrete (the declared slot
     /// type from the parent's static tuple shape). The ZIR backend
@@ -3675,12 +3656,6 @@ pub const ReleaseKind = enum {
     /// children) and free the allocation. Lowers to
     /// `ArcRuntime.releaseAny`.
     release,
-    /// Release of an ARC-managed component still owned by a non-ARC aggregate
-    /// after that component was extracted and persistently retained into an
-    /// independent binding owner. Under clone-on-share managers, the persistent
-    /// retain rebinds the extracted local to a clone, so this release must target
-    /// the original aggregate component value captured before that rebind.
-    aggregate_component,
     /// Phase 1.2.5.d protocol-existential drop. Routes the release
     /// through the per-protocol synthetic `<Protocol>VTable.drop(box)`
     /// helper rather than the standard `releaseAny` dispatcher. The
@@ -3698,8 +3673,7 @@ pub const Release = struct {
     /// Flavor of release. Defaults to `.release` (the deep
     /// `releaseAny`), which `arc_drop_insertion` and the Phase 2
     /// materialization pass emit; the IR builder refines a release of
-    /// a protocol box to `.protocol_box_drop`, and the aggregate-
-    /// component release is `.aggregate_component`.
+    /// a protocol box to `.protocol_box_drop`.
     kind: ReleaseKind = .release,
     /// Phase 1.2.5.d — when `kind == .protocol_box_drop`, the bare
     /// protocol name used to find the synthetic
@@ -3828,95 +3802,18 @@ pub const ZigType = union(enum) {
 // Public IR helpers — used by analysis passes (e.g. arc_liveness).
 // ============================================================
 
-/// Recognises the "default" ARC-managed-type set, mirroring
-/// `IrBuilder.isArcManagedType`. Phase 6 of the k-nucleotide RSS gap
-/// plan extends this to include `.map`. Exposed here so analysis
-/// passes can share a single source of truth without instantiating
-/// an IrBuilder.
+/// Whether a value of the type holds references, so that it has to be
+/// retained for every owner and released by each: a list, a map, an opaque
+/// value or a protocol box, and every tuple, struct or union with one in it.
+/// The runtime walks the parts of the by-value ones (`ArcRuntime.retainAny`,
+/// `releaseAny`, `shareAnyPersistent`). The builder and the analysis passes
+/// all ask this one predicate.
 pub fn isArcManagedTypeId(type_store: *const types_mod.TypeStore, type_id: types_mod.TypeId) bool {
-    if (type_id >= type_store.types.items.len) return false;
-    // Phase F (the k-nucleotide RSS gap milestone) flipped `.map` to
-    // join `.opaque_type` as ARC-managed. Phases A–E.9 built the
-    // substrate (param-convention inference, consume-site rewrites,
-    // ownership-transfer-aware liveness, V1–V7 verifiers) so that
-    // every `.map` value flows through the same retain/release ABI as
-    // opaque types.
-    //
-    // Phase H.1 laid the runtime substrate (`List(T)` Arc-headered +
-    // pool-allocated + deep retain/release). Phase H.2 closed the
-    // Air/Liveness gap by scoping `guard_block` body ownership to
-    // its own execution path so out-of-scope locals no longer leak
-    // into the parent's `owns` set. Phase H.3 closed the runtime
-    // ARC ABI gap in `List.next`, `List.getHead`, and `List.getTail`
-    // (those ops returned `cell.head`/`cell.tail` without bumping
-    // refcounts, which the IR's `.owned` result convention required;
-    // the cell's owner-side deep-release on its zero-transition
-    // raced with the caller's release of the same children and
-    // produced double-frees). Phase H.4 added `.list` to the
-    // ARC-managed-type set so List(T) values flow through the same
-    // retain/release ABI as `.map` and `.opaque_type`.
-    //
-    return switch (type_store.getType(type_id)) {
-        .opaque_type, .map, .list => true,
-        // Phase 1.2.5.d: protocol existentials are owning — every box
-        // value carries a heap-allocated typed inner whose release is
-        // dispatched through the synthetic `<Protocol>VTable.drop(box)`
-        // helper. Treating non-parametric `.protocol_constraint` as
-        // ARC-managed here is what flips `isArcManagedLocal(box_local)`
-        // to true, which in turn drives `arc_managed_locals` membership
-        // in the liveness pass and
-        // `local_ownership[box_local] = .owned` in
-        // `computeLocalOwnership`. Together those make
-        // `arc_drop_insertion` schedule a scope-exit release for the
-        // box — the release the IR builder rewrites to
-        // `.kind = .protocol_box_drop` so the ZIR backend lowers it
-        // through `drop(box)` instead of `releaseAny(box)`.
-        //
-        // A BARE protocol constraint (`Error`) is an owning box. A
-        // PARAMETRIC protocol constraint is NOT blanket-owning here: a
-        // devirtualized parametric protocol (`Enumerable(element)`) keeps
-        // its `protocol_constraint` PARAM type but never materialises a
-        // box, and classifying it ARC-managed trips the V11 verifier on
-        // `Enum.sum`'s share_value. A BOXED parametric existential
-        // (`Callable`) is instead classified owning at the box-dest LOCAL
-        // via its `.protocol_box` ZigType (see `isArcManagedBoxLocal` /
-        // the box-dest stamping in `maybeBoxAsProtocol`), not via this
-        // type-level predicate.
-        .protocol_constraint => |pc| pc.type_params.len == 0,
-        // A plain struct VALUE is ARC-managed when it either uses
-        // recursive boxing (self-referential trees, heap-promoted via the
-        // indirect-storage `?*const Self` field) OR carries an
-        // ARC-managed field — most importantly a `ProtocolBox` reached
-        // through an `Option(<protocol>)`/`Result(...)` field (G-box,
-        // round 2). Without the field-walk arm a `pub error` whose
-        // auto-injected `cause :: Option(Error)` holds a boxed inner
-        // error never gets a scope-exit release scheduled, so the boxed
-        // inner leaks. The deep-walk that the scheduled release drives
-        // (`ArcRuntime.releaseChildrenAny`) routes the box through its
-        // vtable header drop.
-        .struct_type => structTypeUsesRecursiveBoxing(type_store, type_id) or
-            structTypeHasArcManagedField(type_store, type_id, 0),
-        .union_type => |union_type| blk: {
-            for (union_type.members) |member_type_id| {
-                if (isArcManagedTypeId(type_store, member_type_id)) break :blk true;
-            }
-            break :blk false;
-        },
-        // `Option(Error)` etc. surface as `.applied{base, args}` before
-        // monomorphization rewrites them to a concrete union. The
-        // instance is ARC-managed when its base declaration is (a
-        // recursive-boxing / box-bearing struct or union). NOTE: we do
-        // NOT inspect the type ARGUMENTS here — an arg being ARC-managed
-        // does not make the instance own it (e.g. a phantom-typed
-        // wrapper). Only the resolved base's own fields/variants decide.
-        .applied => |applied_type| isArcManagedTypeIdDepth(type_store, applied_type.base, 1),
-        else => false,
-    };
+    return isArcManagedTypeIdDepth(type_store, type_id, 0);
 }
 
-/// Depth-guarded recursive worker behind `isArcManagedTypeId`. The public
-/// entry delegates here with `depth = 0`; aggregate arms recurse with an
-/// incremented depth. The `depth > types.items.len` cutoff terminates on
+/// Depth-guarded recursive worker behind `isArcManagedTypeId`. The
+/// `depth > types.items.len` cutoff terminates on
 /// any self-referential type graph (a recursive struct/union) without a
 /// visited set — the type count is a strict upper bound on the longest
 /// acyclic type path, so exceeding it proves a cycle was entered, and a
@@ -3930,20 +3827,67 @@ fn isArcManagedTypeIdDepth(
     if (depth > type_store.types.items.len) return false;
     return switch (type_store.getType(type_id)) {
         .opaque_type, .map, .list => true,
-        // Bare protocol constraint only (see the depth-0 entry); a boxed
-        // parametric `Callable` is owned at the box-dest local level.
+        // A BARE protocol constraint (`Error`) is an owning box, which is
+        // released through the synthetic `<Protocol>VTable.drop(box)`
+        // helper (`arc_drop_insertion.rewriteProtocolBoxReleases`). A
+        // PARAMETRIC protocol constraint is NOT blanket-owning here: a
+        // devirtualized parametric protocol (`Enumerable(element)`) keeps
+        // its `protocol_constraint` PARAM type but never materialises a
+        // box, and classifying it ARC-managed trips the V11 verifier on
+        // `Enum.sum`'s share_value. A BOXED parametric existential
+        // (`Callable`) is instead classified owning at the box-dest LOCAL
+        // via its `.protocol_box` ZigType (see `isArcManagedBoxLocal` /
+        // the box-dest stamping in `maybeBoxAsProtocol`), not via this
+        // type-level predicate.
         .protocol_constraint => |pc| pc.type_params.len == 0,
+        // A recursive struct (a tree) keeps its children in counted cells.
         .struct_type => structTypeUsesRecursiveBoxing(type_store, type_id) or
             structTypeHasArcManagedField(type_store, type_id, depth + 1),
-        .union_type => |union_type| blk: {
-            for (union_type.members) |member_type_id| {
-                if (isArcManagedTypeIdDepth(type_store, member_type_id, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
+        .tuple => |tuple_type| for (tuple_type.elements) |element| {
+            if (isArcManagedPartTypeId(type_store, element, depth + 1)) break true;
+        } else false,
+        .union_type => |union_type| for (union_type.members) |member| {
+            if (isArcManagedTypeIdDepth(type_store, member, depth + 1)) break true;
+        } else false,
+        // `Option(Error)` etc. surface as `.applied{base, args}` before
+        // monomorphization rewrites them to a concrete union. The
+        // instance is ARC-managed when its base declaration is (a
+        // recursive-boxing / box-bearing struct or union). NOTE: we do
+        // NOT inspect the type ARGUMENTS here — an arg being ARC-managed
+        // does not make the instance own it (e.g. a phantom-typed
+        // wrapper). Only the resolved base's own fields/variants decide.
         .applied => |applied_type| isArcManagedTypeIdDepth(type_store, applied_type.base, depth + 1),
         else => false,
     };
+}
+
+/// The same for the type of a struct's field or a tuple's element.
+fn isArcManagedPartTypeId(
+    type_store: *const types_mod.TypeStore,
+    type_id: types_mod.TypeId,
+    depth: usize,
+) bool {
+    // A parametric protocol-constraint reached as a PART is ALWAYS a boxed
+    // `ProtocolBox` existential, whether it is a boxed `Callable`
+    // (`fn(A) -> R`), a concrete parametric protocol
+    // (`source :: Enumerable(i64)`, `stage :: Stage(...)`), or a parametric
+    // protocol still carrying the enclosing struct's formal type variable
+    // (`source :: Enumerable(element)` inside `struct P(element)`). There is
+    // no devirtualized representation of a part: the V11
+    // Enumerable-devirtualization contract keys boxed-vs-devirtualized at
+    // the construction-site LOCAL.
+    //
+    // This must NOT be gated on the type arguments being concrete
+    // (`protocolConstraintIsConcreteParametric`): Zap monomorphizes a
+    // generic struct's BODY by use-site substitution rather than by cloning
+    // the struct DECLARATION, so a parametric adapter keeps its declared
+    // field type mentioning the formal `type_var` even for a fully concrete
+    // instantiation. Requiring concreteness here misclassified every such
+    // instantiation `.trivial`, its param never dropped, and the boxed field
+    // LEAKED (invisible under ARC; a `leak summary:` under `Memory.Tracking`)
+    // — while the structurally-identical concrete struct was clean.
+    return isArcManagedTypeIdDepth(type_store, type_id, depth) or
+        protocolConstraintIsParametricBoxedField(type_store, type_id);
 }
 
 /// True iff `type_id` is a struct with at least one ARC-managed field
@@ -4107,41 +4051,6 @@ fn typeIdContainsTypeVar(
     };
 }
 
-/// True when `type_id` is, or transitively contains, a boxed `Callable`
-/// existential — i.e. an eagerly-freed `ProtocolBox` reached through a `List`,
-/// `Map`, `tuple`, or `Option`/`applied` wrapper. Used to recognise an
-/// iteration-state value (`next_state :: List(Callable)`) whose scope-exit
-/// release must deep-release cloned boxes, while leaving plain-data containers
-/// (`List(i64)`, `List(String)`) — which have no eagerly-freed children —
-/// untouched. Depth-guarded against cyclic type graphs.
-fn typeContainsBoxedCallable(
-    type_store: *const types_mod.TypeStore,
-    type_id: types_mod.TypeId,
-    depth: usize,
-) bool {
-    if (type_id >= type_store.types.items.len) return false;
-    if (depth > type_store.types.items.len) return false;
-    if (protocolConstraintIsBoxedCallable(type_store, type_id)) return true;
-    return switch (type_store.getType(type_id)) {
-        .list => |list_type| typeContainsBoxedCallable(type_store, list_type.element, depth + 1),
-        .map => |map_type| typeContainsBoxedCallable(type_store, map_type.key, depth + 1) or
-            typeContainsBoxedCallable(type_store, map_type.value, depth + 1),
-        .tuple => |tuple_type| blk: {
-            for (tuple_type.elements) |element| {
-                if (typeContainsBoxedCallable(type_store, element, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        .applied => |applied_type| blk: {
-            for (applied_type.args) |arg| {
-                if (typeContainsBoxedCallable(type_store, arg, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        else => false,
-    };
-}
-
 fn structTypeHasArcManagedField(
     type_store: *const types_mod.TypeStore,
     type_id: types_mod.TypeId,
@@ -4152,31 +4061,7 @@ fn structTypeHasArcManagedField(
     if (type_store.getType(type_id) != .struct_type) return false;
     const struct_type = type_store.getType(type_id).struct_type;
     for (struct_type.fields) |field| {
-        if (isArcManagedTypeIdDepth(type_store, field.type_id, depth + 1)) return true;
-        // A parametric protocol-constraint reached as a STRUCT FIELD is ALWAYS
-        // a boxed `ProtocolBox` existential, whether it is a boxed `Callable`
-        // (`fn(A) -> R`), a concrete parametric protocol
-        // (`source :: Enumerable(i64)`, `stage :: Stage(...)`), or a parametric
-        // protocol still carrying the enclosing struct's formal type variable
-        // (`source :: Enumerable(element)` inside `struct P(element)`). There is
-        // no devirtualized field representation: the type-level
-        // `isArcManagedTypeId` predicate above deliberately classifies a bare
-        // parametric `protocol_constraint` PARAM as NOT ARC-managed (the V11
-        // Enumerable-devirtualization contract keys boxed-vs-devirtualized at
-        // the construction-site LOCAL, not at a field), but a FIELD is
-        // unambiguously boxed. Its owning `ProtocolBox` must be deep-released by
-        // the enclosing struct's drop, so the struct owns an ARC value.
-        //
-        // This must NOT be gated on the type arguments being concrete
-        // (`protocolConstraintIsConcreteParametric`): Zap monomorphizes a
-        // generic struct's BODY by use-site substitution rather than by cloning
-        // the struct DECLARATION, so a parametric adapter keeps its declared
-        // field type mentioning the formal `type_var` even for a fully concrete
-        // instantiation. Requiring concreteness here misclassified every such
-        // instantiation `.trivial`, its param never dropped, and the boxed field
-        // LEAKED (invisible under ARC; a `leak summary:` under `Memory.Tracking`)
-        // — while the structurally-identical concrete struct was clean.
-        if (protocolConstraintIsParametricBoxedField(type_store, field.type_id)) return true;
+        if (isArcManagedPartTypeId(type_store, field.type_id, depth + 1)) return true;
     }
     return false;
 }
@@ -6166,17 +6051,6 @@ pub const IrBuilder = struct {
     /// themselves are emitted at the end by `populateProtocolVTables`).
     /// Keys are allocator-owned; freed in `deinit`.
     parametric_vtable_instantiations: std.StringHashMapUnmanaged(void) = .empty,
-    /// Locals extracted from a temporary tuple that have their own release path
-    /// outside the tuple component-release pass. This includes boxed-Callable
-    /// extraction clones with deep scope-exit releases, and explicit ownership-
-    /// transfer cursors moved through `unique` call arguments. The component
-    /// release pass must exclude these locals: releasing the extracted
-    /// component at the tuple's last use and then also following its dedicated
-    /// move/deep-release path double-releases the same runtime cell. Distinct
-    /// from classic destructuring of an ARC component with no separate release
-    /// path, which still relies on tuple component release. Snapshotted onto
-    /// `ir.Function.deep_release_owned_locals`. Cleared per function group.
-    deep_release_owned_locals: std.AutoHashMapUnmanaged(LocalId, void),
     /// Locals known to carry an ownership unit because IR construction placed
     /// them on a `.move_value` edge. This is a value-flow ownership signal, not
     /// a type-level signal: devirtualized protocol values can have a
@@ -6550,7 +6424,6 @@ pub const IrBuilder = struct {
             .local_hir_types = std.AutoHashMap(LocalId, hir_mod.TypeId).init(allocator),
             .materialized_closure_locals = .empty,
             .boxed_existential_locals = .empty,
-            .deep_release_owned_locals = .empty,
             .owned_transfer_locals = .empty,
             .param_backed_locals = std.AutoHashMap(LocalId, void).init(allocator),
             .borrowed_locals = std.AutoHashMap(LocalId, void).init(allocator),
@@ -6578,7 +6451,6 @@ pub const IrBuilder = struct {
         self.local_hir_types.deinit();
         self.materialized_closure_locals.deinit(self.allocator);
         self.boxed_existential_locals.deinit(self.allocator);
-        self.deep_release_owned_locals.deinit(self.allocator);
         self.owned_transfer_locals.deinit(self.allocator);
         self.param_backed_locals.deinit();
         self.borrowed_locals.deinit();
@@ -7442,18 +7314,11 @@ pub const IrBuilder = struct {
                 if (try self.usableContextType(return_type) != null) fallback = return_type;
             }
         }
-        if (expr.kind == .case) {
-            // A monomorphization-rewritten call inside an arm carries its
-            // concrete instantiated type on the CALL node, but the enclosing
-            // case kept the PRE-rewrite unification — which may still hold a
-            // bare type variable (an un-ascribed generic call like
-            // `List.concat(...)` as an arm result). Ownership classification
-            // seeds from this tracked type, so a stale-abstract case type
-            // would mis-seed the case-result local `.trivial` (ARC verifier
-            // V11). Recover the concrete type from the arm results.
-            if ((try self.usableContextType(fallback)) == null) {
-                if (try self.caseArmJoinedType(expr.kind.case)) |joined| fallback = joined;
-            }
+        // Ownership classification goes by the type of a local. With the type
+        // from before the called functions were specialized it would take a
+        // tuple that holds a list for a value without counted parts.
+        if (!try self.isResolvedType(fallback)) {
+            if (try self.typeFromParts(expr)) |resolved| fallback = resolved;
         }
         if (self.current_expected_type) |context| {
             if (try self.shouldPreferContextType(fallback, context)) return context;
@@ -7461,26 +7326,24 @@ pub const IrBuilder = struct {
         return fallback;
     }
 
-    /// The first USABLE (concrete, non-abstract) HIR type among a case's
-    /// arm-result expressions — every arm produces the same runtime type
-    /// (the checker unified them), so the first concrete arm speaks for
-    /// the whole case. Consulted by `effectiveTrackedHirType` only when
-    /// the case expression's own recorded type is still abstract. Internal.
-    fn caseArmJoinedType(self: *IrBuilder, case_data: hir_mod.CaseData) TypeWalkError!?types_mod.TypeId {
-        for (case_data.arms) |arm| {
-            const tail = blockTailExpr(arm.body) orelse continue;
-            const tail_type = try self.effectiveTrackedHirType(tail);
-            if ((try self.usableContextType(tail_type)) != null) return tail_type;
-        }
-        return null;
+    /// The type that the lowered parts of `expr` give it, if they do.
+    fn typeFromParts(self: *IrBuilder, expr: *const hir_mod.Expr) TypeWalkError!?types_mod.TypeId {
+        if (expr.kind == .local_get) return self.local_hir_types.get(expr.kind.local_get);
+        const store = self.type_store orelse return null;
+        return hir_mod.typeFromParts(TypeWalkError, @constCast(store), expr, self);
     }
 
-    fn blockTailExpr(block: *const hir_mod.Block) ?*const hir_mod.Expr {
-        if (block.stmts.len == 0) return null;
-        return switch (block.stmts[block.stmts.len - 1]) {
-            .expr => |tail_expr| tail_expr,
-            else => null,
-        };
+    /// What `hir.typeFromParts` asks about a part of an expression.
+    pub fn typeOfPart(self: *IrBuilder, expr: *const hir_mod.Expr) TypeWalkError!types_mod.TypeId {
+        // What is expected of the whole says nothing about a part.
+        const expected_type = self.current_expected_type;
+        self.current_expected_type = null;
+        defer self.current_expected_type = expected_type;
+        return self.effectiveTrackedHirType(expr);
+    }
+
+    pub fn isResolvedType(self: *const IrBuilder, type_id: types_mod.TypeId) TypeWalkError!bool {
+        return try self.usableContextType(type_id) != null;
     }
 
     fn listElementTypeFromTailLocal(self: *const IrBuilder, tail: LocalId) ?ZigType {
@@ -8696,7 +8559,6 @@ pub const IrBuilder = struct {
         self.local_hir_types.clearRetainingCapacity();
         self.materialized_closure_locals.clearRetainingCapacity();
         self.boxed_existential_locals.clearRetainingCapacity();
-        self.deep_release_owned_locals.clearRetainingCapacity();
         self.owned_transfer_locals.clearRetainingCapacity();
         self.param_backed_locals.clearRetainingCapacity();
         self.borrowed_locals.clearRetainingCapacity();
@@ -8859,8 +8721,6 @@ pub const IrBuilder = struct {
         errdefer if (captures_owner) |owned_captures| deinitConstructedCaptureSlice(self.allocator, owned_captures);
         var protocol_box_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, []const u8) = try self.snapshotProtocolBoxLocals();
         errdefer if (protocol_box_locals_owner) |*owned_protocol_box_locals| deinitConstructedProtocolBoxLocals(self.allocator, owned_protocol_box_locals);
-        var deep_release_owned_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, void) = try self.cloneLocalIdSet(self.deep_release_owned_locals);
-        errdefer if (deep_release_owned_locals_owner) |*owned_deep_release_locals| deinitConstructedLocalIdSet(self.allocator, owned_deep_release_locals);
 
         var declaring_struct_name_owner: ?[]const u8 = try self.groupDeclaringStructPrefix(group);
         errdefer if (declaring_struct_name_owner) |owned_declaring_struct_name| self.allocator.free(owned_declaring_struct_name);
@@ -8898,7 +8758,6 @@ pub const IrBuilder = struct {
             .local_ownership = local_ownership_owner.?,
             .result_convention = result_convention,
             .protocol_box_locals = protocol_box_locals_owner.?,
-            .deep_release_owned_locals = deep_release_owned_locals_owner.?,
         };
         local_name_owner = null;
         name_str_owner = null;
@@ -8909,7 +8768,6 @@ pub const IrBuilder = struct {
         param_conventions_owner = null;
         local_ownership_owner = null;
         protocol_box_locals_owner = null;
-        deep_release_owned_locals_owner = null;
         declaring_struct_name_owner = null;
         try self.appendOwnedFunctionRecord(function, true);
     }
@@ -8923,7 +8781,7 @@ pub const IrBuilder = struct {
     /// path) resets every per-function map at its start
     /// (`clearRetainingCapacity` on `known_local_types`, `local_hir_types`,
     /// `materialized_closure_locals`, `boxed_existential_locals`,
-    /// `deep_release_owned_locals`, `owned_transfer_locals`, `param_backed_locals`,
+    /// `owned_transfer_locals`, `param_backed_locals`,
     /// `borrowed_locals`, `term_tuple_locals`, and resets the
     /// `current_param_*` lists). Those maps drive `computeLocalOwnership` /
     /// `snapshotProtocolBoxLocals` — which run at the ENCLOSING function's
@@ -8961,7 +8819,6 @@ pub const IrBuilder = struct {
         const saved_local_hir_types = self.local_hir_types;
         const saved_materialized_closure_locals = self.materialized_closure_locals;
         const saved_boxed_existential_locals = self.boxed_existential_locals;
-        const saved_deep_release_owned_locals = self.deep_release_owned_locals;
         const saved_owned_transfer_locals = self.owned_transfer_locals;
         const saved_param_backed_locals = self.param_backed_locals;
         const saved_borrowed_locals = self.borrowed_locals;
@@ -8976,7 +8833,6 @@ pub const IrBuilder = struct {
         self.local_hir_types = std.AutoHashMap(LocalId, hir_mod.TypeId).init(self.allocator);
         self.materialized_closure_locals = .empty;
         self.boxed_existential_locals = .empty;
-        self.deep_release_owned_locals = .empty;
         self.owned_transfer_locals = .empty;
         self.param_backed_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
         self.borrowed_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
@@ -8995,8 +8851,6 @@ pub const IrBuilder = struct {
             self.materialized_closure_locals = saved_materialized_closure_locals;
             self.boxed_existential_locals.deinit(self.allocator);
             self.boxed_existential_locals = saved_boxed_existential_locals;
-            self.deep_release_owned_locals.deinit(self.allocator);
-            self.deep_release_owned_locals = saved_deep_release_owned_locals;
             self.owned_transfer_locals.deinit(self.allocator);
             self.owned_transfer_locals = saved_owned_transfer_locals;
             self.param_backed_locals.deinit();
@@ -9065,7 +8919,6 @@ pub const IrBuilder = struct {
         self.local_hir_types.clearRetainingCapacity();
         self.materialized_closure_locals.clearRetainingCapacity();
         self.boxed_existential_locals.clearRetainingCapacity();
-        self.deep_release_owned_locals.clearRetainingCapacity();
         self.owned_transfer_locals.clearRetainingCapacity();
         self.param_backed_locals.clearRetainingCapacity();
         self.borrowed_locals.clearRetainingCapacity();
@@ -9268,8 +9121,6 @@ pub const IrBuilder = struct {
         errdefer if (defaults_owner) |owned_defaults| self.allocator.free(owned_defaults);
         var protocol_box_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, []const u8) = try self.snapshotProtocolBoxLocals();
         errdefer if (protocol_box_locals_owner) |*owned_protocol_box_locals| deinitConstructedProtocolBoxLocals(self.allocator, owned_protocol_box_locals);
-        var deep_release_owned_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, void) = try self.cloneLocalIdSet(self.deep_release_owned_locals);
-        errdefer if (deep_release_owned_locals_owner) |*owned_deep_release_locals| deinitConstructedLocalIdSet(self.allocator, owned_deep_release_locals);
 
         var declaring_struct_name_owner: ?[]const u8 = try self.groupDeclaringStructPrefix(group);
         errdefer if (declaring_struct_name_owner) |owned_declaring_struct_name| self.allocator.free(owned_declaring_struct_name);
@@ -9304,7 +9155,6 @@ pub const IrBuilder = struct {
             .local_ownership = local_ownership_owner.?,
             .result_convention = result_convention,
             .protocol_box_locals = protocol_box_locals_owner.?,
-            .deep_release_owned_locals = deep_release_owned_locals_owner.?,
         };
         local_name_owner = null;
         name_str_owner = null;
@@ -9316,7 +9166,6 @@ pub const IrBuilder = struct {
         param_conventions_owner = null;
         local_ownership_owner = null;
         protocol_box_locals_owner = null;
-        deep_release_owned_locals_owner = null;
         declaring_struct_name_owner = null;
         try self.appendOwnedFunctionRecord(function, false);
 
@@ -9337,8 +9186,7 @@ pub const IrBuilder = struct {
             self.local_hir_types.clearRetainingCapacity();
             self.materialized_closure_locals.clearRetainingCapacity();
             self.boxed_existential_locals.clearRetainingCapacity();
-            self.deep_release_owned_locals.clearRetainingCapacity();
-            self.owned_transfer_locals.clearRetainingCapacity();
+                self.owned_transfer_locals.clearRetainingCapacity();
             self.param_backed_locals.clearRetainingCapacity();
             self.borrowed_locals.clearRetainingCapacity();
             self.term_tuple_locals.clearRetainingCapacity();
@@ -9419,8 +9267,6 @@ pub const IrBuilder = struct {
             errdefer if (try_captures_owner) |owned_try_captures| deinitConstructedCaptureSlice(self.allocator, owned_try_captures);
             var try_protocol_box_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, []const u8) = try self.snapshotProtocolBoxLocals();
             errdefer if (try_protocol_box_locals_owner) |*owned_try_protocol_box_locals| deinitConstructedProtocolBoxLocals(self.allocator, owned_try_protocol_box_locals);
-            var try_deep_release_owned_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, void) = try self.cloneLocalIdSet(self.deep_release_owned_locals);
-            errdefer if (try_deep_release_owned_locals_owner) |*owned_try_deep_release_locals| deinitConstructedLocalIdSet(self.allocator, owned_try_deep_release_locals);
             // The variant takes the function's parameters, so a call leaving
             // trailing defaulted arguments out gets the same defaults.
             var try_defaults_owner: ?[]const DefaultValue = try clonePlainSlice(DefaultValue, self.allocator, function.defaults);
@@ -9455,7 +9301,6 @@ pub const IrBuilder = struct {
                 .local_ownership = try_local_ownership_owner.?,
                 .result_convention = try_result_convention,
                 .protocol_box_locals = try_protocol_box_locals_owner.?,
-                .deep_release_owned_locals = try_deep_release_owned_locals_owner.?,
             };
             try_name_owner = null;
             try_local_name_owner = null;
@@ -9467,7 +9312,6 @@ pub const IrBuilder = struct {
             try_param_conventions_owner = null;
             try_local_ownership_owner = null;
             try_protocol_box_locals_owner = null;
-            try_deep_release_owned_locals_owner = null;
             try_declaring_struct_name_owner = null;
             try self.appendOwnedFunctionRecord(try_function, false);
         }
@@ -12352,6 +12196,9 @@ pub const IrBuilder = struct {
     const ActiveDecisionBindingStorage = struct {
         source: DecisionBindingStorageSource,
         storage: *const DecisionBindingStorageMap,
+        /// The scrutinee ids of the elements of each tuple that the function
+        /// clauses' decision tree has taken apart, by the tuple's scrutinee id.
+        tuple_elements: ?*std.AutoHashMapUnmanaged(u32, []const u32) = null,
     };
 
     /// Resolves a binary segment `size(name)` reference to the local that
@@ -13193,31 +13040,13 @@ pub const IrBuilder = struct {
             try self.current_instrs.append(self.allocator, .{
                 .param_get = .{ .dest = tuple_local, .index = binding.param_index },
             });
-            // Resolve the parent tuple's static type so we can hand the
-            // backend per-element types. The clause's declared parameter
-            // types are authoritative after monomorphization (mirrors the
-            // `param_get` lowering at `lowerExpr`).
-            const param_type: ZigType = if (binding.param_index < clause.params.len)
-                try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store)
-            else
-                ZigType.any;
-            if (param_type != .any) {
-                try self.known_local_types.put(tuple_local, param_type);
-            }
-            // Resolve the element's HIR type from the parent tuple's
-            // HIR type so `emitArcRetainOnAggregateExtract` can detect
-            // an ARC-managed extraction. The clause's declared parameter
-            // type is authoritative after monomorphization.
-            if (binding.param_index < clause.params.len) {
-                const param_hir_type = clause.params[binding.param_index].type_id;
-                if (self.type_store) |ts| {
-                    const tuple_type = ts.getType(param_hir_type);
-                    if (tuple_type == .tuple and binding.element_index < tuple_type.tuple.elements.len) {
-                        const elem_hir_type = tuple_type.tuple.elements[binding.element_index];
-                        try self.local_hir_types.put(binding.local_index, elem_hir_type);
-                    }
-                }
-            }
+            // The clause's declared parameter types are authoritative after
+            // monomorphization (mirrors the `param_get` lowering at
+            // `lowerExpr`).
+            if (binding.param_index >= clause.params.len) return error.MalformedDecisionTree;
+            const tuple_hir = clause.params[binding.param_index].type_id;
+            const tuple_type = try typeIdToZigTypeWithStore(tuple_hir, self.type_store);
+            if (tuple_type != .any) try self.known_local_types.put(tuple_local, tuple_type);
             // Extract the element into the binding's local index
             try self.current_instrs.append(self.allocator, .{
                 .index_get = .{
@@ -13226,23 +13055,7 @@ pub const IrBuilder = struct {
                     .index = binding.element_index,
                 },
             });
-            // Retain the extracted ARC value: a tuple is non-ARC and
-            // its `index_get` lowers to `elem_val_imm`, which never
-            // bumps the cell's refcount. Without this retain, multiple
-            // destructures of the same tuple (or of distinct tuples
-            // that share the underlying ARC pointer) would each fire
-            // a scope-exit release against a single +1.
-            try self.emitArcRetainOnAggregateExtract(binding.local_index);
-            // Propagate the static element type so downstream lookups (e.g.
-            // `Map.get`'s key/value resolution, `<>`'s Concatenable dispatch,
-            // numeric widening, generic call-name encoding) see the right
-            // type for the destructured local.
-            if (param_type == .tuple and binding.element_index < param_type.tuple.len) {
-                const elem_type = param_type.tuple[binding.element_index];
-                if (elem_type != .any) {
-                    try self.known_local_types.put(binding.local_index, elem_type);
-                }
-            }
+            try self.retainTupleElement(binding.local_index, tuple_hir, binding.element_index);
         }
     }
 
@@ -15189,15 +15002,6 @@ pub const IrBuilder = struct {
                 // slot types are concrete. Tell `index_get` which concrete
                 // type to coerce each slot back to via `Term.toCoerced`.
                 const term_tuple_decl: ?ZigType = self.term_tuple_locals.get(scrutinee_local);
-                // FCC unified model: resolve the scrutinee's tuple HIR type so a
-                // boxed-`Callable` element (`{:cont, value, next_state}` projected
-                // from `Enumerable.next` over a `[fn(..) -> ..]`, whose
-                // devirtualized `List.next` returns `head = ownElement(..)` — a
-                // fresh OWNED `ProtocolBox` clone) is classified a boxed-existential
-                // owner with a single scope-exit `.protocol_box_drop` at its real
-                // last use in the arm (the head box `List.next` cloned, released
-                // once). Keyed on the `Callable` protocol name — the devirtualized
-                // `Enumerable` state is never a boxed `Callable`.
                 const scrutinee_tuple_hir: ?hir_mod.TypeId = blk: {
                     const ts = self.type_store orelse break :blk null;
                     const scrutinee_hir = self.local_hir_types.get(scrutinee_local) orelse break :blk null;
@@ -15216,19 +15020,12 @@ pub const IrBuilder = struct {
                         break :blk .any;
                     } else .any;
                     try self.current_instrs.append(self.allocator, .{
-                        .index_get = .{ .dest = elem_local, .object = scrutinee_local, .index = i, .coerce_term_to = coerce_to },
+                        .index_get = .{ .dest = elem_local, .object = scrutinee_local, .index = i, .arity = ct.expected_arity, .coerce_term_to = coerce_to },
                     });
                     if (coerce_to != .any) {
                         try self.known_local_types.put(elem_local, coerce_to);
                     }
-                    const extraction_owns_fresh_component = try self.recordTupleElementExtractionMetadata(
-                        elem_local,
-                        scrutinee_tuple_hir,
-                        i,
-                    );
-                    if (!extraction_owns_fresh_component) {
-                        try self.emitArcRetainOnAggregateExtract(elem_local);
-                    }
+                    try self.retainTupleElement(elem_local, scrutinee_tuple_hir, i);
                     // audit ir-3--06: the pattern compiler always populates
                     // `element_scrutinee_ids`; require it rather than fall back
                     // to the removed `findParamGetIdInDecision` heuristic.
@@ -15636,11 +15433,14 @@ pub const IrBuilder = struct {
                 .function_clauses = clauses,
             });
             defer storage.deinit();
+            var tuple_elements: std.AutoHashMapUnmanaged(u32, []const u32) = .empty;
+            defer tuple_elements.deinit(self.allocator);
 
             const saved_storage = self.active_decision_binding_storage;
             self.active_decision_binding_storage = .{
                 .source = .{ .function_clauses = clauses },
                 .storage = &storage,
+                .tuple_elements = &tuple_elements,
             };
             defer self.active_decision_binding_storage = saved_storage;
 
@@ -15660,22 +15460,13 @@ pub const IrBuilder = struct {
         switch (decision.*) {
             .success => |leaf| {
                 const clause = &clauses[leaf.body_index];
+                // The check that led here has taken the tuple apart already.
+                const tuple_elements = self.active_decision_binding_storage.?.tuple_elements.?;
                 for (clause.tuple_bindings) |binding| {
-                    const tuple_local = scrutinee_map.get(binding.param_index) orelse blk: {
-                        const pl = self.next_local;
-                        self.next_local += 1;
-                        try self.current_instrs.append(self.allocator, .{
-                            .param_get = .{ .dest = pl, .index = binding.param_index },
-                        });
-                        break :blk pl;
-                    };
-                    try self.current_instrs.append(self.allocator, .{
-                        .index_get = .{
-                            .dest = binding.local_index,
-                            .object = tuple_local,
-                            .index = binding.element_index,
-                        },
-                    });
+                    const element_ids = tuple_elements.get(binding.param_index) orelse return error.MalformedDecisionTree;
+                    if (binding.element_index >= element_ids.len) return error.MalformedDecisionTree;
+                    const element_local = scrutinee_map.get(element_ids[binding.element_index]) orelse return error.UnresolvedScrutinee;
+                    try self.emitLocalGet(binding.local_index, element_local);
                 }
                 // Emit list element bindings
                 for (clause.list_bindings) |binding| {
@@ -15887,22 +15678,20 @@ pub const IrBuilder = struct {
                     const elem_local = self.next_local;
                     self.next_local += 1;
                     try self.current_instrs.append(self.allocator, .{
-                        .index_get = .{ .dest = elem_local, .object = scrutinee_local, .index = i },
+                        .index_get = .{ .dest = elem_local, .object = scrutinee_local, .index = i, .arity = ct.expected_arity },
                     });
-                    const extraction_owns_fresh_component = try self.recordTupleElementExtractionMetadata(
-                        elem_local,
-                        scrutinee_tuple_hir,
-                        i,
-                    );
-                    if (!extraction_owns_fresh_component) {
-                        try self.emitArcRetainOnAggregateExtract(elem_local);
-                    }
+                    try self.retainTupleElement(elem_local, scrutinee_tuple_hir, i);
                     // audit ir-3--06: the pattern compiler always populates
                     // `element_scrutinee_ids`; require it rather than fall back
                     // to the removed `findParamGetIdInDecision` heuristic.
                     if (i >= ct.element_scrutinee_ids.len) return error.MalformedDecisionTree;
                     try scrutinee_map.put(ct.element_scrutinee_ids[i], elem_local);
                 }
+                try self.active_decision_binding_storage.?.tuple_elements.?.put(
+                    self.allocator,
+                    decisionScrutineeId(ct.scrutinee) orelse return error.UnresolvedScrutinee,
+                    ct.element_scrutinee_ids,
+                );
                 try self.lowerDecisionTreeForDispatch(ct.success, clauses, scrutinee_map);
                 const success_body = try frame.takeOwnedSliceAndRestore();
                 try self.current_instrs.append(self.allocator, .{
@@ -16510,27 +16299,24 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// Propagate a tuple slot's HIR/Zig metadata onto an `index_get` result
-    /// emitted by decision-tree case lowering.
+    /// Makes `elem_local`, which an `index_get` has just taken out of a tuple,
+    /// an owner of what it holds: with its type and a reference of its own.
     ///
-    /// Unlike `tuple_index_get` expressions and parameter tuple bindings, the
-    /// decision-tree `check_tuple` path allocates element locals manually, so
-    /// it must explicitly stamp each extracted local before ARC ownership is
-    /// computed. The returned flag is true for the existing boxed-Callable
-    /// fresh-owner carve-out: those components are already independently owned
-    /// and must be excluded from aggregate component releases rather than
-    /// receiving the ordinary `index_get` retain.
-    fn recordTupleElementExtractionMetadata(
+    /// Both follow from the tuple's type and not from the type of the
+    /// expression, which may still be the one before a generic function was
+    /// specialized. The tuple is released as its type says, so what was taken
+    /// out of it has to be retained by the same type.
+    fn retainTupleElement(
         self: *IrBuilder,
         elem_local: LocalId,
         maybe_tuple_hir: ?hir_mod.TypeId,
         element_index: u32,
-    ) !bool {
-        const tuple_hir = maybe_tuple_hir orelse return false;
-        const ts = self.type_store orelse return false;
+    ) !void {
+        const tuple_hir = maybe_tuple_hir orelse return;
+        const ts = self.type_store orelse return;
         const tuple_type = ts.getType(tuple_hir);
-        if (tuple_type != .tuple) return false;
-        if (element_index >= tuple_type.tuple.elements.len) return false;
+        if (tuple_type != .tuple) return self.emitArcRetainOnAggregateExtract(elem_local);
+        if (element_index >= tuple_type.tuple.elements.len) return;
 
         const elem_hir = tuple_type.tuple.elements[element_index];
         const elem_zig = try typeIdToZigTypeWithStore(elem_hir, self.type_store);
@@ -16538,33 +16324,12 @@ pub const IrBuilder = struct {
         if (elem_zig != .any and elem_zig != .void) {
             try self.known_local_types.put(elem_local, elem_zig);
         }
-
-        if (protocolConstraintIsBoxedCallable(ts, elem_hir) or
-            (elem_zig == .protocol_box and protocolConstraintIsConcreteParametric(ts, elem_hir)))
-        {
-            // A boxed protocol existential extracted from a tuple: the
-            // boxed-`Callable` head (`List.next`/`ownElement` hands back a
-            // fresh owned `ProtocolBox` clone), or a boxed parametric
-            // iteration state (`Enumerable.next(box)`'s third tuple element —
-            // the vtable adapter hands back an owned next-state box). It owns
-            // its inner and gets one scope-exit `.protocol_box_drop`; the
-            // parent tuple must not also release the same component.
-            if (elem_zig == .protocol_box) {
-                try self.boxed_existential_locals.put(self.allocator, elem_local, {});
-            }
-            try self.deep_release_owned_locals.put(self.allocator, elem_local, {});
-            return true;
+        // A component of a parametric protocol type is a box, as in
+        // `isArcManagedPartTypeId`; the type of the local alone does not tell.
+        if (elem_zig == .protocol_box and protocolConstraintIsParametricBoxedField(ts, elem_hir)) {
+            try self.boxed_existential_locals.put(self.allocator, elem_local, {});
         }
-
-        if (typeContainsBoxedCallable(ts, elem_hir, 0)) {
-            // Containers of boxed `Callable`s returned by iterator `next`
-            // contain fresh owned clones of eagerly-freed boxed children. Their
-            // normal scope-exit deep release is the only component release.
-            try self.deep_release_owned_locals.put(self.allocator, elem_local, {});
-            return true;
-        }
-
-        return false;
+        try self.emitArcRetainOnAggregateExtract(elem_local);
     }
 
     fn isArcManagedType(self: *const IrBuilder, type_id: hir_mod.TypeId) bool {
@@ -18469,11 +18234,10 @@ pub const IrBuilder = struct {
             const builder = self.builder;
             try stream.append(builder.allocator, .{ .index_get = .{ .dest = closure, .object = pair, .index = 0 } });
             const owners = try builder.allocator.alloc(LocalId, captured.len);
+            // Nothing releases the pair, so each owner takes a reference over.
             for (captured, owners, 1..) |inner, *owner, index| {
                 owner.* = try builder.newLocalLike(inner);
                 try stream.append(builder.allocator, .{ .index_get = .{ .dest = owner.*, .object = pair, .index = @intCast(index) } });
-                // It takes the reference of the pair over.
-                try builder.deep_release_owned_locals.put(builder.allocator, owner.*, {});
             }
             try self.made.put(builder.allocator, closure, owners);
         }
@@ -18597,10 +18361,6 @@ pub const IrBuilder = struct {
         while (changed) {
             changed = try self.propagateOwnedTransfersThroughLocalGetsOnce(stream);
         }
-        var iter = self.owned_transfer_locals.keyIterator();
-        while (iter.next()) |local_ptr| {
-            try self.deep_release_owned_locals.put(self.allocator, local_ptr.*, {});
-        }
     }
 
     fn propagateOwnedTransfersThroughLocalGetsOnce(self: *IrBuilder, stream: []const Instruction) !bool {
@@ -18677,21 +18437,6 @@ pub const IrBuilder = struct {
                 errdefer self.allocator.free(protocol_name_copy);
                 try out.put(self.allocator, local, protocol_name_copy);
             }
-        }
-        return out;
-    }
-
-    /// Copy a `LocalId` set into a fresh function-owned map. Used to snapshot
-    /// `deep_release_owned_locals` onto each emitted `ir.Function`.
-    fn cloneLocalIdSet(
-        self: *IrBuilder,
-        source: std.AutoHashMapUnmanaged(LocalId, void),
-    ) !std.AutoHashMapUnmanaged(LocalId, void) {
-        var out: std.AutoHashMapUnmanaged(LocalId, void) = .empty;
-        errdefer out.deinit(self.allocator);
-        var iter = source.iterator();
-        while (iter.next()) |entry| {
-            try out.put(self.allocator, entry.key_ptr.*, {});
         }
         return out;
     }
@@ -18849,9 +18594,6 @@ pub const IrBuilder = struct {
         if (self.boxed_existential_locals.contains(source)) {
             try self.boxed_existential_locals.put(self.allocator, dest, {});
         }
-        if (self.deep_release_owned_locals.contains(source)) {
-            try self.deep_release_owned_locals.put(self.allocator, dest, {});
-        }
         if (self.term_tuple_locals.get(source)) |tuple_type| {
             try self.term_tuple_locals.put(dest, tuple_type);
         }
@@ -18945,18 +18687,13 @@ pub const IrBuilder = struct {
     }
 
     /// Emit `.retain {value=dest}` when `dest` holds an ARC-managed
-    /// value extracted from a non-ARC aggregate (tuple, plain struct).
-    /// The aggregate's storage holds a raw pointer to the ARC cell —
-    /// no retain is performed at extraction time by the underlying
-    /// runtime read (`elem_val_imm` / `field_val`). Without an explicit
-    /// retain on `dest`, every owner alias produced by destructuring
-    /// the aggregate would share a single +1 — the producer's original
-    /// ownership transferred into the aggregate by the Phase E.10
-    /// "aggregate-store consumes" rule. Multiple destructures of the
-    /// same aggregate (or of distinct aggregates that share the same
-    /// underlying ARC pointer) would then emit multiple scope-exit
-    /// `release`s against one underlying refcount, double-freeing the
-    /// cell.
+    /// value extracted from a tuple or a struct. The tuple or struct
+    /// owns what it holds (by the Phase E.10 "aggregate-store
+    /// consumes" rule) until it is released itself, and the underlying
+    /// runtime read (`elem_val_imm` / `field_val`) does not retain. So
+    /// `dest`, which is released on its own, needs a reference of its
+    /// own. `arc_liveness.findTuples` leaves it out where a tuple ends
+    /// with all its parts taken out: there each part is handed over.
     ///
     /// `dest`'s HIR type must be recorded in `local_hir_types` before
     /// this helper is called — `isArcManagedLocal` consults that map.
@@ -18971,8 +18708,8 @@ pub const IrBuilder = struct {
     /// a `.persistent` retain. Under `Memory.Tracking`,
     /// `shareAnyPersistent` clones extracted owners whose storage has no
     /// refcount, including inline-header List/Map cells. Without that rebind,
-    /// the tuple component release frees the tuple-owned cell while the arm's
-    /// extracted local still points at it.
+    /// the release of the tuple frees the cell while the arm's extracted local
+    /// still points at it.
     fn emitArcRetainOnAggregateExtract(self: *IrBuilder, dest: LocalId) !void {
         if (!self.isArcManagedLocal(dest)) return;
         try self.current_instrs.append(self.allocator, .{
@@ -20243,8 +19980,10 @@ pub const IrBuilder = struct {
         // to avoid shadowing conflicts in the generated Zig.
         if (expr.kind == .case) {
             const case_dest = try self.lowerCaseExpr(expr.kind.case);
-            try self.local_hir_types.put(case_dest, tracked_hir_type);
-            const case_result_type = try typeIdToZigTypeWithStore(tracked_hir_type, self.type_store);
+            // Now that the arms are lowered, their locals have resolved types.
+            const result_hir_type = try self.usableContextType(tracked_hir_type) orelse try self.effectiveTrackedHirType(expr);
+            try self.local_hir_types.put(case_dest, result_hir_type);
+            const case_result_type = try typeIdToZigTypeWithStore(result_hir_type, self.type_store);
             if (case_result_type != .any and case_result_type != .void) {
                 try self.known_local_types.put(case_dest, case_result_type);
             }
@@ -21495,25 +21234,9 @@ pub const IrBuilder = struct {
                 try self.current_instrs.append(self.allocator, .{
                     .index_get = .{ .dest = dest, .object = obj, .index = tig.index },
                 });
-                // Retain the extracted ARC value: a tuple is non-ARC
-                // and its `index_get` lowers to `elem_val_imm`, which
-                // never bumps the cell's refcount. Without this retain,
-                // multiple destructures of the same tuple (or of
-                // distinct tuples that share the underlying ARC pointer)
-                // would each fire a scope-exit release against a single
-                // +1, double-freeing the cell. `lowerExpr` set
-                // `local_hir_types[dest] = expr.type_id` on entry, so
-                // `isArcManagedLocal(dest)` consults the element's HIR
-                // type (recorded by `emitDestructureStep` /
-                // `lowerAssignmentDestructure` from the parent tuple's
-                // static element type).
-                try self.emitArcRetainOnAggregateExtract(dest);
-                if (self.type_store) |ts| {
-                    const obj_type = ts.getType(tig.object.type_id);
-                    if (obj_type == .tuple and tig.index < obj_type.tuple.elements.len) {
-                        try self.known_local_types.put(dest, try typeIdToZigTypeWithStore(obj_type.tuple.elements[tig.index], self.type_store));
-                    }
-                }
+                const tracked_type = self.local_hir_types.get(obj) orelse tig.object.type_id;
+                const tuple_type = try self.usableContextType(tracked_type) orelse tig.object.type_id;
+                try self.retainTupleElement(dest, tuple_type, tig.index);
             },
             .list_index_get => |lig| {
                 const list_local = try self.lowerExpr(lig.list);
@@ -21673,6 +21396,11 @@ pub const IrBuilder = struct {
                 });
                 try self.current_instrs.append(self.allocator, .{ .const_nil = dest });
             },
+        }
+
+        // Now that the parts are lowered, their locals have resolved types.
+        if (!try self.isResolvedType(self.local_hir_types.get(dest) orelse tracked_hir_type)) {
+            if (try self.typeFromParts(expr)) |resolved| try self.local_hir_types.put(dest, resolved);
         }
 
         // Gap E — mark `dest` if this expression materialized a closure
@@ -25089,7 +24817,6 @@ test "IR an arm that leaves a closure hands out the values that the closure refe
         try std.testing.expectEqual(expected.branches, pairs.taken.items.len);
         for (pairs.taken.items) |owner| {
             try std.testing.expectEqual(OwnershipClass.owned, function.local_ownership[owner]);
-            try std.testing.expect(function.deep_release_owned_locals.contains(owner));
         }
     }
 }
@@ -26584,16 +26311,14 @@ test "tuple destructure of ARC-managed value emits retain on extracted local" {
     // when an ARC-managed value (e.g. an opaque type, a Map, or a
     // List) is extracted from a tuple via `tuple_index_get`,
     // the lowering must emit `.retain{value=dest}` immediately
-    // after the `.index_get`. A tuple is non-ARC; its `index_get`
-    // lowers to `elem_val_imm`, which never bumps the cell's
-    // refcount. Without the retain, the Phase E.10 "aggregate-
+    // after the `.index_get`, which lowers to `elem_val_imm` and
+    // never bumps the cell's refcount. The Phase E.10 "aggregate-
     // store consumes" rule transfers the producer's +1 into the
-    // tuple, but every destructure produces a fresh `.owned` alias
-    // whose scope-exit `release` decrements a refcount that was
-    // never incremented. With two destructures of the same tuple
-    // (or of distinct tuples sharing the same ARC pointer) this
-    // fired two scope-exit releases against a single +1 and
-    // double-freed the cell.
+    // tuple, and every destructure produces a fresh `.owned` alias
+    // with a scope-exit `release` of its own. Without the retain,
+    // two destructures of the same tuple (or of distinct tuples
+    // sharing the same ARC pointer) would fire two scope-exit
+    // releases against a single +1 and double-free the cell.
     //
     // The fix is local to `IrBuilder.lowerExpr`'s `tuple_index_get`
     // branch and `IrBuilder.emitTupleBindings`, both of which now
@@ -26676,9 +26401,9 @@ test "tuple destructure of ARC-managed value emits retain on extracted local" {
 
 test "struct field_get of ARC-managed value emits retain on extracted local" {
     // Companion regression for the same bug exposed via struct
-    // destructure rather than tuple destructure. Plain (non-ARC)
-    // structs lower `field_get` to `field_val`, which never bumps
-    // the cell's refcount. Without a follow-up `.retain`, two
+    // destructure rather than tuple destructure. Structs lower
+    // `field_get` to `field_val`, which never bumps the cell's
+    // refcount. Without a follow-up `.retain`, two
     // distinct struct parents that share the underlying ARC
     // pointer would each fire a scope-exit release against a
     // single +1 and double-free.
@@ -27136,9 +26861,6 @@ test "P4J2 function record append rollback frees owned construction fields" {
     var protocol_box_locals: std.AutoHashMapUnmanaged(LocalId, []const u8) = .empty;
     try protocol_box_locals.put(alloc, 0, try alloc.dupe(u8, "Error"));
 
-    var deep_release_owned_locals: std.AutoHashMapUnmanaged(LocalId, void) = .empty;
-    try deep_release_owned_locals.put(alloc, 0, {});
-
     const function = Function{
         .id = 1,
         .name = try alloc.dupe(u8, "f__1"),
@@ -27155,7 +26877,6 @@ test "P4J2 function record append rollback frees owned construction fields" {
         .param_conventions = param_conventions,
         .local_ownership = local_ownership,
         .protocol_box_locals = protocol_box_locals,
-        .deep_release_owned_locals = deep_release_owned_locals,
     };
 
     failing_allocator.fail_index = failing_allocator.alloc_index;
@@ -30211,8 +29932,6 @@ test "propagateOwnedTransfersThroughLocalGets handles 16k nested child streams w
     try builder.propagateOwnedTransfersThroughLocalGets(instructions[0..1]);
 
     try std.testing.expect(builder.owned_transfer_locals.contains(transfer_source));
-    try std.testing.expect(builder.deep_release_owned_locals.contains(transfer_dest));
-    try std.testing.expect(builder.deep_release_owned_locals.contains(transfer_source));
 }
 
 // ============================================================

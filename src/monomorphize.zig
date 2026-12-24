@@ -1987,8 +1987,13 @@ const MonomorphContext = struct {
         // object was bound from a then-unresolved generic call), recover
         // through the same effective-type machinery the local/param
         // recoveries use — `effectiveExprType`'s `.field_get` arm resolves
-        // the object and reads the field's declared type off the struct.
-        if (!(try self.isConcreteRuntimeType(arg_type)) and arg.expr.kind == .field_get) {
+        // the object and reads the field's declared type off the struct. The
+        // same holds for a part of a tuple that such a call returned, and for
+        // a tuple, a list or a `case` made with it.
+        if (!(try self.isConcreteRuntimeType(arg_type)) and switch (arg.expr.kind) {
+            .field_get, .tuple_index_get, .tuple_init, .list_init, .case, .branch, .block => true,
+            else => false,
+        }) {
             const recovered = try self.effectiveExprType(arg.expr);
             if (recovered != types_mod.TypeStore.UNKNOWN) {
                 arg_type = recovered;
@@ -2193,20 +2198,28 @@ const MonomorphContext = struct {
                 // untracked, the call keeps its unspecialized generic
                 // target, and the ZIR backend binds every instantiation to
                 // one arbitrary concrete parameter type.
-                if (block_value.stmts.len > 0) {
-                    const last_stmt = block_value.stmts[block_value.stmts.len - 1];
-                    if (last_stmt == .expr) {
-                        const inner_type = try self.effectiveExprType(last_stmt.expr);
-                        if (inner_type != types_mod.TypeStore.UNKNOWN) {
-                            type_id = inner_type;
-                        }
+                if (block_value.tail()) |tail| {
+                    const inner_type = try self.effectiveExprType(tail);
+                    if (inner_type != types_mod.TypeStore.UNKNOWN) {
+                        type_id = inner_type;
                     }
                 }
             },
-            else => {},
+            else => if (!try self.isResolvedType(type_id)) {
+                if (try hir.typeFromParts(TypeWalkError, self.store, expr, self)) |resolved| type_id = resolved;
+            },
         }
 
         return type_id;
+    }
+
+    /// What `hir.typeFromParts` asks about a part of an expression.
+    pub fn typeOfPart(self: *const MonomorphContext, expr: *const hir.Expr) TypeWalkError!TypeId {
+        return self.effectiveExprType(expr);
+    }
+
+    pub fn isResolvedType(self: *const MonomorphContext, type_id: TypeId) TypeWalkError!bool {
+        return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
     }
 
     /// The declared type of field `field_name` on `object_type`, resolved

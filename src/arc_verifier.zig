@@ -4337,7 +4337,7 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///        `shareAnyPersistent` now wraps; the canonical-dispatch count is
 ///        unchanged.)
 ///     3. `.release` IR handler deep branch: 1 × "releaseAny"
-///        (kind=.release / .aggregate_component in ReleaseKind dispatch)
+///        (kind=.release)
 ///     4. `.reset` IR handler: 1 × "resetAny"
 ///     5. `emitReuseAllocCall` helper: 1 × "reuseAllocByType"
 ///        — single source for every `reuseAllocByType` emission.
