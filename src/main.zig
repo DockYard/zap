@@ -18248,6 +18248,15 @@ test "a client shows the end of a manifest daemon's log that is very long" {
     }
 }
 
+test "a manifest daemon signs its log" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(Scene.letDaemonGetReady);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchGatedDaemon);
+    try testing.expectEqual(Scene.last_launched_pid.load(.seq_cst), manifestDaemonProcess(Scene.log_path));
+}
+
 test "a manifest daemon whose files are gone ends" {
     const Scene = ManifestDaemonSceneForTest;
     try Scene.begin(Scene.letDaemonGetReady);
@@ -18318,7 +18327,12 @@ test "a manifest daemon that does not get ready ends by itself, and with it the 
     try Scene.killClientProcess(client);
 
     for (0..30_000) |_| {
-        if (try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity)) |start_lock| return start_lock.release();
+        if (try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity)) |start_lock| {
+            defer start_lock.release();
+            const log = readManifestDaemonLog(testing.allocator, Scene.log_path) orelse return error.TestExpectedLog;
+            defer testing.allocator.free(log);
+            return testing.expectEqualStrings("Error: the incremental daemon was not ready after 5 minutes\n", log);
+        }
         VirtualTimeForTest.yield();
     }
     std.debug.print("the daemon still holds the start lock after 30 seconds\n", .{});
@@ -18329,14 +18343,17 @@ test "a client does not wait for a manifest daemon's start lock for ever" {
     const Scene = ManifestDaemonSceneForTest;
     const holder = struct {
         var start_lock: ?ManifestDaemonStartLock = null;
+        var told_after_ms: i64 = 0;
 
         /// So that a client which waits for ever ends as well.
         fn releaseAfterTenMinutes() void {
+            if (told_after_ms == 0 and Scene.notices.items.len > 0) told_after_ms = VirtualTimeForTest.sleptMs();
             if (VirtualTimeForTest.sleptMs() < 10 * std.time.ms_per_min) return;
             if (start_lock) |held| held.release();
             start_lock = null;
         }
     };
+    holder.told_after_ms = 0;
     try Scene.begin(holder.releaseAfterTenMinutes);
     defer Scene.end();
     try startManifestDaemonForTest(Scene.launchHangingDaemon);
@@ -18346,6 +18363,14 @@ test "a client does not wait for a manifest daemon's start lock for ever" {
     const result = buildWithManifestDaemonForTest();
     try testing.expect(holder.start_lock != null);
     try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, (try result).fallback);
+    try VirtualTimeForTest.expectSlept(30_000, 31_000);
+    try testing.expect(holder.told_after_ms >= 2_000);
+    try testing.expect(holder.told_after_ms < 3_000);
+    try testing.expectEqualStrings(
+        \\[waiting for another zap that starts or stops the incremental daemon]
+        \\[zap does without the incremental daemon, because another zap still starts or stops it]
+        \\
+    , Scene.notices.items);
 }
 
 test "a manifest daemon serves whatever its pid file says" {
@@ -18426,7 +18451,7 @@ test "a client does without a manifest daemon that is not ready in time, and the
     defer Scene.end();
 
     try testing.expectError(error.ManifestDaemonStuck, startManifestDaemonForTest(Scene.launchGatedDaemon));
-    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS);
+    try VirtualTimeForTest.expectSlept(30_000, 31_000);
     try testing.expect(try childRunsForTest(Scene.last_launched_pid.load(.seq_cst)));
 
     Scene.letDaemonGetReady();
@@ -18642,6 +18667,19 @@ test "a manifest daemon without an endpoint is ended before the next one starts"
     _ = try waitStatusForTest(first_daemon);
 }
 
+test "no manifest daemon starts beside one that does not end" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    try startManifestDaemonForTest(Scene.launchHangingDaemon);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.endpoint_path);
+
+    try testing.expectError(error.ManifestDaemonStuck, startManifestDaemonForTest(Scene.launchGatedDaemon));
+    try testing.expectEqual(@as(u32, 0), Scene.launch_count.load(.seq_cst));
+    // So that the next client knows of it, too.
+    try testing.expect(try manifestDaemonPathExists(Scene.pid_path));
+}
+
 test "a start leaves a running manifest daemon and its requests alone" {
     const Scene = ManifestDaemonSceneForTest;
     try Scene.begin(VirtualTimeForTest.nothing);
@@ -18738,7 +18776,7 @@ test "a client gives up on a manifest daemon that hangs in a build nobody waits 
     defer request.deinit();
 
     try testing.expectError(error.DaemonRequestNotAcknowledged, request.waitForResponse());
-    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS);
+    try VirtualTimeForTest.expectSlept(30_000, 31_000);
 
     // It tells the daemon to end, does not wait for that for ever, and leaves
     // the other files to whoever starts the next one.
@@ -18855,7 +18893,8 @@ test "a build does without a manifest daemon that hangs" {
 
     const result = try buildWithManifestDaemonForTest();
     try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, result.fallback);
-    try testing.expect(VirtualTimeForTest.sleptMs() >= MANIFEST_DAEMON_PATIENCE_MS);
+    try VirtualTimeForTest.expectSlept(35_000, 37_000);
+    try expectStuckManifestDaemonNoticeForTest();
     try testing.expect(!Scene.endpointIsRead());
     // Nobody but the user ends it.
     try testing.expect(try childRunsForTest(Scene.last_launched_pid.load(.seq_cst)));
@@ -19007,6 +19046,7 @@ test "a shutdown keeps the files of a manifest daemon that it cannot end" {
     defer request.deinit();
 
     try testing.expect(!try shutdownManifestDaemon(testing.allocator, Scene.identity));
+    try VirtualTimeForTest.expectSlept(5_000, 6_000);
     try testing.expect(try manifestDaemonPathExists(Scene.pid_path));
     try testing.expect(try manifestDaemonPathExists(request.request_path));
 }
@@ -19051,6 +19091,23 @@ test "removing a manifest daemon's files propagates failures" {
     try testing.expectError(error.OutOfMemory, removeManifestDaemonFiles(failing_allocator.allocator(), start_lock));
     try std.Io.Dir.cwd().createDirPath(testing.io, Scene.endpoint_path);
     try testing.expectError(error.IsDir, removeManifestDaemonFiles(testing.allocator, start_lock));
+}
+
+test "the endpoint is the last of a manifest daemon's files that is removed" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    const start_lock = try Scene.takeStartLock();
+    defer start_lock.release();
+
+    // Without its endpoint, the daemon ends in the middle of the removal. So
+    // the endpoint is there for as long as any other file still is.
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.pid_path);
+    try std.Io.Dir.cwd().createDirPath(testing.io, Scene.pid_path);
+    try testing.expectError(error.IsDir, removeManifestDaemonFiles(testing.allocator, start_lock));
+    try testing.expect(try manifestDaemonPathExists(Scene.endpoint_path));
 }
 
 test "a scan of manifest daemon requests propagates failures" {
