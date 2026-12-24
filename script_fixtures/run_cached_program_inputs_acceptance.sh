@@ -78,10 +78,10 @@ TARGET=cached_inputs
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-cached-program-inputs.XXXXXX")
 
 cleanup() {
-  local project_dir pid
+  local daemon_dir project_dir pid
   stop_sections
-  for project_dir in "$scratch_dir"/*/project; do
-    [ -d "$project_dir/.zap-cache/daemon" ] || continue
+  find "$scratch_dir" -type d -path '*/.zap-cache/daemon' | while IFS= read -r daemon_dir; do
+    project_dir=${daemon_dir%/.zap-cache/daemon}
     for pid in $(project_daemons "$project_dir"); do
       kill -CONT "$pid" 2>/dev/null
     done
@@ -620,6 +620,10 @@ copy_library() {
 comment_manager() { printf '// A comment.\n' >>"$library/src/memory/arc/manager.zig"; }
 announce_manager() { announce "$library/src/memory/arc/manager.zig" "fn arcInit(" manager; }
 announce_kernel() { announce "$library/src/runtime/concurrency/abi.zig" "export fn zap_proc_runtime_init(" kernel; }
+announce_kernel_import() {
+  # Only the Zig compiler knows that the kernel has this file in it.
+  announce "$library/src/runtime/concurrency/pid_table.zig" "    pub fn init(allocator: std.mem.Allocator, config: Config)" kernel
+}
 
 announce() {
   # announce <file> <function> <name> — the function prints that the file has
@@ -860,6 +864,12 @@ copied_project() {
   expect_cached "and its program is used while nothing changes"
 }
 
+copy_script() {
+  # A script among the sources of the project would be one of them.
+  mkdir "$project/scripts"
+  cp "$repo_root/script_fixtures/cached_inputs_script.zap" "$project/scripts/"
+}
+
 copies_of_a_library() {
   # The project and its library lie beside each other.
   local original="$section_dir/original" outer_dir="$section_dir"
@@ -868,19 +878,19 @@ copies_of_a_library() {
   copy_library
   copy_project cached_inputs_project
   section_dir="$outer_dir"
-  cp "$repo_root/script_fixtures/cached_inputs_script.zap" "$project/"
+  copy_script
   export ZAP_NO_MANIFEST_DAEMON=1 ZAP_LIB_DIR=../zap/lib ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
   run_project
   expect_line "a project is built with a library beside it" "source: 1"
-  run_with_note one run cached_inputs_script.zap
+  run_with_note one run scripts/cached_inputs_script.zap
   expect_line "and so is a script" "file: one"
 
   go_to_copy "$original"
   library="$section_dir/copy/zap"
-  announce_kernel
+  announce_kernel_import
   run_project
   expect_line "a copy of both is built with the kernel in it" "kernel: changed"
-  run_with_note one run cached_inputs_script.zap
+  run_with_note one run scripts/cached_inputs_script.zap
   expect_line "and so is a script" "kernel: changed"
   unset ZAP_NO_MANIFEST_DAEMON
   run_project
@@ -892,21 +902,31 @@ a_project_with_the_library_in_it() {
   local fixture="$repo_root/script_fixtures/cached_inputs_project"
   copy_library
   project="$library"
-  cp -R "$fixture/assets" "$fixture/dep" "$repo_root/script_fixtures/cached_inputs_script.zap" "$project/"
+  cp -R "$fixture/assets" "$fixture/dep" "$project/"
   cp -R "$fixture/lib" "$project/tools"
   sed 's#"lib/#"tools/#' "$fixture/build.zap" >"$project/build.zap"
-  export ZAP_NO_MANIFEST_DAEMON=1 ZAP_LIB_DIR=lib ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
-  run_with_note one run cached_inputs_script.zap
-  expect_line "a script is built with the library in the working directory" "file: one"
+  copy_script
+  export ZAP_NO_MANIFEST_DAEMON=1 ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
+  local library_name
+  for library_name in lib ./lib; do
+    export ZAP_LIB_DIR="$library_name"
+    run_with_note one run scripts/cached_inputs_script.zap
+    expect_line "a script is built with the library $library_name in the working directory" "file: one"
+  done
   unset ZAP_LIB_DIR
   run_project
   expect_line "a project is built with the library in it" "source: 1"
 
   go_to_copy "$library"
   library="$project"
-  announce_kernel
+  announce_kernel_import
   run_project
   expect_line "a copy is built with the kernel in it" "kernel: changed"
+  for library_name in lib ./lib; do
+    export ZAP_LIB_DIR="$library_name"
+    run_with_note one run scripts/cached_inputs_script.zap
+    expect_line "and so is a script with the library $library_name" "kernel: changed"
+  done
 }
 
 # ---------------------------------------------------------------------------
