@@ -177,6 +177,14 @@ pub struct TypeNameTest.Generic {
   }
 
   @doc = """
+    What the reader on a shelf reads.
+    """
+
+  pub fn read_shelf(shelf :: TypeNameTest.Shelf(item)) -> i64 {
+    TypeNameTest.Reader.read(shelf.reader)
+  }
+
+  @doc = """
     What `value` is, as a call with its type tells it.
     """
 
@@ -321,7 +329,7 @@ pub struct TypeNameTest {
       twelve = TypeNameTest.Generic.four_cells(eight)
       sixteen = TypeNameTest.Generic.four_cells(twelve)
       shelf = TypeNameTest.Generic.shelve(TypeNameTest.Generic.four_cells(sixteen))
-      assert(TypeNameTest.Reader.read(shelf.reader) == 1)
+      assert(TypeNameTest.Generic.read_shelf(shelf) == 1)
     }
   }
 

@@ -229,7 +229,7 @@ pub const VTableReturnGlue = union(enum) {
 
     pub const BoxGlue = struct {
         /// Vtable-instance TypeDef name whose `vtable_addr()` seeds
-        /// the new box (`Enumerable_i64VTable_for_Range`). When it is
+        /// the new box (`Enumerable(i64)VTable_for_Range`). When it is
         /// the name of the instance being emitted, the adapter
         /// references the local constant directly.
         vtable_instance_name: []const u8,
@@ -299,8 +299,8 @@ pub const ProtocolVTableInstanceMethod = struct {
     /// of `method_name` at `arity` (`ir.qualifiedFunctionSymbol`:
     /// `display_label/1` is `display__label__1`) — the monomorphized
     /// parametric-target case, whose specialization-mangled group name is
-    /// packed the same way (`List:next__i64` at arity 1 is
-    /// `List_colonnext____i64__1` inside `List`). Null selects the method's
+    /// packed the same way (`List:next(i64)` at arity 1 is
+    /// `List_colonnext(i64)__1` inside `List`). Null selects the method's
     /// own packed local symbol.
     impl_local_symbol: ?[]const u8 = null,
     /// Bridge plan from the impl method's concrete return value to the
@@ -564,101 +564,64 @@ fn primitiveNameToZigType(name: []const u8) ?ZigType {
     return null;
 }
 
-/// Borrow-shape mangled name for a `ZigType` used as a parametric
-/// type argument. Mirrors `types_mod.typeIdMangledNameBorrowed`'s
-/// component-name encoding so per-instantiation synthetic source
-/// file names line up between protocol-vtable emission (this file)
-/// and the type-store mangler (used by `populateAppliedSpecializations`).
-///
-/// Returns null when the argument's shape is one we cannot
-/// participate in a name without a TypeStore handle (e.g. nested
-/// `.applied` forms whose mangling needs recursive type-store
-/// inspection). The caller falls back to the bare base name in
-/// that case.
-fn mangledNameForArgZigType(allocator: std.mem.Allocator, zig_type: ZigType) TypeWalkError!?[]const u8 {
-    var budget = TypeWalkBudget{};
-    return mangledNameForArgZigTypeBudgeted(allocator, zig_type, &budget);
-}
-
-fn mangledNameForArgZigTypeBudgeted(
+/// The name of the instance of the declared type `declared_name` with
+/// `type_args`, which are lowered already: the name that `types.instanceTypeName`
+/// gives the instance, spelled by the same functions (`types.type_name_spelling`).
+/// Null when the lowering of an argument left out something that the name says:
+/// which type an `.any` stands for, and what a function takes and returns. The
+/// caller owns the name.
+fn instanceNameForZigTypes(
     allocator: std.mem.Allocator,
-    zig_type: ZigType,
-    budget: *TypeWalkBudget,
+    declared_name: []const u8,
+    type_args: []const ZigType,
 ) TypeWalkError!?[]const u8 {
-    try budget.enter();
-    defer budget.leave();
-
-    return switch (zig_type) {
-        .bool_type => "Bool",
-        .string => "String",
-        .atom => "Atom",
-        .nil => "Nil",
-        .void => "Void",
-        .never => "Never",
-        .term => "Term",
-        .i8 => "i8",
-        .i16 => "i16",
-        .i32 => "i32",
-        .i64 => "i64",
-        .i128 => "i128",
-        .u8 => "u8",
-        .u16 => "u16",
-        .u32 => "u32",
-        .u64 => "u64",
-        .u128 => "u128",
-        .f16 => "f16",
-        .f32 => "f32",
-        .f64 => "f64",
-        .f80 => "f80",
-        .f128 => "f128",
-        .usize => "usize",
-        .isize => "isize",
-        .int => |int_type| try std.fmt.allocPrint(allocator, "{c}{d}", .{
-            @as(u8, if (int_type.signedness == .signed) 'i' else 'u'),
-            int_type.bits,
-        }),
-        // A nominal leaf is the type's name as written, dots kept
-        // (`Socket.Error`, `Stream.Transform`) — the same leaf rule as
-        // `types.typeIdMangledName`, keeping the two manglers aligned. A
-        // composed name is a module name only through
-        // `ast.nativeModuleName`, so it never needs identifier-safe dots,
-        // and flattening them made `Option(Foo.Bar)` and `Option(Foo_Bar)`
-        // one name.
-        .struct_ref => |name| name,
-        .tagged_union => |name| name,
-        // `protocol_constraint(P)` mangles to the bare protocol name
-        // — matches `types.typeIdMangledNameBorrowed`'s mangling so
-        // `Option(Error)` -> `Option_Error` lines up across the IR
-        // pipeline (the per-instantiation `Option_Error` `union_def`
-        // is produced by `populateAppliedSpecializations` under that
-        // same key).
-        .protocol_box => |name| name,
-        // Runtime-native containers mangle to their bare base names,
-        // mirroring `types.typeIdMangledName`'s `.list`/`.map` arms so
-        // vtable-instance names composed here (`<Proto>VTable_for_List`)
-        // agree with the store-mangled `.protocol_box` names carried by
-        // construction and dispatch sites.
-        .list => "List",
-        .map => "Map",
-        // A tuple mangles to `Tuple[_<elem>…]`, matching
-        // `types.typeIdMangledNameBorrowed`'s `.tuple` arm so a
-        // `Callable({i64}, i64)` existential's `.protocol_box` name
-        // (`Callable_Tuple_i64_i64`) lines up between the type-store
-        // mangler (construction/dispatch sites) and the vtable emitter.
-        .tuple => |elements| blk: {
-            var buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer buf.deinit(allocator);
-            try buf.appendSlice(allocator, "Tuple");
-            for (elements) |elem| {
-                try buf.append(allocator, '_');
-                const elem_name = (try mangledNameForArgZigTypeBudgeted(allocator, elem, budget)) orelse return null;
-                try buf.appendSlice(allocator, elem_name);
-            }
-            break :blk try buf.toOwnedSlice(allocator);
-        },
-        else => null,
+    var walker = ZigTypeNameWalker{ .allocator = allocator };
+    defer walker.name.deinit(allocator);
+    try walker.name.appendSlice(allocator, declared_name);
+    types_mod.type_name_spelling.arguments(&walker, type_args) catch |err| switch (err) {
+        error.UnnamedZigType => return null,
+        else => |walk_error| return walk_error,
     };
+    return try walker.name.toOwnedSlice(allocator);
 }
+
+const ZigTypeNameWalker = struct {
+    allocator: std.mem.Allocator,
+    budget: TypeWalkBudget = .{},
+    name: std.ArrayListUnmanaged(u8) = .empty,
+
+    const Error = TypeWalkError || error{UnnamedZigType};
+
+    pub fn append(self: *ZigTypeNameWalker, text: []const u8) Error!void {
+        try self.name.appendSlice(self.allocator, text);
+    }
+
+    pub fn appendType(self: *ZigTypeNameWalker, zig_type: ZigType) Error!void {
+        try self.budget.enter();
+        defer self.budget.leave();
+        switch (zig_type) {
+            .bool_type => try self.append("Bool"),
+            .string => try self.append("String"),
+            .atom => try self.append("Atom"),
+            .nil => try self.append("Nil"),
+            .never => try self.append("Never"),
+            .term => try self.append("Term"),
+            // The tags are the names.
+            .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .usize, .isize, .f16, .f32, .f64, .f80, .f128 => try self.append(@tagName(zig_type)),
+            .int => |int_type| try self.name.print(self.allocator, "{c}{d}", .{
+                @as(u8, if (int_type.signedness == .signed) 'i' else 'u'),
+                int_type.bits,
+            }),
+            // The lowering of a declared type, of an instance of one and of a
+            // protocol carries the type's name.
+            .struct_ref, .tagged_union, .protocol_box => |name| try self.append(name),
+            .list => |element| try types_mod.type_name_spelling.list(self, element.*),
+            .map => |map| try types_mod.type_name_spelling.map(self, map.key.*, map.value.*),
+            .tuple => |elements| try types_mod.type_name_spelling.tuple(self, elements),
+            .void, .function, .optional, .ptr, .any => return error.UnnamedZigType,
+        }
+    }
+};
 
 fn validateZigTypeStructuralBudget(value: ZigType, budget: *TypeWalkBudget) CloneError!void {
     try budget.enter();
@@ -892,6 +855,28 @@ pub fn zigTypeEql(left: ZigType, right: ZigType) bool {
     };
 }
 
+/// Whether a value can have the type `target_type`, when `value_type` is what
+/// the build knows about the value's type: a part that it does not know is
+/// `.any`. The two ways to lower a union type (`.struct_ref`, `.tagged_union`)
+/// name the same type.
+fn zigTypeCanBe(value_type: ZigType, target_type: ZigType) bool {
+    return switch (value_type) {
+        .any => true,
+        .struct_ref, .tagged_union => |name| switch (target_type) {
+            .struct_ref, .tagged_union => |target_name| std.mem.eql(u8, name, target_name),
+            else => false,
+        },
+        .list => |element| target_type == .list and zigTypeCanBe(element.*, target_type.list.*),
+        .map => |map| target_type == .map and zigTypeCanBe(map.key.*, target_type.map.key.*) and
+            zigTypeCanBe(map.value.*, target_type.map.value.*),
+        .tuple => |elements| target_type == .tuple and elements.len == target_type.tuple.len and
+            for (elements, target_type.tuple) |element, target_element| {
+                if (!zigTypeCanBe(element, target_element)) break false;
+            } else true,
+        else => zigTypeEql(value_type, target_type),
+    };
+}
+
 /// Optional-payload counterpart of `zigTypeEql` (`null` = unit variant).
 pub fn zigTypeOptionalEql(left: ?ZigType, right: ?ZigType) bool {
     if (left == null and right == null) return true;
@@ -1005,7 +990,7 @@ pub const Function = struct {
     /// too. Anything that shows a function to a person (the `.zap-symbols`
     /// sidecar behind crash traces and `zap addr2line`) reads this, never a
     /// decoding of the packed symbol. A monomorphized specialization's group
-    /// is named for its specialization (`Enum:map__i64`), so that is its name
+    /// is named for its specialization (`Enum:map(i64)`), so that is its name
     /// here. Empty only for a function built outside the IR builder, which has
     /// no Zap source identity.
     source_name: []const u8 = "",
@@ -2215,7 +2200,7 @@ pub const BoxAsProtocol = struct {
     protocol_name: []const u8,
     /// Mangled target type name as it appears on the vtable
     /// instance constant's suffix (`MyError` for a concrete impl,
-    /// `Box_i64` for a parametric impl specialization). The
+    /// `Box(i64)` for a parametric impl specialization). The
     /// canonical source is the inner's `ZigType.struct_ref` payload
     /// (which `typeIdMangledName`-style mangling produces upstream)
     /// — the IR layer doesn't re-derive it because the same name
@@ -2382,7 +2367,7 @@ pub const ProtocolBoxUnbox = struct {
     protocol_name: []const u8,
     /// Mangled target concrete type name as it appears on the
     /// vtable instance constant's suffix (`MyError` for a concrete
-    /// impl, `Box_i64` for a parametric impl specialization). Same
+    /// impl, `Box(i64)` for a parametric impl specialization). Same
     /// shape `BoxAsProtocol.target_type_name` uses.
     target_type_name: []const u8,
     /// The concrete Zig type the unboxed value is typed as.
@@ -6085,7 +6070,7 @@ pub const IrBuilder = struct {
     boxed_existential_locals: std.AutoHashMapUnmanaged(LocalId, void),
     /// Parametric-protocol instantiation names whose vtable families THIS
     /// build emits — 3.7.c concrete-impl instantiations
-    /// (`Callable_Tuple_i64_i64`, `Enumerable_i64` from `impl
+    /// (`Callable({i64},i64)`, `Enumerable(i64)` from `impl
     /// Enumerable(i64) for Range`) plus 3.7.d boxed parametric-target
     /// instantiations (from the monomorphizer's `BoxedImplSpec` table).
     /// Precomputed by `collectParametricVTableInstantiations` at
@@ -6234,7 +6219,7 @@ pub const IrBuilder = struct {
     /// Per-instantiation specialization table for every concrete
     /// `.applied { base, args }` TypeId that appears in the TypeStore
     /// at the start of `buildProgram`. Each entry records the
-    /// canonical mangled name (`Box_i64`), the base nominal TypeId,
+    /// canonical mangled name (`Box(i64)`), the base nominal TypeId,
     /// and the substituted field/variant types ready for emission.
     /// Populated once via `populateAppliedSpecializations` so the
     /// IR's `field_get` / `struct_init` lowering, the type_defs
@@ -6246,7 +6231,7 @@ pub const IrBuilder = struct {
     /// `typeIdToZigTypeWithStore` to route a parametric instantiation
     /// to its mangled per-instantiation name.
     applied_id_to_spec: std.AutoHashMap(types_mod.TypeId, usize) = undefined,
-    /// Maps a per-instantiation mangled name (`Box_i64`) to its index
+    /// Maps a per-instantiation mangled name (`Box(i64)`) to its index
     /// in `applied_specializations`. Used by `lookupStructFieldHirTypeByName`
     /// and `fieldZigTypeAndStorage` to recover the substituted field
     /// type list when the IR's field-receiver tracker hands them the
@@ -6256,7 +6241,7 @@ pub const IrBuilder = struct {
 
     /// Phase 4 (effect by inference) — the per-`Callable`-instantiation
     /// `raises` JOIN, keyed by the instantiation's mangled name (e.g.
-    /// `Callable_Tuple_i64`, identical to the `.protocol_box` name a boxed
+    /// `Callable({i64})`, identical to the `.protocol_box` name a boxed
     /// `Callable` value carries via `typeIdToZigTypeWithStore`). Each value
     /// is a per-protocol-method-index `[]bool`: `true` at index `i` when at
     /// least one impl bound to this instantiation has a non-empty inferred
@@ -6285,7 +6270,7 @@ pub const IrBuilder = struct {
         /// Base nominal TypeId — the `struct_type` or `tagged_union`
         /// the `.applied` was built against.
         base_type_id: types_mod.TypeId,
-        /// Owning mangled per-instantiation name (`Box_i64`). Owned by
+        /// Owning mangled per-instantiation name (`Box(i64)`). Owned by
         /// the IR builder's allocator.
         mangled_name: []const u8,
         /// One entry per field (struct) or variant (tagged_union) of
@@ -7573,9 +7558,9 @@ pub const IrBuilder = struct {
         storage: FieldStorage,
     } {
         const ts = self.type_store orelse return null;
-        // Per-instantiation form (`Box_i64`): the precomputed
+        // Per-instantiation form (`Box(i64)`): the precomputed
         // substituted ZigType list is the authoritative source —
-        // walking `ts.types.items` for `Box_i64` would find nothing
+        // walking `ts.types.items` for `Box(i64)` would find nothing
         // because the TypeStore only carries the parametric base
         // `Box` plus the `.applied` cache entry; neither has the
         // post-substitution field shape recorded.
@@ -7587,7 +7572,7 @@ pub const IrBuilder = struct {
                 if (!std.mem.eql(u8, fname, field_name)) continue;
                 const field_zig_type = spec.substituted_field_zig_types[i];
                 // The cycle-detection owner is the per-instantiation
-                // name (`Box_i64`) — that's what a recursive
+                // name (`Box(i64)`) — that's what a recursive
                 // `value :: Box(i64)` field would carry as its
                 // post-substitution struct_ref, so a self-referential
                 // parametric struct still correctly lowers to
@@ -7851,7 +7836,7 @@ pub const IrBuilder = struct {
         // mangled name; without the matching `.applied` TypeId in the
         // store, `populateAppliedSpecializations` would never emit the
         // per-instantiation union module the vtable references (the
-        // `no module named 'Option_Atom'` failure in the whole-stdlib
+        // `no module named 'Option(Atom)'` failure in the whole-stdlib
         // `zap test` build). See `internProtocolSignatureInstantiations`.
         try self.internProtocolSignatureInstantiations();
 
@@ -7934,14 +7919,14 @@ pub const IrBuilder = struct {
         //   2. `.applied { base, args }` — per-instantiation forms
         //      produced by parametric struct/union literals. Each
         //      gets its own TypeDef under the canonical mangled name
-        //      (`Box_i64`, `Pair_i64_String`), with field/variant
+        //      (`Box(i64)`, `Pair(i64,String)`), with field/variant
         //      types substituted through the precomputed specialization
         //      table.
         //   3. Parametric *templates* (`struct_type` / `tagged_union`
         //      with `type_params.len > 0`) — explicitly SKIPPED. They
         //      have no runtime layout (their field types still contain
         //      type variables) and emitting them would either crash
-        //      the ZIR layer or shadow the concrete `Box_i64` form.
+        //      the ZIR layer or shadow the concrete `Box(i64)` form.
         var type_defs: std.ArrayList(TypeDef) = .empty;
         if (self.type_store) |ts| {
             for (ts.types.items, 0..) |typ, type_index| {
@@ -16513,7 +16498,7 @@ pub const IrBuilder = struct {
         field_name: []const u8,
     ) ?hir_mod.TypeId {
         const ts = self.type_store orelse return null;
-        // Per-instantiation form (`Box_i64`): consult the
+        // Per-instantiation form (`Box(i64)`): consult the
         // precomputed specialization table so the field type comes
         // back substituted (i64) rather than the parametric base's
         // declared type variable (t).
@@ -16731,22 +16716,6 @@ pub const IrBuilder = struct {
     /// substitute, and the type checker rejects such constructions
     /// upstream.
     ///
-    /// **Mangled-name collision risk.** The mangling scheme
-    /// (`typeIdMangledName`) joins base + args with `_`, matching
-    /// the monomorphizer's function-specialization scheme. A user
-    /// who declares a concrete struct under a name that matches a
-    /// parametric instantiation's mangled form (`pub struct Box_i64`
-    /// while also using `Box(i64)` elsewhere) would produce two
-    /// `TypeDef` entries with the same name — a defect surface that
-    /// downstream layers cannot disambiguate. Detecting and reporting
-    /// the collision as a Zap-level diagnostic is tracked as a
-    /// follow-up; for now the `StringHashMap.put` here would
-    /// overwrite the concrete-struct index with the parametric one,
-    /// which is consistent with the IR's category ordering (concrete
-    /// first, applied second) but is not a deliberate semantic. The
-    /// collision is exceedingly unlikely in practice — Zap struct
-    /// names use PascalCase and a literal `Box_i64` is not idiomatic.
-    ///
     /// `.applied` entries whose args still contain a type
     /// variable are also skipped: those are *partial* instantiations
     /// produced by the type-checker's mid-traversal stages that the
@@ -16810,11 +16779,11 @@ pub const IrBuilder = struct {
     /// signature traversal is the only thing that interns it. In the
     /// whole-program compile path that traversal runs and the `.applied`
     /// lands in the store, so `populateAppliedSpecializations` emits the
-    /// `Option_Atom` per-instantiation union module that `ErrorVTable`'s
+    /// `Option(Atom)` per-instantiation union module that `ErrorVTable`'s
     /// `code` slot type references. The incremental-daemon per-struct
     /// compile path does not type-check protocol method signatures the
     /// same way, so the `.applied` was missing and the ZIR backend's
-    /// `@import("Option_Atom")` failed with "no module named 'Option_Atom'".
+    /// `@import("Option(Atom)")` failed with "no module named 'Option(Atom)'".
     /// Running this intern pass before `populateAppliedSpecializations`
     /// makes both paths emit the same per-instantiation modules for every
     /// type a protocol vtable signature names, independent of how the
@@ -16903,7 +16872,7 @@ pub const IrBuilder = struct {
     /// For every concrete-target impl of a PARAMETRIC protocol (the
     /// `Callable` closure impls, plus any hand-written parametric-protocol
     /// impl with a concrete target), the key is the instantiation's mangled
-    /// name (`Callable_Tuple_i64` — the same string a boxed value carries as
+    /// name (`Callable({i64})` — the same string a boxed value carries as
     /// its `.protocol_box` ZigType, so the dispatch site can look it up
     /// directly). The value is a per-protocol-method-index `[]bool`: index
     /// `i` is `true` when ANY impl bound to this instantiation has a
@@ -16974,7 +16943,7 @@ pub const IrBuilder = struct {
     ///     the populator emits one instance per applied specialization
     ///     `.applied { Bar, [<args>] }` discovered through
     ///     `applied_specializations`, using the mangled per-
-    ///     instantiation name (`Bar_i64`) as the target suffix; its
+    ///     instantiation name (`Bar(i64)`) as the target suffix; its
     ///     adapters reach each method's packed local symbol through
     ///     the defining struct's module (`impl_module`).
     ///
@@ -17264,8 +17233,9 @@ pub const IrBuilder = struct {
         raises_row: ?[]const bool,
         emitted_instances: *std.StringHashMap(void),
     ) !void {
-        const target_zig_type = try typeIdToZigTypeWithStore(spec.target_type_id, self.type_store);
-        const target_name = (try mangledNameForArgZigType(self.allocator, target_zig_type)) orelse return;
+        const store = self.type_store orelse return;
+        const target_zig_type = try typeIdToZigTypeWithStore(spec.target_type_id, store);
+        const target_name = try types_mod.typeIdMangledName(self.allocator, store, spec.target_type_id);
         const instance_type_name = try protocolVTableInstanceName(self.allocator, spec.protocol_instantiation, target_name);
         if (emitted_instances.contains(instance_type_name)) {
             self.allocator.free(instance_type_name);
@@ -17277,7 +17247,7 @@ pub const IrBuilder = struct {
             try emitted_instances.put(emitted_key, {});
         }
 
-        // A struct-shaped target (`Box_i64`) is importable by name — the
+        // A struct-shaped target (`Box(i64)`) is importable by name — the
         // adapter reaches the concrete type via `@import("<name>")`, so
         // `target_zig_type` stays null. A runtime-native container target
         // (`List(i64)`) has no file of its own; carry its value-shape
@@ -17373,26 +17343,11 @@ pub const IrBuilder = struct {
         return try store.functionRaises(target_prefix, method_name, arity);
     }
 
-    fn mangledNameForProtocolArg(
-        self: *IrBuilder,
-        arg: *const ast.TypeExpr,
-    ) TypeWalkError!?[]const u8 {
-        const arg_zig = try self.astTypeExprToZigTypeForProtocol(arg);
-        return mangledNameForArgZigType(self.allocator, arg_zig) catch |err| switch (err) {
-            error.IrStructuralBudgetExceeded => {
-                try self.reportIrStructuralBudgetExceeded(.zig_type_mangling, arg.getMeta().span);
-                return error.IrStructuralBudgetExceeded;
-            },
-            else => return err,
-        };
-    }
-
-    /// Compose the per-instantiation mangled name for a parametric
-    /// protocol from an impl's `protocol_type_args` — e.g. `Callable` +
-    /// `[{i64}, i64]` -> `Callable_Tuple_i64_i64`. Mirrors
-    /// `typeIdMangledName`'s `protocol_constraint` arm so the name lines
-    /// up with the `.protocol_box` ZigType the construction/dispatch
-    /// sites carry. Returns null when an argument cannot be mangled.
+    /// The name of the instantiation of a parametric protocol that an impl
+    /// supplies with its `protocol_type_args`: `Callable({i64},i64)`. It is the
+    /// name in the `.protocol_box` ZigType of the values that are boxed for
+    /// it (`types.typeIdMangledName` of the instantiation's own type). Null
+    /// when an argument has no name here (see `instanceNameForZigTypes`).
     fn mangledParametricProtocolName(
         self: *IrBuilder,
         proto_entry: *const scope_mod.ProtocolEntry,
@@ -17400,16 +17355,30 @@ pub const IrBuilder = struct {
     ) TypeWalkError!?[]const u8 {
         const proto_name_prefix = try self.declarationTypeName(proto_entry.name);
         defer proto_name_prefix.deinit(self.allocator);
-        const proto_name = proto_name_prefix.bytes();
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer buf.deinit(self.allocator);
-        try buf.appendSlice(self.allocator, proto_name);
-        for (protocol_type_args) |arg| {
-            try buf.append(self.allocator, '_');
-            const arg_name = (try self.mangledNameForProtocolArg(arg)) orelse return null;
-            try buf.appendSlice(self.allocator, arg_name);
+        return self.instanceNameForProtocolTypes(proto_name_prefix.bytes(), protocol_type_args, null);
+    }
+
+    /// The name of the instance of `declared_name` with the types that
+    /// `type_args` write in the signature of a protocol or an impl, where the
+    /// formals in `bindings` stand for their concrete types. Null as for
+    /// `instanceNameForZigTypes`.
+    fn instanceNameForProtocolTypes(
+        self: *IrBuilder,
+        declared_name: []const u8,
+        type_args: []const *const ast.TypeExpr,
+        bindings: ?ProtocolFormalBindings,
+    ) TypeWalkError!?[]const u8 {
+        const zig_types = try self.allocator.alloc(ZigType, type_args.len);
+        defer self.allocator.free(zig_types);
+        for (zig_types, type_args) |*zig_type, type_arg| {
+            zig_type.* = try self.astTypeExprToZigTypeForProtocolBound(type_arg, bindings);
         }
-        return try buf.toOwnedSlice(self.allocator);
+        return instanceNameForZigTypes(self.allocator, declared_name, zig_types) catch |err| {
+            if (err == error.IrStructuralBudgetExceeded) {
+                try self.reportIrStructuralBudgetExceeded(.zig_type_mangling, type_args[0].getMeta().span);
+            }
+            return err;
+        };
     }
 
     /// Emit a `protocol_vtable_def` for a parametric protocol
@@ -17605,11 +17574,14 @@ pub const IrBuilder = struct {
                 // whose method signature spells the protocol type) — no
                 // bridge needed.
                 if (impl_zig == .protocol_box) return .direct;
-                const impl_mangled = (try mangledNameForArgZigType(self.allocator, impl_zig)) orelse return .direct;
-                const instance_name = try protocolVTableInstanceName(self.allocator, box_protocol_name, impl_mangled);
+                const boxed_target_name = switch (impl_zig) {
+                    .struct_ref, .tagged_union => |type_name| type_name,
+                    else => (try self.boxedImplTargetName(box_protocol_name, impl_zig)) orelse return .direct,
+                };
+                const instance_name = try protocolVTableInstanceName(self.allocator, box_protocol_name, boxed_target_name);
                 const reuse = receiver_consuming and
                     !reuse_claimed.* and
-                    std.mem.eql(u8, impl_mangled, target_name);
+                    std.mem.eql(u8, boxed_target_name, target_name);
                 if (reuse) reuse_claimed.* = true;
                 return .{ .box = .{
                     .vtable_instance_name = instance_name,
@@ -17640,6 +17612,25 @@ pub const IrBuilder = struct {
             },
             else => return .direct,
         }
+    }
+
+    /// The name of the type for which an impl with a parametric target
+    /// (`impl Enumerable(member) for List(member)`) supplies the vtable
+    /// instance of `protocol_instantiation` that a value of `value_type` is
+    /// boxed with, or null when no such impl takes the value.
+    fn boxedImplTargetName(
+        self: *IrBuilder,
+        protocol_instantiation: []const u8,
+        value_type: ZigType,
+    ) TypeWalkError!?[]const u8 {
+        if (value_type == .any) return null;
+        const store = self.type_store orelse return null;
+        for (self.boxed_impl_specs) |spec| {
+            if (!std.mem.eql(u8, spec.protocol_instantiation, protocol_instantiation)) continue;
+            if (!zigTypeCanBe(value_type, try typeIdToZigTypeWithStore(spec.target_type_id, store))) continue;
+            return try types_mod.typeIdMangledName(self.allocator, store, spec.target_type_id);
+        }
+        return null;
     }
 
     /// Resolve a parametric protocol method's param/return type
@@ -17813,17 +17804,6 @@ pub const IrBuilder = struct {
         return matched_len == text.len;
     }
 
-    fn protocolNameFamilyPrefixLength(
-        self: *const IrBuilder,
-        name: ast.StructName,
-        family_name: []const u8,
-    ) ?usize {
-        const matched_len = self.protocolNamePrefixLengthInText(name, family_name) orelse return null;
-        if (matched_len == family_name.len) return matched_len;
-        if (family_name[matched_len] == '_') return matched_len;
-        return null;
-    }
-
     fn protocolNamePrefixLengthInText(
         self: *const IrBuilder,
         name: ast.StructName,
@@ -17900,7 +17880,7 @@ pub const IrBuilder = struct {
             try typeIdToZigTypeWithStore(callee.type_id, self.type_store);
         if (callee_zig != .protocol_box) return false;
         const box_name = callee_zig.protocol_box;
-        const base_protocol = self.baseProtocolName(box_name);
+        const base_protocol = protocolOfVTableFamily(box_name);
         if (!std.mem.eql(u8, base_protocol, "Callable")) return false;
 
         // FCC unified model — inline boxed-`Callable` invocation owns its box.
@@ -18288,7 +18268,7 @@ pub const IrBuilder = struct {
                 // (`Enumerable(element)` in the protocol's own method
                 // signatures) keys the box on the per-instantiation
                 // mangled name with the bound formals substituted into
-                // the arguments (`Enumerable_i64`), matching
+                // the arguments (`Enumerable(i64)`), matching
                 // `typeIdToZigTypeWithStore`'s `protocol_constraint`
                 // mangling so the construction site, the dispatch
                 // site, and the vtable family all resolve one name. A
@@ -18299,7 +18279,7 @@ pub const IrBuilder = struct {
                             std.mem.eql(u8, self.interner.get(proto_entry.name.parts[proto_entry.name.parts.len - 1]), text))
                         {
                             if (name_expr.args.len > 0) {
-                                if (try self.composeMangledAppliedName(name_expr, bindings)) |mangled| {
+                                if (try self.instanceNameForProtocolTypes(text, name_expr.args, bindings)) |mangled| {
                                     break :blk .{ .protocol_box = mangled };
                                 }
                             }
@@ -18307,9 +18287,8 @@ pub const IrBuilder = struct {
                         }
                     }
                 }
-                // Parametric application: lower to a per-
-                // instantiation mangled name (`Option(Error)` ->
-                // `Option_Error`, `Option(i64)` -> `Option_i64`).
+                // Parametric application: lower to the name of the
+                // instantiation (`Option(Error)`, `Option(i64)`).
                 // Per the file-IS-the-struct emission model the
                 // resulting synthetic source file is the canonical
                 // ZIR identity for the instantiation, so the
@@ -18328,7 +18307,7 @@ pub const IrBuilder = struct {
                 // a namespace value Sema rejects with "expected
                 // pointer, found 'type'".
                 if (name_expr.args.len > 0) {
-                    if (try self.composeMangledAppliedName(name_expr, bindings)) |mangled| {
+                    if (try self.instanceNameForProtocolTypes(text, name_expr.args, bindings)) |mangled| {
                         // Determine whether the base is a tagged
                         // union or struct. Parametric protocol-
                         // signature args reachable today (Option,
@@ -18381,45 +18360,6 @@ pub const IrBuilder = struct {
             .variable => .any,
             else => .any,
         };
-    }
-
-    /// Compose the per-instantiation mangled name for a parametric
-    /// AST type-name like `Option(Error)` -> `Option_Error`, with any
-    /// bound protocol formals substituted into the arguments first
-    /// (`Option(element)` with `element -> i64` -> `Option_i64`).
-    /// Returns null when an argument fails to render (an unresolved
-    /// identifier, a higher-kinded form we don't yet support in
-    /// protocol signatures, etc.) so the caller can fall back to the
-    /// bare base name.
-    ///
-    /// The mangling mirrors `types_mod.typeIdMangledName`: each arg
-    /// is recursively mangled, joined with `_` separators. Protocol
-    /// constraints render as their bare name (the protocol's own
-    /// name), matching how `types.typeIdMangledNameBorrowed` mangles
-    /// `protocol_constraint(Error)` -> `Error` so per-instantiation
-    /// synthetic source file names line up across the IR pipeline.
-    fn composeMangledAppliedName(
-        self: *IrBuilder,
-        name_expr: ast.TypeNameExpr,
-        bindings: ?ProtocolFormalBindings,
-    ) TypeWalkError!?[]const u8 {
-        const base_text = self.interner.get(name_expr.name);
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer buf.deinit(self.allocator);
-        try buf.appendSlice(self.allocator, base_text);
-        for (name_expr.args) |arg| {
-            try buf.append(self.allocator, '_');
-            const arg_zig = try self.astTypeExprToZigTypeForProtocolBound(arg, bindings);
-            const arg_name = (mangledNameForArgZigType(self.allocator, arg_zig) catch |err| switch (err) {
-                error.IrStructuralBudgetExceeded => {
-                    try self.reportIrStructuralBudgetExceeded(.zig_type_mangling, arg.getMeta().span);
-                    return error.IrStructuralBudgetExceeded;
-                },
-                else => return err,
-            }) orelse return null;
-            try buf.appendSlice(self.allocator, arg_name);
-        }
-        return try buf.toOwnedSlice(self.allocator);
     }
 
     /// Build the per-instantiation specialization data for one
@@ -18510,7 +18450,7 @@ pub const IrBuilder = struct {
     }
 
     /// Look up the per-instantiation specialization for a mangled
-    /// per-instantiation name (`Box_i64`). Returns `null` when the
+    /// per-instantiation name (`Box(i64)`). Returns `null` when the
     /// name does not correspond to a known `.applied` form — callers
     /// fall back to the original parametric-or-concrete struct lookup
     /// path in that case (every name that is not a per-instantiation
@@ -18539,10 +18479,10 @@ pub const IrBuilder = struct {
 
     fn resolveNominalTypeId(self: *const IrBuilder, type_name: []const u8) ?types_mod.TypeId {
         const store = self.type_store orelse return null;
-        // A mangled per-instantiation name (`Box_i64`) resolves to its
+        // A mangled per-instantiation name (`Box(i64)`) resolves to its
         // canonical `.applied` TypeId — that's the runtime-bearing
         // identity. Without this arm an `Outer` struct that holds a
-        // `Box_i64`-typed field would fail to look up the field
+        // `Box(i64)`-typed field would fail to look up the field
         // through `resolveNominalTypeId` and the auto-deref / ARC
         // routing would default to the safe-but-pessimistic path.
         if (self.applied_name_to_spec.get(type_name)) |idx| {
@@ -19595,7 +19535,7 @@ pub const IrBuilder = struct {
         variant_name: []const u8,
     ) TypeWalkError!?ZigType {
         const ts = self.type_store orelse return null;
-        // Per-instantiation form (`Option_Error`): substituted
+        // Per-instantiation form (`Option(Error)`): substituted
         // payloads live in the applied-spec cache.
         if (self.appliedSpecializationByMangledName(union_type_name)) |spec| {
             const base = ts.getType(spec.base_type_id);
@@ -19729,12 +19669,12 @@ pub const IrBuilder = struct {
         // parametric-target impl bound to this instantiation through the
         // monomorphizer's `BoxedImplSpec` table (which covers
         // runtime-native container targets like `List(i64)` and
-        // per-instantiation struct targets like `Box_i64`).
+        // per-instantiation struct targets like `Box(i64)`).
         //
         // `expected_protocol` is the vtable-family name carried by
         // the `.protocol_box` ZigType: for a BARE protocol it IS the
         // protocol name (`Error`); for a PARAMETRIC protocol it is the
-        // mangled per-instantiation name (`Callable_Tuple_i64_i64`). The
+        // mangled per-instantiation name (`Callable({i64},i64)`). The
         // impl, the interned protocol id, and the `protocol_constraint`
         // HIR type are all keyed on the BASE protocol name, so resolve it
         // first. The mangled `expected_protocol` is still used for the
@@ -19742,7 +19682,7 @@ pub const IrBuilder = struct {
         // construction site keys on it — 3.7.c/3.7.d emit
         // `<mangled>VTable_for_<Target>`).
         const graph = self.scope_graph orelse return value_local;
-        const base_protocol = self.baseProtocolName(expected_protocol);
+        const base_protocol = protocolOfVTableFamily(expected_protocol);
         const protocol_id = self.interner.lookupExisting(base_protocol) orelse return value_local;
 
         const target_name: []const u8 = concrete: {
@@ -19798,24 +19738,7 @@ pub const IrBuilder = struct {
                 }
             }
             break :concrete null;
-        } orelse boxed_spec: {
-            // Parametric-target impls: match the value's mangled type
-            // name against each spec's substituted target for this
-            // exact protocol instantiation. The HIR checker already
-            // verified the value satisfies the constraint, so a
-            // base-name match (`List`, `Map`, `Box_i64`) identifies the
-            // impl unambiguously.
-            const value_mangled = (try mangledNameForArgZigType(self.allocator, value_zig_type)) orelse
-                return value_local;
-            for (self.boxed_impl_specs) |spec| {
-                if (!std.mem.eql(u8, spec.protocol_instantiation, expected_protocol)) continue;
-                const spec_target_zig = try typeIdToZigTypeWithStore(spec.target_type_id, self.type_store);
-                const spec_target_mangled = (try mangledNameForArgZigType(self.allocator, spec_target_zig)) orelse
-                    continue;
-                if (std.mem.eql(u8, value_mangled, spec_target_mangled)) break :boxed_spec spec_target_mangled;
-            }
-            return value_local;
-        };
+        } orelse (try self.boxedImplTargetName(expected_protocol, value_zig_type)) orelse return value_local;
 
         // Emit a fresh local for the box's dest. The IR
         // construction-site detector owns the local allocation here
@@ -19947,11 +19870,11 @@ pub const IrBuilder = struct {
             // Fallback: recognise `Callable` by its box-family name even when
             // the HIR `protocol_constraint` type is not carried on the local
             // (the pre-existing Callable-only contract, preserved exactly).
-            break :blk_box std.mem.eql(u8, self.baseProtocolName(boxed_zig.protocol_box), "Callable");
+            break :blk_box std.mem.eql(u8, protocolOfVTableFamily(boxed_zig.protocol_box), "Callable");
         };
         if (!is_owner_clone_box) return boxed_local;
 
-        const is_callable_box = std.mem.eql(u8, self.baseProtocolName(boxed_zig.protocol_box), "Callable");
+        const is_callable_box = std.mem.eql(u8, protocolOfVTableFamily(boxed_zig.protocol_box), "Callable");
 
         // A CONCRETE-PARAMETRIC non-`Callable` box (Enumerable / Stage) stored
         // into an aggregate is ALWAYS a BORROW of an owner released elsewhere:
@@ -20159,28 +20082,10 @@ pub const IrBuilder = struct {
         return value_local;
     }
 
-    /// Resolve the BASE protocol name from a vtable-family name carried by
-    /// a `.protocol_box` ZigType. A BARE protocol's family name IS its
-    /// name (`Error` -> `Error`). A PARAMETRIC protocol's family name is
-    /// the mangled per-instantiation form (`Callable_Tuple_i64_i64`); the
-    /// base is the longest registered protocol name that the family name
-    /// equals or begins with at a `<Proto>_` boundary. Falls back to the
-    /// input when no registered protocol matches (it is then used as-is,
-    /// which still fails the downstream `lookupExisting` gracefully).
-    fn baseProtocolName(self: *const IrBuilder, family_name: []const u8) []const u8 {
-        const graph = self.scope_graph orelse return family_name;
-        var best_len: ?usize = null;
-        for (graph.protocols.items) |proto_entry| {
-            const prefix_len = self.protocolNameFamilyPrefixLength(proto_entry.name, family_name) orelse continue;
-            if (prefix_len == family_name.len) return family_name;
-            if (best_len == null or prefix_len > best_len.?) best_len = prefix_len;
-        }
-        return if (best_len) |len| family_name[0..len] else family_name;
-    }
-
     fn zigTypeIsBoxedCallable(self: *const IrBuilder, zig_type: ZigType) bool {
+        _ = self;
         if (zig_type != .protocol_box) return false;
-        return std.mem.eql(u8, self.baseProtocolName(zig_type.protocol_box), "Callable");
+        return std.mem.eql(u8, protocolOfVTableFamily(zig_type.protocol_box), "Callable");
     }
 
     /// Find the `protocol_constraint` TypeId in the store whose protocol
@@ -20553,7 +20458,7 @@ pub const IrBuilder = struct {
                             const box_name = receiver_zig_type.protocol_box;
                             // The box name is either the bare protocol name
                             // (a BARE protocol like `Error`) or a mangled
-                            // per-instantiation name (`Callable_Tuple_i64_i64`)
+                            // per-instantiation name (`Callable({i64},i64)`)
                             // for a PARAMETRIC protocol. Accept both: an exact
                             // match, or a mangled name whose `<Proto>_` prefix
                             // is the call's protocol `mod`. The dispatch's
@@ -20572,11 +20477,7 @@ pub const IrBuilder = struct {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 error.InvalidStructSymbolPrefix => break :dispatch_blk,
                             };
-                            const exact = std.mem.eql(u8, box_name, protocol_type_name);
-                            const parametric = !exact and
-                                std.mem.startsWith(u8, box_name, protocol_type_name) and
-                                box_name.len > protocol_type_name.len and box_name[protocol_type_name.len] == '_';
-                            if (!exact and !parametric) break :dispatch_blk;
+                            if (!std.mem.eql(u8, protocolOfVTableFamily(box_name), protocol_type_name)) break :dispatch_blk;
 
                             const slot = (try self.findProtocolMethodSlotForReceiver(
                                 protocol_type_name,
@@ -21377,7 +21278,7 @@ pub const IrBuilder = struct {
                     // `nil_lit` carrying the `.applied { base = TaggedUnion, args }`
                     // TypeId. Route this through `enum_literal` with the
                     // per-instantiation mangled name so the ZIR layer
-                    // can resolve `@import("Option_i64").Option_i64.<Variant>`
+                    // can resolve `@import("Option(i64)").Option(i64).<Variant>`
                     // — distinct from the concrete-tagged-union case
                     // above (which uses the bare declaration name).
                     if (typ == .applied) {
@@ -21388,7 +21289,7 @@ pub const IrBuilder = struct {
                                 // consumed by ZIR via `emitStructTypeRef`
                                 // when the variant is unit-only. Carry
                                 // the per-instantiation mangled name
-                                // (`Option_i64`) so the synthetic
+                                // (`Option(i64)`) so the synthetic
                                 // source file from Step 3.6 resolves
                                 // the union type.
                                 const type_name = self.resolveTypeName(fg.object.type_id);
@@ -21688,7 +21589,7 @@ pub const IrBuilder = struct {
                 .applied => {
                     // Route an `.applied` instantiation to its
                     // canonical per-instantiation mangled name
-                    // (`Box_i64`). The ZIR layer emits one struct
+                    // (`Box(i64)`). The ZIR layer emits one struct
                     // type per instantiation, so the IR's
                     // `struct_init.type_name` and `field_get.struct_type`
                     // strings must carry the per-instantiation name
@@ -22006,7 +21907,7 @@ pub const IrBuilder = struct {
 /// compared byte-for-byte against the instance def's stored fields,
 /// matching the canonical mangled forms emitted by
 /// `emitProtocolVTableInstance` (concrete: `"MyError"`; parametric
-/// specialization: `"Box_i64"`).
+/// specialization: `"Box(i64)"`).
 /// Look up the `(method_index, method_arity)` for a named method on
 /// a named protocol, by scanning the program's `protocol_vtable_def`
 /// TypeDefs (populated by `populateProtocolVTables`). `method_index`
@@ -22063,7 +21964,7 @@ pub fn findProtocolMethodSlot(
 /// The IR type name of the vtable type of the protocol family
 /// `family_name`: `{family}VTable`. A family is a bare protocol's type name
 /// (`Socket.Stream`) or a parametric protocol instantiation's name
-/// (`Callable_Tuple_i64_i64`), the name a boxed value's `.protocol_box`
+/// (`Callable({i64},i64)`), the name a boxed value's `.protocol_box`
 /// carries. Its module is `ast.nativeModuleName` of this name. Every
 /// producer and consumer of a vtable type name composes it here. The caller
 /// owns the returned slice.
@@ -22073,7 +21974,7 @@ pub fn protocolVTableTypeName(allocator: std.mem.Allocator, family_name: []const
 
 /// The IR type name of the vtable instance of the protocol family
 /// `family_name` for the target type `target_type_name` (a declaration's type
-/// name `Foo.Bar`, or a specialization's `Box_i64`):
+/// name `Foo.Bar`, or a specialization's `Box(i64)`):
 /// `{family}VTable_for_{target}`. Its module is `ast.nativeModuleName` of
 /// this name. Every producer and consumer of a vtable instance name composes
 /// it here. The caller owns the returned slice.
@@ -22083,6 +21984,13 @@ pub fn protocolVTableInstanceName(
     target_type_name: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
     return std.fmt.allocPrint(allocator, "{s}VTable_for_{s}", .{ family_name, target_type_name });
+}
+
+/// The type name of the protocol of the vtable family `family_name`: a protocol
+/// without type parameters is its own family, and an instantiation of one with
+/// parameters (`Callable({i64},i64)`) has a family of its own.
+fn protocolOfVTableFamily(family_name: []const u8) []const u8 {
+    return types_mod.type_name_spelling.withoutArguments(family_name);
 }
 
 pub fn findProtocolImplVTable(
@@ -22105,16 +22013,9 @@ pub fn findProtocolImplVTable(
 
 pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
     if (name.len == 0) return name;
-    var needs_mangle = false;
-    for (name) |c| {
-        switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => {},
-            else => {
-                needs_mangle = true;
-                break;
-            },
-        }
-    }
+    const needs_mangle = for (name) |c| {
+        if (!keepsItsSpellingInSymbols(c)) break true;
+    } else false;
     if (!needs_mangle) return name;
 
     // Injective encoding (P1-02-A): identifier `_` escapes to `__` so an
@@ -22127,8 +22028,11 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     errdefer buf.deinit(allocator);
 
     for (name) |c| {
+        if (keepsItsSpellingInSymbols(c)) {
+            try buf.append(allocator, c);
+            continue;
+        }
         switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => try buf.append(allocator, c),
             '_' => try buf.appendSlice(allocator, "__"),
             '+' => try buf.appendSlice(allocator, "_plus"),
             '-' => try buf.appendSlice(allocator, "_minus"),
@@ -22147,10 +22051,21 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
             '$' => try buf.appendSlice(allocator, "_dollar"),
             '.' => try buf.appendSlice(allocator, "_dot"),
             ':' => try buf.appendSlice(allocator, "_colon"),
-            else => try buf.appendSlice(allocator, "_x"),
+            else => try buf.print(allocator, "_x{x:0>2}", .{c}),
         }
     }
     return try buf.toOwnedSlice(allocator);
+}
+
+/// Whether a function's native symbol has `byte` as the function's name has it.
+/// The name of a specialization writes its types with brackets, commas and
+/// spaces (`push([i64])`, `types.specializedFunctionName`).
+fn keepsItsSpellingInSymbols(byte: u8) bool {
+    return switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => true,
+        '(', ')', '[', ']', '{', '}', ',', ' ' => true,
+        else => false,
+    };
 }
 
 /// The components of a function's native symbol.
@@ -22874,13 +22789,7 @@ fn classifyUnionRepresentation(
         return .{ .optional = non_nil_member.? };
     }
 
-    if (members.len == 0) return .general;
-    for (members) |member_id| {
-        if (member_id >= type_store.types.items.len) return .general;
-        const member = type_store.getType(member_id);
-        if (member != .tuple or member.tuple.tag == null) return .general;
-    }
-    return .tagged_tuple;
+    return if (type_store.areTaggedTuples(members)) .tagged_tuple else .general;
 }
 
 /// The synthesized Zig type name for a structural TAGGED-TUPLE union —
@@ -22970,10 +22879,10 @@ fn typeIdToZigTypeWithStoreBudgeted(
                             // An `.applied { base, args }` parametric
                             // instantiation lowers to a `.struct_ref`
                             // whose name is the canonical mangled
-                            // form (`Box_i64`, `Pair_i64_String`).
+                            // form (`Box(i64)`, `Pair(i64,String)`).
                             // The IR emits one per-instantiation
                             // TypeDef under this same name, so the
-                            // ZIR backend's `@import("Box_i64")`
+                            // ZIR backend's `@import("Box(i64)")`
                             // resolves to the right struct/union
                             // type. Allocating the mangled name on
                             // the TypeStore allocator matches every
@@ -23073,7 +22982,7 @@ fn typeIdToZigTypeWithStoreBudgeted(
                             // (one `ErrorVTable`); a PARAMETRIC protocol
                             // (`Callable(args, result)`) uses the
                             // per-instantiation mangled name
-                            // (`Callable_Tuple_i64_i64`) so each
+                            // (`Callable({i64},i64)`) so each
                             // instantiation gets its own vtable with the
                             // concrete method signature. `typeIdMangledName`
                             // produces the bare name for the zero-type-param
@@ -25833,7 +25742,7 @@ test "ownership metadata: boxed Callable param without HIR type stays ARC-classi
 
     const boxed_callable_param = Param{
         .name = "__arg_0",
-        .type_expr = .{ .protocol_box = "Callable_Tuple_i64_i64" },
+        .type_expr = .{ .protocol_box = "Callable({i64},i64)" },
         .type_id = null,
     };
 
@@ -27441,8 +27350,8 @@ test "IR emits full multi-segment protocol vtable names" {
 
 test "IR emits per-instantiation TypeDef for each parametric struct applied form" {
     // Two distinct .applied { Box, i64 } / { Box, String } TypeIds must
-    // each produce a TypeDef with the canonical mangled name (Box_i64 /
-    // Box_String) and the substituted field type. The parametric
+    // each produce a TypeDef with the canonical mangled name (Box(i64) /
+    // Box(String)) and the substituted field type. The parametric
     // template `Box` itself must NOT be emitted as a runtime TypeDef:
     // it has no layout (its `value :: T` field still carries a type
     // variable).
@@ -27475,7 +27384,7 @@ test "IR emits per-instantiation TypeDef for each parametric struct applied form
 
     // Each concrete instantiation must appear, with its substituted
     // field shape.
-    const box_i64 = findTypeDefByName(program, "Box_i64") orelse
+    const box_i64 = findTypeDefByName(program, "Box(i64)") orelse
         return error.MissingBoxI64;
     try std.testing.expect(box_i64.kind == .struct_def);
     const box_i64_def = box_i64.kind.struct_def;
@@ -27483,7 +27392,7 @@ test "IR emits per-instantiation TypeDef for each parametric struct applied form
     try std.testing.expectEqualStrings("value", box_i64_def.fields[0].name);
     try std.testing.expectEqual(ZigType.i64, box_i64_def.fields[0].type_expr);
 
-    const box_string = findTypeDefByName(program, "Box_String") orelse
+    const box_string = findTypeDefByName(program, "Box(String)") orelse
         return error.MissingBoxString;
     try std.testing.expect(box_string.kind == .struct_def);
     const box_string_def = box_string.kind.struct_def;
@@ -27496,7 +27405,7 @@ test "IR struct_init for parametric literal names its per-instantiation type" {
     // The HIR `.struct_init` carries the canonical .applied TypeId.
     // The IR `lowerExpr` for struct_init resolves that TypeId through
     // `resolveTypeName`, which must produce the mangled per-
-    // instantiation form (Box_i64) so the ZIR backend imports the
+    // instantiation form (Box(i64)) so the ZIR backend imports the
     // right struct type. Without per-instantiation routing every
     // instantiation would collapse onto the parametric base name
     // ("Box") and field offsets would mismatch.
@@ -27531,10 +27440,10 @@ test "IR struct_init for parametric literal names its per-instantiation type" {
             for (block.instructions) |instr| {
                 if (instr != .struct_init) continue;
                 if (is_int) {
-                    try std.testing.expectEqualStrings("Box_i64", instr.struct_init.type_name);
+                    try std.testing.expectEqualStrings("Box(i64)", instr.struct_init.type_name);
                     saw_int_init = true;
                 } else {
-                    try std.testing.expectEqualStrings("Box_String", instr.struct_init.type_name);
+                    try std.testing.expectEqualStrings("Box(String)", instr.struct_init.type_name);
                     saw_str_init = true;
                 }
             }
@@ -27547,7 +27456,7 @@ test "IR struct_init for parametric literal names its per-instantiation type" {
 test "IR emits per-instantiation TypeDef for tagged-union applied forms" {
     // A parametric `union Maybe(t) { Some(t), None }` should produce a
     // distinct per-instantiation enum/union TypeDef for each concrete
-    // arg: Maybe_i64 with a u32-or-i64 variant, Maybe_String with a
+    // arg: Maybe(i64) with a u32-or-i64 variant, Maybe(String) with a
     // u32-or-String variant. The parametric template itself must not
     // appear as a runtime TypeDef.
     const source =
@@ -27573,9 +27482,9 @@ test "IR emits per-instantiation TypeDef for tagged-union applied forms" {
     const program = try buildIrProgramForParametricTest(alloc, source, &interner);
 
     try std.testing.expect(findTypeDefByName(program, "Maybe") == null);
-    const maybe_i64 = findTypeDefByName(program, "Maybe_i64") orelse
+    const maybe_i64 = findTypeDefByName(program, "Maybe(i64)") orelse
         return error.MissingMaybeI64;
-    const maybe_string = findTypeDefByName(program, "Maybe_String") orelse
+    const maybe_string = findTypeDefByName(program, "Maybe(String)") orelse
         return error.MissingMaybeString;
     // Concrete tagged unions with payload-bearing variants lower to
     // `union_def`; pure-unit ones lower to `enum_def`. `Maybe(t)` has
@@ -27609,7 +27518,7 @@ test "IR emits per-instantiation TypeDef for tagged-union applied forms" {
 
 test "IR per-instantiation TypeDef substitutes nested field types" {
     // `Pair(a, b) { left :: a, right :: b }` instantiated as
-    // `Pair(i64, String)` must produce a single Pair_i64_String TypeDef
+    // `Pair(i64, String)` must produce a single `Pair(i64,String)` TypeDef
     // whose two field types are i64 and String respectively — proves
     // the substitution map walks every field, not just the first.
     const source =
@@ -27632,7 +27541,7 @@ test "IR per-instantiation TypeDef substitutes nested field types" {
     const program = try buildIrProgramForParametricTest(alloc, source, &interner);
 
     try std.testing.expect(findTypeDefByName(program, "Pair") == null);
-    const pair = findTypeDefByName(program, "Pair_i64_String") orelse
+    const pair = findTypeDefByName(program, "Pair(i64,String)") orelse
         return error.MissingPairI64String;
     try std.testing.expect(pair.kind == .struct_def);
     const fields = pair.kind.struct_def.fields;
@@ -27647,7 +27556,7 @@ test "IR per-instantiation TypeDef substitutes nested field types" {
 test "IR field_get on parametric receiver carries per-instantiation struct_type" {
     // After `b :: Box(i64)` flows through `b.value`, the IR's
     // `field_get` instruction must record `struct_type =
-    // \"Box_i64\"` — not the parametric base name `Box`. The ZIR
+    // \"Box(i64)\"` — not the parametric base name `Box`. The ZIR
     // backend imports the per-instantiation ZIR file by this name,
     // and field offsets / ARC ownership decisions all key off it.
     const source =
@@ -27683,8 +27592,8 @@ test "IR field_get on parametric receiver carries per-instantiation struct_type"
             for (block.instructions) |instr| {
                 if (instr != .field_get) continue;
                 const struct_type = instr.field_get.struct_type orelse continue;
-                if (is_int and std.mem.eql(u8, struct_type, "Box_i64")) saw_int_fg = true;
-                if (is_str and std.mem.eql(u8, struct_type, "Box_String")) saw_str_fg = true;
+                if (is_int and std.mem.eql(u8, struct_type, "Box(i64)")) saw_int_fg = true;
+                if (is_str and std.mem.eql(u8, struct_type, "Box(String)")) saw_str_fg = true;
             }
         }
     }
@@ -27753,9 +27662,9 @@ test "IR builder's applied specialization table indexes by name and TypeId" {
     _ = try ir_builder.buildProgram(post_mono);
 
     // Both per-instantiation mangled names are indexed.
-    const box_i64_spec = ir_builder.appliedSpecializationByMangledName("Box_i64") orelse
+    const box_i64_spec = ir_builder.appliedSpecializationByMangledName("Box(i64)") orelse
         return error.MissingBoxI64Spec;
-    const box_str_spec = ir_builder.appliedSpecializationByMangledName("Box_String") orelse
+    const box_str_spec = ir_builder.appliedSpecializationByMangledName("Box(String)") orelse
         return error.MissingBoxStringSpec;
 
     // The two specializations carry distinct applied TypeIds and
@@ -28037,7 +27946,7 @@ test "D2: a concrete impl's vtable instance names the module its target's functi
     const cases = [_]struct { instance_name: []const u8, impl_module: []const u8, method_local_name: []const u8 }{
         .{ .instance_name = "LabelVTable_for_Foo_Bar", .impl_module = "Foo__Bar", .method_local_name = "display__label__1" },
         .{ .instance_name = "LabelVTable_for_Tool.Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "display__label__1" },
-        .{ .instance_name = "Holder_StringVTable_for_Tool.Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "held__1" },
+        .{ .instance_name = "Holder(String)VTable_for_Tool.Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "held__1" },
     };
     for (cases) |case| {
         const instance = findTypeDefByName(program, case.instance_name) orelse return error.MissingVTableInstance;
@@ -28189,7 +28098,7 @@ test "module-naming: a boxed parametric target of a dotted struct names its defi
             if (type_def.kind != .protocol_vtable_instance_def) continue;
             const inst_def = type_def.kind.protocol_vtable_instance_def;
             if (!std.mem.startsWith(u8, inst_def.target_type_name, case.target_prefix)) continue;
-            if (!std.mem.eql(u8, inst_def.protocol_name, "Probe.Holder_i64")) continue;
+            if (!std.mem.eql(u8, inst_def.protocol_name, "Probe.Holder(i64)")) continue;
             found = true;
             const impl_module = inst_def.impl_module orelse return error.TestUnexpectedResult;
             try std.testing.expectEqualStrings(case.impl_module, impl_module);
@@ -28203,7 +28112,7 @@ test "module-naming: a boxed parametric target of a dotted struct names its defi
             try std.testing.expect(method_found);
         }
         if (!found) {
-            std.debug.print("no Probe.Holder_i64 instance for target {s}\n", .{case.target_prefix});
+            std.debug.print("no Probe.Holder(i64) instance for target {s}\n", .{case.target_prefix});
             return error.MissingVTableInstance;
         }
     }
@@ -28213,7 +28122,7 @@ test "sidecar-names: a monomorphized specialization carries its generic group's 
     // A specialization is named by its mangled specialization name so its
     // symbol is distinct, but its source identity is the generic function's:
     // a crash trace through `Mapper.pick_first` at `i64` must print
-    // `Mapper.pick_first`, not `Mapper_pick_first__i64`. The specialization
+    // `Mapper.pick_first`, not `Mapper:pick_first(i64)`. The specialization
     // is emitted in its calling struct (`UseSite`), which does not declare
     // `pick_first`, so the struct it prints is its declaring struct
     // (`Mapper`), kept apart from the struct it is emitted in.
@@ -28337,7 +28246,7 @@ test "IR vtable emission survives Program.clone (deep-copy correctness)" {
 
 test "typeIdMangledName lowers protocol_constraint to its protocol bare name" {
     // The mangler joins per-instantiation argument names with `_`, so
-    // `Option(Error)` must mangle to `Option_Error`. Until 1.2.5.b
+    // `Option(Error)` must be named after the protocol. Until 1.2.5.b
     // the `.protocol_constraint` arm fell through to the `T` default,
     // which produced the wrong joined form `Option_T` and collapsed
     // every protocol-existential instantiation onto a single name.
@@ -28678,15 +28587,15 @@ test "IR emits per-instantiation TypeDef for Option(Error)-shaped applied form" 
     // The acid test: an applied form whose argument is a
     // `protocol_constraint` (the Phase 1.2 `Error` protocol) must
     // produce a per-instantiation `union_def` TypeDef named
-    // `Option_Error` whose `Some` variant carries the runtime
+    // `Option(Error)` whose `Some` variant carries the runtime
     // ProtocolBox payload. Before 1.2.5.b the filter in
     // `populateAppliedSpecializations` treated protocol_constraint as
     // unresolved-type-var and skipped the entire instantiation, so
-    // no `Option_Error` TypeDef was emitted and any field of that
+    // no `Option(Error)` TypeDef was emitted and any field of that
     // type fell back to `anytype` at the ZIR layer.
     //
     // The Zap program declares a custom protocol + impl + a struct
-    // field of type `Option(Foo)`. The IR must surface `Option_Foo`
+    // field of type `Option(Foo)`. The IR must surface `Option(Foo)`
     // as a `union_def` whose `Some` variant lowers to
     // `zap_runtime.ProtocolBox`.
     const source =
@@ -28718,8 +28627,8 @@ test "IR emits per-instantiation TypeDef for Option(Error)-shaped applied form" 
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
     // The parametric template `Option` must not appear as a runtime
-    // TypeDef — only the per-instantiation `Option_Foo` form should.
-    const option_foo = findTypeDefByName(program, "Option_Foo") orelse
+    // TypeDef — only the per-instantiation `Option(Foo)` form should.
+    const option_foo = findTypeDefByName(program, "Option(Foo)") orelse
         return error.MissingOptionFoo;
     // Option(t) is a parametric tagged union with one payload variant
     // (`Some :: t`) and one unit variant (`None`), so its per-
@@ -28743,7 +28652,7 @@ test "IR emits per-instantiation TypeDef for Option(Error)-shaped applied form" 
 test "IR renders importable payload type for Option over a plain user struct" {
     // Root-cause pin for the `Option(<user struct>)` miscompile/ICE
     // (concurrency plan item 6.2 follow-on). A parametric union
-    // specialization like `Option_Marker` lives in its own synthetic
+    // specialization like `Option(Marker)` lives in its own synthetic
     // Zig module (Step 3.6), which has NO lexical access to any other
     // Zap emission — a bare `Marker` payload identifier fails AstGen
     // with "use of undeclared identifier". The ZIR-injection pipeline
@@ -28777,7 +28686,7 @@ test "IR renders importable payload type for Option over a plain user struct" {
     var graph: *const scope_mod.ScopeGraph = undefined;
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
-    const option_marker = findTypeDefByName(program, "Option_Marker") orelse
+    const option_marker = findTypeDefByName(program, "Option(Marker)") orelse
         return error.MissingOptionMarker;
     try std.testing.expect(option_marker.kind == .union_def);
     const option_marker_def = option_marker.kind.union_def;
@@ -28790,7 +28699,7 @@ test "IR renders importable payload type for Option over a plain user struct" {
     const some_payload_type = option_marker_def.variants[some_idx].payload_type orelse
         return error.MissingSomePayloadType;
     // The payload MUST be the nominal struct reference: the typed ZIR
-    // emission resolves it inside the synthetic `Option_Marker` module
+    // emission resolves it inside the synthetic `Option(Marker)` module
     // via an `@import` instruction (file-IS-struct convention — the
     // import itself is the struct type).
     try std.testing.expect(some_payload_type == .struct_ref);
@@ -28807,7 +28716,7 @@ test "IR emits per-instantiation vtables for parametric impls" {
     // The Zap source declares a concrete protocol with a parametric
     // impl against `Tag(t)` and a use site that instantiates
     // `Tag(i64)`. The IR's `applied_specializations` table picks up
-    // the `Tag_i64` mangled name (driven by 1.2.5.b's
+    // the `Tag(i64)` mangled name (driven by 1.2.5.b's
     // `populateAppliedSpecializations` filter, which is now correct
     // for protocol_constraint-bearing applied forms). The
     // parametric-impl populator walks every applied specialization
@@ -28847,12 +28756,12 @@ test "IR emits per-instantiation vtables for parametric impls" {
     // The parametric impl must surface as a vtable instance per
     // applied target instantiation, named after the mangled
     // per-instantiation target.
-    const instance = findTypeDefByName(program, "MarkVTable_for_Tag_i64") orelse
+    const instance = findTypeDefByName(program, "MarkVTable_for_Tag(i64)") orelse
         return error.MissingMarkVTableForTagI64;
     try std.testing.expect(instance.kind == .protocol_vtable_instance_def);
     const inst_def = instance.kind.protocol_vtable_instance_def;
     try std.testing.expectEqualStrings("Mark", inst_def.protocol_name);
-    try std.testing.expectEqualStrings("Tag_i64", inst_def.target_type_name);
+    try std.testing.expectEqualStrings("Tag(i64)", inst_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), inst_def.methods.len);
     try std.testing.expectEqualStrings("label", inst_def.methods[0].method_name);
 }
@@ -28915,7 +28824,7 @@ test "P4J2: ZigType mangling reports structural budget for deep tuple graphs" {
     const deep_type = try testDeepTupleZigType(alloc, max_ir_type_walk_depth + 1);
     try std.testing.expectError(
         error.IrStructuralBudgetExceeded,
-        mangledNameForArgZigType(alloc, deep_type),
+        instanceNameForZigTypes(alloc, "Holder", &.{deep_type}),
     );
 }
 
@@ -29499,7 +29408,7 @@ test "findProtocolImplVTable resolves parametric specialization" {
     // `Tagged(i64)` produces an instance `LoggerVTable_for_Tagged_i64`.
     // The lookup must accept the mangled per-instantiation target
     // name — that's the form the construction-site lowering produces
-    // when boxing a `Tagged_i64` value.
+    // when boxing a `Tagged(i64)` value.
     const source =
         \\pub protocol Logger {
         \\  fn log(l) -> String
@@ -29525,9 +29434,9 @@ test "findProtocolImplVTable resolves parametric specialization" {
     var graph: *const scope_mod.ScopeGraph = undefined;
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
-    const vt_name = findProtocolImplVTable(&program, "Logger", "Tagged_i64") orelse
+    const vt_name = findProtocolImplVTable(&program, "Logger", "Tagged(i64)") orelse
         return error.MissingLoggerForTaggedI64;
-    try std.testing.expectEqualStrings("LoggerVTable_for_Tagged_i64", vt_name);
+    try std.testing.expectEqualStrings("LoggerVTable_for_Tagged(i64)", vt_name);
 }
 
 // ============================================================
@@ -36661,7 +36570,7 @@ test "an overload specialization's only clause keeps its atom literal check" {
     defer arena.deinit();
     var interner: *ast.StringInterner = undefined;
     const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
-    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo_colonsend____clause__0") > 0);
+    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo_colonsend____clause__0(") > 0);
 }
 
 test "a function's only clause that matches every argument lowers without a match failure" {

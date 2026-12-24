@@ -204,16 +204,19 @@ All new ids are non-exhaustive `enum(u32) { _ }`, not bare `u32`, so that an `Im
   `{protocol: ProtocolId, args: []const TypeId}` (`types.zig:275-278`). `typeStructEq` (`:693`) compares the id and
   the arguments. Display names come from a `TypeStore.protocol_display_names` table indexed by `ProtocolId`, filled
   from the graph when the checker starts. They are never compared.
-- **One injective type encoder.** `types.typeIdMangledName` stays the single encoder (it already feeds monomorphization
-  names and IR instantiation names) and is made injective:
-  - every composite carries its constructor tag and child count (`Tuple2`, `List1`, `Map2`, `Applied<n>`, `Fn<n>`,
-    `FnRaises<n>`, `Proto<n>`);
-  - every nominal leaf carries its byte length and its P1-02-A segment escaping (`ast.structSymbolPrefix`);
-  - `List` and `Map` encode their element types;
-  - floats encode their width.
+- **One injective type encoder.** `types.typeIdMangledName` is the single encoder (built with #98 and #155). A name is
+  the type as a program writes it, without the spaces (`types.type_name_spelling`): `Option([i64])`, `%{Atom=>String}`,
+  `Callable({i64},String)`, `fn!(unique [i64])->Bool`, `({:ok,i64}|{:error,String})`.
+  - Every composite has a constructor of its own, and its brackets and separators frame its parts. No declared name
+    contains these characters. So a name needs no counts and no lengths to be unique, stays readable in leak reports,
+    backend errors and symbols, and the protocol of an instance is what stands before its `(`.
+  - `List` and `Map` have their element types, integers and floats their width, and `usize` and `isize` their own names.
+  - The name of a type definition leaves out the literal tag of a tuple, because `{:ok, i64}` is a `{Atom, i64}` at run
+    time and the checker takes one for the other. A union of tagged tuples keeps the tags: its definition has a variant
+    for each. The name of a specialized function (`types.specializedFunctionName`) keeps every tag, because overloads
+    are selected by them.
 
-  A decoder exists only in tests, for the round-trip property. Any change to emitted names bumps
-  `build_cache.zig` `identity_version` from 7 to 8.
+  A decoder exists only in tests, for the round-trip property. `build_cache.zig` `identity_version` is 9 since then.
 - **Fingerprint.** The first 16 bytes of SHA-256 over the encoder's bytes, stored as `[2]u64` so 32-bit targets keep
   8-byte alignment. This is used only for runtime defense-in-depth headers (§4.9) and P0-15 descriptors. It is never a
   compile-time identity.
@@ -883,8 +886,8 @@ Expected costs:
   `addType`; F9 records the scaling question for CD-20.
 - **Conformance.** Linear in method clauses (297 in lib and test today).
 - **The verifier.** One linear walk at each of its two wiring points.
-- **Names.** The injective encoder adds a tag and a count per composite and a length per nominal leaf, and lists and maps
-  gain their element encodings. Symbol bytes grow; `artifact_size_bytes` is measured.
+- **Names.** The injective encoder frames composites with brackets, and lists and maps gain their element types. Symbol
+  bytes grow; `artifact_size_bytes` is measured.
 - **Runtime.**
   - Static dispatch is unchanged: a direct call to the witness, the same machine code as today's `Target.method`,
     except for symbol names.
@@ -993,6 +996,8 @@ CP11 cannot claim the performance gate until the W0 baselines are captured (F11)
   fixes that as a side effect, and P0-05 claims no more than the protocol paths. `ir.mangledNameForArgZigType`
   (`ir.zig:590-670`) is a second, ZigType-based mangler "kept aligned" by hand. P0-05 removes its protocol uses. Its
   remaining uses belong to P1-02-A RESIDUAL-01/03.
+  *Done with #98 and #155:* the second mangler is gone; `ir.instanceNameForZigTypes` names what an impl's source spells,
+  with the same functions.
 - **F2.** `structToImportName` and several emitters use 256-byte stack buffers and fall back to the original name on
   overflow (`zir_builder.zig:3238`, `:3332`, `:4223-4226`). This is P1-02-A RESIDUAL-03's long-name fixtures.
 - **F3.** The P1-02-A emission barrier reports `DuplicateNativeSymbol` through `std.debug.print`, with no span

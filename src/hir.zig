@@ -60,7 +60,7 @@ pub const ProtocolInfo = struct {
 /// `<Instantiation>VTable_for_<Target>` instance whose adapters call
 /// the specialized method symbols recorded here.
 pub const BoxedImplSpec = struct {
-    /// Mangled per-instantiation protocol name (`Enumerable_i64`) —
+    /// Mangled per-instantiation protocol name (`Enumerable(i64)`) —
     /// the `.protocol_box` vtable-family key construction and dispatch
     /// sites carry.
     protocol_instantiation: []const u8,
@@ -91,8 +91,8 @@ pub const BoxedImplMethodSpec = struct {
     impl_module: []const u8,
     /// The specialized method's published local symbol inside
     /// `impl_module`'s file: the specialization-mangled group name packed
-    /// by `ir.qualifiedFunctionSymbol` (`List:next__i64` at arity 1 is
-    /// `List_colonnext____i64__1`), exactly as the IR names the group.
+    /// by `ir.qualifiedFunctionSymbol` (`List:next(i64)` at arity 1 is
+    /// `List_colonnext(i64)__1`), exactly as the IR names the group.
     local_symbol: []const u8,
     /// The specialized method's concrete return TypeId — the impl
     /// side of the adapter's return-bridging comparison.
@@ -140,7 +140,7 @@ pub const FunctionGroup = struct {
     /// byte-for-byte as today.
     reclamation_model: ?ReclamationModel = null,
     /// The source function name of a group the monomorphizer derived from
-    /// another group — a type specialization (`Mapper_pick_first__i64`) or a
+    /// another group — a type specialization (`Mapper:pick_first(i64)`) or a
     /// memory-model clone (`worker__mm_bulk_or_never`): the origin group's
     /// source name (`pick_first`, `worker`), which crash traces and the
     /// symbol sidecar print. `name` stays the derived name, which the group's
@@ -11221,9 +11221,9 @@ pub const HirBuilder = struct {
             // get (search for `expected_field_type` in the struct-
             // literal lowering); it lets a default expression like
             // `Option.None` lower as the right parametric variant
-            // construction (`union_init(Option_Error, .None, ...)`)
+            // construction (`union_init(Option(Error), .None, ...)`)
             // instead of a bare `enum_literal` whose type Sema later
-            // rejects against the field's `Option_Error` slot. The
+            // rejects against the field's `Option(Error)` slot. The
             // pub error `cause :: Option(Error) = Option.None` desugar
             // depends on this propagation to type-check.
             const apply_expected = declared_field.type_id != types_mod.TypeStore.UNKNOWN;
@@ -11803,10 +11803,7 @@ pub const HirBuilder = struct {
         if (expected_kind != .union_type) return false;
         // Only unions whose EVERY member is a tagged tuple participate —
         // mixed unions keep their existing (optional / erased) lowering.
-        for (expected_kind.union_type.members) |member_id| {
-            const member = self.type_store.getType(member_id);
-            if (member != .tuple or member.tuple.tag == null) return false;
-        }
+        if (!self.type_store.areTaggedTuples(expected_kind.union_type.members)) return false;
         const mut: *Expr = @constCast(expr);
         switch (expr.kind) {
             .tuple_init => |elements| {
