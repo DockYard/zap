@@ -12,8 +12,8 @@ const builtin = @import("builtin");
 const ir = @import("ir.zig");
 const ast = @import("ast.zig");
 const env = @import("env.zig");
-const glob = @import("glob.zig");
 const build_cache = @import("build_cache.zig");
+const build_inputs = @import("build_inputs.zig");
 const test_allocation_probe = @import("test_allocation_probe.zig");
 const test_child_process = @import("test_child_process.zig");
 const binary_utf8 = @import("zap_binary_utf8");
@@ -1508,47 +1508,12 @@ pub const CapabilitySet = struct {
 // Dependencies
 // ============================================================
 
-pub const CtDependency = union(enum) {
-    file: struct {
-        path: []const u8,
-        content_hash: u64,
-    },
-    env_var: struct {
-        name: []const u8,
-        value_hash: u64,
-        present: bool,
-    },
-    glob: struct {
-        pattern: []const u8,
-        result_hash: u64,
-    },
-    reflected_struct: struct {
-        struct_name: []const u8,
-        interface_hash: u64,
-    },
-    reflected_source: struct {
-        paths: []const []const u8,
-        graph_hash: u64,
-    },
-
-    /// Deep-copy this dependency into allocator-owned storage. The returned
-    /// dependency must be released with `deinitOwned`.
-    pub fn cloneOwned(self: CtDependency, alloc: std.mem.Allocator) !CtDependency {
-        return cloneDependency(alloc, self);
-    }
-
-    /// Free payload storage owned by a cloned or cached dependency.
-    pub fn deinitOwned(self: CtDependency, alloc: std.mem.Allocator) void {
-        deinitCachedDependency(alloc, self);
-    }
-};
+/// What an evaluation has read, or has seen of the program by reflection.
+pub const CtDependency = build_inputs.Dependency;
 
 /// Errors that mean persistent dependency validation could not complete.
 pub const DependencyValidationError =
-    std.Io.Dir.ReadFileAllocError ||
-    std.Io.Dir.AccessError ||
-    std.Io.Dir.OpenError ||
-    std.Io.Dir.Iterator.Error ||
+    build_inputs.Reader.TakeOverError ||
     SourcePathCanonicalizationError ||
     ValueTraversalError;
 
@@ -1566,10 +1531,7 @@ pub const CtEvalResult = struct {
     /// `Interpreter.evalAndExport` or `PersistentCache.load`.
     pub fn deinit(self: CtEvalResult, alloc: std.mem.Allocator) void {
         deinitConstValue(alloc, self.value);
-        for (self.dependencies) |dependency| {
-            dependency.deinitOwned(alloc);
-        }
-        alloc.free(self.dependencies);
+        build_inputs.deinitDependencies(alloc, self.dependencies);
     }
 };
 
@@ -1625,110 +1587,8 @@ fn initConstFieldValues(fields: []ConstValue.ConstFieldValue) void {
     }
 }
 
-fn deinitCachedDependency(alloc: std.mem.Allocator, dependency: CtDependency) void {
-    switch (dependency) {
-        .file => |file| alloc.free(file.path),
-        .env_var => |env_var| alloc.free(env_var.name),
-        .glob => |glob_dep| alloc.free(glob_dep.pattern),
-        .reflected_struct => |reflected_struct| alloc.free(reflected_struct.struct_name),
-        .reflected_source => |reflected_source| {
-            for (reflected_source.paths) |path| alloc.free(path);
-            alloc.free(reflected_source.paths);
-        },
-    }
-}
-
-fn deinitLiveDependency(alloc: std.mem.Allocator, dependency: CtDependency) void {
-    switch (dependency) {
-        .reflected_struct => |reflected_struct| alloc.free(reflected_struct.struct_name),
-        .reflected_source => |reflected_source| alloc.free(reflected_source.paths),
-        .file, .env_var, .glob => {},
-    }
-}
-
-fn clearLiveDependencies(alloc: std.mem.Allocator, dependencies: *std.ArrayListUnmanaged(CtDependency)) void {
-    for (dependencies.items) |dependency| {
-        deinitLiveDependency(alloc, dependency);
-    }
-    dependencies.clearRetainingCapacity();
-}
-
-fn deinitLiveDependencies(alloc: std.mem.Allocator, dependencies: *std.ArrayListUnmanaged(CtDependency)) void {
-    for (dependencies.items) |dependency| {
-        deinitLiveDependency(alloc, dependency);
-    }
-    dependencies.deinit(alloc);
-    dependencies.* = .empty;
-}
-
 fn deinitCachedEvalResult(alloc: std.mem.Allocator, result: CtEvalResult) void {
     result.deinit(alloc);
-}
-
-fn cloneDependency(alloc: std.mem.Allocator, dep: CtDependency) !CtDependency {
-    return switch (dep) {
-        .file => |f| .{ .file = .{
-            .path = try alloc.dupe(u8, f.path),
-            .content_hash = f.content_hash,
-        } },
-        .env_var => |ev| .{ .env_var = .{
-            .name = try alloc.dupe(u8, ev.name),
-            .value_hash = ev.value_hash,
-            .present = ev.present,
-        } },
-        .glob => |g| .{ .glob = .{
-            .pattern = try alloc.dupe(u8, g.pattern),
-            .result_hash = g.result_hash,
-        } },
-        .reflected_struct => |rm| .{ .reflected_struct = .{
-            .struct_name = try alloc.dupe(u8, rm.struct_name),
-            .interface_hash = rm.interface_hash,
-        } },
-        .reflected_source => |rs| blk: {
-            const paths = try alloc.alloc([]const u8, rs.paths.len);
-            var path_count: usize = 0;
-            errdefer {
-                for (paths[0..path_count]) |path| {
-                    alloc.free(path);
-                }
-                alloc.free(paths);
-            }
-            for (rs.paths, 0..) |path, i| {
-                paths[i] = try alloc.dupe(u8, path);
-                path_count += 1;
-            }
-            break :blk .{ .reflected_source = .{
-                .paths = paths,
-                .graph_hash = rs.graph_hash,
-            } };
-        },
-    };
-}
-
-fn cloneDependencies(alloc: std.mem.Allocator, deps: []const CtDependency) ![]const CtDependency {
-    const cloned = try alloc.alloc(CtDependency, deps.len);
-    var cloned_count: usize = 0;
-    errdefer {
-        for (cloned[0..cloned_count]) |dependency| {
-            deinitCachedDependency(alloc, dependency);
-        }
-        alloc.free(cloned);
-    }
-    for (deps, 0..) |dep, i| {
-        cloned[i] = try cloneDependency(alloc, dep);
-        cloned_count += 1;
-    }
-    return cloned;
-}
-
-fn hashGlobMatches(matches: []const []const u8) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    for (matches) |matched_path| {
-        const path_len: u64 = @intCast(matched_path.len);
-        hasher.update(std.mem.asBytes(&path_len));
-        hasher.update(matched_path);
-    }
-    return hasher.final();
 }
 
 // ============================================================
@@ -2545,7 +2405,13 @@ pub const Interpreter = struct {
     allocation_store: AllocationStore,
     persistent_cache: ?PersistentCache = null,
     capabilities: CapabilitySet,
+    /// What the evaluations since `evalAndExport` depend on. The strings
+    /// belong to `inputs`.
     dependencies: std.ArrayListUnmanaged(CtDependency),
+    /// The build that this evaluation is part of, if there is one: files are
+    /// read through its reader, which also records what is read.
+    build_reader: ?*build_inputs.Reader = null,
+    own_reader: build_inputs.Reader,
     call_stack: std.ArrayListUnmanaged(CtfeFrame),
     errors: std.ArrayListUnmanaged(CtfeError),
     memo_cache: std.AutoHashMapUnmanaged(CacheKey, CtValue),
@@ -2571,6 +2437,7 @@ pub const Interpreter = struct {
             .const_expr_depth = 0,
             .capabilities = CapabilitySet.pure_only,
             .dependencies = .empty,
+            .own_reader = .initUnkept(allocator, std.Options.debug_io),
             .call_stack = .empty,
             .errors = .empty,
             .memo_cache = .empty,
@@ -2591,12 +2458,17 @@ pub const Interpreter = struct {
 
     pub fn deinit(self: *Interpreter) void {
         self.function_by_name.deinit(self.allocator);
-        deinitLiveDependencies(self.allocator, &self.dependencies);
+        self.dependencies.deinit(self.allocator);
+        self.own_reader.deinit();
         self.call_stack.deinit(self.allocator);
         deinitCtfeErrorEntries(self.allocator, self.errors.items);
         self.errors.deinit(self.allocator);
         deinitMemoCache(self.allocator, &self.memo_cache);
         self.allocation_store.deinit(self.allocator);
+    }
+
+    fn inputs(self: *Interpreter) *build_inputs.Reader {
+        return self.build_reader orelse &self.own_reader;
     }
 
     /// Evaluate a function by ID with given arguments.
@@ -2647,7 +2519,7 @@ pub const Interpreter = struct {
                 const maybe_cached_result = pc.load(self.allocator, pk) catch |err| return self.persistentCacheLoadFailure(err);
                 if (maybe_cached_result) |cached_result| {
                     defer deinitCachedEvalResult(self.allocator, cached_result);
-                    const dependencies_valid = PersistentCache.validateDependencies(self.allocator, cached_result.dependencies, self.scope_graph, self.interner) catch |err| switch (err) {
+                    const dependencies_valid = PersistentCache.validateDependencies(self.allocator, self.inputs(), cached_result.dependencies, self.scope_graph, self.interner) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.ValueTraversalDepthExceeded,
                         error.ValueTraversalBudgetExceeded,
@@ -2658,6 +2530,8 @@ pub const Interpreter = struct {
                         },
                     };
                     if (dependencies_valid) {
+                        // Whoever uses the result depends on them as well.
+                        for (cached_result.dependencies) |dependency| try self.recordDependency(dependency);
                         const imported = importConstValue(self.allocator, cached_result.value) catch |err| return self.traversalFailure(err);
                         defer deinitOwnedCtValue(self.allocator, imported);
                         return try self.putMemoizedCtValue(cache_key, imported);
@@ -2754,7 +2628,7 @@ pub const Interpreter = struct {
         caps: CapabilitySet,
     ) CtfeInterpretError!CtEvalResult {
         self.capabilities = caps;
-        clearLiveDependencies(self.allocator, &self.dependencies);
+        self.dependencies.clearRetainingCapacity();
         self.steps_remaining = self.step_budget;
 
         // Import ConstValue args to CtValue
@@ -2776,10 +2650,10 @@ pub const Interpreter = struct {
             error.CannotExport => return error.CtfeFailure,
         };
         errdefer deinitConstValue(self.allocator, exported);
-        const dependencies = cloneDependencies(self.allocator, self.dependencies.items) catch return error.OutOfMemory;
+        const dependencies = build_inputs.cloneDependencies(self.allocator, self.dependencies.items) catch return error.OutOfMemory;
         errdefer {
             for (dependencies) |dependency| {
-                deinitCachedDependency(self.allocator, dependency);
+                dependency.deinitOwned(self.allocator);
             }
             self.allocator.free(dependencies);
         }
@@ -4751,30 +4625,18 @@ pub const Interpreter = struct {
             },
         };
 
-        // Read the file
-        const content = std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, path, self.allocator, .limited(10 * 1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => {
-                // Record dependency on absent file
-                try self.recordDependency(.{
-                    .file = .{ .path = path, .content_hash = 0 },
-                });
-                return .nil;
-            },
+        const reader = self.inputs();
+        const read_content = reader.readFileAtCompileTime(path, .limited(10 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => null,
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 try self.emitErrorFmt(.host_io_failure, "File.read failed for `{s}`: {s}", .{ path, @errorName(err) });
                 return error.CtfeFailure;
             },
         };
-        errdefer self.allocator.free(content);
-
-        // Record dependency with content hash
-        const content_hash = std.hash.Wyhash.hash(0, content);
-        try self.recordDependency(.{
-            .file = .{ .path = path, .content_hash = content_hash },
-        });
-
-        return .{ .string = content };
+        try self.recordDependency((try reader.fileDependency(path)).?);
+        const content = read_content orelse return .nil;
+        return .{ .string = try self.allocator.dupe(u8, content) };
     }
 
     fn builtinPrimitiveGlob(self: *Interpreter, args: []const CtValue) CtfeInterpretError!CtValue {
@@ -4796,29 +4658,27 @@ pub const Interpreter = struct {
             },
         };
 
-        const matches = glob.collect(self.allocator, std.Options.debug_io, pattern, .{}) catch |err| switch (err) {
+        const matches = self.inputs().matchAtCompileTime(pattern) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 try self.emitErrorFmt(.host_io_failure, ":zig.Prim.glob failed for `{s}`: {s}", .{ pattern, @errorName(err) });
                 return error.CtfeFailure;
             },
         };
-        errdefer glob.freeMatches(self.allocator, matches);
-        const result_items = self.allocator.alloc(CtValue, matches.len) catch return error.OutOfMemory;
-        errdefer self.allocator.free(result_items);
-        for (matches, 0..) |matched_path, index| {
-            result_items[index] = .{ .string = matched_path };
+        try self.recordDependency(.ofMatches(pattern, matches));
+
+        const result_items = try self.allocator.alloc(CtValue, matches.len);
+        var item_count: usize = 0;
+        errdefer {
+            for (result_items[0..item_count]) |item| self.allocator.free(item.string);
+            self.allocator.free(result_items);
+        }
+        for (matches) |matched_path| {
+            result_items[item_count] = .{ .string = try self.allocator.dupe(u8, matched_path) };
+            item_count += 1;
         }
 
-        try self.recordDependency(.{
-            .glob = .{
-                .pattern = pattern,
-                .result_hash = hashGlobMatches(matches),
-            },
-        });
-
         const alloc_id = try self.allocation_store.alloc(self.allocator, .list, self.currentFunctionId());
-        self.allocator.free(matches);
         return .{ .list = .{ .alloc_id = alloc_id, .elems = result_items } };
     }
 
@@ -4841,24 +4701,10 @@ pub const Interpreter = struct {
             },
         };
 
-        // Read the env var
-        const value: ?[]const u8 = env.getenvRuntime(name);
-
-        if (value) |v| {
-            const val_copy = self.allocator.dupe(u8, v) catch return error.OutOfMemory;
-            errdefer self.allocator.free(val_copy);
-            const value_hash = std.hash.Wyhash.hash(0, v);
-            try self.recordDependency(.{
-                .env_var = .{ .name = name, .value_hash = value_hash, .present = true },
-            });
-            return .{ .string = val_copy };
-        } else {
-            // Record dependency on absent env var
-            try self.recordDependency(.{
-                .env_var = .{ .name = name, .value_hash = 0, .present = false },
-            });
-            return .nil;
-        }
+        const value = try self.inputs().variableAtCompileTime(name);
+        try self.recordDependency(.ofVariable(name, value));
+        const present_value = value orelse return .nil;
+        return .{ .string = try self.allocator.dupe(u8, present_value) };
     }
 
     fn builtinGetBuildOpt(self: *Interpreter, args: []const CtValue) CtfeInterpretError!CtValue {
@@ -4910,8 +4756,7 @@ pub const Interpreter = struct {
         };
 
         const path_filter = try self.extractPathFilter(args[0]);
-        var path_filter_transferred = false;
-        errdefer if (!path_filter_transferred) self.allocator.free(path_filter);
+        defer self.allocator.free(path_filter);
 
         const graph_hash = computeSourceReflectionHash(self.allocator, graph, interner, path_filter) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -4920,13 +4765,12 @@ pub const Interpreter = struct {
                 return error.CtfeFailure;
             },
         };
-        try self.dependencies.append(self.allocator, .{
+        try self.recordDependency(.{
             .reflected_source = .{
                 .paths = path_filter,
                 .graph_hash = graph_hash,
             },
         });
-        path_filter_transferred = true;
 
         var result_list: std.ArrayListUnmanaged(CtValue) = .empty;
         errdefer {
@@ -5592,7 +5436,8 @@ pub const Interpreter = struct {
     }
 
     fn recordDependency(self: *Interpreter, dependency: CtDependency) CtfeInterpretError!void {
-        try self.dependencies.append(self.allocator, dependency);
+        const owned_dependency = try dependency.cloneOwned(self.inputs().arena.allocator());
+        try build_inputs.appendDependency(self.allocator, &self.dependencies, owned_dependency);
     }
 
     fn recordReflectedStructDependency(
@@ -5600,11 +5445,9 @@ pub const Interpreter = struct {
         struct_name: []const u8,
         interface_hash: u64,
     ) CtfeInterpretError!void {
-        const owned_struct_name = self.allocator.dupe(u8, struct_name) catch return error.OutOfMemory;
-        errdefer self.allocator.free(owned_struct_name);
-        try self.dependencies.append(self.allocator, .{
+        try self.recordDependency(.{
             .reflected_struct = .{
-                .struct_name = owned_struct_name,
+                .struct_name = struct_name,
                 .interface_hash = interface_hash,
             },
         });
@@ -6989,12 +6832,14 @@ pub fn evaluateComputedAttributes(
     interner: *const ast.StringInterner,
     cache_dir: ?[]const u8,
     compile_options_hash: u64,
+    build_reader: ?*build_inputs.Reader,
 ) EvalAttrError!EvalAttrResult {
     var interp = try Interpreter.init(alloc, program);
     defer interp.deinit();
     interp.scope_graph = graph;
     interp.interner = interner;
     interp.compile_options_hash = compile_options_hash;
+    interp.build_reader = build_reader;
     if (!try enableComputedAttributePersistentCache(&interp, cache_dir)) {
         return finishEvalAttrResult(alloc, &interp, 0, 0);
     }
@@ -7085,12 +6930,14 @@ pub fn evaluateStructAttributesInOrder(
     struct_order: []const []const u8,
     cache_dir: ?[]const u8,
     compile_options_hash: u64,
+    build_reader: ?*build_inputs.Reader,
 ) EvalAttrError!EvalAttrResult {
     var interp = try Interpreter.init(alloc, program);
     defer interp.deinit();
     interp.scope_graph = graph;
     interp.interner = interner;
     interp.compile_options_hash = compile_options_hash;
+    interp.build_reader = build_reader;
     if (!try enableComputedAttributePersistentCache(&interp, cache_dir)) {
         return finishEvalAttrResult(alloc, &interp, 0, 0);
     }
@@ -7158,12 +7005,14 @@ pub fn evaluateComputedAttributesForStruct(
     struct_name: []const u8,
     cache_dir: ?[]const u8,
     compile_options_hash: u64,
+    build_reader: ?*build_inputs.Reader,
 ) EvalAttrError!EvalAttrResult {
     var interp = try Interpreter.init(alloc, program);
     defer interp.deinit();
     interp.scope_graph = graph;
     interp.interner = interner;
     interp.compile_options_hash = compile_options_hash;
+    interp.build_reader = build_reader;
     if (!try enableComputedAttributePersistentCache(&interp, cache_dir)) {
         return finishEvalAttrResult(alloc, &interp, 0, 0);
     }
@@ -8023,7 +7872,7 @@ test "P4J2: computed attribute export releases temporary aggregate value" {
         .value = &list_expr,
     });
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
     defer deinitClonedCtfeErrors(alloc, result.errors);
 
     try testing.expectEqual(@as(u32, 1), result.evaluated);
@@ -8150,7 +7999,7 @@ pub const PersistentCache = struct {
         hasher.update(std.mem.asBytes(&args_hash));
         hasher.update(&[_]u8{capability_flags});
         hasher.update(std.mem.asBytes(&options_hash));
-        hasher.update("ctfe_v2"); // schema version
+        hasher.update("ctfe_v3"); // schema version
         return hasher.final();
     }
 
@@ -8247,46 +8096,19 @@ pub const PersistentCache = struct {
         }
     };
 
-    fn readFileDependencyContent(alloc: std.mem.Allocator, path: []const u8) DependencyValidationError!?[]u8 {
-        return std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, path, alloc, .limited(10 * 1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound,
-            error.NotDir,
-            error.IsDir,
-            => return null,
-            else => |validation_err| return validation_err,
-        };
-    }
-
-    /// Validate that all dependencies in a cached result are still current.
+    /// Validate that all dependencies of a cached result are still current. If
+    /// so, whatever uses the result takes over the ones on the outside world:
+    /// they become dependencies of the build that `inputs` reads for.
     pub fn validateDependencies(
         alloc: std.mem.Allocator,
+        inputs: *build_inputs.Reader,
         deps: []const CtDependency,
         graph: ?*const scope.ScopeGraph,
         interner: ?*const ast.StringInterner,
     ) DependencyValidationError!bool {
         for (deps) |dep| {
             switch (dep) {
-                .file => |f| {
-                    const content = (try readFileDependencyContent(alloc, f.path)) orelse return false;
-                    defer alloc.free(content);
-                    const current_hash = std.hash.Wyhash.hash(0, content);
-                    if (current_hash != f.content_hash) return false;
-                },
-                .env_var => |ev| {
-                    const current = env.getenvRuntime(ev.name);
-                    if (ev.present and current == null) return false;
-                    if (!ev.present and current != null) return false;
-                    if (current) |v| {
-                        const current_hash = std.hash.Wyhash.hash(0, v);
-                        if (current_hash != ev.value_hash) return false;
-                    }
-                },
-                .glob => |g| {
-                    const matches = try glob.collect(alloc, std.Options.debug_io, g.pattern, .{});
-                    defer glob.freeMatches(alloc, matches);
-                    const current_hash = hashGlobMatches(matches);
-                    if (current_hash != g.result_hash) return false;
-                },
+                .file, .directory, .env_var, .glob => {},
                 .reflected_struct => |rm| {
                     const current_graph = graph orelse return false;
                     const current_interner = interner orelse return false;
@@ -8307,7 +8129,7 @@ pub const PersistentCache = struct {
                 },
             }
         }
-        return true;
+        return inputs.takeOverAtCompileTime(deps);
     }
 };
 
@@ -8324,148 +8146,6 @@ const CONST_TAG_LIST: u8 = 9;
 const CONST_TAG_MAP: u8 = 10;
 const CONST_TAG_STRUCT: u8 = 11;
 const CONST_TAG_WIDE_INT: u8 = 12;
-
-// Dependency serialization tags
-const DEP_TAG_FILE: u8 = 1;
-const DEP_TAG_ENV_VAR: u8 = 2;
-const DEP_TAG_REFLECTED_STRUCT: u8 = 3;
-const DEP_TAG_REFLECTED_SOURCE: u8 = 4;
-const DEP_TAG_GLOB: u8 = 5;
-
-fn serializeDependencyInto(alloc: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), dep: CtDependency) !void {
-    switch (dep) {
-        .file => |f| {
-            try buf.append(alloc, DEP_TAG_FILE);
-            const path_len: u32 = @intCast(f.path.len);
-            try buf.appendSlice(alloc, std.mem.asBytes(&path_len));
-            try buf.appendSlice(alloc, f.path);
-            try buf.appendSlice(alloc, std.mem.asBytes(&f.content_hash));
-        },
-        .env_var => |ev| {
-            try buf.append(alloc, DEP_TAG_ENV_VAR);
-            const name_len: u32 = @intCast(ev.name.len);
-            try buf.appendSlice(alloc, std.mem.asBytes(&name_len));
-            try buf.appendSlice(alloc, ev.name);
-            try buf.appendSlice(alloc, std.mem.asBytes(&ev.value_hash));
-            try buf.append(alloc, @intFromBool(ev.present));
-        },
-        .glob => |g| {
-            try buf.append(alloc, DEP_TAG_GLOB);
-            const pattern_len: u32 = @intCast(g.pattern.len);
-            try buf.appendSlice(alloc, std.mem.asBytes(&pattern_len));
-            try buf.appendSlice(alloc, g.pattern);
-            try buf.appendSlice(alloc, std.mem.asBytes(&g.result_hash));
-        },
-        .reflected_struct => |rm| {
-            try buf.append(alloc, DEP_TAG_REFLECTED_STRUCT);
-            const name_len: u32 = @intCast(rm.struct_name.len);
-            try buf.appendSlice(alloc, std.mem.asBytes(&name_len));
-            try buf.appendSlice(alloc, rm.struct_name);
-            try buf.appendSlice(alloc, std.mem.asBytes(&rm.interface_hash));
-        },
-        .reflected_source => |rs| {
-            try buf.append(alloc, DEP_TAG_REFLECTED_SOURCE);
-            const path_count: u32 = @intCast(rs.paths.len);
-            try buf.appendSlice(alloc, std.mem.asBytes(&path_count));
-            for (rs.paths) |path| {
-                const path_len: u32 = @intCast(path.len);
-                try buf.appendSlice(alloc, std.mem.asBytes(&path_len));
-                try buf.appendSlice(alloc, path);
-            }
-            try buf.appendSlice(alloc, std.mem.asBytes(&rs.graph_hash));
-        },
-    }
-}
-
-fn deserializeDependency(alloc: std.mem.Allocator, data: []const u8, pos: *usize) SerializeError!CtDependency {
-    if (pos.* >= data.len) return error.UnexpectedEndOfData;
-    const tag = data[pos.*];
-    pos.* += 1;
-
-    return switch (tag) {
-        DEP_TAG_FILE => {
-            if (pos.* + 4 > data.len) return error.UnexpectedEndOfData;
-            const path_len = std.mem.readInt(u32, data[pos.*..][0..4], .little);
-            pos.* += 4;
-            if (pos.* + path_len > data.len) return error.UnexpectedEndOfData;
-            const path = try alloc.dupe(u8, data[pos.*..][0..path_len]);
-            errdefer alloc.free(path);
-            pos.* += path_len;
-            if (pos.* + 8 > data.len) return error.UnexpectedEndOfData;
-            const content_hash = std.mem.readInt(u64, data[pos.*..][0..8], .little);
-            pos.* += 8;
-            return .{ .file = .{ .path = path, .content_hash = content_hash } };
-        },
-        DEP_TAG_ENV_VAR => {
-            if (pos.* + 4 > data.len) return error.UnexpectedEndOfData;
-            const name_len = std.mem.readInt(u32, data[pos.*..][0..4], .little);
-            pos.* += 4;
-            if (pos.* + name_len > data.len) return error.UnexpectedEndOfData;
-            const name = try alloc.dupe(u8, data[pos.*..][0..name_len]);
-            errdefer alloc.free(name);
-            pos.* += name_len;
-            if (pos.* + 9 > data.len) return error.UnexpectedEndOfData;
-            const value_hash = std.mem.readInt(u64, data[pos.*..][0..8], .little);
-            pos.* += 8;
-            const present = data[pos.*] != 0;
-            pos.* += 1;
-            return .{ .env_var = .{ .name = name, .value_hash = value_hash, .present = present } };
-        },
-        DEP_TAG_GLOB => {
-            if (pos.* + 4 > data.len) return error.UnexpectedEndOfData;
-            const pattern_len = std.mem.readInt(u32, data[pos.*..][0..4], .little);
-            pos.* += 4;
-            if (pos.* + pattern_len > data.len) return error.UnexpectedEndOfData;
-            const pattern = try alloc.dupe(u8, data[pos.*..][0..pattern_len]);
-            errdefer alloc.free(pattern);
-            pos.* += pattern_len;
-            if (pos.* + 8 > data.len) return error.UnexpectedEndOfData;
-            const result_hash = std.mem.readInt(u64, data[pos.*..][0..8], .little);
-            pos.* += 8;
-            return .{ .glob = .{ .pattern = pattern, .result_hash = result_hash } };
-        },
-        DEP_TAG_REFLECTED_STRUCT => {
-            if (pos.* + 4 > data.len) return error.UnexpectedEndOfData;
-            const name_len = std.mem.readInt(u32, data[pos.*..][0..4], .little);
-            pos.* += 4;
-            if (pos.* + name_len > data.len) return error.UnexpectedEndOfData;
-            const struct_name = try alloc.dupe(u8, data[pos.*..][0..name_len]);
-            errdefer alloc.free(struct_name);
-            pos.* += name_len;
-            if (pos.* + 8 > data.len) return error.UnexpectedEndOfData;
-            const interface_hash = std.mem.readInt(u64, data[pos.*..][0..8], .little);
-            pos.* += 8;
-            return .{ .reflected_struct = .{ .struct_name = struct_name, .interface_hash = interface_hash } };
-        },
-        DEP_TAG_REFLECTED_SOURCE => {
-            if (pos.* + 4 > data.len) return error.UnexpectedEndOfData;
-            const path_count = std.mem.readInt(u32, data[pos.*..][0..4], .little);
-            pos.* += 4;
-            const paths = try alloc.alloc([]const u8, path_count);
-            var initialized_path_count: usize = 0;
-            errdefer {
-                for (paths[0..initialized_path_count]) |path| {
-                    alloc.free(path);
-                }
-                alloc.free(paths);
-            }
-            for (paths) |*path_slot| {
-                if (pos.* + 4 > data.len) return error.UnexpectedEndOfData;
-                const path_len = std.mem.readInt(u32, data[pos.*..][0..4], .little);
-                pos.* += 4;
-                if (pos.* + path_len > data.len) return error.UnexpectedEndOfData;
-                path_slot.* = try alloc.dupe(u8, data[pos.*..][0..path_len]);
-                initialized_path_count += 1;
-                pos.* += path_len;
-            }
-            if (pos.* + 8 > data.len) return error.UnexpectedEndOfData;
-            const graph_hash = std.mem.readInt(u64, data[pos.*..][0..8], .little);
-            pos.* += 8;
-            return .{ .reflected_source = .{ .paths = paths, .graph_hash = graph_hash } };
-        },
-        else => return error.UnexpectedEndOfData,
-    };
-}
 
 fn appendSerializedLength(alloc: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), len: usize) SerializeError!void {
     if (len > std.math.maxInt(u32)) return error.ValueTraversalBudgetExceeded;
@@ -8831,24 +8511,22 @@ fn serializeResult(alloc: std.mem.Allocator, result: CtEvalResult) SerializeErro
     errdefer buf.deinit(alloc);
     // Magic + version
     try buf.appendSlice(alloc, "CTFE");
-    try buf.append(alloc, 2); // version 2: full dependency serialization
+    try buf.append(alloc, 3); // version 3: dependencies as `writeDependencies` writes them
     // Value
     try serializeConstValueInto(alloc, &buf, result.value);
     // Result hash
     try buf.appendSlice(alloc, std.mem.asBytes(&result.result_hash));
     // Dependencies
-    const dep_count: u32 = @intCast(result.dependencies.len);
-    try buf.appendSlice(alloc, std.mem.asBytes(&dep_count));
-    for (result.dependencies) |dep| {
-        try serializeDependencyInto(alloc, &buf, dep);
-    }
-    return buf.toOwnedSlice(alloc);
+    var writer: std.Io.Writer.Allocating = .fromArrayList(alloc, &buf);
+    errdefer writer.deinit();
+    build_inputs.writeDependencies(result.dependencies, &writer.writer) catch return error.OutOfMemory;
+    return writer.toOwnedSlice();
 }
 
 fn deserializeResult(alloc: std.mem.Allocator, data: []const u8) DeserializeError!CtEvalResult {
     if (data.len < 5) return error.UnexpectedEndOfData;
     if (!std.mem.eql(u8, data[0..4], "CTFE")) return error.UnexpectedEndOfData;
-    if (data[4] != 2) return error.UnexpectedEndOfData; // version 2
+    if (data[4] != 3) return error.UnexpectedEndOfData; // version 3
     var pos: usize = 5;
     const value = try deserializeConstValue(alloc, data, &pos);
     errdefer deinitConstValue(alloc, value);
@@ -8856,25 +8534,16 @@ fn deserializeResult(alloc: std.mem.Allocator, data: []const u8) DeserializeErro
     const result_hash = std.mem.readInt(u64, data[pos..][0..8], .little);
     pos += 8;
     // Dependencies
-    if (pos + 4 > data.len) return error.UnexpectedEndOfData;
-    const dep_count = std.mem.readInt(u32, data[pos..][0..4], .little);
-    pos += 4;
-    const deps = try alloc.alloc(CtDependency, dep_count);
-    var initialized_dep_count: usize = 0;
-    errdefer {
-        for (deps[0..initialized_dep_count]) |dependency| {
-            deinitCachedDependency(alloc, dependency);
-        }
-        alloc.free(deps);
-    }
-    for (0..dep_count) |i| {
-        deps[i] = try deserializeDependency(alloc, data, &pos);
-        initialized_dep_count += 1;
-    }
-    if (pos != data.len) return error.TrailingData;
+    var reader: std.Io.Reader = .fixed(data[pos..]);
+    const dependencies = build_inputs.readDependencies(alloc, &reader) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDependency => return error.UnexpectedEndOfData,
+    };
+    errdefer build_inputs.deinitDependencies(alloc, dependencies);
+    if (reader.seek != reader.end) return error.TrailingData;
     return .{
         .value = value,
-        .dependencies = deps,
+        .dependencies = dependencies,
         .result_hash = result_hash,
     };
 }
@@ -11501,14 +11170,14 @@ test "computed attribute cache setup reports mkdir host I/O failure" {
     var graph = try scope.ScopeGraph.init(alloc);
     var interner = ast.StringInterner.init(alloc);
 
-    const all_result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, blocked_cache_dir, 0);
+    const all_result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, blocked_cache_dir, 0, null);
     try expectComputedAttributeCacheSetupHostIoFailure(all_result);
 
     const struct_order = [_][]const u8{};
-    const ordered_result = try evaluateStructAttributesInOrder(alloc, &program, &graph, &interner, &struct_order, blocked_cache_dir, 0);
+    const ordered_result = try evaluateStructAttributesInOrder(alloc, &program, &graph, &interner, &struct_order, blocked_cache_dir, 0, null);
     try expectComputedAttributeCacheSetupHostIoFailure(ordered_result);
 
-    const struct_result = try evaluateComputedAttributesForStruct(alloc, &program, &graph, &interner, "Foo", blocked_cache_dir, 0);
+    const struct_result = try evaluateComputedAttributesForStruct(alloc, &program, &graph, &interner, "Foo", blocked_cache_dir, 0, null);
     try expectComputedAttributeCacheSetupHostIoFailure(struct_result);
 }
 
@@ -11535,7 +11204,7 @@ test "computed attribute cache setup propagates OOM while recording mkdir failur
     var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     try testing.expectError(
         error.OutOfMemory,
-        evaluateComputedAttributes(failing_allocator.allocator(), &program, &graph, &interner, blocked_cache_dir, 0),
+        evaluateComputedAttributes(failing_allocator.allocator(), &program, &graph, &interner, blocked_cache_dir, 0, null),
     );
     try testing.expect(failing_allocator.has_induced_failure);
 }
@@ -11614,7 +11283,7 @@ test "evaluateComputedAttributes: call expression" {
     }) catch {};
 
     // Run CTFE evaluation
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
     try testing.expectEqual(@as(u32, 0), result.failed);
 
@@ -11689,7 +11358,7 @@ test "evaluateComputedAttributes: failing attribute records attribute context" {
         .value = call_expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
     try testing.expectEqual(@as(u32, 0), result.evaluated);
     try testing.expectEqual(@as(u32, 1), result.failed);
     try testing.expectEqual(@as(usize, 1), result.errors.len);
@@ -11742,7 +11411,7 @@ test "evaluateComputedAttributes: binary expression value" {
         .value = expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
     try testing.expectEqual(@as(u32, 0), result.failed);
     try testing.expectEqual(@as(i64, 42), graph.structs.items[0].attributes.items[0].computed_value.?.int);
@@ -11823,7 +11492,7 @@ test "evaluateComputedAttributes: call expression with computed args" {
         .value = call_expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
     try testing.expectEqual(@as(u32, 0), result.failed);
     try testing.expectEqual(@as(i64, 42), graph.structs.items[0].attributes.items[0].computed_value.?.int);
@@ -11878,7 +11547,7 @@ test "evaluateComputedAttributes: attr_ref can use earlier computed attribute" {
     graph.structs.items[0].attributes.append(alloc, .{ .name = base_id, .value = base_expr }) catch {};
     graph.structs.items[0].attributes.append(alloc, .{ .name = config_id, .value = config_expr }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
     try testing.expectEqual(@as(u32, 2), result.evaluated);
     try testing.expectEqual(@as(u32, 0), result.failed);
     try testing.expectEqual(@as(i64, 42), graph.structs.items[0].attributes.items[1].computed_value.?.int);
@@ -11920,7 +11589,7 @@ test "tryEvalAttribute: literal int value" {
         .value = lit_expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
 
     const attr = &graph.structs.items[0].attributes.items[0];
@@ -11964,7 +11633,7 @@ test "tryEvalAttribute: literal string value" {
         .value = lit_expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
 
     const attr = &graph.structs.items[0].attributes.items[0];
@@ -13408,39 +13077,6 @@ test "persistent cache load classifies trailing garbage as corrupt entry" {
     try testing.expect(false);
 }
 
-fn expectTruncatedDependencyDeserializeCleansPayloads(dependency: CtDependency) !void {
-    const alloc = testing.allocator;
-    var data: std.ArrayListUnmanaged(u8) = .empty;
-    defer data.deinit(alloc);
-
-    try serializeDependencyInto(alloc, &data, dependency);
-    var pos: usize = 0;
-    try testing.expectError(
-        error.UnexpectedEndOfData,
-        deserializeDependency(alloc, data.items[0 .. data.items.len - 1], &pos),
-    );
-}
-
-test "deserializeDependency frees payloads on truncated trailing fields" {
-    try expectTruncatedDependencyDeserializeCleansPayloads(.{
-        .file = .{ .path = "lib/config.zap", .content_hash = 0x1111 },
-    });
-    try expectTruncatedDependencyDeserializeCleansPayloads(.{
-        .env_var = .{ .name = "DATABASE_URL", .value_hash = 0x2222, .present = true },
-    });
-    try expectTruncatedDependencyDeserializeCleansPayloads(.{
-        .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 0x3333 },
-    });
-    try expectTruncatedDependencyDeserializeCleansPayloads(.{
-        .reflected_struct = .{ .struct_name = "Config", .interface_hash = 0x4444 },
-    });
-
-    const reflected_paths = [_][]const u8{ "lib/config.zap", "lib/runtime.zap" };
-    try expectTruncatedDependencyDeserializeCleansPayloads(.{
-        .reflected_source = .{ .paths = &reflected_paths, .graph_hash = 0x5555 },
-    });
-}
-
 test "deserializeConstValue frees partial aggregate on truncated data" {
     const alloc = testing.allocator;
     const values = [_]ConstValue{
@@ -13473,7 +13109,7 @@ test "deserializeConstValue frees struct type name when field count is truncated
 test "deserializeResult frees value and dependencies when dependency payload is truncated" {
     const alloc = testing.allocator;
     const deps = [_]CtDependency{
-        .{ .file = .{ .path = "lib/config.zap", .content_hash = 0x1234 } },
+        .{ .file = .{ .path = "lib/config.zap", .content_digest = @splat(0x12) } },
         .{ .env_var = .{ .name = "DATABASE_URL", .value_hash = 0x5678, .present = true } },
     };
     const result = CtEvalResult{
@@ -13510,26 +13146,15 @@ test "deserializeResult rejects trailing garbage" {
     try testing.expect(false);
 }
 
-test "cloneDependency frees reflected_source paths on allocation failure" {
-    const paths = [_][]const u8{ "lib/config.zap", "lib/runtime.zap" };
-    const dependency = CtDependency{
-        .reflected_source = .{ .paths = &paths, .graph_hash = 0x7777 },
-    };
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2 });
-
-    try testing.expectError(error.OutOfMemory, cloneDependency(failing_allocator.allocator(), dependency));
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
 test "cloneDependencies frees partial dependency array on allocation failure" {
     const reflected_paths = [_][]const u8{ "lib/config.zap", "lib/runtime.zap" };
     const deps = [_]CtDependency{
-        .{ .file = .{ .path = "build.zap", .content_hash = 0x1111 } },
+        .{ .file = .{ .path = "build.zap", .content_digest = @splat(0x11) } },
         .{ .reflected_source = .{ .paths = &reflected_paths, .graph_hash = 0x2222 } },
     };
     var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 4 });
 
-    try testing.expectError(error.OutOfMemory, cloneDependencies(failing_allocator.allocator(), &deps));
+    try testing.expectError(error.OutOfMemory, build_inputs.cloneDependencies(failing_allocator.allocator(), &deps));
     try testing.expect(failing_allocator.has_induced_failure);
 }
 
@@ -14023,7 +13648,7 @@ test "persistent cache: top-level store failure propagates from evalFunction" {
     const cache = PersistentCache.init(cache_dir);
     interp.persistent_cache = cache;
 
-    const stale_dependency = CtDependency{ .file = .{ .path = "ctfe-store-failure-missing-dependency", .content_hash = 0 } };
+    const stale_dependency = CtDependency{ .file = .{ .path = "ctfe-store-failure-missing-dependency", .content_digest = @splat(0) } };
     const stale_result = CtEvalResult{
         .value = .{ .int = 1 },
         .dependencies = &.{stale_dependency},
@@ -14168,7 +13793,84 @@ test "File.read returns nil and records dependency for missing file" {
     try testing.expectEqual(@as(usize, 1), interp.dependencies.items.len);
     try testing.expect(interp.dependencies.items[0] == .file);
     try testing.expectEqualStrings(missing_path, interp.dependencies.items[0].file.path);
-    try testing.expectEqual(@as(u64, 0), interp.dependencies.items[0].file.content_hash);
+    try testing.expectEqual(null, interp.dependencies.items[0].file.content_digest);
+}
+
+test "File.read is given what the build has read" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(testing.io, ".", alloc);
+    const path = try std.fs.path.join(alloc, &.{ tmp_path, "note.txt" });
+
+    const program = makeTestProgram(&.{});
+    var interp = try Interpreter.init(alloc, &program);
+    defer interp.deinit();
+    interp.capabilities = CapabilitySet.build;
+    var reader: build_inputs.Reader = .initUnkept(testing.allocator, testing.io);
+    defer reader.deinit();
+    interp.build_reader = &reader;
+
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "note.txt", .data = "old" });
+    try testing.expectEqualStrings("old", try reader.readFile(path, .unlimited));
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "note.txt", .data = "new" });
+    const content = try interp.builtinFileRead(&.{.{ .string = path }});
+    try testing.expectEqualStrings("old", content.string);
+    try testing.expectEqualDeep((try reader.fileDependency(path)).?, interp.dependencies.items[0]);
+    try testing.expectEqualDeep(interp.dependencies.items, reader.compile_time.items);
+}
+
+test "a result from the persistent cache brings along what it depends on" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(testing.io, ".", alloc);
+    const note_path = try std.fs.path.join(alloc, &.{ tmp_path, "note.txt" });
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "note.txt", .data = "text" });
+
+    const func = ir.Function{
+        .id = 0,
+        .name = "read_note",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .string,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .const_string = .{ .dest = 0, .value = note_path } },
+                .{ .call_builtin = .{ .dest = 1, .name = "File.read", .args = &.{0}, .arg_modes = &.{.share} } },
+                .{ .ret = .{ .value = 1 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 2,
+    };
+    const program = makeTestProgram(&.{func});
+    const cache_dir = try std.fs.path.join(alloc, &.{ tmp_path, "ctfe" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, cache_dir);
+
+    for ([_][]const u8{ "evaluated", "from the cache" }) |origin| {
+        errdefer std.debug.print("the result was {s}\n", .{origin});
+        var reader: build_inputs.Reader = .initUnkept(testing.allocator, testing.io);
+        defer reader.deinit();
+        var interp = try Interpreter.init(alloc, &program);
+        defer interp.deinit();
+        interp.persistent_cache = PersistentCache.init(cache_dir);
+        interp.build_reader = &reader;
+
+        const result = try interp.evalAndExport(0, &.{}, CapabilitySet.build);
+        try testing.expectEqualStrings("text", result.value.string);
+        for ([_][]const CtDependency{ result.dependencies, reader.compile_time.items, reader.dependencies.items }) |dependencies| {
+            try testing.expectEqual(@as(usize, 1), dependencies.len);
+            try testing.expectEqualStrings(note_path, dependencies[0].file.path);
+        }
+    }
 }
 
 test "File.read propagates read allocation OOM" {
@@ -14183,9 +13885,9 @@ test "File.read propagates read allocation OOM" {
     interp.capabilities = CapabilitySet.build;
 
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const original_allocator = interp.allocator;
-    interp.allocator = failing_allocator.allocator();
-    defer interp.allocator = original_allocator;
+    var reader: build_inputs.Reader = .initUnkept(failing_allocator.allocator(), testing.io);
+    defer reader.deinit();
+    interp.build_reader = &reader;
 
     try testing.expectError(error.OutOfMemory, interp.builtinFileRead(&.{.{ .string = "src/ctfe.zig" }}));
     try testing.expect(failing_allocator.has_induced_failure);
@@ -14204,9 +13906,9 @@ test "P4J2: Prim.glob propagates collection OutOfMemory" {
     interp.capabilities = CapabilitySet.build;
 
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const original_allocator = interp.allocator;
-    interp.allocator = failing_allocator.allocator();
-    defer interp.allocator = original_allocator;
+    var reader: build_inputs.Reader = .initUnkept(failing_allocator.allocator(), testing.io);
+    defer reader.deinit();
+    interp.build_reader = &reader;
 
     try testing.expectError(error.OutOfMemory, interp.builtinPrimitiveGlob(&.{.{ .string = "src/ctfe.zig" }}));
     try testing.expect(failing_allocator.has_induced_failure);
@@ -14776,9 +14478,21 @@ test "cache key includes explicit compile options hash" {
     try testing.expect(native_debug != wasm_debug);
 }
 
+/// `PersistentCache.validateDependencies` for a build that has read nothing.
+fn validateDependenciesForTest(
+    alloc: std.mem.Allocator,
+    deps: []const CtDependency,
+    graph: ?*const scope.ScopeGraph,
+    interner: ?*const ast.StringInterner,
+) !bool {
+    var inputs: build_inputs.Reader = .initUnkept(alloc, testing.io);
+    defer inputs.deinit();
+    return PersistentCache.validateDependencies(alloc, &inputs, deps, graph, interner);
+}
+
 test "validateDependencies: no deps returns true" {
     const alloc = testing.allocator;
-    try testing.expect(try PersistentCache.validateDependencies(alloc, &.{}, null, null));
+    try testing.expect(try validateDependenciesForTest(alloc, &.{}, null, null));
 }
 
 test "validateDependencies: env_var absent stays absent" {
@@ -14787,69 +14501,48 @@ test "validateDependencies: env_var absent stays absent" {
     const deps = [_]CtDependency{
         .{ .env_var = .{ .name = "CTFE_TEST_NONEXISTENT_VAR_12345", .value_hash = 0, .present = false } },
     };
-    try testing.expect(try PersistentCache.validateDependencies(alloc, &deps, null, null));
+    try testing.expect(try validateDependenciesForTest(alloc, &deps, null, null));
 }
 
 test "validateDependencies: file read OOM propagates" {
+    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(
+        error.OutOfMemory,
+        validateDependenciesForTest(failing_allocator.allocator(), &.{
+            .{ .file = .{ .path = "src/ctfe.zig", .content_digest = @splat(0) } },
+        }, null, null),
+    );
+    try testing.expect(failing_allocator.has_induced_failure);
+}
+
+test "validateDependencies: a file has to be as the evaluation found it" {
     const alloc = testing.allocator;
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "dependency.txt", .data = "current" });
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
     defer alloc.free(tmp_path);
     const dependency_path = try std.fs.path.join(alloc, &.{ tmp_path, "dependency.txt" });
     defer alloc.free(dependency_path);
 
-    const deps = [_]CtDependency{
-        .{ .file = .{ .path = dependency_path, .content_hash = std.hash.Wyhash.hash(0, "current") } },
+    const present = [_]CtDependency{
+        .{ .file = .{ .path = dependency_path, .content_digest = build_inputs.contentDigest("current") } },
     };
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(
-        error.OutOfMemory,
-        PersistentCache.validateDependencies(failing_allocator.allocator(), &deps, null, null),
-    );
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "validateDependencies: missing file invalidates cached result" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const dependency_path = try std.fs.path.join(alloc, &.{ tmp_path, "missing.txt" });
-    defer alloc.free(dependency_path);
-
-    const deps = [_]CtDependency{
-        .{ .file = .{ .path = dependency_path, .content_hash = 0 } },
+    const absent = [_]CtDependency{
+        .{ .file = .{ .path = dependency_path, .content_digest = null } },
     };
-    try testing.expect(!try PersistentCache.validateDependencies(alloc, &deps, null, null));
-}
+    try testing.expect(!try validateDependenciesForTest(alloc, &present, null, null));
+    try testing.expect(try validateDependenciesForTest(alloc, &absent, null, null));
 
-test "P4J2: validateDependencies oversized file dependency propagates StreamTooLong" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "dependency.txt", .data = "current" });
+    try testing.expect(try validateDependenciesForTest(alloc, &present, null, null));
+    try testing.expect(!try validateDependenciesForTest(alloc, &absent, null, null));
 
-    var file = try tmp_dir.dir.createFile(std.Options.debug_io, "too-large.txt", .{});
-    errdefer file.close(std.Options.debug_io);
-    try file.setLength(std.Options.debug_io, 10 * 1024 * 1024 + 1);
-    file.close(std.Options.debug_io);
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "dependency.txt", .data = "changed" });
+    try testing.expect(!try validateDependenciesForTest(alloc, &present, null, null));
 
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const dependency_path = try std.fs.path.join(alloc, &.{ tmp_path, "too-large.txt" });
-    defer alloc.free(dependency_path);
-
-    const deps = [_]CtDependency{
-        .{ .file = .{ .path = dependency_path, .content_hash = 0 } },
-    };
-    try testing.expectError(
-        error.StreamTooLong,
-        PersistentCache.validateDependencies(alloc, &deps, null, null),
-    );
+    try tmp_dir.dir.deleteFile(std.Options.debug_io, "dependency.txt");
+    try tmp_dir.dir.createDirPath(std.Options.debug_io, "dependency.txt");
+    try testing.expect(!try validateDependenciesForTest(alloc, &present, null, null));
 }
 
 test "validateDependencies: glob collection OOM propagates" {
@@ -14859,7 +14552,7 @@ test "validateDependencies: glob collection OOM propagates" {
     var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     try testing.expectError(
         error.OutOfMemory,
-        PersistentCache.validateDependencies(failing_allocator.allocator(), &deps, null, null),
+        validateDependenciesForTest(failing_allocator.allocator(), &deps, null, null),
     );
     try testing.expect(failing_allocator.has_induced_failure);
 }
@@ -14880,7 +14573,7 @@ test "P4J2: validateDependencies glob collection propagates filesystem errors" {
     };
     try testing.expectError(
         error.SymLinkLoop,
-        PersistentCache.validateDependencies(alloc, &deps, null, null),
+        validateDependenciesForTest(alloc, &deps, null, null),
     );
 }
 
@@ -14889,7 +14582,7 @@ test "validateDependencies: reflected_struct invalidates without graph" {
     const deps = [_]CtDependency{
         .{ .reflected_struct = .{ .struct_name = "Test", .interface_hash = 0 } },
     };
-    try testing.expect(!try PersistentCache.validateDependencies(alloc, &deps, null, null));
+    try testing.expect(!try validateDependenciesForTest(alloc, &deps, null, null));
 }
 
 test "validateDependencies: reflected_struct validates against matching graph" {
@@ -14918,7 +14611,7 @@ test "validateDependencies: reflected_struct validates against matching graph" {
     const deps = [_]CtDependency{
         .{ .reflected_struct = .{ .struct_name = "Test", .interface_hash = iface_hash } },
     };
-    try testing.expect(try PersistentCache.validateDependencies(alloc, &deps, &graph, &interner));
+    try testing.expect(try validateDependenciesForTest(alloc, &deps, &graph, &interner));
 }
 
 test "validateDependencies: reflected_struct invalidates on interface change" {
@@ -14954,7 +14647,7 @@ test "validateDependencies: reflected_struct invalidates on interface change" {
     };
 
     graph.structs.items[0].attributes.items[0].computed_value = .{ .int = 2 };
-    try testing.expect(!try PersistentCache.validateDependencies(alloc, &deps, &graph, &interner));
+    try testing.expect(!try validateDependenciesForTest(alloc, &deps, &graph, &interner));
 }
 
 test "validateDependencies: reflected_struct hash OOM propagates" {
@@ -14995,7 +14688,7 @@ test "validateDependencies: reflected_struct hash OOM propagates" {
     var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     try testing.expectError(
         error.OutOfMemory,
-        PersistentCache.validateDependencies(failing_allocator.allocator(), &deps, &graph, &interner),
+        validateDependenciesForTest(failing_allocator.allocator(), &deps, &graph, &interner),
     );
     try testing.expect(failing_allocator.has_induced_failure);
 }
@@ -15310,7 +15003,7 @@ test "dependency serialization: file dep round-trip" {
     const alloc = arena.allocator();
 
     const deps = [_]CtDependency{
-        .{ .file = .{ .path = "lib/config.zap", .content_hash = 0xDEADBEEF } },
+        .{ .file = .{ .path = "lib/config.zap", .content_digest = @splat(0xDE) } },
     };
     const eval_result = CtEvalResult{
         .value = .{ .int = 42 },
@@ -15322,7 +15015,7 @@ test "dependency serialization: file dep round-trip" {
     try testing.expectEqual(@as(usize, 1), restored.dependencies.len);
     try testing.expect(restored.dependencies[0] == .file);
     try testing.expectEqualStrings("lib/config.zap", restored.dependencies[0].file.path);
-    try testing.expectEqual(@as(u64, 0xDEADBEEF), restored.dependencies[0].file.content_hash);
+    try testing.expectEqual(deps[0].file.content_digest, restored.dependencies[0].file.content_digest);
 }
 
 test "dependency serialization: env_var dep round-trip" {
@@ -15374,7 +15067,7 @@ test "dependency serialization: multiple mixed deps" {
     const alloc = arena.allocator();
 
     const deps = [_]CtDependency{
-        .{ .file = .{ .path = "build.zap", .content_hash = 111 } },
+        .{ .file = .{ .path = "build.zap", .content_digest = @splat(111) } },
         .{ .env_var = .{ .name = "MIX_ENV", .value_hash = 222, .present = false } },
         .{ .reflected_struct = .{ .struct_name = "App.Config", .interface_hash = 333 } },
     };
@@ -15389,7 +15082,7 @@ test "dependency serialization: multiple mixed deps" {
     // file
     try testing.expect(restored.dependencies[0] == .file);
     try testing.expectEqualStrings("build.zap", restored.dependencies[0].file.path);
-    try testing.expectEqual(@as(u64, 111), restored.dependencies[0].file.content_hash);
+    try testing.expectEqual(deps[0].file.content_digest, restored.dependencies[0].file.content_digest);
     // env_var
     try testing.expect(restored.dependencies[1] == .env_var);
     try testing.expectEqualStrings("MIX_ENV", restored.dependencies[1].env_var.name);

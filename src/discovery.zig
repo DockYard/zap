@@ -11,6 +11,7 @@
 const std = @import("std");
 const zap = @import("root.zig");
 const ast = zap.ast;
+const build_inputs = zap.build_inputs;
 
 /// A root directory where structs can be found (project lib or dep lib).
 pub const SourceRoot = struct {
@@ -18,6 +19,8 @@ pub const SourceRoot = struct {
     name: []const u8,
     /// Absolute path to the lib directory
     path: []const u8,
+    /// Which files at `path` are the package's sources.
+    extent: build_inputs.SourceExtent = .tree,
 };
 
 /// The result of file discovery: a struct dependency DAG.
@@ -354,8 +357,8 @@ fn graphPrimaryStructName(declared_structs: []const []const u8, primary_struct: 
     return declared_structs[0];
 }
 
-/// Error details populated on failure. Caller provides this to discover()
-/// to get human-readable error information without stderr writes.
+/// Error details populated on failure. The caller provides this to get
+/// human-readable error information without stderr writes.
 pub const ErrorInfo = struct {
     unresolved_struct: ?[]const u8 = null,
     boundary_struct: ?[]const u8 = null,
@@ -363,11 +366,6 @@ pub const ErrorInfo = struct {
     boundary_from: ?[]const u8 = null,
 };
 
-/// Discover all files reachable from the entry struct.
-///
-/// `entry_struct` is e.g. "App" (extracted from a build.zap root such as &App.main/0).
-/// `source_roots` are directories to search for struct files, in priority order.
-/// The first root is typically the project's own lib dir.
 /// Name of the stdlib struct that's auto-imported into every Zap
 /// struct (Elixir-style). The collector injects an
 /// `import <kernel_struct_name>` into every struct's scope so the
@@ -387,18 +385,17 @@ pub const AUTO_IMPORTS = [_][]const u8{
     kernel_struct_name,
 };
 
-pub fn discover(
-    alloc: std.mem.Allocator,
-    entry_struct: []const u8,
-    source_roots: []const SourceRoot,
-    stdlib_struct_names: []const []const u8,
-    err_info: ?*ErrorInfo,
-) DiscoveryError!FileGraph {
-    return discoverWithSourceFiles(alloc, entry_struct, source_roots, stdlib_struct_names, &.{}, err_info);
-}
-
+/// Discover all files reachable from the entry struct, and from
+/// `explicit_source_files`.
+///
+/// `reader` is that of the build, so the build compiles the text that
+/// discovery has followed.
+/// `entry_struct` is e.g. "App" (extracted from a build.zap root such as &App.main/0).
+/// `source_roots` are directories to search for struct files, in priority order.
+/// The first root is typically the project's own lib dir.
 pub fn discoverWithSourceFiles(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     entry_struct: []const u8,
     source_roots: []const SourceRoot,
     stdlib_struct_names: []const []const u8,
@@ -413,7 +410,7 @@ pub fn discoverWithSourceFiles(
         graph.stdlib_structs.put(name, {}) catch return error.OutOfMemory;
     }
 
-    var native_type_structs = try discoverNativeTypeStructs(alloc, source_roots);
+    var native_type_structs = try discoverNativeTypeStructs(alloc, reader, source_roots);
     defer freeNativeTypeStructs(alloc, &native_type_structs);
 
     // Discovery work queue
@@ -429,7 +426,7 @@ pub fn discoverWithSourceFiles(
         queue.append(alloc, auto_mod) catch return error.OutOfMemory;
     }
 
-    try drainDiscoveryQueue(alloc, &graph, &queue, source_roots, &native_type_structs);
+    try drainDiscoveryQueue(alloc, reader, &graph, &queue, source_roots, &native_type_structs);
 
     for (explicit_source_files) |file_path| {
         // Pre-check against the canonical (realpath) form so we don't
@@ -449,19 +446,11 @@ pub fn discoverWithSourceFiles(
         alloc.free(canonical_check);
 
         const source_root_name = (try sourceRootNameForFile(alloc, file_path, source_roots)) orelse "project";
-        const source = try readDiscoveredSourceFile(alloc, file_path);
-        const primary_struct = primaryStructName(alloc, source) catch |err| {
-            alloc.free(source);
-            return err;
-        };
-        recordSourceFile(alloc, &graph, .{ .borrowed = file_path }, source_root_name, source, primary_struct, &queue, &native_type_structs) catch |err| {
-            if (primary_struct) |struct_name| alloc.free(struct_name);
-            alloc.free(source);
-            return err;
-        };
-        if (primary_struct) |struct_name| alloc.free(struct_name);
-        alloc.free(source);
-        try drainDiscoveryQueue(alloc, &graph, &queue, source_roots, &native_type_structs);
+        const source = try readDiscoveredSourceFile(reader, file_path);
+        const primary_struct = try primaryStructName(alloc, source);
+        defer if (primary_struct) |struct_name| alloc.free(struct_name);
+        try recordSourceFile(alloc, &graph, .{ .borrowed = file_path }, source_root_name, source, primary_struct, &queue, &native_type_structs);
+        try drainDiscoveryQueue(alloc, reader, &graph, &queue, source_roots, &native_type_structs);
     }
 
     // Resolve `@compile_after_glob` declarations into order-only file
@@ -500,6 +489,7 @@ pub fn discoverWithSourceFiles(
 
 fn drainDiscoveryQueue(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     graph: *FileGraph,
     queue: *std.ArrayListUnmanaged([]const u8),
     source_roots: []const SourceRoot,
@@ -511,17 +501,8 @@ fn drainDiscoveryQueue(
         if (graph.struct_to_file.contains(struct_name)) continue;
         if (graph.stdlib_structs.contains(struct_name)) continue;
 
-        const resolved = (try resolveStructToFile(alloc, struct_name, source_roots)) orelse continue;
-        const source = readDiscoveredSourceFile(alloc, resolved.path) catch |err| {
-            alloc.free(resolved.path);
-            return err;
-        };
-
-        recordSourceFile(alloc, graph, .{ .owned = resolved.path }, resolved.source_root_name, source, struct_name, queue, native_type_structs) catch |err| {
-            alloc.free(source);
-            return err;
-        };
-        alloc.free(source);
+        const resolved = (try resolveStructToFile(alloc, reader, struct_name, source_roots)) orelse continue;
+        try recordSourceFile(alloc, graph, .{ .owned = resolved.path }, resolved.source_root_name, resolved.source, struct_name, queue, native_type_structs);
     }
 }
 
@@ -551,9 +532,8 @@ fn canonicalizeFilePath(alloc: std.mem.Allocator, file_path: []const u8) Discove
     return alloc.dupe(u8, real_path_buffer[0..real_path_len]) catch return error.OutOfMemory;
 }
 
-fn readDiscoveredSourceFile(alloc: std.mem.Allocator, file_path: []const u8) DiscoveryError![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, file_path, alloc, .limited(10 * 1024 * 1024)) catch |err|
-        return discoveryIoError(err);
+fn readDiscoveredSourceFile(reader: *build_inputs.Reader, file_path: []const u8) DiscoveryError![]const u8 {
+    return reader.readFile(file_path, build_inputs.source_file_limit) catch |err| return discoveryIoError(err);
 }
 
 fn recordSourceFile(
@@ -784,46 +764,22 @@ fn recordDiscoveredImport(
     if (should_queue) queue.appendAssumeCapacity(ref);
 }
 
+/// The first declaration of each native type, in the order of the roots. A file
+/// can lie in more than one root.
 fn discoverNativeTypeStructs(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     source_roots: []const SourceRoot,
 ) DiscoveryError!NativeTypeStructs {
     var native_type_structs = NativeTypeStructs.initFill(null);
     errdefer freeNativeTypeStructs(alloc, &native_type_structs);
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    defer visited.deinit(alloc);
     for (source_roots) |root| {
-        try scanNativeTypesInDir(alloc, root.path, &native_type_structs);
-    }
-    return native_type_structs;
-}
-
-fn scanNativeTypesInDir(
-    alloc: std.mem.Allocator,
-    dir_path: []const u8,
-    native_type_structs: *NativeTypeStructs,
-) DiscoveryError!void {
-    var dir = std.Io.Dir.cwd().openDir(std.Options.debug_io, dir_path, .{ .iterate = true }) catch |err|
-        return discoveryIoError(err);
-    defer dir.close(std.Options.debug_io);
-
-    const listing = zap.directory_listing.sorted(alloc, std.Options.debug_io, dir) catch |err|
-        return discoveryIoError(err);
-    defer listing.deinit();
-    for (listing.entries) |entry| {
-        if (entry.kind == .directory) {
-            const child_path = std.fs.path.join(alloc, &.{ dir_path, entry.name }) catch return error.OutOfMemory;
-            defer alloc.free(child_path);
-            try scanNativeTypesInDir(alloc, child_path, native_type_structs);
-            continue;
-        }
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
-
-        const file_path = std.fs.path.join(alloc, &.{ dir_path, entry.name }) catch return error.OutOfMemory;
-        defer alloc.free(file_path);
-        const source = std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, file_path, alloc, .limited(10 * 1024 * 1024)) catch |err|
-            return discoveryIoError(err);
-        defer alloc.free(source);
-        if (try nativeTypeDeclarationInSource(alloc, source)) |declaration| {
+        const source_files = reader.sourceFiles(root.path, root.extent) catch |err| return discoveryIoError(err);
+        for (source_files) |file_path| {
+            if ((try visited.getOrPut(alloc, file_path)).found_existing) continue;
+            const declaration = try nativeTypeDeclarationInSource(alloc, try readDiscoveredSourceFile(reader, file_path)) orelse continue;
             const slot = native_type_structs.getPtr(declaration.kind);
             if (slot.* == null) {
                 slot.* = declaration.struct_name;
@@ -832,6 +788,7 @@ fn scanNativeTypesInDir(
             }
         }
     }
+    return native_type_structs;
 }
 
 const NativeTypeDeclaration = struct {
@@ -1030,49 +987,46 @@ pub fn structNameToRelPath(alloc: std.mem.Allocator, struct_name: []const u8) ![
 const ResolvedFile = struct {
     path: []const u8,
     source_root_name: []const u8,
+    /// Owned by the reader.
+    source: []const u8,
 };
 
-/// Try to resolve a struct name to an absolute file path by checking source roots.
-/// Returns the file path and the name of the source root it was found in.
+/// Finds the file of a struct in the source roots and reads it.
 fn resolveStructToFile(
     alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     struct_name: []const u8,
     source_roots: []const SourceRoot,
 ) DiscoveryError!?ResolvedFile {
-    const rel_path = try structNameToRelPath(alloc, struct_name);
-    defer alloc.free(rel_path);
-
-    // Try the full relative path first
-    for (source_roots) |root| {
-        const full_path = try std.fs.path.join(alloc, &.{ root.path, rel_path });
-        std.Io.Dir.cwd().access(std.Options.debug_io, full_path, .{}) catch |err| {
-            alloc.free(full_path);
-            if (isMissingPathError(err)) continue;
-            return discoveryIoError(err);
-        };
-        return .{ .path = full_path, .source_root_name = root.name };
-    }
+    if (try firstFileInRoots(alloc, reader, struct_name, source_roots)) |resolved| return resolved;
 
     // If the struct name has a prefix (e.g., "Test.StringTest"), try stripping
     // the first segment and resolving within each source root. This handles the
     // convention where `test/` is a source root and structs are named
     // `Test.StructName` — the `Test.` prefix maps to the source root, not to
     // a subdirectory within it.
-    if (std.mem.indexOfScalar(u8, struct_name, '.')) |dot_pos| {
-        const suffix = struct_name[dot_pos + 1 ..];
-        const suffix_path = try structNameToRelPath(alloc, suffix);
-        defer alloc.free(suffix_path);
-        for (source_roots) |root| {
-            const full_path = try std.fs.path.join(alloc, &.{ root.path, suffix_path });
-            std.Io.Dir.cwd().access(std.Options.debug_io, full_path, .{}) catch |err| {
-                alloc.free(full_path);
-                if (isMissingPathError(err)) continue;
-                return discoveryIoError(err);
-            };
-            return .{ .path = full_path, .source_root_name = root.name };
-        }
-    }
+    const dot_pos = std.mem.indexOfScalar(u8, struct_name, '.') orelse return null;
+    return firstFileInRoots(alloc, reader, struct_name[dot_pos + 1 ..], source_roots);
+}
 
+fn firstFileInRoots(
+    alloc: std.mem.Allocator,
+    reader: *build_inputs.Reader,
+    struct_name: []const u8,
+    source_roots: []const SourceRoot,
+) DiscoveryError!?ResolvedFile {
+    const rel_path = try structNameToRelPath(alloc, struct_name);
+    defer alloc.free(rel_path);
+    for (source_roots) |root| {
+        const full_path = try std.fs.path.join(alloc, &.{ root.path, rel_path });
+        errdefer alloc.free(full_path);
+        const source = reader.readFile(full_path, build_inputs.source_file_limit) catch |err| {
+            if (!isMissingPathError(err)) return discoveryIoError(err);
+            alloc.free(full_path);
+            continue;
+        };
+        return .{ .path = full_path, .source_root_name = root.name, .source = source };
+    }
     return null;
 }
 
@@ -1962,13 +1916,27 @@ test "P4J2: recordSourceFile frees replaced import strings exactly once" {
     );
 }
 
+/// Discovers like a build that nobody goes on with.
+fn discoverForTest(
+    alloc: std.mem.Allocator,
+    entry_struct: []const u8,
+    source_roots: []const SourceRoot,
+    explicit_source_files: []const []const u8,
+) DiscoveryError!FileGraph {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
+    return discoverWithSourceFiles(alloc, &reader, entry_struct, source_roots, &BUILTIN_TYPE_NAMES, explicit_source_files, null);
+}
+
 test "P4J2: resolveStructToFile propagates OutOfMemory while building relative path" {
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     const roots = &[_]SourceRoot{.{ .name = "project", .path = "." }};
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
 
     try std.testing.expectError(
         error.OutOfMemory,
-        resolveStructToFile(failing_allocator.allocator(), "App", roots),
+        resolveStructToFile(failing_allocator.allocator(), &reader, "App", roots),
     );
     try std.testing.expect(failing_allocator.has_induced_failure);
 }
@@ -1980,10 +1948,12 @@ test "P4J2: resolveStructToFile propagates OutOfMemory while joining source root
         .name = "project",
         .path = "this/source/root/path/is/long/enough/to/exhaust/the/fixed/buffer/when/resolveStructToFile/joins/it/with/app.zap",
     }};
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
 
     try std.testing.expectError(
         error.OutOfMemory,
-        resolveStructToFile(fixed_allocator.allocator(), "App", roots),
+        resolveStructToFile(fixed_allocator.allocator(), &reader, "App", roots),
     );
 }
 
@@ -1996,7 +1966,10 @@ test "P4J2: resolveStructToFile treats missing probes as semantic absence" {
     defer alloc.free(root_path);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = root_path }};
 
-    const resolved = try resolveStructToFile(alloc, "App", roots);
+    var reader: build_inputs.Reader = .initUnkept(alloc, std.testing.io);
+    defer reader.deinit();
+
+    const resolved = try resolveStructToFile(alloc, &reader, "App", roots);
     try std.testing.expect(resolved == null);
 }
 
@@ -2011,9 +1984,12 @@ test "P4J2: resolveStructToFile propagates access failures instead of absence" {
     defer alloc.free(root_path);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = root_path }};
 
+    var reader: build_inputs.Reader = .initUnkept(alloc, std.testing.io);
+    defer reader.deinit();
+
     try std.testing.expectError(
         error.ReadError,
-        resolveStructToFile(alloc, "App", roots),
+        resolveStructToFile(alloc, &reader, "App", roots),
     );
 }
 
@@ -2034,10 +2010,12 @@ test "P4J2: discovery queue propagates resolver OutOfMemory instead of skipping 
         .path = "this/source/root/path/is/long/enough/to/exhaust/the/fixed/buffer/when/drainDiscoveryQueue/joins/it/with/app.zap",
     }};
     const native_type_structs = NativeTypeStructs.initFill(null);
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
 
     try std.testing.expectError(
         error.OutOfMemory,
-        drainDiscoveryQueue(fixed_alloc, &graph, &queue, roots, &native_type_structs),
+        drainDiscoveryQueue(fixed_alloc, &reader, &graph, &queue, roots, &native_type_structs),
     );
 }
 
@@ -2051,8 +2029,10 @@ fn exerciseDrainDiscoveryQueueSourcePathOwnership(alloc: std.mem.Allocator, root
 
     const roots = &[_]SourceRoot{.{ .name = "project", .path = root_path }};
     const native_type_structs = NativeTypeStructs.initFill(null);
+    var reader: build_inputs.Reader = .initUnkept(alloc, std.testing.io);
+    defer reader.deinit();
 
-    try drainDiscoveryQueue(alloc, &graph, &queue, roots, &native_type_structs);
+    try drainDiscoveryQueue(alloc, &reader, &graph, &queue, roots, &native_type_structs);
 
     const graph_file_path = graph.struct_to_file.get("App") orelse return error.TestExpectedEqual;
     const known_file_path = graphOwnedSourcePath(&graph, graph_file_path) orelse return error.TestExpectedEqual;
@@ -2228,25 +2208,32 @@ test "P4J2: source-file reads preserve OutOfMemory" {
     defer alloc.free(file_path);
 
     var failing_allocator = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var reader: build_inputs.Reader = .initUnkept(failing_allocator.allocator(), std.testing.io);
+    defer reader.deinit();
     try std.testing.expectError(
         error.OutOfMemory,
-        readDiscoveredSourceFile(failing_allocator.allocator(), file_path),
+        readDiscoveredSourceFile(&reader, file_path),
     );
     try std.testing.expect(failing_allocator.has_induced_failure);
 }
 
 test "P4J2: source-file reads map non-OOM read failures to ReadError" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     try std.testing.expectError(
         error.ReadError,
-        readDiscoveredSourceFile(std.testing.allocator, "missing/p4j2/source/read.zap"),
+        readDiscoveredSourceFile(&reader, "missing/p4j2/source/read.zap"),
     );
 }
 
-fn exerciseNativeTypeScan(alloc: std.mem.Allocator, root_path: []const u8) !void {
-    var native_type_structs = NativeTypeStructs.initFill(null);
-    errdefer freeNativeTypeStructs(alloc, &native_type_structs);
+fn nativeTypeStructsForTest(alloc: std.mem.Allocator, source_roots: []const SourceRoot) DiscoveryError!NativeTypeStructs {
+    var reader: build_inputs.Reader = .initUnkept(alloc, std.testing.io);
+    defer reader.deinit();
+    return discoverNativeTypeStructs(alloc, &reader, source_roots);
+}
 
-    try scanNativeTypesInDir(alloc, root_path, &native_type_structs);
+fn exerciseNativeTypeScan(alloc: std.mem.Allocator, root_path: []const u8) !void {
+    var native_type_structs = try nativeTypeStructsForTest(alloc, &.{.{ .name = "project", .path = root_path }});
     defer freeNativeTypeStructs(alloc, &native_type_structs);
 
     const list_struct = native_type_structs.get(.list) orelse return error.TestExpectedEqual;
@@ -2289,21 +2276,37 @@ test "native-type scan takes the first declaration in name order" {
     }
     const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
 
-    var native_type_structs = NativeTypeStructs.initFill(null);
-    try scanNativeTypesInDir(alloc, root_path, &native_type_structs);
+    const native_type_structs = try nativeTypeStructsForTest(alloc, &.{.{ .name = "project", .path = root_path }});
     try std.testing.expectEqualStrings("Alpha", native_type_structs.get(.list).?);
 }
 
-test "P4J2: native-type scan propagates directory read errors" {
-    var native_type_structs = NativeTypeStructs.initFill(null);
+test "native types are those of the source files, not of what else lies in a project" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(std.Options.debug_io, "output/lib");
+    for ([_][]const u8{ "output/lib/copy.zap", "own.zap" }) |sub_path| {
+        try tmp_dir.dir.writeFile(std.Options.debug_io, .{
+            .sub_path = sub_path,
+            .data = if (std.mem.eql(u8, sub_path, "own.zap"))
+                "@native_type = \"list\"\npub struct Own {\n}\n"
+            else
+                "@native_type = \"map\"\npub struct Copy {\n}\n",
+        });
+    }
+    const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
 
+    const native_type_structs = try nativeTypeStructsForTest(alloc, &.{.{ .name = "project", .path = root_path, .extent = .directory }});
+    try std.testing.expectEqualStrings("Own", native_type_structs.get(.list).?);
+    try std.testing.expectEqual(null, native_type_structs.get(.map));
+}
+
+test "P4J2: native-type scan propagates directory read errors" {
     try std.testing.expectError(
         error.ReadError,
-        scanNativeTypesInDir(
-            std.testing.allocator,
-            "does/not/exist/for/p4j2/native/type/scan",
-            &native_type_structs,
-        ),
+        nativeTypeStructsForTest(std.testing.allocator, &.{.{ .name = "project", .path = "does/not/exist/for/p4j2/native/type/scan" }}),
     );
 }
 
@@ -2325,7 +2328,7 @@ test "P4J2: discoverWithSourceFiles frees native-type scan results on success" {
     defer alloc.free(root_path);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = root_path }};
 
-    var graph = try discoverWithSourceFiles(alloc, "MissingEntry", roots, &BUILTIN_TYPE_NAMES, &.{}, null);
+    var graph = try discoverForTest(alloc, "MissingEntry", roots, &.{});
     defer graph.deinit();
 }
 
@@ -2349,14 +2352,7 @@ test "P4J2: discoverWithSourceFiles frees native-type scan results on later fail
 
     try std.testing.expectError(
         error.ReadError,
-        discoverWithSourceFiles(
-            alloc,
-            "MissingEntry",
-            roots,
-            &BUILTIN_TYPE_NAMES,
-            &.{"missing/p4j2/native/type/later_failure.zap"},
-            null,
-        ),
+        discoverForTest(alloc, "MissingEntry", roots, &.{"missing/p4j2/native/type/later_failure.zap"}),
     );
 }
 
@@ -2514,7 +2510,7 @@ test "discover: single file with no references" {
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discover(alloc, "App", roots, &BUILTIN_TYPE_NAMES, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{});
     defer graph.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), graph.topo_order.items.len);
@@ -2546,7 +2542,7 @@ test "discover: transitive references" {
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discover(alloc, "App", roots, &BUILTIN_TYPE_NAMES, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{});
     defer graph.deinit();
 
     // Should discover all 3 files
@@ -2586,7 +2582,7 @@ test "discoverWithSourceFiles indexes globbed source file struct" {
     const extra_path = try std.fs.path.join(alloc, &.{ tmp_path, "extra_test.zap" });
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discoverWithSourceFiles(alloc, "App", roots, &BUILTIN_TYPE_NAMES, &.{extra_path}, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{extra_path});
     defer graph.deinit();
 
     try std.testing.expect(graph.struct_to_file.contains("App"));
@@ -2621,7 +2617,7 @@ test "discoverWithSourceFiles tracks multiple structs in one source file without
     const multi_path = try std.fs.path.join(alloc, &.{ tmp_path, "multi_test.zap" });
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discoverWithSourceFiles(alloc, "App", roots, &BUILTIN_TYPE_NAMES, &.{multi_path}, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{multi_path});
     defer graph.deinit();
 
     try std.testing.expect(graph.struct_to_file.contains("Point"));
@@ -2670,14 +2666,7 @@ test "discoverWithSourceFiles dedupes a file passed both via entry-point resolut
 
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discoverWithSourceFiles(
-        alloc,
-        "App",
-        roots,
-        &BUILTIN_TYPE_NAMES,
-        &.{aliased_app_path},
-        null,
-    );
+    var graph = try discoverForTest(alloc, "App", roots, &.{aliased_app_path});
     defer graph.deinit();
 
     // App should appear in struct_to_file under exactly one path key,
@@ -2721,7 +2710,7 @@ test "discoverWithSourceFiles keeps structless source files in graph" {
     const impl_path = try std.fs.path.join(alloc, &.{ tmp_path, "integer_display.zap" });
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discoverWithSourceFiles(alloc, "App", roots, &BUILTIN_TYPE_NAMES, &.{impl_path}, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{impl_path});
     defer graph.deinit();
 
     try std.testing.expect(graph.known_files.contains(impl_path));
@@ -2762,7 +2751,7 @@ test "compile_after_glob is order-only and not an import dependent" {
 
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discoverWithSourceFiles(alloc, "TestRunner", roots, &BUILTIN_TYPE_NAMES, &.{provider_path}, null);
+    var graph = try discoverForTest(alloc, "TestRunner", roots, &.{provider_path});
     defer graph.deinit();
 
     try std.testing.expect(graph.file_imported_by.get(provider_path) == null);
@@ -2793,7 +2782,7 @@ test "discover: circular dependency detected" {
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    const result = discover(alloc, "CycleA", roots, &BUILTIN_TYPE_NAMES, null);
+    const result = discoverForTest(alloc, "CycleA", roots, &.{});
     try std.testing.expectError(error.CircularDependency, result);
 }
 
@@ -2817,13 +2806,48 @@ test "discover: unresolvable references are silently skipped" {
 
     // Discovery succeeds — unresolvable references don't cause errors.
     // The compiler will catch genuinely missing structs during compilation.
-    var graph = try discover(alloc, "App", roots, &BUILTIN_TYPE_NAMES, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{});
     defer graph.deinit();
 
     // App was discovered
     try std.testing.expect(graph.struct_to_file.contains("App"));
     // NonExistent was NOT discovered (silently skipped)
     try std.testing.expect(!graph.struct_to_file.contains("NonExistent"));
+}
+
+test "a build knows of a file that would have been found first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for ([_][]const u8{ "project", "dep_lib/deep" }) |sub_path| try tmp_dir.dir.createDirPath(std.Options.debug_io, sub_path);
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "project/app.zap", .data = "pub struct App {\n  pub fn main() -> i64 {\n    Deep.Module.value()\n  }\n}\n" });
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "dep_lib/deep/module.zap", .data = "pub struct Deep.Module {\n  pub fn value() -> i64 {\n    1\n  }\n}\n" });
+    const root_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
+    const roots = &[_]SourceRoot{
+        .{ .name = "project", .path = try std.fs.path.join(alloc, &.{ root_path, "project" }), .extent = .directory },
+        .{ .name = "dep:deep", .path = try std.fs.path.join(alloc, &.{ root_path, "dep_lib" }) },
+    };
+    var reader: build_inputs.Reader = .initUnkept(alloc, std.testing.io);
+    defer reader.deinit();
+    var graph = try discoverWithSourceFiles(alloc, &reader, "App", roots, &BUILTIN_TYPE_NAMES, &.{}, null);
+    defer graph.deinit();
+    try std.testing.expect(std.mem.endsWith(u8, graph.struct_to_file.get("Deep.Module").?, "dep_lib/deep/module.zap"));
+
+    const Changes = struct {
+        fn count(allocator: std.mem.Allocator, dependencies: []const build_inputs.Dependency) !usize {
+            var changed: usize = 0;
+            for (dependencies) |dependency| {
+                if (try dependency.change(allocator, std.testing.io, null) != null) changed += 1;
+            }
+            return changed;
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 0), try Changes.count(alloc, reader.dependencies.items));
+    try tmp_dir.dir.createDirPath(std.Options.debug_io, "project/deep");
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "project/deep/module.zap", .data = "" });
+    try std.testing.expect(try Changes.count(alloc, reader.dependencies.items) > 0);
 }
 
 test "discover: struct found in dep root" {
@@ -2854,7 +2878,7 @@ test "discover: struct found in dep root" {
         .{ .name = "dep:mylib", .path = dep_path },
     };
 
-    var graph = try discover(alloc, "App", roots, &BUILTIN_TYPE_NAMES, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{});
     defer graph.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), graph.topo_order.items.len);
@@ -2883,7 +2907,7 @@ test "discover: level_boundaries for single file" {
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discover(alloc, "App", roots, &BUILTIN_TYPE_NAMES, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{});
     defer graph.deinit();
 
     // Single file → one level with boundary at 1
@@ -2916,7 +2940,7 @@ test "discover: level_boundaries for linear chain" {
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discover(alloc, "App", roots, &BUILTIN_TYPE_NAMES, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{});
     defer graph.deinit();
 
     // Linear chain: 3 levels (Util), (Helper), (App) → boundaries [1, 2, 3]
@@ -2958,7 +2982,7 @@ test "discover: level_boundaries for diamond dependency" {
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
     const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
 
-    var graph = try discover(alloc, "App", roots, &BUILTIN_TYPE_NAMES, null);
+    var graph = try discoverForTest(alloc, "App", roots, &.{});
     defer graph.deinit();
 
     // Diamond: 3 levels → boundaries [1, 3, 4]

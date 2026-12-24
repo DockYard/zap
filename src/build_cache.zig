@@ -2,22 +2,20 @@
 //!
 //! The manifest build path uses this module for an early artifact-cache
 //! hit before re-running build.zap CTFE and source discovery. The
-//! snapshot is deliberately conservative: every stored dependency must
-//! still validate, or the caller treats the snapshot as a cache miss.
+//! snapshot is deliberately conservative: everything that the build has read
+//! (`build_inputs.Dependency`) must still be as it was then, or the caller
+//! treats the snapshot as a cache miss.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const atomic_publication = @import("atomic_publication.zig");
-const env = @import("env.zig");
-const glob = @import("glob.zig");
+const build_inputs = @import("build_inputs.zig");
 const running_executable = @import("running_executable.zig");
 
 const MAGIC: u64 = 0x4e_41_4c_50_42_50_41_5a; // "ZAPBPLAN" little-endian
-const VERSION: u16 = 10;
+const VERSION: u16 = 11;
 
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
-const MAX_STABLE_SNAPSHOT_READ_ATTEMPTS: usize = 3;
-const MAX_FINGERPRINT_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOOLCHAIN_MANIFEST_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOOLCHAIN_FILE_BYTES: usize = 1024 * 1024 * 1024;
 
@@ -108,34 +106,6 @@ pub const FileDigest = CacheDigest;
 pub const ToolchainDigest = CacheDigest;
 pub const InvocationIdentity = CacheDigest;
 
-pub const FileFingerprint = struct {
-    path: []const u8,
-    present: bool,
-    content_digest: FileDigest,
-    size: u64,
-    inode: u64,
-    mtime_nanos: i128,
-    ctime_nanos: i128,
-};
-
-pub const DirectoryFingerprint = struct {
-    path: []const u8,
-    recursive: bool,
-    present: bool,
-    listing_hash: u64,
-};
-
-pub const EnvFingerprint = struct {
-    name: []const u8,
-    present: bool,
-    value_hash: u64,
-};
-
-pub const GlobFingerprint = struct {
-    pattern: []const u8,
-    result_hash: u64,
-};
-
 pub const ToolchainIdentityStats = struct {
     files_discovered: usize = 0,
     files_hashed: usize = 0,
@@ -180,8 +150,7 @@ const ReadCompilerIdentityManifestError = std.mem.Allocator.Error || error{
 };
 
 pub const ValidationStats = struct {
-    file_stats_checked: usize = 0,
-    files_hashed: usize = 0,
+    inputs: build_inputs.CheckStats = .{},
     miss_reason: ?ValidationMissReason = null,
     /// Borrowed from the validated snapshot or current input path. Valid only
     /// while the caller-owned snapshot/inputs passed to `validateSnapshot`
@@ -190,28 +159,21 @@ pub const ValidationStats = struct {
     miss_path: []const u8 = "",
 };
 
-pub const ValidationMissReason = enum {
+pub const ValidationMissReason = union(enum) {
     invocation_identity_changed,
     cached_artifact_path_mismatch,
     cached_artifact_missing,
     debug_symbols_missing,
-    file_missing,
-    file_unexpectedly_present,
-    file_not_regular,
-    file_unreadable,
-    file_content_changed,
-    directory_unreadable,
-    directory_presence_changed,
-    directory_listing_changed,
-    env_unreadable,
-    env_presence_changed,
-    env_value_changed,
-    glob_unreadable,
-    glob_result_changed,
+    /// Something that the build has read.
+    input_changed: build_inputs.Change,
 };
 
-pub fn validationMissReasonLabel(reason: ?ValidationMissReason) []const u8 {
-    return if (reason) |some| @tagName(some) else "unavailable";
+pub fn validationMissReasonLabel(maybe_reason: ?ValidationMissReason) []const u8 {
+    const reason = maybe_reason orelse return "unavailable";
+    return switch (reason) {
+        .input_changed => |change| @tagName(change),
+        else => @tagName(reason),
+    };
 }
 
 pub fn validationMissDetailAlloc(allocator: std.mem.Allocator, stats: ValidationStats) ![]const u8 {
@@ -281,10 +243,8 @@ pub const Snapshot = struct {
     target: ?[]const u8 = null,
     debug_symbols_required: bool,
     pipeline: ?Pipeline = null,
-    files: []const FileFingerprint = &.{},
-    directories: []const DirectoryFingerprint = &.{},
-    env_vars: []const EnvFingerprint = &.{},
-    globs: []const GlobFingerprint = &.{},
+    /// Everything that the build has read.
+    dependencies: []const build_inputs.Dependency = &.{},
 
     pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.cache_key_hex);
@@ -292,14 +252,8 @@ pub const Snapshot = struct {
         allocator.free(self.output_path);
         if (self.target) |target| allocator.free(target);
         if (self.pipeline) |pipeline| freePipeline(allocator, pipeline);
-        for (self.files) |fingerprint| allocator.free(fingerprint.path);
-        allocator.free(self.files);
-        for (self.directories) |fingerprint| allocator.free(fingerprint.path);
-        allocator.free(self.directories);
-        for (self.env_vars) |fingerprint| allocator.free(fingerprint.name);
-        allocator.free(self.env_vars);
-        for (self.globs) |fingerprint| allocator.free(fingerprint.pattern);
-        allocator.free(self.globs);
+        for (self.dependencies) |dependency| dependency.deinitOwned(allocator);
+        allocator.free(self.dependencies);
         self.* = .{
             .invocation_identity = zeroCacheDigest(),
             .cache_key_hex = "",
@@ -311,29 +265,8 @@ pub const Snapshot = struct {
     }
 };
 
-pub const StableSnapshot = struct {
-    snapshot: Snapshot,
-    mtime_nanos: i128,
-
-    pub fn deinit(self: *StableSnapshot, allocator: std.mem.Allocator) void {
-        self.snapshot.deinit(allocator);
-        self.* = .{
-            .snapshot = .{
-                .invocation_identity = zeroCacheDigest(),
-                .cache_key_hex = "",
-                .cached_artifact_path = "",
-                .output_path = "",
-                .kind = .bin,
-                .debug_symbols_required = false,
-            },
-            .mtime_nanos = 0,
-        };
-    }
-};
-
 pub const ValidationInputs = struct {
     invocation_identity: InvocationIdentity,
-    snapshot_mtime_nanos: i128,
     stats: ?*ValidationStats = null,
 };
 
@@ -352,7 +285,104 @@ pub fn artifactPath(
     cache_key_hex: []const u8,
     artifact_filename: []const u8,
 ) ![]const u8 {
-    return std.fs.path.join(allocator, &.{ cache_dir, "o", cache_key_hex, artifact_filename });
+    const artifacts_dir = try artifactsDirectory(allocator, cache_dir);
+    defer allocator.free(artifacts_dir);
+    return std.fs.path.join(allocator, &.{ artifacts_dir, cache_key_hex, artifact_filename });
+}
+
+/// The directory that holds one directory per key.
+pub fn artifactsDirectory(allocator: std.mem.Allocator, cache_dir: []const u8) ![]const u8 {
+    return std.fs.path.join(allocator, &.{ cache_dir, "o" });
+}
+
+// ---------------------------------------------------------------------------
+// The key of a program
+//
+// The compile-time code of a program can read files, directories and
+// variables. Which ones is only known once the program has been compiled. So
+// the key that is computed before the compile, the known key, leaves them out.
+// A build records them under its known key, and they go into the key of the
+// program itself. A program without such inputs has the known key.
+// ---------------------------------------------------------------------------
+
+const COMPILE_TIME_INPUTS_FILENAME = "compile-time-inputs";
+
+fn compileTimeInputsPath(allocator: std.mem.Allocator, artifacts_dir: []const u8, known_key_hex: []const u8) ![]const u8 {
+    return std.fs.path.join(allocator, &.{ artifacts_dir, known_key_hex, COMPILE_TIME_INPUTS_FILENAME });
+}
+
+/// The key of the program that this build would compile. Null when nobody can
+/// tell: no build with this known key has ended yet, or its compile-time code
+/// would read something else now. Otherwise the build depends on what that
+/// code has read.
+pub fn recordedProgramKeyHex(
+    allocator: std.mem.Allocator,
+    build_reader: *build_inputs.Reader,
+    artifacts_dir: []const u8,
+    known_key_hex: []const u8,
+) !?[]const u8 {
+    const record_path = try compileTimeInputsPath(allocator, artifacts_dir, known_key_hex);
+    defer allocator.free(record_path);
+    const record = std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, record_path, allocator, .limited(MAX_SNAPSHOT_BYTES)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |read_err| return read_err,
+    };
+    defer allocator.free(record);
+    var record_reader: std.Io.Reader = .fixed(record);
+    const compile_time_inputs = try build_inputs.readDependencies(allocator, &record_reader);
+    defer build_inputs.deinitDependencies(allocator, compile_time_inputs);
+    if (record_reader.seek != record_reader.end) return error.InvalidDependency;
+    if (!try build_reader.takeOverAtCompileTime(compile_time_inputs)) return null;
+    return try programKeyHex(allocator, known_key_hex, compile_time_inputs);
+}
+
+/// Records what the compile-time code of the program that this build has
+/// compiled has read, and returns the key of the program.
+pub fn recordProgramKeyHex(
+    allocator: std.mem.Allocator,
+    build_reader: *const build_inputs.Reader,
+    artifacts_dir: []const u8,
+    known_key_hex: []const u8,
+) ![]const u8 {
+    const compile_time_inputs = build_reader.compile_time.items;
+    var record: std.Io.Writer.Allocating = .init(allocator);
+    defer record.deinit();
+    build_inputs.writeDependencies(compile_time_inputs, &record.writer) catch return error.OutOfMemory;
+    const record_path = try compileTimeInputsPath(allocator, artifacts_dir, known_key_hex);
+    defer allocator.free(record_path);
+    try writeFileAtomic(allocator, record_path, record.written());
+    return programKeyHex(allocator, known_key_hex, compile_time_inputs);
+}
+
+fn programKeyHex(
+    allocator: std.mem.Allocator,
+    known_key_hex: []const u8,
+    compile_time_inputs: []const build_inputs.Dependency,
+) ![]const u8 {
+    if (compile_time_inputs.len == 0) return allocator.dupe(u8, known_key_hex);
+
+    // In which order they were read does not matter.
+    const input_digests = try allocator.alloc(CacheDigest, compile_time_inputs.len);
+    defer allocator.free(input_digests);
+    for (input_digests, compile_time_inputs) |*input_digest, compile_time_input| {
+        var finding = compile_time_input;
+        // When the file was saved does not matter either.
+        if (finding == .file) finding.file.state = null;
+        var serialized: std.Io.Writer.Allocating = .init(allocator);
+        defer serialized.deinit();
+        finding.write(&serialized.writer) catch return error.OutOfMemory;
+        std.crypto.hash.sha2.Sha256.hash(serialized.written(), input_digest, .{});
+    }
+    std.mem.sort(CacheDigest, input_digests, {}, struct {
+        fn lessThan(_: void, left: CacheDigest, right: CacheDigest) bool {
+            return std.mem.lessThan(u8, &left, &right);
+        }
+    }.lessThan);
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(known_key_hex);
+    for (input_digests) |input_digest| hasher.update(&input_digest);
+    return allocator.dupe(u8, &std.fmt.bytesToHex(hasher.finalResult(), .lower));
 }
 
 fn toolchainIdentityError(err: anyerror, mapped_error: ToolchainIdentityError) ToolchainIdentityError {
@@ -548,82 +578,6 @@ pub fn hashInvocationIdentity(allocator: std.mem.Allocator, inputs: InvocationIn
     return hasher.finalResult();
 }
 
-pub fn fileFingerprint(allocator: std.mem.Allocator, path: []const u8) !FileFingerprint {
-    while (true) {
-        const stat_before = cwdFileStat(path) catch |err| switch (err) {
-            error.FileNotFound => return absentFileFingerprint(allocator, path),
-            else => return err,
-        };
-        if (stat_before.kind != .file) return error.FileStatUnavailable;
-
-        const content_digest = try hashFingerprintFileContents(path, null);
-
-        const stat_after = cwdFileStat(path) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
-        };
-        if (!statIdentityMatches(stat_before, stat_after)) {
-            continue;
-        }
-
-        return .{
-            .path = try allocator.dupe(u8, path),
-            .present = true,
-            .content_digest = content_digest,
-            .size = stat_after.size,
-            .inode = @intCast(stat_after.inode),
-            .mtime_nanos = stat_after.mtime.nanoseconds,
-            .ctime_nanos = stat_after.ctime.nanoseconds,
-        };
-    }
-}
-
-pub fn directoryFingerprint(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    recursive: bool,
-) !DirectoryFingerprint {
-    const maybe_hash = hashDirectoryListing(allocator, path, recursive) catch |err| switch (err) {
-        error.FileNotFound => return .{
-            .path = try allocator.dupe(u8, path),
-            .recursive = recursive,
-            .present = false,
-            .listing_hash = 0,
-        },
-        else => return err,
-    };
-    return .{
-        .path = try allocator.dupe(u8, path),
-        .recursive = recursive,
-        .present = true,
-        .listing_hash = maybe_hash,
-    };
-}
-
-pub fn envFingerprint(allocator: std.mem.Allocator, name: []const u8) !EnvFingerprint {
-    if (env.getenvRuntime(name)) |value| {
-        return .{
-            .name = try allocator.dupe(u8, name),
-            .present = true,
-            .value_hash = std.hash.Wyhash.hash(0, value),
-        };
-    }
-    return .{
-        .name = try allocator.dupe(u8, name),
-        .present = false,
-        .value_hash = 0,
-    };
-}
-
-pub fn globFingerprint(allocator: std.mem.Allocator, pattern: []const u8) !GlobFingerprint {
-    const matches = try glob.collect(allocator, std.Options.debug_io, pattern, .{});
-    defer glob.freeMatches(allocator, matches);
-    return .{
-        .pattern = try allocator.dupe(u8, pattern),
-        .result_hash = hashGlobMatches(matches),
-    };
-}
-
 pub fn writeSnapshotAtomic(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -644,29 +598,10 @@ pub fn writeFileAtomic(
     try atomic_publication.writeFile(allocator, path, contents, .{ .make_path = true });
 }
 
-pub fn readStableSnapshot(allocator: std.mem.Allocator, path: []const u8) !StableSnapshot {
-    var attempts: usize = 0;
-    while (attempts < MAX_STABLE_SNAPSHOT_READ_ATTEMPTS) : (attempts += 1) {
-        var file = try std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{
-            .allow_directory = false,
-        });
-        defer file.close(std.Options.debug_io);
-
-        const stat_before = try file.stat(std.Options.debug_io);
-        if (stat_before.kind != .file) return error.FileStatUnavailable;
-
-        const bytes = try readOpenedFileAlloc(allocator, file, MAX_SNAPSHOT_BYTES);
-        defer allocator.free(bytes);
-
-        const stat_after = try file.stat(std.Options.debug_io);
-        if (!statIdentityMatches(stat_before, stat_after)) continue;
-
-        return .{
-            .snapshot = try deserialize(allocator, bytes),
-            .mtime_nanos = stat_after.mtime.nanoseconds,
-        };
-    }
-    return error.UnstableSnapshot;
+pub fn readSnapshot(allocator: std.mem.Allocator, path: []const u8) !Snapshot {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, path, allocator, .limited(MAX_SNAPSHOT_BYTES));
+    defer allocator.free(bytes);
+    return deserialize(allocator, bytes);
 }
 
 pub fn validateSnapshot(
@@ -708,47 +643,14 @@ pub fn validateSnapshot(
         }
     }
 
-    for (snapshot.files) |expected| {
-        switch (try validateFileFingerprint(
-            expected,
-            inputs.snapshot_mtime_nanos,
-            inputs.stats,
-        )) {
-            .valid => {},
-            .miss => return .miss,
-        }
-    }
-    for (snapshot.directories) |expected| {
-        const current = try directoryFingerprint(allocator, expected.path, expected.recursive);
-        defer allocator.free(current.path);
-        if (current.present != expected.present) {
-            recordValidationMiss(inputs.stats, .directory_presence_changed, expected.path);
-            return .miss;
-        }
-        if (current.listing_hash != expected.listing_hash) {
-            recordValidationMiss(inputs.stats, .directory_listing_changed, expected.path);
-            return .miss;
-        }
-    }
-    for (snapshot.env_vars) |expected| {
-        const current = try envFingerprint(allocator, expected.name);
-        defer allocator.free(current.name);
-        if (current.present != expected.present) {
-            recordValidationMiss(inputs.stats, .env_presence_changed, expected.name);
-            return .miss;
-        }
-        if (current.value_hash != expected.value_hash) {
-            recordValidationMiss(inputs.stats, .env_value_changed, expected.name);
-            return .miss;
-        }
-    }
-    for (snapshot.globs) |expected| {
-        const current = try globFingerprint(allocator, expected.pattern);
-        defer allocator.free(current.pattern);
-        if (current.result_hash != expected.result_hash) {
-            recordValidationMiss(inputs.stats, .glob_result_changed, expected.pattern);
-            return .miss;
-        }
+    for (snapshot.dependencies) |dependency| {
+        const change = try dependency.change(
+            allocator,
+            std.Options.debug_io,
+            if (inputs.stats) |stats| &stats.inputs else null,
+        ) orelse continue;
+        recordValidationMiss(inputs.stats, .{ .input_changed = change }, dependency.subject());
+        return .miss;
     }
     return .valid;
 }
@@ -792,40 +694,16 @@ fn serializeInto(
     try appendBool(allocator, bytes, snapshot.debug_symbols_required);
     try appendOptionalPipeline(allocator, bytes, snapshot.pipeline);
 
-    try appendInt(allocator, u32, bytes, @intCast(snapshot.files.len));
-    for (snapshot.files) |fingerprint| {
-        try appendString(allocator, bytes, fingerprint.path);
-        try appendBool(allocator, bytes, fingerprint.present);
-        try bytes.appendSlice(allocator, fingerprint.content_digest[0..]);
-        try appendInt(allocator, u64, bytes, fingerprint.size);
-        try appendInt(allocator, u64, bytes, fingerprint.inode);
-        try appendInt(allocator, i128, bytes, fingerprint.mtime_nanos);
-        try appendInt(allocator, i128, bytes, fingerprint.ctime_nanos);
-    }
-    try appendInt(allocator, u32, bytes, @intCast(snapshot.directories.len));
-    for (snapshot.directories) |fingerprint| {
-        try appendString(allocator, bytes, fingerprint.path);
-        try appendBool(allocator, bytes, fingerprint.recursive);
-        try appendBool(allocator, bytes, fingerprint.present);
-        try appendInt(allocator, u64, bytes, fingerprint.listing_hash);
-    }
-    try appendInt(allocator, u32, bytes, @intCast(snapshot.env_vars.len));
-    for (snapshot.env_vars) |fingerprint| {
-        try appendString(allocator, bytes, fingerprint.name);
-        try appendBool(allocator, bytes, fingerprint.present);
-        try appendInt(allocator, u64, bytes, fingerprint.value_hash);
-    }
-    try appendInt(allocator, u32, bytes, @intCast(snapshot.globs.len));
-    for (snapshot.globs) |fingerprint| {
-        try appendString(allocator, bytes, fingerprint.pattern);
-        try appendInt(allocator, u64, bytes, fingerprint.result_hash);
-    }
+    var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, bytes);
+    defer bytes.* = writer.toArrayList();
+    build_inputs.writeDependencies(snapshot.dependencies, &writer.writer) catch return error.OutOfMemory;
 }
 
 fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) !Snapshot {
     var reader: Reader = .{ .bytes = bytes };
     if (try reader.readInt(u64) != MAGIC) return error.InvalidSnapshot;
-    if (try reader.readInt(u16) != VERSION) return error.InvalidSnapshot;
+    // Another version of zap has written it.
+    if (try reader.readInt(u16) != VERSION) return error.SnapshotVersionMismatch;
 
     const invocation_identity = try reader.readFixed(InvocationIdentity);
     const cache_key_hex = try reader.readString(allocator);
@@ -888,83 +766,12 @@ fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) !Snapshot {
     };
     errdefer snapshot.deinit(allocator);
 
-    var file_list: std.ArrayListUnmanaged(FileFingerprint) = .empty;
-    errdefer {
-        for (file_list.items) |fingerprint| allocator.free(fingerprint.path);
-        file_list.deinit(allocator);
-    }
-    const file_count = try reader.readCount();
-    var file_index: usize = 0;
-    while (file_index < file_count) : (file_index += 1) {
-        const path = try reader.readString(allocator);
-        errdefer allocator.free(path);
-        try file_list.append(allocator, .{
-            .path = path,
-            .present = try reader.readBool(),
-            .content_digest = try reader.readFixed(FileDigest),
-            .size = try reader.readInt(u64),
-            .inode = try reader.readInt(u64),
-            .mtime_nanos = try reader.readInt(i128),
-            .ctime_nanos = try reader.readInt(i128),
-        });
-    }
-    snapshot.files = try file_list.toOwnedSlice(allocator);
-
-    var directory_list: std.ArrayListUnmanaged(DirectoryFingerprint) = .empty;
-    errdefer {
-        for (directory_list.items) |fingerprint| allocator.free(fingerprint.path);
-        directory_list.deinit(allocator);
-    }
-    const directory_count = try reader.readCount();
-    var directory_index: usize = 0;
-    while (directory_index < directory_count) : (directory_index += 1) {
-        const path = try reader.readString(allocator);
-        errdefer allocator.free(path);
-        try directory_list.append(allocator, .{
-            .path = path,
-            .recursive = try reader.readBool(),
-            .present = try reader.readBool(),
-            .listing_hash = try reader.readInt(u64),
-        });
-    }
-    snapshot.directories = try directory_list.toOwnedSlice(allocator);
-
-    var env_list: std.ArrayListUnmanaged(EnvFingerprint) = .empty;
-    errdefer {
-        for (env_list.items) |fingerprint| allocator.free(fingerprint.name);
-        env_list.deinit(allocator);
-    }
-    const env_count = try reader.readCount();
-    var env_index: usize = 0;
-    while (env_index < env_count) : (env_index += 1) {
-        const name = try reader.readString(allocator);
-        errdefer allocator.free(name);
-        try env_list.append(allocator, .{
-            .name = name,
-            .present = try reader.readBool(),
-            .value_hash = try reader.readInt(u64),
-        });
-    }
-    snapshot.env_vars = try env_list.toOwnedSlice(allocator);
-
-    var glob_list: std.ArrayListUnmanaged(GlobFingerprint) = .empty;
-    errdefer {
-        for (glob_list.items) |fingerprint| allocator.free(fingerprint.pattern);
-        glob_list.deinit(allocator);
-    }
-    const glob_count = try reader.readCount();
-    var glob_index: usize = 0;
-    while (glob_index < glob_count) : (glob_index += 1) {
-        const pattern = try reader.readString(allocator);
-        errdefer allocator.free(pattern);
-        try glob_list.append(allocator, .{
-            .pattern = pattern,
-            .result_hash = try reader.readInt(u64),
-        });
-    }
-    snapshot.globs = try glob_list.toOwnedSlice(allocator);
-
-    if (reader.pos != bytes.len) return error.InvalidSnapshot;
+    var dependency_reader: std.Io.Reader = .fixed(bytes[reader.pos..]);
+    snapshot.dependencies = build_inputs.readDependencies(allocator, &dependency_reader) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDependency => return error.InvalidSnapshot,
+    };
+    if (dependency_reader.seek != dependency_reader.end) return error.InvalidSnapshot;
     return snapshot;
 }
 
@@ -1529,148 +1336,13 @@ fn cwdFileStat(path: []const u8) !std.Io.File.Stat {
     return file.stat(std.Options.debug_io) catch return error.FileStatUnavailable;
 }
 
-fn readOpenedFileAlloc(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize) ![]u8 {
-    var reader = file.reader(std.Options.debug_io, &.{});
-    return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| switch (err) {
-        error.ReadFailed => return reader.err.?,
-        error.OutOfMemory, error.StreamTooLong => |read_err| return read_err,
-    };
-}
-
 fn cwdFileMtimeNanos(path: []const u8) !i128 {
     const stat = try cwdFileStat(path);
     return stat.mtime.nanoseconds;
 }
 
-fn absentFileFingerprint(allocator: std.mem.Allocator, path: []const u8) !FileFingerprint {
-    return .{
-        .path = try allocator.dupe(u8, path),
-        .present = false,
-        .content_digest = zeroFileDigest(),
-        .size = 0,
-        .inode = 0,
-        .mtime_nanos = 0,
-        .ctime_nanos = 0,
-    };
-}
-
-fn zeroFileDigest() FileDigest {
-    return zeroCacheDigest();
-}
-
 fn zeroCacheDigest() CacheDigest {
     return [_]u8{0} ** @sizeOf(CacheDigest);
-}
-
-pub fn fileContentDigest(contents: []const u8) FileDigest {
-    return bytesDigest(contents);
-}
-
-pub fn bytesDigest(contents: []const u8) CacheDigest {
-    var digest: CacheDigest = undefined;
-    std.crypto.hash.sha2.Sha256.hash(contents, &digest, .{});
-    return digest;
-}
-
-fn hashFingerprintFileContents(
-    path: []const u8,
-    maybe_stats: ?*ValidationStats,
-) !FileDigest {
-    const digest = hashFileContentsFromCwd(path, MAX_FINGERPRINT_FILE_BYTES) catch |err| switch (err) {
-        error.FileNotFound => return error.FileNotFound,
-        else => return err,
-    };
-    if (maybe_stats) |stats| stats.files_hashed += 1;
-    return digest;
-}
-
-fn hashFileContentsFromCwd(path: []const u8, max_bytes: usize) !CacheDigest {
-    var file = std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{
-        .allow_directory = false,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return error.FileNotFound,
-        else => return err,
-    };
-    defer file.close(std.Options.debug_io);
-    return hashOpenedFileContents(file, max_bytes);
-}
-
-/// Hashes the file from its start, wherever it has been read before.
-fn hashOpenedFileContents(file: std.Io.File, max_bytes: usize) !CacheDigest {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var buffer: [64 * 1024]u8 = undefined;
-    var total_bytes: usize = 0;
-    while (true) {
-        const bytes_read = try file.readPositional(std.Options.debug_io, &.{&buffer}, total_bytes);
-        if (bytes_read == 0) break;
-        total_bytes += bytes_read;
-        if (total_bytes > max_bytes) return error.StreamTooLong;
-        hasher.update(buffer[0..bytes_read]);
-    }
-    return hasher.finalResult();
-}
-
-fn statIdentityMatches(left: std.Io.File.Stat, right: std.Io.File.Stat) bool {
-    return left.kind == right.kind and
-        left.size == right.size and
-        left.inode == right.inode and
-        left.mtime.nanoseconds == right.mtime.nanoseconds and
-        left.ctime.nanoseconds == right.ctime.nanoseconds;
-}
-
-fn validateFileFingerprint(
-    expected: FileFingerprint,
-    snapshot_mtime_nanos: i128,
-    maybe_stats: ?*ValidationStats,
-) !ValidationResult {
-    const stat = cwdFileStat(expected.path) catch |err| switch (err) {
-        error.FileNotFound => {
-            if (!expected.present) return .valid;
-            recordValidationMiss(maybe_stats, .file_missing, expected.path);
-            return .miss;
-        },
-        else => return err,
-    };
-    if (maybe_stats) |stats| stats.file_stats_checked += 1;
-    if (!expected.present) {
-        recordValidationMiss(maybe_stats, .file_unexpectedly_present, expected.path);
-        return .miss;
-    }
-    if (stat.kind != .file) {
-        recordValidationMiss(maybe_stats, .file_not_regular, expected.path);
-        return .miss;
-    }
-
-    if (fileStatMatchesFingerprint(stat, expected) and fileStatPredatesSnapshot(stat, snapshot_mtime_nanos)) {
-        return .valid;
-    }
-
-    const current_digest = hashFingerprintFileContents(expected.path, maybe_stats) catch |err| switch (err) {
-        error.FileNotFound => {
-            recordValidationMiss(maybe_stats, .file_missing, expected.path);
-            return .miss;
-        },
-        else => return err,
-    };
-    if (!std.mem.eql(u8, current_digest[0..], expected.content_digest[0..])) {
-        recordValidationMiss(maybe_stats, .file_content_changed, expected.path);
-        return .miss;
-    }
-    return .valid;
-}
-
-fn fileStatMatchesFingerprint(stat: std.Io.File.Stat, expected: FileFingerprint) bool {
-    return expected.present and
-        stat.kind == .file and
-        stat.size == expected.size and
-        @as(u64, @intCast(stat.inode)) == expected.inode and
-        stat.mtime.nanoseconds == expected.mtime_nanos and
-        stat.ctime.nanoseconds == expected.ctime_nanos;
-}
-
-fn fileStatPredatesSnapshot(stat: std.Io.File.Stat, snapshot_mtime_nanos: i128) bool {
-    return stat.mtime.nanoseconds < snapshot_mtime_nanos and
-        stat.ctime.nanoseconds < snapshot_mtime_nanos;
 }
 
 fn recordValidationMiss(
@@ -1697,7 +1369,7 @@ fn hashZigLibFileContents(
         .allow_directory = false,
     }) catch |err| return toolchainIdentityError(err, error.ZigLibFileOpenFailed);
     defer file.close(std.Options.debug_io);
-    const digest = hashOpenedFileContents(file, MAX_TOOLCHAIN_FILE_BYTES) catch |err|
+    const digest = build_inputs.fileContentDigest(std.Options.debug_io, file, MAX_TOOLCHAIN_FILE_BYTES) catch |err|
         return toolchainIdentityHashError(err, error.ZigLibFileHashUnavailable);
     if (maybe_stats) |stats| stats.files_hashed += 1;
     return digest;
@@ -1707,7 +1379,7 @@ fn hashCompilerFileContents(
     exe_file: std.Io.File,
     maybe_stats: ?*ToolchainIdentityStats,
 ) ToolchainIdentityError!FileDigest {
-    const digest = hashOpenedFileContents(exe_file, MAX_TOOLCHAIN_FILE_BYTES) catch |err|
+    const digest = build_inputs.fileContentDigest(std.Options.debug_io, exe_file, MAX_TOOLCHAIN_FILE_BYTES) catch |err|
         return toolchainIdentityHashError(err, error.CompilerFileHashUnavailable);
     if (maybe_stats) |stats| stats.files_hashed += 1;
     return digest;
@@ -1764,105 +1436,6 @@ fn recordsAreStrictlySorted(records: []const ZigLibFileRecord) bool {
         if (!std.mem.lessThan(u8, records[index - 1].path, records[index].path)) return false;
     }
     return true;
-}
-
-const DirectoryEntryFingerprint = struct {
-    path: []const u8,
-    size: u64,
-    inode: u64,
-    mtime_nanos: i128,
-    ctime_nanos: i128,
-};
-
-fn hashDirectoryListing(allocator: std.mem.Allocator, path: []const u8, recursive: bool) !u64 {
-    var dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, path, .{ .iterate = true });
-    defer dir.close(std.Options.debug_io);
-
-    var entries: std.ArrayListUnmanaged(DirectoryEntryFingerprint) = .empty;
-    defer {
-        for (entries.items) |entry| allocator.free(entry.path);
-        entries.deinit(allocator);
-    }
-
-    if (recursive) {
-        var walker = try std.Io.Dir.walk(dir, allocator);
-        defer walker.deinit();
-        while (try walker.next(std.Options.debug_io)) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.basename, ".zap")) continue;
-            const stat = try directoryEntryStat(dir, entry.path);
-            if (stat.kind != .file) continue;
-            const entry_path = try allocator.dupe(u8, entry.path);
-            var path_transferred = false;
-            errdefer if (!path_transferred) allocator.free(entry_path);
-            try entries.append(allocator, .{
-                .path = entry_path,
-                .size = stat.size,
-                .inode = @intCast(stat.inode),
-                .mtime_nanos = stat.mtime.nanoseconds,
-                .ctime_nanos = stat.ctime.nanoseconds,
-            });
-            path_transferred = true;
-        }
-    } else {
-        var iterator = dir.iterate();
-        while (try iterator.next(std.Options.debug_io)) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".zap")) continue;
-            const stat = try directoryEntryStat(dir, entry.name);
-            if (stat.kind != .file) continue;
-            const entry_path = try allocator.dupe(u8, entry.name);
-            var path_transferred = false;
-            errdefer if (!path_transferred) allocator.free(entry_path);
-            try entries.append(allocator, .{
-                .path = entry_path,
-                .size = stat.size,
-                .inode = @intCast(stat.inode),
-                .mtime_nanos = stat.mtime.nanoseconds,
-                .ctime_nanos = stat.ctime.nanoseconds,
-            });
-            path_transferred = true;
-        }
-    }
-
-    std.mem.sort(DirectoryEntryFingerprint, entries.items, {}, struct {
-        fn lessThan(_: void, left: DirectoryEntryFingerprint, right: DirectoryEntryFingerprint) bool {
-            return std.mem.lessThan(u8, left.path, right.path);
-        }
-    }.lessThan);
-
-    var hasher = std.hash.Wyhash.init(0);
-    const count: u64 = entries.items.len;
-    hasher.update(std.mem.asBytes(&count));
-    for (entries.items) |entry| {
-        const len: u64 = entry.path.len;
-        hasher.update(std.mem.asBytes(&len));
-        hasher.update(entry.path);
-        hasher.update(std.mem.asBytes(&entry.size));
-        hasher.update(std.mem.asBytes(&entry.inode));
-        hasher.update(std.mem.asBytes(&entry.mtime_nanos));
-        hasher.update(std.mem.asBytes(&entry.ctime_nanos));
-    }
-    return hasher.final();
-}
-
-fn directoryEntryStat(dir: std.Io.Dir, relative_path: []const u8) !std.Io.File.Stat {
-    var file = try dir.openFile(std.Options.debug_io, relative_path, .{
-        .allow_directory = false,
-        .path_only = true,
-    });
-    defer file.close(std.Options.debug_io);
-    return try file.stat(std.Options.debug_io);
-}
-
-fn hashGlobMatches(matches: []const []const u8) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    for (matches) |matched_path| {
-        const path_len: u64 = @intCast(matched_path.len);
-        hasher.update(std.mem.asBytes(&path_len));
-        hasher.update(matched_path);
-    }
-    return hasher.final();
 }
 
 fn serializeZigLibIdentityManifestForTest(
@@ -2003,59 +1576,41 @@ test "manifest invocation identity includes required build controls and tool ide
     try std.testing.expect(!std.mem.eql(u8, &base_hash, &changed_frame_pointers_hash));
 }
 
-test "snapshot serialization round trip preserves fields" {
+test "a snapshot reads as it was written" {
     const allocator = std.testing.allocator;
-    const invocation_identity = testDigest(99);
-    const content_digest = [_]u8{0x11} ** @sizeOf(FileDigest);
-    const files = [_]FileFingerprint{.{
-        .path = "lib/app.zap",
-        .present = true,
-        .content_digest = content_digest,
-        .size = 12,
-        .inode = 13,
-        .mtime_nanos = 14,
-        .ctime_nanos = 15,
-    }};
-    const directories = [_]DirectoryFingerprint{.{ .path = "lib", .recursive = true, .present = true, .listing_hash = 22 }};
-    const env_vars = [_]EnvFingerprint{.{ .name = "PATH", .present = true, .value_hash = 33 }};
-    const globs = [_]GlobFingerprint{.{ .pattern = "lib/**/*.zap", .result_hash = 44 }};
+    const steps = [_]PipelineStep{ .compile, .{ .run = .{ .args = &.{ "--only", "math" }, .forward_args = true } } };
     const snapshot: Snapshot = .{
-        .invocation_identity = invocation_identity,
+        .invocation_identity = testDigest(99),
         .cache_key_hex = "abcd",
         .cached_artifact_path = ".zap-cache/o/abcd/app",
         .output_path = "zap-out/bin/app",
         .kind = .bin,
         .target = "aarch64-macos-none",
         .debug_symbols_required = true,
-        .files = &files,
-        .directories = &directories,
-        .env_vars = &env_vars,
-        .globs = &globs,
+        .pipeline = .{ .steps = &steps },
+        .dependencies = &.{
+            .{ .file = .{
+                .path = "lib/app.zap",
+                .content_digest = testDigest(0x11),
+                .state = .{ .size = 12, .inode = 13, .mtime_nanos = 14, .ctime_nanos = 15 },
+            } },
+            .{ .directory = .{ .path = "lib", .names = .sources, .listing_hash = 22 } },
+            .{ .env_var = .{ .name = "PATH", .present = true, .value_hash = 33 } },
+            .{ .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 44 } },
+        },
     };
 
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
-    defer bytes.deinit(allocator);
-    try serializeInto(allocator, &bytes, snapshot);
-    var restored = try deserialize(allocator, bytes.items);
-    defer restored.deinit(allocator);
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/target.build-plan" });
+    defer allocator.free(snapshot_path);
+    try writeSnapshotAtomic(allocator, snapshot_path, snapshot);
 
-    try std.testing.expectEqualSlices(u8, &invocation_identity, &restored.invocation_identity);
-    try std.testing.expectEqualStrings("abcd", restored.cache_key_hex);
-    try std.testing.expectEqualStrings(".zap-cache/o/abcd/app", restored.cached_artifact_path);
-    try std.testing.expectEqualStrings("zap-out/bin/app", restored.output_path);
-    try std.testing.expectEqual(ArtifactKind.bin, restored.kind);
-    try std.testing.expectEqualStrings("aarch64-macos-none", restored.target.?);
-    try std.testing.expect(restored.debug_symbols_required);
-    try std.testing.expectEqual(@as(usize, 1), restored.files.len);
-    try std.testing.expectEqualStrings("lib/app.zap", restored.files[0].path);
-    try std.testing.expect(std.mem.eql(u8, content_digest[0..], restored.files[0].content_digest[0..]));
-    try std.testing.expectEqual(@as(u64, 12), restored.files[0].size);
-    try std.testing.expectEqual(@as(u64, 13), restored.files[0].inode);
-    try std.testing.expectEqual(@as(i128, 14), restored.files[0].mtime_nanos);
-    try std.testing.expectEqual(@as(i128, 15), restored.files[0].ctime_nanos);
-    try std.testing.expectEqual(@as(usize, 1), restored.directories.len);
-    try std.testing.expectEqual(@as(usize, 1), restored.env_vars.len);
-    try std.testing.expectEqual(@as(usize, 1), restored.globs.len);
+    var restored = try readSnapshot(allocator, snapshot_path);
+    defer restored.deinit(allocator);
+    try std.testing.expectEqualDeep(snapshot, restored);
 }
 
 test "artifact path is content addressed under cache object directory" {
@@ -2066,82 +1621,78 @@ test "artifact path is content addressed under cache object directory" {
     try std.testing.expectEqualStrings(".zap-cache/o/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/zap_test", path);
 }
 
-test "stable snapshot read returns parsed snapshot and file mtime" {
+test "a snapshot of another version is told from a damaged one" {
     const allocator = std.testing.allocator;
-    const invocation_identity = testDigest(99);
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(allocator);
 
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/target.build-plan" });
-    defer allocator.free(snapshot_path);
-
-    const snapshot: Snapshot = .{
-        .invocation_identity = invocation_identity,
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = ".zap-cache/o/abcd/app",
-        .output_path = "zap-out/bin/app",
-        .kind = .bin,
-        .target = "aarch64-macos-none",
-        .debug_symbols_required = true,
-    };
-    try writeSnapshotAtomic(allocator, snapshot_path, snapshot);
-
-    var stable_snapshot = try readStableSnapshot(allocator, snapshot_path);
-    defer stable_snapshot.deinit(allocator);
-    const snapshot_stat = try cwdFileStat(snapshot_path);
-
-    try std.testing.expectEqual(snapshot_stat.mtime.nanoseconds, stable_snapshot.mtime_nanos);
-    try std.testing.expectEqualSlices(u8, &invocation_identity, &stable_snapshot.snapshot.invocation_identity);
-    try std.testing.expectEqualStrings("abcd", stable_snapshot.snapshot.cache_key_hex);
-    try std.testing.expectEqualStrings(".zap-cache/o/abcd/app", stable_snapshot.snapshot.cached_artifact_path);
-    try std.testing.expectEqualStrings("zap-out/bin/app", stable_snapshot.snapshot.output_path);
-    try std.testing.expectEqual(ArtifactKind.bin, stable_snapshot.snapshot.kind);
-    try std.testing.expectEqualStrings("aarch64-macos-none", stable_snapshot.snapshot.target.?);
-    try std.testing.expect(stable_snapshot.snapshot.debug_symbols_required);
+    try std.testing.expectError(error.InvalidSnapshot, deserialize(allocator, "not a snapshot"));
+    try appendInt(allocator, u64, &bytes, MAGIC);
+    try appendInt(allocator, u16, &bytes, VERSION - 1);
+    try std.testing.expectError(error.SnapshotVersionMismatch, deserialize(allocator, bytes.items));
 }
 
-test "stable snapshot read rejects invalid snapshot bytes" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/target.build-plan" });
-    defer allocator.free(snapshot_path);
-
-    try writeFileAtomic(allocator, snapshot_path, "not a valid snapshot");
-    try std.testing.expectError(error.InvalidSnapshot, readStableSnapshot(allocator, snapshot_path));
+fn programKeyHexForTest(artifacts_dir: []const u8, reads: enum { nothing, note, note_and_variable, variable_and_note }, note_path: []const u8) ![]const u8 {
+    var build_reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer build_reader.deinit();
+    if (reads == .variable_and_note) _ = try build_reader.variableAtCompileTime("ZAP_TEST_NO_SUCH_VARIABLE");
+    if (reads != .nothing) _ = try build_reader.readFileAtCompileTime(note_path, .unlimited);
+    if (reads == .note_and_variable) _ = try build_reader.variableAtCompileTime("ZAP_TEST_NO_SUCH_VARIABLE");
+    return recordProgramKeyHex(std.testing.allocator, &build_reader, artifacts_dir, "abcd");
 }
 
-test "stable snapshot read preserves allocation failures" {
+test "a program's key covers what its compile-time code has read" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
+    const root = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const note_path = try std.fs.path.join(allocator, &.{ root, "note.txt" });
+    defer allocator.free(note_path);
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "old" });
 
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const snapshot_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/target.build-plan" });
-    defer allocator.free(snapshot_path);
+    {
+        var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
+        defer build_reader.deinit();
+        try std.testing.expectEqual(null, try recordedProgramKeyHex(allocator, &build_reader, root, "abcd"));
+    }
+    const without_inputs = try programKeyHexForTest(root, .nothing, note_path);
+    defer allocator.free(without_inputs);
+    try std.testing.expectEqualStrings("abcd", without_inputs);
+    const with_both = try programKeyHexForTest(root, .note_and_variable, note_path);
+    defer allocator.free(with_both);
+    const in_other_order = try programKeyHexForTest(root, .variable_and_note, note_path);
+    defer allocator.free(in_other_order);
+    try std.testing.expectEqualStrings(with_both, in_other_order);
+    const with_note = try programKeyHexForTest(root, .note, note_path);
+    defer allocator.free(with_note);
+    try std.testing.expect(!std.mem.eql(u8, with_both, with_note));
+    try std.testing.expect(!std.mem.eql(u8, without_inputs, with_note));
 
-    const snapshot: Snapshot = .{
-        .invocation_identity = testDigest(99),
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = ".zap-cache/o/abcd/app",
-        .output_path = "zap-out/bin/app",
-        .kind = .bin,
-        .debug_symbols_required = false,
-    };
-    try writeSnapshotAtomic(allocator, snapshot_path, snapshot);
+    // The next build finds the program, and depends on the note as well.
+    {
+        var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
+        defer build_reader.deinit();
+        const recorded = (try recordedProgramKeyHex(allocator, &build_reader, root, "abcd")).?;
+        defer allocator.free(recorded);
+        try std.testing.expectEqualStrings(with_note, recorded);
+        try std.testing.expectEqual(@as(usize, 1), build_reader.compile_time.items.len);
+        try std.testing.expectEqual(@as(usize, 1), build_reader.dependencies.items.len);
+    }
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "new" });
+    {
+        var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
+        defer build_reader.deinit();
+        try std.testing.expectEqual(null, try recordedProgramKeyHex(allocator, &build_reader, root, "abcd"));
+    }
+    const with_new_note = try programKeyHexForTest(root, .note, note_path);
+    defer allocator.free(with_new_note);
+    try std.testing.expect(!std.mem.eql(u8, with_note, with_new_note));
 
-    var failing_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        readStableSnapshot(failing_allocator.allocator(), snapshot_path),
-    );
-    try std.testing.expect(failing_allocator.has_induced_failure);
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "abcd/" ++ COMPILE_TIME_INPUTS_FILENAME, .data = "no record" });
+    var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
+    defer build_reader.deinit();
+    try std.testing.expectError(error.InvalidDependency, recordedProgramKeyHex(allocator, &build_reader, root, "abcd"));
 }
 
 test "snapshot deserialization frees owned strings on malformed data" {
@@ -2160,27 +1711,33 @@ test "snapshot deserialization frees owned strings on malformed data" {
     try std.testing.expectError(error.InvalidSnapshot, deserialize(allocator, bytes.items));
 }
 
-test "snapshot deserialization rejects truncated file content digest" {
+fn exerciseDeserializeAllocationFailures(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var snapshot = try deserialize(allocator, bytes);
+    snapshot.deinit(allocator);
+}
+
+test "snapshot deserialization frees everything when bytes are missing or memory runs out" {
     const allocator = std.testing.allocator;
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(allocator);
+    try serializeInto(allocator, &bytes, .{
+        .invocation_identity = testDigest(1),
+        .cache_key_hex = "abcd",
+        .cached_artifact_path = ".zap-cache/o/abcd/app",
+        .output_path = "zap-out/bin/app",
+        .kind = .bin,
+        .debug_symbols_required = false,
+        .dependencies = &.{
+            .{ .file = .{ .path = "lib/app.zap", .content_digest = testDigest(2) } },
+            .{ .env_var = .{ .name = "PATH", .present = true, .value_hash = 33 } },
+        },
+    });
 
-    try appendInt(allocator, u64, &bytes, MAGIC);
-    try appendInt(allocator, u16, &bytes, VERSION);
-    try appendInt(allocator, u64, &bytes, 1);
-    try appendString(allocator, &bytes, "cache-key");
-    try appendString(allocator, &bytes, ".zap-cache/o/cache-key/app");
-    try appendString(allocator, &bytes, "zap-out/bin/app");
-    try appendInt(allocator, u8, &bytes, @intFromEnum(ArtifactKind.bin));
-    try appendOptionalString(allocator, &bytes, null);
-    try appendBool(allocator, &bytes, false);
-    try appendOptionalPipeline(allocator, &bytes, null);
-    try appendInt(allocator, u32, &bytes, 1);
-    try appendString(allocator, &bytes, "lib/app.zap");
-    try appendBool(allocator, &bytes, true);
-    const partial_digest = [_]u8{0x42} ** (std.crypto.hash.sha2.Sha256.digest_length - 1);
-    try bytes.appendSlice(allocator, &partial_digest);
-
+    for (0..bytes.items.len) |length| {
+        try std.testing.expectError(error.InvalidSnapshot, deserialize(allocator, bytes.items[0..length]));
+    }
+    try std.testing.checkAllAllocationFailures(allocator, exerciseDeserializeAllocationFailures, .{bytes.items});
+    try bytes.append(allocator, 0);
     try std.testing.expectError(error.InvalidSnapshot, deserialize(allocator, bytes.items));
 }
 
@@ -2203,148 +1760,6 @@ test "atomic writes replace final file without fixed temp artifact" {
     defer allocator.free(contents);
     try std.testing.expectEqualStrings("second", contents);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.Options.debug_io, fixed_tmp_path, .{}));
-}
-
-test "snapshot validation reuses content digest when stat tuple predates snapshot" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache/o/abcd") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, "zap-out/bin") catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap-out/bin/app", .data = "binary" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "app.zap", .data = "pub struct App {}" }) catch return error.Unexpected;
-
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const file_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.zap" });
-    defer allocator.free(file_path);
-    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
-    defer allocator.free(output_path);
-    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
-    defer allocator.free(cached_artifact_path);
-
-    const file_fp = try fileFingerprint(allocator, file_path);
-    defer allocator.free(file_fp.path);
-    var files = [_]FileFingerprint{file_fp};
-    const snapshot: Snapshot = .{
-        .invocation_identity = testDigest(1),
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = cached_artifact_path,
-        .output_path = output_path,
-        .kind = .bin,
-        .debug_symbols_required = false,
-        .files = &files,
-    };
-    var stats: ValidationStats = .{};
-    const inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
-        .stats = &stats,
-    };
-
-    try std.testing.expectEqual(ValidationResult.valid, try validateSnapshot(allocator, snapshot, inputs));
-    try std.testing.expectEqual(@as(usize, 1), stats.file_stats_checked);
-    try std.testing.expectEqual(@as(usize, 0), stats.files_hashed);
-}
-
-test "snapshot validation falls back to content hash on file stat mismatch" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache/o/abcd") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, "zap-out/bin") catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap-out/bin/app", .data = "binary" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "app.zap", .data = "pub struct App {}" }) catch return error.Unexpected;
-
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const file_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.zap" });
-    defer allocator.free(file_path);
-    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
-    defer allocator.free(output_path);
-    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
-    defer allocator.free(cached_artifact_path);
-
-    var file_fp = try fileFingerprint(allocator, file_path);
-    defer allocator.free(file_fp.path);
-    file_fp.size += 1;
-    var files = [_]FileFingerprint{file_fp};
-    const snapshot: Snapshot = .{
-        .invocation_identity = testDigest(1),
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = cached_artifact_path,
-        .output_path = output_path,
-        .kind = .bin,
-        .debug_symbols_required = false,
-        .files = &files,
-    };
-    var stats: ValidationStats = .{};
-    const inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
-        .stats = &stats,
-    };
-
-    try std.testing.expectEqual(ValidationResult.valid, try validateSnapshot(allocator, snapshot, inputs));
-    try std.testing.expectEqual(@as(usize, 1), stats.file_stats_checked);
-    try std.testing.expectEqual(@as(usize, 1), stats.files_hashed);
-}
-
-test "snapshot validation rejects same-size file content edits" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache/o/abcd") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, "zap-out/bin") catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap-out/bin/app", .data = "binary" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "app.zap", .data = "aaaa" }) catch return error.Unexpected;
-
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const file_path = try std.fs.path.join(allocator, &.{ tmp_path, "app.zap" });
-    defer allocator.free(file_path);
-    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
-    defer allocator.free(output_path);
-    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
-    defer allocator.free(cached_artifact_path);
-
-    const file_fp = try fileFingerprint(allocator, file_path);
-    defer allocator.free(file_fp.path);
-    var files = [_]FileFingerprint{file_fp};
-    const snapshot: Snapshot = .{
-        .invocation_identity = testDigest(1),
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = cached_artifact_path,
-        .output_path = output_path,
-        .kind = .bin,
-        .debug_symbols_required = false,
-        .files = &files,
-    };
-    const inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
-    };
-
-    try std.testing.expectEqual(ValidationResult.valid, try validateSnapshot(allocator, snapshot, inputs));
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "app.zap", .data = "bbbb" }) catch return error.Unexpected;
-    var changed_stats: ValidationStats = .{};
-    const changed_inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
-        .stats = &changed_stats,
-    };
-    try std.testing.expectEqual(ValidationResult.miss, try validateSnapshot(allocator, snapshot, changed_inputs));
-    try std.testing.expectEqual(ValidationMissReason.file_content_changed, changed_stats.miss_reason.?);
-    try std.testing.expectEqualStrings(file_path, changed_stats.miss_path);
 }
 
 /// Returns once a file written in `dir` gets a later time than the file at
@@ -2803,86 +2218,64 @@ test "compiler identity digest refuses an executable that is no regular file" {
     try std.testing.expectError(error.CompilerFileHashUnavailable, hashCompilerFileContents(directory, null));
 }
 
-test "snapshot validation rejects changed file cached artifact glob env and missing dSYM" {
+test "a snapshot holds while its artifact and everything that the build has read are there" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-    tmp_dir.dir.createDirPath(std.Options.debug_io, "lib") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache/o/abcd") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, "zap-out/bin") catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "lib/app.zap", .data = "pub struct App {}" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap-out/bin/app", .data = "binary" }) catch return error.Unexpected;
+    try tmp_dir.dir.createDirPath(std.testing.io, "lib");
+    try tmp_dir.dir.createDirPath(std.testing.io, ".zap-cache/o/abcd");
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "lib/app.zap", .data = "pub struct App {}" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" });
 
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const file_path = try std.fs.path.join(allocator, &.{ tmp_path, "lib/app.zap" });
-    defer allocator.free(file_path);
-    const dir_path = try std.fs.path.join(allocator, &.{ tmp_path, "lib" });
-    defer allocator.free(dir_path);
-    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
-    defer allocator.free(output_path);
-    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
-    defer allocator.free(cached_artifact_path);
-    const glob_pattern = try std.fs.path.join(allocator, &.{ tmp_path, "lib/*.zap" });
-    defer allocator.free(glob_pattern);
-
-    const file_fp = try fileFingerprint(allocator, file_path);
-    defer allocator.free(file_fp.path);
-    const dir_fp = try directoryFingerprint(allocator, dir_path, true);
-    defer allocator.free(dir_fp.path);
-    const glob_fp = try globFingerprint(allocator, glob_pattern);
-    defer allocator.free(glob_fp.pattern);
-
-    var files = [_]FileFingerprint{file_fp};
-    var dirs = [_]DirectoryFingerprint{dir_fp};
-    var globs = [_]GlobFingerprint{glob_fp};
-    const bad_env = [_]EnvFingerprint{.{ .name = "PATH", .present = true, .value_hash = 0 }};
+    var path_arena = std.heap.ArenaAllocator.init(allocator);
+    defer path_arena.deinit();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", path_arena.allocator());
+    const file_path = try std.fs.path.join(path_arena.allocator(), &.{ tmp_path, "lib/app.zap" });
     const snapshot: Snapshot = .{
         .invocation_identity = testDigest(1),
         .cache_key_hex = "abcd",
-        .cached_artifact_path = cached_artifact_path,
-        .output_path = output_path,
+        .cached_artifact_path = try std.fs.path.join(path_arena.allocator(), &.{ tmp_path, ".zap-cache/o/abcd/app" }),
+        .output_path = try std.fs.path.join(path_arena.allocator(), &.{ tmp_path, "zap-out/bin/app" }),
         .kind = .bin,
         .debug_symbols_required = false,
-        .files = &files,
-        .directories = &dirs,
-        .globs = &globs,
+        .dependencies = &.{
+            .ofVariable("ZAP_TEST_NO_SUCH_VARIABLE", null),
+            .{ .file = .{ .path = file_path, .content_digest = build_inputs.contentDigest("pub struct App {}") } },
+        },
     };
-    const inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
+
+    const Case = struct {
+        fn expect(expected: ?ValidationMissReason, checked: Snapshot, identity: InvocationIdentity) !void {
+            var stats: ValidationStats = .{};
+            const result = try validateSnapshot(allocator, checked, .{ .invocation_identity = identity, .stats = &stats });
+            try std.testing.expectEqual(if (expected == null) ValidationResult.valid else .miss, result);
+            try std.testing.expectEqual(expected, stats.miss_reason);
+        }
     };
-    try std.testing.expectEqual(ValidationResult.valid, try validateSnapshot(allocator, snapshot, inputs));
+    try Case.expect(null, snapshot, testDigest(1));
+    try Case.expect(.invocation_identity_changed, snapshot, testDigest(2));
 
     var wrong_cache_key = snapshot;
     wrong_cache_key.cache_key_hex = "different";
-    try std.testing.expectEqual(ValidationResult.miss, try validateSnapshot(allocator, wrong_cache_key, inputs));
-
-    tmp_dir.dir.deleteFile(std.Options.debug_io, "zap-out/bin/app") catch return error.Unexpected;
-    try std.testing.expectEqual(ValidationResult.valid, try validateSnapshot(allocator, snapshot, inputs));
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "zap-out/bin/app", .data = "binary" }) catch return error.Unexpected;
-
-    tmp_dir.dir.deleteFile(std.Options.debug_io, ".zap-cache/o/abcd/app") catch return error.Unexpected;
-    try std.testing.expectEqual(ValidationResult.miss, try validateSnapshot(allocator, snapshot, inputs));
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" }) catch return error.Unexpected;
-
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "lib/app.zap", .data = "pub struct Changed {}" }) catch return error.Unexpected;
-    try std.testing.expectEqual(ValidationResult.miss, try validateSnapshot(allocator, snapshot, inputs));
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "lib/app.zap", .data = "pub struct App {}" }) catch return error.Unexpected;
-
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "lib/extra.zap", .data = "pub struct Extra {}" }) catch return error.Unexpected;
-    try std.testing.expectEqual(ValidationResult.miss, try validateSnapshot(allocator, snapshot, inputs));
-    tmp_dir.dir.deleteFile(std.Options.debug_io, "lib/extra.zap") catch return error.Unexpected;
-
+    try Case.expect(.cached_artifact_path_mismatch, wrong_cache_key, testDigest(1));
     var missing_dsym = snapshot;
     missing_dsym.debug_symbols_required = true;
-    try std.testing.expectEqual(ValidationResult.miss, try validateSnapshot(allocator, missing_dsym, inputs));
+    try Case.expect(.debug_symbols_missing, missing_dsym, testDigest(1));
+    try tmp_dir.dir.deleteFile(std.testing.io, ".zap-cache/o/abcd/app");
+    try Case.expect(.cached_artifact_missing, snapshot, testDigest(1));
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" });
 
-    var env_mismatch = snapshot;
-    env_mismatch.env_vars = &bad_env;
-    try std.testing.expectEqual(ValidationResult.miss, try validateSnapshot(allocator, env_mismatch, inputs));
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "lib/app.zap", .data = "pub struct New {}" });
+    var stats: ValidationStats = .{};
+    try std.testing.expectEqual(
+        ValidationResult.miss,
+        try validateSnapshot(allocator, snapshot, .{ .invocation_identity = testDigest(1), .stats = &stats }),
+    );
+    const detail = try validationMissDetailAlloc(allocator, stats);
+    defer allocator.free(detail);
+    try std.testing.expect(std.mem.startsWith(u8, detail, "file_content_changed "));
+    try std.testing.expect(std.mem.endsWith(u8, detail, "lib/app.zap"));
+    try std.testing.expectEqual(@as(usize, 1), stats.inputs.files_hashed);
 }
 
 test "snapshot validation propagates cached artifact access failures" {
@@ -2902,182 +2295,44 @@ test "snapshot validation propagates cached artifact access failures" {
         .kind = .bin,
         .debug_symbols_required = false,
     };
-    const inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
-    };
 
-    try std.testing.expectError(error.NameTooLong, validateSnapshot(allocator, snapshot, inputs));
+    try std.testing.expectError(
+        error.NameTooLong,
+        validateSnapshot(allocator, snapshot, .{ .invocation_identity = testDigest(1) }),
+    );
 }
 
-test "snapshot validation propagates directory fingerprint allocation failures" {
+test "snapshot validation propagates allocation failures" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache/o/abcd") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, "lib") catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" }) catch return error.Unexpected;
-
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
+    try tmp_dir.dir.createDirPath(std.testing.io, "abcd");
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "abcd/app", .data = "binary" });
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(tmp_path);
-    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
+    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, "abcd/app" });
     defer allocator.free(cached_artifact_path);
-    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
-    defer allocator.free(output_path);
-    const dir_path = try std.fs.path.join(allocator, &.{ tmp_path, "lib" });
-    defer allocator.free(dir_path);
 
-    const directories = [_]DirectoryFingerprint{.{
-        .path = dir_path,
-        .recursive = false,
-        .present = true,
-        .listing_hash = 0,
-    }};
-    const snapshot: Snapshot = .{
-        .invocation_identity = testDigest(1),
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = cached_artifact_path,
-        .output_path = output_path,
-        .kind = .bin,
-        .debug_symbols_required = false,
-        .directories = &directories,
-    };
-    const inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
-    };
-
-    var failing_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        validateSnapshot(failing_allocator.allocator(), snapshot, inputs),
-    );
-    try std.testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "snapshot validation propagates env fingerprint allocation failures" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache/o/abcd") catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" }) catch return error.Unexpected;
-
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
-    defer allocator.free(cached_artifact_path);
-    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
-    defer allocator.free(output_path);
-
-    const env_vars = [_]EnvFingerprint{.{
-        .name = "ZAP_SNAPSHOT_VALIDATION_OOM_TEST",
-        .present = false,
-        .value_hash = 0,
-    }};
-    const snapshot: Snapshot = .{
-        .invocation_identity = testDigest(1),
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = cached_artifact_path,
-        .output_path = output_path,
-        .kind = .bin,
-        .debug_symbols_required = false,
-        .env_vars = &env_vars,
-    };
-    const inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
-    };
-
-    var failing_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        validateSnapshot(failing_allocator.allocator(), snapshot, inputs),
-    );
-    try std.testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "snapshot validation propagates glob fingerprint allocation failures" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    tmp_dir.dir.createDirPath(std.Options.debug_io, ".zap-cache/o/abcd") catch return error.Unexpected;
-    tmp_dir.dir.createDirPath(std.Options.debug_io, "lib") catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".zap-cache/o/abcd/app", .data = "binary" }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "lib/app.zap", .data = "pub struct App {}" }) catch return error.Unexpected;
-
-    const tmp_path = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(tmp_path);
-    const cached_artifact_path = try std.fs.path.join(allocator, &.{ tmp_path, ".zap-cache/o/abcd/app" });
-    defer allocator.free(cached_artifact_path);
-    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out/bin/app" });
-    defer allocator.free(output_path);
-    const glob_pattern = try std.fs.path.join(allocator, &.{ tmp_path, "lib/*.zap" });
-    defer allocator.free(glob_pattern);
-
-    const globs = [_]GlobFingerprint{.{
-        .pattern = glob_pattern,
-        .result_hash = 0,
-    }};
-    const snapshot: Snapshot = .{
-        .invocation_identity = testDigest(1),
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = cached_artifact_path,
-        .output_path = output_path,
-        .kind = .bin,
-        .debug_symbols_required = false,
-        .globs = &globs,
-    };
-    const inputs: ValidationInputs = .{
-        .invocation_identity = testDigest(1),
-        .snapshot_mtime_nanos = std.math.maxInt(i128),
-    };
-
-    var failing_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        validateSnapshot(failing_allocator.allocator(), snapshot, inputs),
-    );
-    try std.testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "snapshot serialization preserves an opt-in build pipeline" {
-    const allocator = std.testing.allocator;
-
-    const run_args = [_][]const u8{ "--only", "math" };
-    const steps = [_]PipelineStep{
-        .compile,
-        .{ .run = .{
-            .args = &run_args,
-            .forward_args = true,
-        } },
-    };
-    const snapshot: Snapshot = .{
-        .invocation_identity = testDigest(99),
-        .cache_key_hex = "abcd",
-        .cached_artifact_path = ".zap-cache/o/abcd/app",
-        .output_path = "zap-out/bin/app",
-        .kind = .bin,
-        .debug_symbols_required = false,
-        .pipeline = .{ .steps = &steps },
-    };
-
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
-    defer bytes.deinit(allocator);
-    try serializeInto(allocator, &bytes, snapshot);
-
-    var restored = try deserialize(allocator, bytes.items);
-    defer restored.deinit(allocator);
-
-    const pipeline = restored.pipeline orelse return error.ExpectedPipeline;
-    try std.testing.expectEqual(@as(usize, 2), pipeline.steps.len);
-    try std.testing.expect(pipeline.steps[0] == .compile);
-    try std.testing.expect(pipeline.steps[1] == .run);
-    try std.testing.expectEqualStrings("--only", pipeline.steps[1].run.args[0]);
-    try std.testing.expectEqualStrings("math", pipeline.steps[1].run.args[1]);
-    try std.testing.expect(pipeline.steps[1].run.forward_args);
+    for ([_]build_inputs.Dependency{
+        .{ .directory = .{ .path = tmp_path, .names = .all, .listing_hash = 0 } },
+        .{ .glob = .{ .pattern = cached_artifact_path, .result_hash = 0 } },
+    }) |dependency| {
+        const snapshot: Snapshot = .{
+            .invocation_identity = testDigest(1),
+            .cache_key_hex = "abcd",
+            .cached_artifact_path = cached_artifact_path,
+            .output_path = "zap-out/bin/app",
+            .kind = .bin,
+            .debug_symbols_required = false,
+            .dependencies = &.{dependency},
+        };
+        var failing_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        try std.testing.expectError(
+            error.OutOfMemory,
+            validateSnapshot(failing_allocator.allocator(), snapshot, .{ .invocation_identity = testDigest(1) }),
+        );
+        try std.testing.expect(failing_allocator.has_induced_failure);
+    }
 }
 
 fn exerciseReadPipelineAllocationFailures(allocator: std.mem.Allocator, bytes: []const u8) !void {
@@ -3143,43 +2398,6 @@ test "P4J2: collectZigLibRecords frees duplicated record paths when append fails
         allocator,
         exerciseCollectZigLibRecordsAllocationFailures,
         .{zig_lib_dir},
-    );
-}
-
-fn exerciseHashDirectoryListingAllocationFailures(
-    allocator: std.mem.Allocator,
-    dir_path: []const u8,
-) !void {
-    const shallow_hash = try hashDirectoryListing(allocator, dir_path, false);
-    const recursive_hash = try hashDirectoryListing(allocator, dir_path, true);
-
-    try std.testing.expect(shallow_hash != recursive_hash);
-}
-
-test "P4J2: hashDirectoryListing frees duplicated entry paths when append fails" {
-    const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    tmp_dir.dir.createDirPath(std.Options.debug_io, "lib/nested") catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "lib/app.zap",
-        .data = "pub struct App {}",
-    }) catch return error.Unexpected;
-    tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "lib/nested/extra.zap",
-        .data = "pub struct Extra {}",
-    }) catch return error.Unexpected;
-
-    const root = tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", allocator) catch return error.Unexpected;
-    defer allocator.free(root);
-    const dir_path = try std.fs.path.join(allocator, &.{ root, "lib" });
-    defer allocator.free(dir_path);
-
-    try std.testing.checkAllAllocationFailures(
-        allocator,
-        exerciseHashDirectoryListingAllocationFailures,
-        .{dir_path},
     );
 }
 
