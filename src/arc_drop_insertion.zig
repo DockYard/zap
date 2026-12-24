@@ -1430,6 +1430,50 @@ test "rewriteProtocolBoxReleases rewrites protocol-box retain and release kinds"
     try std.testing.expectEqualStrings("Callable", stream[4].release.protocol_name orelse return error.TestUnexpectedResult);
 }
 
+test "rewriteProtocolBoxReleases: whatever takes the copy of a box over is a second owner" {
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    // Each of these keeps what is in the box after the first owner has dropped
+    // it, or hands it to somebody who does.
+    const keeps = try arena.dupe(ir.LocalId, &.{0});
+    const fields = try arena.dupe(ir.StructFieldInit, &.{.{ .name = "box", .value = 0 }});
+    for ([_]ir.Instruction{
+        .{ .tuple_init = .{ .dest = 1, .elements = keeps } },
+        .{ .list_init = .{ .dest = 1, .elements = keeps } },
+        .{ .list_cons = .{ .dest = 1, .head = 0, .tail = 2 } },
+        .{ .struct_init = .{ .dest = 1, .type_name = "Crate", .fields = fields } },
+        .{ .union_init = .{ .dest = 1, .union_type = "Cargo", .variant_name = "Load", .value = 0 } },
+        .{ .box_as_protocol = .{ .dest = 1, .value = 0, .protocol_name = "Other", .target_type_name = "Box", .value_zig_type = .{ .protocol_box = "Callable" } } },
+        .{ .ret = .{ .value = 0 } },
+        .{ .case_break = .{ .value = 0 } },
+    }) |keeper| {
+        const stream = try arena.dupe(ir.Instruction, &.{ .{ .retain = .{ .value = 0, .kind = .persistent } }, keeper });
+        const blocks = try arena.dupe(ir.Block, &.{.{ .label = 0, .instructions = stream }});
+        var function = ir.Function{
+            .id = 0,
+            .name = "box_owner",
+            .scope_id = 0,
+            .arity = 0,
+            .params = &.{},
+            .return_type = .void,
+            .body = blocks,
+            .is_closure = false,
+            .captures = &.{},
+            .local_count = 3,
+        };
+        try function.protocol_box_locals.put(arena, 0, "Callable");
+
+        try rewriteProtocolBoxReleases(arena, &function);
+
+        std.testing.expectEqual(ir.RetainKind.protocol_box_share, stream[0].retain.kind) catch |err| {
+            std.debug.print("in front of {t}\n", .{keeper});
+            return err;
+        };
+    }
+}
+
 test "rewriteProtocolBoxReleases propagates binding-target map insertion OOM" {
     var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_obj.deinit();
