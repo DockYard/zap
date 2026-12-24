@@ -13047,6 +13047,16 @@ fn openManifestDaemonEndpointForWrite(endpoint_path: []const u8) !std.posix.fd_t
     }, 0);
 }
 
+/// Whether the endpoint at `endpoint_path` is the one that has `inode`. If not,
+/// that one is gone, and another daemon's may have taken its place.
+fn manifestDaemonEndpointHasInode(endpoint_path: []const u8, inode: std.Io.File.INode) !bool {
+    const linked = std.Io.Dir.cwd().statFile(global_io, endpoint_path, .{ .follow_symlinks = false }) catch |err| {
+        if (isMissingPathAccessError(err)) return false;
+        return err;
+    };
+    return linked.inode == inode;
+}
+
 /// Whether some process reads the endpoint at `endpoint_path`.
 fn manifestDaemonEndpointIsRead(endpoint_path: []const u8) !bool {
     const write_fd = openManifestDaemonEndpointForWrite(endpoint_path) catch |err| {
@@ -14437,18 +14447,18 @@ fn processManifestDaemonEndpoint(
 /// The start lock for a daemon that nobody has used for a while and that wants
 /// to stop. Null while a client may want it after all: one that holds the lock
 /// can be about to send a request, and one that held it can have sent one. Null
-/// too when the files of the identity are not this daemon's any more.
+/// too when another daemon has taken its place: the files are that one's then,
+/// and the guard ends this one.
 fn startLockToStopIdleManifestDaemon(
     allocator: std.mem.Allocator,
     invocation_identity: build_cache.InvocationIdentity,
     endpoint: ManifestDaemonEndpoint,
-    pid_lease: file_lease.Lease,
 ) !?ManifestDaemonStartLock {
     const start_lock = try ManifestDaemonStartLock.tryAcquire(allocator, invocation_identity) orelse return null;
     errdefer start_lock.release();
-    const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
-    defer allocator.free(pid_path);
-    if (!try endpoint.waitForRequest(0) and try pid_lease.isLinked(global_io, std.Io.Dir.cwd(), pid_path)) return start_lock;
+    const endpoint_path = try manifestDaemonEndpointPath(allocator, invocation_identity);
+    defer allocator.free(endpoint_path);
+    if (!try endpoint.waitForRequest(0) and try manifestDaemonEndpointHasInode(endpoint_path, try endpoint.inode())) return start_lock;
     start_lock.release();
     return null;
 }
@@ -14471,12 +14481,8 @@ const ManifestDaemonGuard = struct {
                 if (manifestDaemonNowMs() - started_ms >= MANIFEST_DAEMON_START_LIMIT_MS) endStuckStart();
                 continue;
             }
-            const linked = std.Io.Dir.cwd().statFile(global_io, endpoint_path, .{ .follow_symlinks = false }) catch |err| {
-                if (isMissingPathAccessError(err)) std.c._exit(0);
-                // That says nothing about the endpoint, and may pass.
-                continue;
-            };
-            if (linked.inode != own_inode) std.c._exit(0);
+            // An error says nothing about the endpoint, and may pass.
+            if (!(manifestDaemonEndpointHasInode(endpoint_path, own_inode) catch continue)) std.c._exit(0);
         }
     }
 
@@ -14510,7 +14516,8 @@ fn runManifestIncrementalDaemon(
 
     const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
     defer allocator.free(pid_path);
-    const pid_lease = createManifestDaemonPidFile(allocator, invocation_identity) catch |err| {
+    // The lease lasts as long as this process.
+    _ = createManifestDaemonPidFile(allocator, invocation_identity) catch |err| {
         std.debug.print("Error: the incremental daemon could not create {s}: {t}\n", .{ pid_path, err });
         return err;
     };
@@ -14537,7 +14544,7 @@ fn runManifestIncrementalDaemon(
             continue;
         }
         if (manifestDaemonNowMs() - last_activity_ms < MANIFEST_DAEMON_IDLE_TIMEOUT_MS) continue;
-        if (try startLockToStopIdleManifestDaemon(allocator, invocation_identity, endpoint, pid_lease)) |start_lock| break start_lock;
+        if (try startLockToStopIdleManifestDaemon(allocator, invocation_identity, endpoint)) |start_lock| break start_lock;
     };
 
     // The session links into its private directory until its Zig context
@@ -17636,6 +17643,26 @@ const ManifestDaemonSceneForTest = struct {
         std.c._exit(0);
     }
 
+    /// Starts a real daemon loop that nobody uses. Its time passes quickly, but
+    /// only once its pid file is gone.
+    fn launchForgottenDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
+        const pid = try forkForTest();
+        if (pid != 0) {
+            noteLaunch(pid);
+            awaitDaemon();
+            return pid;
+        }
+        _ = std.c.dup2(launch.log_fd, std.posix.STDERR_FILENO);
+        VirtualTimeForTest.begin(struct {
+            fn hook() void {
+                VirtualTimeForTest.yield();
+                if (manifestDaemonPathExists(pid_path) catch true) VirtualTimeForTest.slept_ms.store(0, .seq_cst);
+            }
+        }.hook);
+        serveAsDaemonForTest(launch) catch std.c._exit(101);
+        std.c._exit(0);
+    }
+
     /// Starts a daemon that reports a problem and ends.
     fn launchBrokenDaemon(launch: ManifestDaemonLaunch) anyerror!std.posix.pid_t {
         const pid = try forkForTest();
@@ -18823,17 +18850,17 @@ test "an idle manifest daemon stops only when no client is about to use it" {
 
     // A client is at work.
     const client_lock = try Scene.takeStartLock();
-    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint, daemon.pid_lease) == null);
+    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint) == null);
 
     // It has sent a request before it let go of the lock.
     try notifyManifestDaemon(Scene.endpoint_path, "a request");
     client_lock.release();
-    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint, daemon.pid_lease) == null);
+    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint) == null);
 
     // Nobody wants anything: the daemon keeps the lock while it stops.
     var request_buffer: [64]u8 = undefined;
     try testing.expectEqual(@as(usize, "a request\n".len), try std.posix.read(daemon.endpoint.read_fd, &request_buffer));
-    const stop_lock = (try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint, daemon.pid_lease)).?;
+    const stop_lock = (try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, daemon.endpoint)).?;
     try testing.expect(try ManifestDaemonStartLock.tryAcquire(testing.allocator, Scene.identity) == null);
     try removeManifestDaemonFiles(testing.allocator, stop_lock);
     stop_lock.release();
@@ -18853,10 +18880,22 @@ test "an idle manifest daemon leaves the files of its successor alone" {
     try Scene.deleteFiles();
     const successor = try IdleManifestDaemonForTest.begin();
     defer successor.end();
-    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, orphan.endpoint, orphan.pid_lease) == null);
+    try testing.expect(try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, orphan.endpoint) == null);
 
-    const successor_lock = (try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, successor.endpoint, successor.pid_lease)).?;
+    const successor_lock = (try startLockToStopIdleManifestDaemon(testing.allocator, Scene.identity, successor.endpoint)).?;
     successor_lock.release();
+}
+
+test "an idle manifest daemon stops by itself, also when its pid file is gone" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+
+    try startManifestDaemonForTest(Scene.launchForgottenDaemon);
+    try std.Io.Dir.cwd().deleteFile(testing.io, Scene.pid_path);
+    const status = try ownEndStatusForTest(Scene.last_launched_pid.load(.seq_cst));
+    try testing.expectEqual(@as(u32, 0), status);
+    try testing.expect(!try manifestDaemonPathExists(Scene.endpoint_path));
 }
 
 test "watch session links into a directory private to its process, apart from the daemons" {
