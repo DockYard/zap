@@ -2237,9 +2237,9 @@ const take_out_both = [_]ir.Instruction{
     .{ .const_string = .{ .dest = 0, .value = "first" } },
     .{ .const_string = .{ .dest = 1, .value = "second" } },
     .{ .tuple_init = .{ .dest = 2, .elements = &.{ 0, 1 } } },
-    .{ .index_get = .{ .dest = 3, .object = 2, .index = 0, .arity = 2 } },
+    .{ .index_get = .{ .dest = 3, .object = 2, .index = 0, .counted_components = 2 } },
     .{ .retain = .{ .value = 3, .kind = .persistent } },
-    .{ .index_get = .{ .dest = 4, .object = 2, .index = 1, .arity = 2 } },
+    .{ .index_get = .{ .dest = 4, .object = 2, .index = 1, .counted_components = 2 } },
     .{ .retain = .{ .value = 4, .kind = .persistent } },
 };
 
@@ -2260,6 +2260,50 @@ test "arc_drop_insertion: a tuple that ends with all its parts taken out hands t
     try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 4 } }, body[5]);
 }
 
+test "arc_drop_insertion: a tuple hands its counted parts over, whatever becomes of them in between" {
+    // The list 0 gets a name and a use before the number is taken out, too.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(arena_state.allocator(), &.{
+        .{ .const_string = .{ .dest = 0, .value = "list" } },
+        .{ .const_int = .{ .dest = 1, .value = 7 } },
+        .{ .tuple_init = .{ .dest = 2, .elements = &.{ 0, 1 } } },
+        .{ .index_get = .{ .dest = 3, .object = 2, .index = 0, .counted_components = 1 } },
+        .{ .retain = .{ .value = 3, .kind = .persistent } },
+        .{ .local_set = .{ .dest = 4, .value = 3 } },
+        .{ .list_is_not_empty = .{ .dest = 5, .list = 4 } },
+        .{ .index_get = .{ .dest = 6, .object = 2, .index = 1, .counted_components = 1 } },
+        .{ .ret = .{ .value = 4 } },
+    }, &.{ .owned, .trivial, .owned, .owned, .owned, .trivial, .trivial });
+
+    const body = function.body[0].instructions;
+    try std.testing.expectEqual(@as(usize, 8), body.len);
+    for (body) |instruction| try std.testing.expect(instruction != .retain and instruction != .release);
+}
+
+test "arc_drop_insertion: a tuple that a way out of the function needs hands nothing over" {
+    // Between the parts the function may return, and releases the tuple there.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const function = try withDrops(arena_state.allocator(), &.{
+        .{ .const_string = .{ .dest = 0, .value = "list" } },
+        .{ .const_int = .{ .dest = 1, .value = 7 } },
+        .{ .tuple_init = .{ .dest = 2, .elements = &.{ 0, 1 } } },
+        .{ .index_get = .{ .dest = 3, .object = 2, .index = 0, .counted_components = 1 } },
+        .{ .retain = .{ .value = 3, .kind = .persistent } },
+        .{ .const_bool = .{ .dest = 4, .value = true } },
+        .{ .guard_block = .{ .condition = 4, .body = &.{.{ .ret = .{ .value = 3 } }} } },
+        .{ .index_get = .{ .dest = 5, .object = 2, .index = 1, .counted_components = 1 } },
+        .{ .ret = .{ .value = 3 } },
+    }, &.{ .owned, .trivial, .owned, .owned, .trivial, .trivial });
+
+    const body = function.body[0].instructions;
+    try std.testing.expectEqual(@as(usize, 10), body.len);
+    try std.testing.expect(body[4] == .retain);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 2 } }, body[6].guard_block.body[0]);
+    try std.testing.expectEqual(ir.Instruction{ .release = .{ .value = 2 } }, body[8]);
+}
+
 test "arc_drop_insertion: a tuple that is read again keeps its parts" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2267,7 +2311,7 @@ test "arc_drop_insertion: a tuple that is read again keeps its parts" {
         arena_state.allocator(),
         &(take_out_both ++ .{
             ir.Instruction{ .const_int = .{ .dest = 6, .value = 1 } },
-            ir.Instruction{ .index_get = .{ .dest = 5, .object = 2, .index = 0, .arity = 2 } },
+            ir.Instruction{ .index_get = .{ .dest = 5, .object = 2, .index = 0, .counted_components = 2 } },
             ir.Instruction{ .retain = .{ .value = 5, .kind = .persistent } },
             ir.Instruction{ .ret = .{ .value = 3 } },
         }),

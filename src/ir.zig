@@ -2394,10 +2394,10 @@ pub const IndexGet = struct {
     dest: LocalId,
     object: LocalId,
     index: u32,
-    /// How many components the tuple has, or 0 if the builder did not know.
-    /// When all of them are taken out at the tuple's end, each hands its
-    /// reference over (`ArcOwnership.handed_over`).
-    arity: u32 = 0,
+    /// How many components of the tuple are counted, or null if the builder
+    /// does not know. When all of them have been taken out where the tuple ends,
+    /// each has taken over the tuple's reference (`ArcOwnership.handed_over`).
+    counted_components: ?u32 = null,
     /// When set, the extracted slot's runtime type is `zap_runtime.Term`
     /// but the IR's static expected type is concrete (the declared slot
     /// type from the parent's static tuple shape). The ZIR backend
@@ -8052,7 +8052,7 @@ pub const IrBuilder = struct {
             null;
         defer self.current_expected_type = saved_expected_type;
         return if (arg.mode == .borrow)
-            try self.lowerBorrowArgumentExpr(arg.expr)
+            try self.lowerReadOnlyExpr(arg.expr)
         else
             try self.lowerExpr(arg.expr);
     }
@@ -13018,14 +13018,7 @@ pub const IrBuilder = struct {
             const tuple_type = try typeIdToZigTypeWithStore(tuple_hir, self.type_store);
             if (tuple_type != .any) try self.known_local_types.put(tuple_local, tuple_type);
             // Extract the element into the binding's local index
-            try self.current_instrs.append(self.allocator, .{
-                .index_get = .{
-                    .dest = binding.local_index,
-                    .object = tuple_local,
-                    .index = binding.element_index,
-                },
-            });
-            try self.ownTupleElement(binding.local_index, tuple_hir, binding.element_index);
+            try self.takeOutTupleElement(binding.local_index, tuple_local, tuple_hir, binding.element_index);
         }
     }
 
@@ -13289,7 +13282,7 @@ pub const IrBuilder = struct {
         // Lower scrutinee (also after reservation)
         const saved_expected_type = self.current_expected_type;
         self.current_expected_type = null;
-        const scrutinee_local = try self.lowerExpr(case_data.scrutinee);
+        const scrutinee_local = try self.lowerCaseScrutinee(case_data.scrutinee);
         self.current_expected_type = saved_expected_type;
 
         try self.lowerCaseExprBody(dest, scrutinee_local, case_data);
@@ -14969,13 +14962,15 @@ pub const IrBuilder = struct {
                         }
                         break :blk .any;
                     } else .any;
-                    try self.current_instrs.append(self.allocator, .{
-                        .index_get = .{ .dest = elem_local, .object = scrutinee_local, .index = i, .arity = ct.expected_arity, .coerce_term_to = coerce_to },
-                    });
-                    if (coerce_to != .any) {
+                    if (coerce_to == .any) {
+                        try self.takeOutTupleElement(elem_local, scrutinee_local, scrutinee_tuple_hir, i);
+                    } else {
+                        try self.current_instrs.append(self.allocator, .{
+                            .index_get = .{ .dest = elem_local, .object = scrutinee_local, .index = i, .coerce_term_to = coerce_to },
+                        });
                         try self.known_local_types.put(elem_local, coerce_to);
+                        try self.ownTupleElement(elem_local, scrutinee_tuple_hir, i);
                     }
-                    try self.ownTupleElement(elem_local, scrutinee_tuple_hir, i);
                     // audit ir-3--06: the pattern compiler always populates
                     // `element_scrutinee_ids`; require it rather than fall back
                     // to the removed `findParamGetIdInDecision` heuristic.
@@ -15622,10 +15617,7 @@ pub const IrBuilder = struct {
                 while (i < ct.expected_arity) : (i += 1) {
                     const elem_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .index_get = .{ .dest = elem_local, .object = scrutinee_local, .index = i, .arity = ct.expected_arity },
-                    });
-                    try self.ownTupleElement(elem_local, scrutinee_tuple_hir, i);
+                    try self.takeOutTupleElement(elem_local, scrutinee_local, scrutinee_tuple_hir, i);
                     // audit ir-3--06: the pattern compiler always populates
                     // `element_scrutinee_ids`; require it rather than fall back
                     // to the removed `findParamGetIdInDecision` heuristic.
@@ -16266,6 +16258,35 @@ pub const IrBuilder = struct {
             }
         }
         try self.emitArcRetainOnAggregateExtract(part);
+    }
+
+    /// Takes the component `element_index` out of `tuple_local`.
+    fn takeOutTupleElement(
+        self: *IrBuilder,
+        elem_local: LocalId,
+        tuple_local: LocalId,
+        maybe_tuple_hir: ?hir_mod.TypeId,
+        element_index: u32,
+    ) !void {
+        const counted_components: ?u32 = counted: {
+            const store = self.type_store orelse break :counted null;
+            const tuple_hir = maybe_tuple_hir orelse break :counted null;
+            if (store.getType(tuple_hir) != .tuple) break :counted null;
+            var count: u32 = 0;
+            for (store.getType(tuple_hir).tuple.elements) |element| {
+                if (isArcManagedPart(store, element, null)) count += 1;
+            }
+            break :counted count;
+        };
+        try self.current_instrs.append(self.allocator, .{
+            .index_get = .{
+                .dest = elem_local,
+                .object = tuple_local,
+                .index = element_index,
+                .counted_components = counted_components,
+            },
+        });
+        try self.ownTupleElement(elem_local, maybe_tuple_hir, element_index);
     }
 
     /// `ownPart` for the component `element_index` of a tuple.
@@ -20749,7 +20770,7 @@ pub const IrBuilder = struct {
             .case => |case_data| {
                 // Case expressions are handled specially — see lowerExpr early return
                 // (this branch should not be reached because of the early return above)
-                try self.lowerCaseExprBody(dest, try self.lowerExpr(case_data.scrutinee), case_data);
+                try self.lowerCaseExprBody(dest, try self.lowerCaseScrutinee(case_data.scrutinee), case_data);
             },
             .block => |blk| {
                 // Lower each statement in the block; result is the last expression value.
@@ -21083,13 +21104,10 @@ pub const IrBuilder = struct {
                 }
             },
             .tuple_index_get => |tig| {
-                const obj = try self.lowerExpr(tig.object);
-                try self.current_instrs.append(self.allocator, .{
-                    .index_get = .{ .dest = dest, .object = obj, .index = tig.index },
-                });
+                const obj = try self.lowerReadOnlyExpr(tig.object);
                 const tracked_type = self.local_hir_types.get(obj) orelse tig.object.type_id;
                 const tuple_type = try self.usableContextType(tracked_type) orelse tig.object.type_id;
-                try self.ownTupleElement(dest, tuple_type, tig.index);
+                try self.takeOutTupleElement(dest, obj, tuple_type, tig.index);
             },
             .list_index_get => |lig| {
                 const list_local = try self.lowerExpr(lig.list);
@@ -21264,14 +21282,15 @@ pub const IrBuilder = struct {
         return dest;
     }
 
-    /// Lower a call argument that the callee borrows.
+    /// Lower an expression whose value is only read: a call argument that the
+    /// callee borrows, or a tuple that a component is taken out of.
     ///
     /// A simple local, parameter or capture reference already names storage
-    /// whose lifetime covers the call. Passing that existing local preserves borrow
+    /// whose lifetime covers the read. Passing that existing local preserves borrow
     /// mode without manufacturing a retained `local_get` alias. More complex
     /// expressions still lower normally: their producer owns whatever
-    /// temporary value the borrowed call observes.
-    fn lowerBorrowArgumentExpr(self: *IrBuilder, expr: *const hir_mod.Expr) anyerror!LocalId {
+    /// temporary value is read.
+    fn lowerReadOnlyExpr(self: *IrBuilder, expr: *const hir_mod.Expr) anyerror!LocalId {
         return switch (expr.kind) {
             .local_get => |local| local,
             .param_get => |index| self.current_param_locals.get(index) orelse try self.lowerExpr(expr),
@@ -21281,6 +21300,24 @@ pub const IrBuilder = struct {
                 error.MissingCaptureStorage,
             else => try self.lowerExpr(expr),
         };
+    }
+
+    /// Lower the value that a `case` looks at. The arms only read a tuple, a
+    /// union or a value that may be nil, and take out what they need. A list
+    /// gets a name of its own, whose cell the arms may take over.
+    fn lowerCaseScrutinee(self: *IrBuilder, expr: *const hir_mod.Expr) anyerror!LocalId {
+        const store = self.type_store orelse return self.lowerExpr(expr);
+        const named_local = switch (expr.kind) {
+            .local_get, .param_get, .capture_get => try self.lowerReadOnlyExpr(expr),
+            else => return self.lowerExpr(expr),
+        };
+        const type_id = self.local_hir_types.get(named_local) orelse expr.type_id;
+        const is_only_read = switch (store.getType(type_id)) {
+            .tuple, .tagged_union, .union_type => true,
+            .applied => |applied| store.getType(applied.base) == .tagged_union,
+            else => false,
+        };
+        return if (is_only_read) named_local else self.lowerExpr(expr);
     }
 
     /// Resolve a type_id to a string name for struct/enum types.

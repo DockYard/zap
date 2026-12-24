@@ -1382,9 +1382,11 @@ const Analyzer = struct {
         for (self.wholes.owners.items, 0..) |owner, whole| {
             if (!self.isDone(whole, id, owners)) continue;
             self.clearOwnsForLocalAndAliases(owner, &owners.locals, &owners.consumed_slots);
-            if (self.takesApart(stream[0 .. k + 1], @intCast(whole))) |start| {
-                for (start..k + 1) |index| {
-                    if (stream[index] == .retain) try ownership.handed_over.put(self.allocator, self.idForStreamInstruction(stream, index), {});
+            if (try self.takesApart(stream[0 .. k + 1], @intCast(whole))) |start| {
+                for (start..k) |index| {
+                    if (!self.takesPartOf(stream[index], @intCast(whole)) or
+                        !isRetainedAt(stream, index + 1, collectDefs(stream[index]).slice())) continue;
+                    try ownership.handed_over.put(self.allocator, self.idForStreamInstruction(stream, index + 1), {});
                 }
             } else done.set(self.local_to_arc_index.get(owner).?);
         }
@@ -1397,27 +1399,33 @@ const Analyzer = struct {
         return std.mem.indexOfScalar(ir.LocalId, locals, stream[k].retain.value) != null;
     }
 
-    /// Where the last instructions of `stream` begin that take all parts out of
-    /// a whole, each of them once; null if they do not.
-    fn takesApart(self: *const Analyzer, stream: []const ir.Instruction, whole: u32) ?usize {
+    fn takesPartOf(self: *const Analyzer, instruction: ir.Instruction, whole: u32) bool {
+        const source = wholeOf(instruction) orelse return false;
+        return self.wholes.names.get(source) == whole;
+    }
+
+    /// Where `stream` begins to take all counted parts out of a whole that ends
+    /// with it, each of them once, while nothing else reads it; null if it does
+    /// not. Then a part needs no reference of its own from the start: until the
+    /// whole ends, nobody looks at the one that it has there.
+    fn takesApart(self: *const Analyzer, stream: []const ir.Instruction, whole: u32) error{OutOfMemory}!?usize {
         var taken: u64 = 0;
         var index = stream.len;
         while (index > 0) {
             index -= 1;
-            if (stream[index] == .retain) {
-                if (index == 0 or !isRetainedAt(stream, index, collectDefs(stream[index - 1]).slice())) return null;
+            if (!self.takesPartOf(stream[index], whole)) {
+                if (try self.mayReadWhole(&stream[index], whole)) return null;
                 continue;
             }
-            const source = wholeOf(stream[index]) orelse return null;
-            if (self.wholes.names.get(source) != whole) return null;
             switch (stream[index]) {
                 .index_get => |index_get| {
-                    if (index_get.coerce_term_to != .any) return null;
-                    if (index_get.arity == 0 or index_get.arity > 64) return null;
+                    const counted_components = index_get.counted_components orelse return null;
+                    if (!isRetainedAt(stream, index + 1, &.{index_get.dest})) continue;
+                    if (index_get.index >= 64) return null;
                     const component = @as(u64, 1) << @intCast(index_get.index);
                     if (taken & component != 0) return null;
                     taken |= component;
-                    if (@popCount(taken) == index_get.arity) return index;
+                    if (@popCount(taken) == counted_components) return index;
                 },
                 // A union has one payload, and a value that is not nil is all
                 // that a value that may be nil has.
@@ -1426,6 +1434,31 @@ const Analyzer = struct {
             }
         }
         return null;
+    }
+
+    /// Whether `instruction` can read the whole, or makes it, so that nothing
+    /// before it can. Leaving the function reads it too: it is released there.
+    fn mayReadWhole(self: *const Analyzer, instruction: *const ir.Instruction, whole: u32) error{OutOfMemory}!bool {
+        if (isTerminator(instruction.*) or instruction.* == .cond_return) return true;
+        const Children = struct {
+            found: bool = false,
+            fn visit(children: *@This(), child: ir.ChildStream) void {
+                if (child.stream.len != 0) children.found = true;
+            }
+        };
+        var children: Children = .{};
+        ir.forEachChildStream(instruction, &children, Children.visit);
+        if (children.found) return true;
+        for (collectDefs(instruction.*).slice()) |local| {
+            if (self.wholes.names.get(local) == whole) return true;
+        }
+        var uses = UseList{};
+        defer uses.deinit(self.allocator);
+        try collectUses(self.allocator, instruction.*, &uses);
+        for (uses.slice()) |local| {
+            if (self.wholes.names.get(local) == whole) return true;
+        }
+        return false;
     }
 
     /// Gives the arm `case` of a union the payload, which its first instruction
