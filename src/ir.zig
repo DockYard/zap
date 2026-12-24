@@ -6905,7 +6905,7 @@ pub const IrBuilder = struct {
 
         const param_count = @min(clause.params.len, args.len);
         for (clause.params[0..param_count], args[0..param_count]) |param, arg| {
-            const actual_type = self.typeOnlyArgType(arg);
+            const actual_type = try self.typeOnlyArgType(arg);
             if (actual_type == types_mod.TypeStore.UNKNOWN or actual_type == types_mod.TypeStore.ERROR) continue;
             const matched = try store_const.unify(param.type_id, actual_type, &substitutions);
             if (!matched) return return_type;
@@ -8023,20 +8023,19 @@ pub const IrBuilder = struct {
         };
     }
 
-    fn typeOnlyArgType(self: *const IrBuilder, arg: hir_mod.CallArg) hir_mod.TypeId {
-        switch (arg.expr.kind) {
-            .local_get => |local| {
-                if (self.local_hir_types.get(local)) |tracked_type| return tracked_type;
-            },
-            .param_get => |param_index| {
-                if (param_index < self.current_param_hir_types.items.len) {
-                    return self.current_param_hir_types.items[param_index];
-                }
-            },
-            else => {},
-        }
-
-        return arg.expr.type_id;
+    fn typeOnlyArgType(self: *const IrBuilder, arg: hir_mod.CallArg) TypeWalkError!hir_mod.TypeId {
+        const type_id = switch (arg.expr.kind) {
+            .local_get => |local| self.local_hir_types.get(local) orelse arg.expr.type_id,
+            .param_get => |param_index| if (param_index < self.current_param_hir_types.items.len)
+                self.current_param_hir_types.items[param_index]
+            else
+                arg.expr.type_id,
+            else => arg.expr.type_id,
+        };
+        const store = self.type_store orelse return type_id;
+        // A type from before the called functions were specialized says nothing
+        // about the value. The lowered local has the type that it has now.
+        return if (try containsUnresolvedTypeVarForSpecialization(store, type_id)) types_mod.TypeStore.UNKNOWN else type_id;
     }
 
     /// Lower one HIR call argument to a local, with the target slot's type
@@ -8058,12 +8057,12 @@ pub const IrBuilder = struct {
     }
 
     /// The facts call-argument preparation reads from an HIR argument.
-    fn callArgumentFacts(self: *const IrBuilder, arg: hir_mod.CallArg) CallArgumentFacts {
+    fn callArgumentFacts(self: *const IrBuilder, arg: hir_mod.CallArg) TypeWalkError!CallArgumentFacts {
         return .{
             .mode = arg.mode,
             .expr = arg.expr,
             .expected_type = arg.expected_type,
-            .ownership_type = self.typeOnlyArgType(arg),
+            .ownership_type = try self.typeOnlyArgType(arg),
         };
     }
 
@@ -8468,7 +8467,7 @@ pub const IrBuilder = struct {
         for (call.args, 0..) |arg, step_arg_index| {
             const arg_index = step_arg_index + 1;
             const arg_local = try self.lowerCallArgumentExpr(call.target, arity, arg_index, arg);
-            try self.prepareCallArgument(call.target, callee_dispatch, arity, arg_index, arg_local, self.callArgumentFacts(arg), &lowered);
+            try self.prepareCallArgument(call.target, callee_dispatch, arity, arg_index, arg_local, try self.callArgumentFacts(arg), &lowered);
         }
         try self.finishCallArguments(call.target, arity, &lowered);
         return lowered;
@@ -8489,7 +8488,7 @@ pub const IrBuilder = struct {
 
         const arg_types = try self.allocator.alloc(types_mod.TypeId, call_arity);
         defer self.allocator.free(arg_types);
-        for (args[0..call_arity], arg_types) |arg, *arg_type| arg_type.* = self.typeOnlyArgType(arg);
+        for (args[0..call_arity], arg_types) |arg, *arg_type| arg_type.* = try self.typeOnlyArgType(arg);
 
         var best: ?TypedClauseResolution = null;
         var best_choice: ?hir_mod.TypeOnlyClauseChoice = null;
@@ -20142,7 +20141,7 @@ pub const IrBuilder = struct {
                 var lowered_arguments: LoweredCallArguments = .{};
                 for (call.args, 0..) |arg, arg_index| {
                     const arg_local = try self.lowerCallArgumentExpr(call.target, call.args.len, arg_index, arg);
-                    try self.prepareCallArgument(call.target, callee_dispatch, call.args.len, arg_index, arg_local, self.callArgumentFacts(arg), &lowered_arguments);
+                    try self.prepareCallArgument(call.target, callee_dispatch, call.args.len, arg_index, arg_local, try self.callArgumentFacts(arg), &lowered_arguments);
                 }
                 try self.finishCallArguments(call.target, call.args.len, &lowered_arguments);
                 lowered_arguments.slot_facts.deinit(self.allocator);

@@ -929,7 +929,15 @@ pub fn typeFromParts(
             const element_types = try store.allocator.alloc(types_mod.TypeId, elements.len);
             {
                 errdefer store.allocator.free(element_types);
-                for (element_types, elements) |*element_type, element| element_type.* = try context.typeOfPart(element);
+                for (element_types, elements) |*element_type, element| {
+                    element_type.* = try context.typeOfPart(element);
+                    // A tuple with an unknown part would pass for one without
+                    // counted parts.
+                    if (!try context.isResolvedType(element_type.*)) {
+                        store.allocator.free(element_types);
+                        return null;
+                    }
+                }
             }
             return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = element_types } }, element_types);
         },
