@@ -6243,6 +6243,7 @@ pub const IrBuilder = struct {
         /// Of the parameters after the receiver.
         extra_params: []const ZigType,
         result: ZigType,
+        result_type_id: hir_mod.TypeId,
     };
 
     /// An impl with a concrete target of a protocol with type parameters:
@@ -16640,96 +16641,6 @@ pub const IrBuilder = struct {
         return dispatch.arc_managed;
     }
 
-    /// Walk the TypeStore once and populate `applied_specializations`
-    /// plus the two indexes (`applied_id_to_spec`, `applied_name_to_spec`).
-    /// Called at the start of `buildProgram` so every downstream IR
-    /// pass — `lowerExpr` for `struct_init`/`field_get`,
-    /// `resolveTypeName`, `lookupStructFieldHirTypeByName`,
-    /// `fieldZigTypeAndStorage`, and the per-instantiation TypeDef
-    /// emitter — can consult the same precomputed map. Per-instantiation
-    /// substitution runs exactly once per `.applied { base, args }`
-    /// TypeId rather than once per field-access site, and the
-    /// canonical mangled name is owned by the IR builder's allocator
-    /// so it can be safely embedded in `TypeDef.name`,
-    /// `StructInit.type_name`, and `FieldGet.struct_type` strings
-    /// without per-site allocation.
-    ///
-    /// `.applied` entries whose `base` is not a struct/tagged_union
-    /// (e.g. an erroneously-constructed applied over a primitive) are
-    /// silently skipped — they cannot have field/variant lists to
-    /// substitute, and the type checker rejects such constructions
-    /// upstream.
-    ///
-    /// **Mangled-name collision risk.** The mangling scheme
-    /// (`typeIdMangledName`) joins base + args with `_`, matching
-    /// the monomorphizer's function-specialization scheme. A user
-    /// who declares a concrete struct under a name that matches a
-    /// parametric instantiation's mangled form (`pub struct Box_i64`
-    /// while also using `Box(i64)` elsewhere) would produce two
-    /// `TypeDef` entries with the same name — a defect surface that
-    /// downstream layers cannot disambiguate. Detecting and reporting
-    /// the collision as a Zap-level diagnostic is tracked as a
-    /// follow-up; for now the `StringHashMap.put` here would
-    /// overwrite the concrete-struct index with the parametric one,
-    /// which is consistent with the IR's category ordering (concrete
-    /// first, applied second) but is not a deliberate semantic. The
-    /// collision is exceedingly unlikely in practice — Zap struct
-    /// names use PascalCase and a literal `Box_i64` is not idiomatic.
-    ///
-    /// `.applied` entries whose args still contain a type
-    /// variable are also skipped: those are *partial* instantiations
-    /// produced by the type-checker's mid-traversal stages that the
-    /// monomorphizer collapses before IR runs, so emitting a TypeDef
-    /// for them would be both meaningless and a name collision risk.
-    /// Resolve an `ast.TypeExpr` to a concrete `TypeId` in the shared
-    /// TypeStore, interning parametric applications (`Option(Atom)` ->
-    /// `.applied { Option, [Atom] }`) on the way. Mirrors the subset of
-    /// `TypeChecker.resolveTypeExpr` needed to materialise the
-    /// instantiations referenced only by protocol method signatures.
-    /// Returns `null` for type variables and names the store cannot
-    /// resolve (those are not concrete instantiations that need a
-    /// per-instantiation TypeDef).
-    fn resolveConcreteAppliedTypeId(self: *IrBuilder, type_expr: *const ast.TypeExpr) TypeWalkError!?types_mod.TypeId {
-        const store_const = self.type_store orelse return null;
-        switch (type_expr.*) {
-            .name => |name_expr| {
-                const text = self.interner.get(name_expr.name);
-                const base_id = blk: {
-                    if (store_const.lookupTypeName(text)) |builtin| {
-                        if (builtin != types_mod.TypeStore.UNKNOWN) break :blk builtin;
-                    }
-                    if (store_const.name_to_type.get(name_expr.name)) |tid| break :blk tid;
-                    return null;
-                };
-                if (name_expr.args.len == 0) return base_id;
-                // Parametric application: resolve every arg to a concrete
-                // TypeId and intern the `.applied` form so the per-
-                // instantiation TypeDef emitter (`populateAppliedSpecializations`)
-                // produces the synthetic module the protocol vtable references.
-                // The IR builder owns the same TypeStore the type checker
-                // built (`@constCast` mirrors `populateAppliedSpecializations`),
-                // so interning a new `.applied` here is the IR build extending
-                // its own store, not mutating a foreign one.
-                var arg_ids = std.ArrayListUnmanaged(types_mod.TypeId).empty;
-                defer arg_ids.deinit(self.allocator);
-                for (name_expr.args) |arg| {
-                    const arg_id = (try self.resolveConcreteAppliedTypeId(arg)) orelse return null;
-                    try arg_ids.append(self.allocator, arg_id);
-                }
-                const owned_args = try arg_ids.toOwnedSlice(self.allocator);
-                errdefer self.allocator.free(owned_args);
-                const store = @constCast(store_const);
-                const previous_type_count = store.types.items.len;
-                const applied_type_id = try store.addType(.{ .applied = .{ .base = base_id, .args = owned_args } });
-                if (applied_type_id < previous_type_count) {
-                    self.allocator.free(owned_args);
-                }
-                return applied_type_id;
-            },
-            else => return null,
-        }
-    }
-
     /// Record what the program's vtables are built from in
     /// `protocol_vtables`: the types of the methods of every protocol without
     /// type parameters, of every instantiation that an impl supplies and of
@@ -16846,6 +16757,7 @@ pub const IrBuilder = struct {
             method.* = .{
                 .extra_params = extra_params,
                 .result = try typeIdToZigTypeWithStore(types.result, store),
+                .result_type_id = types.result,
             };
             resolved += 1;
         }
@@ -16927,6 +16839,47 @@ pub const IrBuilder = struct {
         return name.toOwnedSlice(self.allocator);
     }
 
+    /// Walk the TypeStore once and populate `applied_specializations`
+    /// plus the two indexes (`applied_id_to_spec`, `applied_name_to_spec`).
+    /// Called at the start of `buildProgram` so every downstream IR
+    /// pass — `lowerExpr` for `struct_init`/`field_get`,
+    /// `resolveTypeName`, `lookupStructFieldHirTypeByName`,
+    /// `fieldZigTypeAndStorage`, and the per-instantiation TypeDef
+    /// emitter — can consult the same precomputed map. Per-instantiation
+    /// substitution runs exactly once per `.applied { base, args }`
+    /// TypeId rather than once per field-access site, and the
+    /// canonical mangled name is owned by the IR builder's allocator
+    /// so it can be safely embedded in `TypeDef.name`,
+    /// `StructInit.type_name`, and `FieldGet.struct_type` strings
+    /// without per-site allocation.
+    ///
+    /// `.applied` entries whose `base` is not a struct/tagged_union
+    /// (e.g. an erroneously-constructed applied over a primitive) are
+    /// silently skipped — they cannot have field/variant lists to
+    /// substitute, and the type checker rejects such constructions
+    /// upstream.
+    ///
+    /// **Mangled-name collision risk.** The mangling scheme
+    /// (`typeIdMangledName`) joins base + args with `_`, matching
+    /// the monomorphizer's function-specialization scheme. A user
+    /// who declares a concrete struct under a name that matches a
+    /// parametric instantiation's mangled form (`pub struct Box_i64`
+    /// while also using `Box(i64)` elsewhere) would produce two
+    /// `TypeDef` entries with the same name — a defect surface that
+    /// downstream layers cannot disambiguate. Detecting and reporting
+    /// the collision as a Zap-level diagnostic is tracked as a
+    /// follow-up; for now the `StringHashMap.put` here would
+    /// overwrite the concrete-struct index with the parametric one,
+    /// which is consistent with the IR's category ordering (concrete
+    /// first, applied second) but is not a deliberate semantic. The
+    /// collision is exceedingly unlikely in practice — Zap struct
+    /// names use PascalCase and a literal `Box_i64` is not idiomatic.
+    ///
+    /// `.applied` entries whose args still contain a type
+    /// variable are also skipped: those are *partial* instantiations
+    /// produced by the type-checker's mid-traversal stages that the
+    /// monomorphizer collapses before IR runs, so emitting a TypeDef
+    /// for them would be both meaningless and a name collision risk.
     fn populateAppliedSpecializations(self: *IrBuilder) !void {
         const store = self.type_store orelse return;
         for (store.types.items, 0..) |candidate_type, candidate_index| {
@@ -17547,25 +17500,6 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// If `type_expr` is a bare reference to one of `formal_names` (a
-    /// lowercase `.variable` or an uppercase nullary `.name`), return its
-    /// index in the formal list. Used to substitute a parametric
-    /// protocol's formal type-params with concrete instantiation args.
-    fn formalTypeParamIndex(
-        type_expr: *const ast.TypeExpr,
-        formal_names: []const ast.StringId,
-    ) ?usize {
-        const formal_id: ast.StringId = switch (type_expr.*) {
-            .variable => |v| v.name,
-            .name => |n| if (n.args.len == 0) n.name else return null,
-            else => return null,
-        };
-        for (formal_names, 0..) |candidate, idx| {
-            if (candidate == formal_id) return idx;
-        }
-        return null;
-    }
-
     /// Resolve the base nominal struct/tagged-union name for an
     /// `AppliedSpecialization`. Returns null when the base is not a
     /// nominal type (a pathology that `populateAppliedSpecializations`
@@ -17923,56 +17857,17 @@ pub const IrBuilder = struct {
                 const fn_name = self.interner.get(fn_sig.name);
                 if (!std.mem.eql(u8, fn_name, method_name_text)) continue;
                 const method_types = try self.protocolMethodTypes(proto_entry.decl, receiver_type_args);
-                const return_type_id = if (proto_entry.decl.type_params.len == 0)
-                    try self.protocolReturnTypeId(fn_sig.return_type)
-                else
-                    try self.protocolReturnTypeIdWithFormalTypeIds(
-                        fn_sig.return_type,
-                        proto_entry.decl.type_params,
-                        receiver_type_args,
-                    );
                 return .{
                     .method_index = @intCast(idx),
                     .arity = @intCast(fn_sig.params.len),
                     .return_type = method_types[idx].result,
-                    .return_type_id = return_type_id,
+                    .return_type_id = method_types[idx].result_type_id,
                     .receiver_consuming = protocolMethodConsumesReceiver(proto_entry, idx),
                 };
             }
             return null;
         }
         return null;
-    }
-
-    /// Resolve a protocol method's return type to the HIR TypeId used by
-    /// ownership classification. The vtable ABI still uses `ZigType`, but
-    /// result locals must also carry the HIR type so ARC drop insertion knows
-    /// whether the dispatch result owns a runtime cell. Returns null when the
-    /// annotation is not a concrete type expression this IR-side resolver can
-    /// name; callers then keep their existing expression-derived fallback.
-    fn protocolReturnTypeId(
-        self: *IrBuilder,
-        return_type: ?*const ast.TypeExpr,
-    ) TypeWalkError!?types_mod.TypeId {
-        const ret = return_type orelse return types_mod.TypeStore.VOID;
-        return try self.resolveConcreteAppliedTypeId(ret);
-    }
-
-    /// `protocolReturnTypeId` for a method of a parametric protocol.
-    /// Handles the common parametric-protocol return shape where the method
-    /// returns one of the protocol's formal type parameters, e.g.
-    /// `Callable(args, result).call -> result`.
-    fn protocolReturnTypeIdWithFormalTypeIds(
-        self: *IrBuilder,
-        return_type: ?*const ast.TypeExpr,
-        formal_names: []const ast.StringId,
-        receiver_type_args: []const hir_mod.TypeId,
-    ) TypeWalkError!?types_mod.TypeId {
-        const ret = return_type orelse return types_mod.TypeStore.VOID;
-        if (formalTypeParamIndex(ret, formal_names)) |idx| {
-            if (idx < receiver_type_args.len) return receiver_type_args[idx];
-        }
-        return try self.protocolReturnTypeId(ret);
     }
 
     /// Build the per-instantiation specialization data for one
@@ -27115,63 +27010,6 @@ test "P4J2 aggregate literal lowering rolls back owned payload slices on allocat
             try expectOutOfMemoryOrCleanupCommittedPayloads(builder.lowerExpr(expr), &builder);
         }
     }
-}
-
-test "P4J2 protocol-signature applied interning reports arg allocation OOM" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-
-    var store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-    _ = try registerIrTestOptionType(&store, &interner);
-
-    const option_name = try interner.intern("Option");
-    const atom_name = try interner.intern("Atom");
-    const atom_expr = irTestTypeName(atom_name, &.{});
-    const option_args = [_]*const ast.TypeExpr{&atom_expr};
-    const option_expr = irTestTypeName(option_name, &option_args);
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var builder = IrBuilder.init(failing_allocator.allocator(), &interner);
-    defer builder.deinit();
-    builder.type_store = &store;
-
-    const previous_type_count = store.types.items.len;
-    failing_allocator.fail_index = failing_allocator.alloc_index;
-    try std.testing.expectError(
-        error.OutOfMemory,
-        builder.resolveConcreteAppliedTypeId(&option_expr),
-    );
-    try std.testing.expectEqual(previous_type_count, store.types.items.len);
-}
-
-test "P4J2 protocol-signature applied interning reports TypeStore addType OOM" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-
-    var failing_store_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var store = try types_mod.TypeStore.init(failing_store_allocator.allocator(), &interner);
-    defer store.deinit();
-    _ = try registerIrTestOptionType(&store, &interner);
-    try fillIrTestTypeStoreCapacity(&store);
-
-    const option_name = try interner.intern("Option");
-    const atom_name = try interner.intern("Atom");
-    const atom_expr = irTestTypeName(atom_name, &.{});
-    const option_args = [_]*const ast.TypeExpr{&atom_expr};
-    const option_expr = irTestTypeName(option_name, &option_args);
-
-    var builder = IrBuilder.init(std.testing.allocator, &interner);
-    defer builder.deinit();
-    builder.type_store = &store;
-
-    const previous_type_count = store.types.items.len;
-    failing_store_allocator.fail_index = failing_store_allocator.alloc_index;
-    try std.testing.expectError(
-        error.OutOfMemory,
-        builder.resolveConcreteAppliedTypeId(&option_expr),
-    );
-    try std.testing.expectEqual(previous_type_count, store.types.items.len);
 }
 
 test "P4J2 buildProgram propagates protocol-signature interning OOM" {
