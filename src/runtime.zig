@@ -12939,8 +12939,7 @@ pub const ArcRuntime = struct {
     /// True iff `V` is a (possibly-optional) single-item pointer to an
     /// inline-header collection cell (`List(E)` / `Map(K, V)`) that exposes a
     /// `cloneForShare` clone-on-share entry. Drives the inline-header arm of
-    /// the clone-on-share dispatch (`shareAnyPersistent`, `cloneEagerChildValue`,
-    /// `cloneFieldChildInPlace`, container `ownElement` / `ownEntryValue`):
+    /// the clone-on-share dispatch (`cloneForSecondOwner`, `cloneFieldChildInPlace`):
     /// under `clone_on_share_active` a persistent second owner of such a cell
     /// must receive an INDEPENDENT deep clone of the backing buffer, because the
     /// cell has no refcount to express a shared owner and an aliased buffer is
@@ -12951,9 +12950,7 @@ pub const ArcRuntime = struct {
     /// a value owns an *eagerly-freed descendant* (and is deliberately FALSE for
     /// an inline-header cell whose own buffer is reclaimed at teardown). This
     /// predicate asks whether the value IS such a cell — the buffer itself is
-    /// the newly-owned allocation a share must duplicate. The two are unioned in
-    /// the clone-on-share gate so both a `[fn..]` (eager child) and a
-    /// `[String]` (no eager child, but a buffer to clone) are handled.
+    /// the newly-owned allocation a share must duplicate.
     ///
     /// Always `false` (so the dispatch comptime-elides) for non-pointer values
     /// and pointers to non-inline-header pointees.
@@ -13534,6 +13531,8 @@ pub const ArcRuntime = struct {
         switch (@typeInfo(T)) {
             .@"struct" => |s| {
                 inline for (s.fields) |field| {
+                    // A number in a tuple can belong to the tuple's type.
+                    if (field.is_comptime) continue;
                     cloneFieldChildInPlace(field.type, allocator, &@field(value, field.name));
                 }
             },
@@ -14114,6 +14113,7 @@ pub const ArcRuntime = struct {
             },
             .@"struct" => |s| {
                 inline for (s.fields) |field| {
+                    if (field.is_comptime) continue;
                     releaseAndPoisonEagerChildren(field.type, allocator, &@field(slot, field.name));
                 }
             },
@@ -14400,39 +14400,41 @@ pub const ArcRuntime = struct {
     /// the symmetric transient case.
     ///
     /// Validation pattern mirrors `retainAny`.
-    /// Value-returning deep-clone of an eagerly-freed ARC child, the
-    /// structural mirror of `releaseFieldChildAny` / `cloneFieldChildInPlace`
-    /// but operating on (and returning) a VALUE rather than walking a field
-    /// pointer. Used by `shareAnyPersistent` to give a second owner its own
-    /// independent copy of an indirect-storage cell under an
-    /// `individual_no_refcount` + `clone_on_share` manager. `V` is the static
-    /// type of the shared value (`?*const T`, `*const T`, a `ProtocolBox`, or a
-    /// by-value aggregate that buries one).
+    /// Whether a second owner of a `V` gets copies of its own of the cells that
+    /// the value holds, because nothing counts how many owners a cell has. An
+    /// owner may change its cells in place, wherever in the value they are: a
+    /// list inside a tuple as well as a list.
+    pub fn isClonedOnShare(comptime V: type) bool {
+        return clone_on_share_active and typeHasArcChildren(V);
+    }
+
+    /// The value for a second owner of `value` where `isClonedOnShare(V)`: with
+    /// a copy of every cell that it holds. The structural mirror of
+    /// `releaseFieldChildAny` / `cloneFieldChildInPlace`, but operating on (and
+    /// returning) a VALUE rather than walking a field pointer. `V` is the
+    /// static type of the shared value (`?*const T`, `*const T`, a
+    /// `ProtocolBox`, or a by-value aggregate that buries one).
     ///
     /// Mirrors the shape dispatch exactly:
     ///   * `ProtocolBox` value           → `cloneProtocolBoxValue` (vtable clone)
-    ///   * `?*const T` / `*const T`       → `allocAny` a fresh cell + recurse
-    ///     into ITS owned children, UNLESS `T` is an inline-header List/Map
-    ///     cell (never eagerly freed under no-REFCOUNT_V1 — alias is sound,
-    ///     same rule as `cloneFieldChildInPlace`) or an erased-opaque pointee
+    ///   * `?*const T` / `*const T`       → the cell's own `cloneForShare` for an
+    ///     inline-header List/Map cell, else `allocAny` a fresh cell + recurse
+    ///     into ITS owned children. An erased-opaque pointee is left alone
     ///     (uninstantiable; its concrete owner manages sharing).
     ///   * by-value aggregate             → `cloneChildrenAnyInPlace` in place
     /// Every other shape (scalars, slices including `String`) is returned as
-    /// the bit-copy — it owns no eagerly-freed descendant. Only reached when
-    /// `elementHasEagerlyFreedChild(V)` is comptime-true, so the whole body is
-    /// elided for flat values.
-    fn cloneEagerChildValue(comptime V: type, allocator: std.mem.Allocator, value: V) V {
+    /// the bit-copy — it holds no cell.
+    pub fn cloneForSecondOwner(comptime V: type, allocator: std.mem.Allocator, value: V) V {
         if (comptime isProtocolBox(V)) {
             return cloneProtocolBoxValue(value);
         }
-        if (comptime pointerChildIsErasedOpaque(V)) return value;
         switch (@typeInfo(V)) {
             .optional => |opt| {
                 const inner = value orelse return value;
-                return cloneEagerChildValue(opt.child, allocator, inner);
+                return cloneForSecondOwner(opt.child, allocator, inner);
             },
             .pointer => |p| {
-                if (comptime p.size != .one) return value;
+                if (comptime !isArcDispatchPointer(V)) return value;
                 if (comptime hasInlineArcHeader(p.child)) {
                     // Inline-header List/Map cell. Under clone-on-share a second
                     // owner must get an INDEPENDENT deep clone of the buffer —
@@ -14476,14 +14478,10 @@ pub const ArcRuntime = struct {
     /// a strict superset of `retainAnyPersistent`:
     ///   * `clone_on_share_active` (Tracking, `individual_no_refcount` +
     ///     `clone_on_share`) — there is no refcount, so a second owner of one
-    ///     cell cannot be expressed as a `+1`. For a value that owns an
-    ///     eagerly-freed child (an indirect-storage recursive struct such as
-    ///     `LinkedNode.next`, a boxed existential, or an aggregate burying one)
-    ///     return an independent CLONE so each owner's scope-exit release frees
-    ///     exactly one cell — no double-free. For a value with no eagerly-freed
-    ///     child (inline-header `List`/`Map`, flat scalars) the clone is
-    ///     unnecessary and `shareAnyPersistent` returns the value unchanged
-    ///     after the (elided) retain.
+    ///     cell cannot be expressed as a `+1`. For a value that holds a cell
+    ///     (`isClonedOnShare`) return an independent CLONE, so that each
+    ///     owner's scope-exit release frees exactly one cell and no owner sees
+    ///     what the other changes in place.
     ///   * every other model — bump the shared cell's refcount via
     ///     `retainAnyPersistent` and return the SAME value (identity). Under
     ///     `refcounted` (ARC) the last drop reclaims the cell — byte-for-byte
@@ -14500,18 +14498,7 @@ pub const ArcRuntime = struct {
     /// `.protocol_box_share` lowering rebinds to `<Protocol>VTable.share`.
     pub inline fn shareAnyPersistent(value: anytype) @TypeOf(value) {
         const V = @TypeOf(value);
-        // A persistent share of an inline-header `List`/`Map` cell must deep-
-        // clone its backing buffer under clone-on-share (the cell has no
-        // refcount, so a second owner aliasing the SAME buffer is a mutate/
-        // free-out-from-under hazard — `generic_list_test`). This is unioned
-        // with the eagerly-freed-child case so a `[String]` (buffer to clone,
-        // no eager child) is handled alongside a `[fn..]` (eager child).
-        if (comptime clone_on_share_active and valuePointsToInlineHeaderCell(V)) {
-            return cloneInlineHeaderCellForShare(V, value);
-        }
-        if (comptime clone_on_share_active and elementHasEagerlyFreedChild(V)) {
-            return cloneEagerChildValue(V, std.heap.c_allocator, value);
-        }
+        if (comptime isClonedOnShare(V)) return cloneForSecondOwner(V, std.heap.c_allocator, value);
         retainAnyPersistent(value);
         return value;
     }
@@ -15587,8 +15574,8 @@ pub fn List(comptime T: type) type {
         /// scalar, nested inline-header cell) is bit-copied (the buffer is the
         /// only newly-owned allocation). The whole helper is only ever reached
         /// under `clone_on_share_active` — see `ArcRuntime.shareAnyPersistent`
-        /// and the inline-header arms of `cloneEagerChildValue` /
-        /// `cloneFieldChildInPlace` / `ownElement` that dispatch here.
+        /// and the inline-header arms of `cloneForSecondOwner` /
+        /// `cloneFieldChildInPlace` that dispatch here.
         pub fn cloneForShare(vec: ?*const Self) ?*const Self {
             const v = vec orelse return null;
             if (v.isIterCell()) return ListIter(T).cloneForShareFromListPtr(v);
@@ -16928,16 +16915,12 @@ pub fn List(comptime T: type) type {
         ///     reference the last drop reclaims; the container and the new
         ///     owner each decrement once.
         ///   * no-REFCOUNT_V1 — there is no refcount, so a second owner
-        ///     cannot be a `+1` on a shared cell. A boxed-existential inner
-        ///     (a `ProtocolBox`'s `data_ptr`) IS eagerly freed by each
-        ///     owner's drop, so the new owner must own an INDEPENDENT inner
-        ///     or the container-drop and the owner-drop double-free it.
-        ///     `cloneChildrenAnyInPlace` deep-clones exactly the eagerly-
-        ///     freed children (`ProtocolBox` inners, indirect-storage cells)
-        ///     and leaves everything reclaimed-at-teardown (inline-header
-        ///     `List`/`Map` cells, `String` arena slices, scalars) aliased —
-        ///     the same rule the boxed-closure clone-on-share already uses.
-        ///     Elided at comptime for element types with no ARC children.
+        ///     cannot be a `+1` on a shared cell. It gets copies of all
+        ///     cells in the element (`ArcRuntime.isClonedOnShare`): or the
+        ///     container-drop and the owner-drop would both free a box's
+        ///     inner, and a list in the element that one of them changes in
+        ///     place would change for the other. Elided at comptime for
+        ///     element types with no ARC children.
         inline fn ownElement(value: T) T {
             // Clone-on-share is the CLONE_ON_SHARE axis of the
             // INDIVIDUAL_NO_REFCOUNT (Tracking) model only. Under
@@ -16946,23 +16929,8 @@ pub fn List(comptime T: type) type {
             // tracing reclaims via collection), so no clone is needed and the
             // walk is elided — zero overhead. Under REFCOUNTED the refcount
             // bump (`retainElement`) handles the second owner.
-            //
-            // A nested inline-header element (`[[String]]`, `[Map(_, _)]`) is
-            // itself a buffer-owning cell with no refcount: a second owner of
-            // the element must get its own buffer or the two owners' releases /
-            // in-place mutations collide. `cloneForShare` deep-clones it. This
-            // is the element-level mirror of the `shareAnyPersistent` /
-            // `cloneFieldChildInPlace` inline-header arms; checked first so a
-            // cell element (which may ALSO have an eagerly-freed grandchild) is
-            // cloned by its own `cloneForShare` (which recurses) rather than the
-            // generic child-walk.
-            if (comptime clone_on_share_active and ArcRuntime.valuePointsToInlineHeaderCell(T)) {
-                return ArcRuntime.cloneInlineHeaderCellForShare(T, value);
-            }
-            if (comptime eager_individual_free and ArcRuntime.elementHasEagerlyFreedChild(T)) {
-                var owned: T = value;
-                ArcRuntime.cloneChildrenAnyInPlace(T, std.heap.c_allocator, &owned);
-                return owned;
+            if (comptime ArcRuntime.isClonedOnShare(T)) {
+                return ArcRuntime.cloneForSecondOwner(T, std.heap.c_allocator, value);
             }
             retainElement(value);
             return value;
@@ -26208,29 +26176,16 @@ pub fn Map(comptime K: type, comptime V: type) type {
         ///     last drop reclaims; the map and the extracted owner each
         ///     decrement once.
         ///   * no-REFCOUNT_V1 — there is no refcount, so a second owner cannot be
-        ///     a `+1` on a shared cell. A boxed-`Callable` value inner (a
-        ///     `ProtocolBox`'s `data_ptr`) IS eagerly freed by each owner's drop,
-        ///     so the extracted owner must own an INDEPENDENT inner or the
-        ///     map-drop and the extracted-owner-drop double-free it.
-        ///     `cloneChildrenAnyInPlace` deep-clones exactly the eagerly-freed
-        ///     children (`ProtocolBox` inners, indirect-storage cells) and leaves
-        ///     everything reclaimed-at-teardown (inline-header cells, arena
-        ///     slices, scalars) aliased — the same rule `List.ownElement` uses.
-        ///     Comptime-elided for value types with no eagerly-freed child.
+        ///     a `+1` on a shared cell. It gets copies of all cells in the value,
+        ///     by the same rule as in `List.ownElement`.
         /// Produce an INDEPENDENTLY-OWNED copy of a map KEY for a new owner —
         /// the key-side mirror of `ownEntryValue`, used by the share clone
         /// (`cloneForShare`). Keys are usually atoms/scalars/`String` slices
-        /// (no eagerly-freed child, no buffer), so this comptime-elides to a
-        /// bare `retainEntryKey` for them; it deep-clones only when a key type
-        /// carries an eagerly-freed child or is itself an inline-header cell.
+        /// (they hold no cell), so this comptime-elides to a bare
+        /// `retainEntryKey` for them.
         inline fn ownEntryKey(key: K) K {
-            if (comptime clone_on_share_active and ArcRuntime.valuePointsToInlineHeaderCell(K)) {
-                return ArcRuntime.cloneInlineHeaderCellForShare(K, key);
-            }
-            if (comptime clone_on_share_active and ArcRuntime.elementHasEagerlyFreedChild(K)) {
-                var owned: K = key;
-                ArcRuntime.cloneChildrenAnyInPlace(K, std.heap.c_allocator, &owned);
-                return owned;
+            if (comptime ArcRuntime.isClonedOnShare(K)) {
+                return ArcRuntime.cloneForSecondOwner(K, std.heap.c_allocator, key);
             }
             retainEntryKey(key);
             return key;
@@ -26242,18 +26197,8 @@ pub fn Map(comptime K: type, comptime V: type) type {
             // `List.ownElement`. Under BULK_OR_NEVER / TRACED the extracted
             // owner aliases the source inner (no clone, zero overhead); under
             // REFCOUNTED the refcount bump (`retainEntryValue`) handles it.
-            //
-            // A nested inline-header value (`Map(_, [String])`, `Map(_, Map(_, _))`)
-            // is itself a buffer-owning cell with no refcount; the extracted
-            // owner gets its own buffer via `cloneForShare` — the value-level
-            // mirror of `List.ownElement`'s inline-header arm.
-            if (comptime clone_on_share_active and ArcRuntime.valuePointsToInlineHeaderCell(V)) {
-                return ArcRuntime.cloneInlineHeaderCellForShare(V, value);
-            }
-            if (comptime eager_individual_free and ArcRuntime.elementHasEagerlyFreedChild(V)) {
-                var owned: V = value;
-                ArcRuntime.cloneChildrenAnyInPlace(V, std.heap.c_allocator, &owned);
-                return owned;
+            if (comptime ArcRuntime.isClonedOnShare(V)) {
+                return ArcRuntime.cloneForSecondOwner(V, std.heap.c_allocator, value);
             }
             retainEntryValue(value);
             return value;
