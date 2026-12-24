@@ -29397,6 +29397,48 @@ test "IR emits protocol_dispatch when method call's receiver is a protocol_box" 
     try std.testing.expect(saw_protocol_dispatch);
 }
 
+test "what a call through a box returns in a tuple has an owner" {
+    // `next` returns the rest as a box. Without an owner of the tuple the
+    // reference in it is lost with every step.
+    const source =
+        \\pub protocol Walkable(element) {
+        \\  fn next(state :: unique Walkable(element)) -> {Atom, element, Walkable(element)}
+        \\}
+        \\pub struct Countdown {
+        \\  left :: i64 = 0
+        \\}
+        \\pub impl Walkable(i64) for Countdown {
+        \\  pub fn next(state :: unique Countdown) -> {Atom, i64, Countdown} {
+        \\    {:cont, state.left, state}
+        \\  }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn first(state :: unique Walkable(i64)) -> i64 {
+        \\    case Walkable.next(state) {
+        \\      {:cont, value, _} -> value
+        \\      {:done, _, _} -> 0
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const owner = for (program.functions) |func| {
+        if (!std.mem.eql(u8, func.name, "UseSite__first__1")) continue;
+        for (func.body[0].instructions) |instruction| {
+            if (instruction == .protocol_dispatch) break func.local_ownership[instruction.protocol_dispatch.dest];
+        }
+    } else return error.MissingDispatch;
+    try std.testing.expectEqual(OwnershipClass.owned, owner);
+}
+
 test "protocol_dispatch Nil return leaves destination ownership trivial" {
     // Regression for `Enumerable.dispose/1`: protocol dispatch carries both a
     // Zig ABI return type and HIR ownership metadata. A method returning `Nil`

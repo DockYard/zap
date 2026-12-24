@@ -534,6 +534,7 @@ pub const Machine = struct {
                 }
                 return self.unsupported("no case for {s}", .{scrutinee.variant.name});
             },
+            .optional_dispatch => |x| return self.runStream(frame, if (frame.args[x.scrutinee_param] == .nil) x.nil_instrs else x.struct_instrs),
             .match_fail => return self.unsupported("no clause matches", .{}),
             else => return self.unsupported("{s}", .{@tagName(instruction.*)}),
         }
@@ -931,7 +932,7 @@ pub const ProgramMaker = struct {
         // one parameter can have.
         const special = self.below(params.len);
         const clauses: usize = switch (params[special]) {
-            .number, .pair, .list => if (self.below(3) == 0) 2 else 1,
+            .number, .pair, .list, .maybe, .cargo => if (self.below(3) == 0) 2 else 1,
             else => 1,
         };
         for (0..clauses) |clause| {
@@ -939,7 +940,7 @@ pub const ProgramMaker = struct {
             try self.write("  pub fn {s}(", .{name});
             for (params, 0..) |param, position| {
                 if (position > 0) try self.write(", ", .{});
-                try self.parameter(param, clause + 1 < clauses and position == special);
+                try self.parameter(param, if (position != special or clauses == 1) .all else if (clause == 0) .some else .others);
             }
             try self.write(") -> {s} {{\n", .{typeOf(result)});
             try self.blockBody(result, 2, self.below(3));
@@ -948,16 +949,25 @@ pub const ProgramMaker = struct {
         try self.functions.append(self.arena, .{ .name = name, .params = params, .result = result });
     }
 
-    /// A parameter in the head of a function. A `special` one takes only some
-    /// of the values.
-    fn parameter(self: *ProgramMaker, kind: Kind, special: bool) OutOfMemory!void {
+    /// Which values of its kind a parameter takes: all of them, some, or what
+    /// the clause before has left.
+    const Values = enum { all, some, others };
+
+    /// A parameter in the head of a function.
+    fn parameter(self: *ProgramMaker, kind: Kind, values: Values) OutOfMemory!void {
         switch (kind) {
-            .number => if (special) try self.write("1", .{}) else try self.write("{s}", .{try self.newName(kind)}),
-            .list => if (special)
+            .number => if (values == .some) try self.write("1", .{}) else try self.write("{s}", .{try self.newName(kind)}),
+            .cargo => if (values == .some) try self.write("Cargo.Nothing", .{}) else try self.write("{s}", .{try self.newName(kind)}),
+            .maybe => switch (values) {
+                .all => try self.write("{s}", .{try self.newName(kind)}),
+                .some => return self.write("nil", .{}),
+                .others => return self.write("{s} :: [i64]", .{try self.newName(.list)}),
+            },
+            .list => if (values == .some)
                 try self.write("[{s} | {s}]", .{ try self.newName(.number), try self.newName(.list) })
             else
                 try self.write("{s}", .{try self.newName(kind)}),
-            .pair => if (special)
+            .pair => if (values == .some)
                 try self.write("{{{s}, 1}}", .{try self.newName(.list)})
             else if (self.random.boolean())
                 try self.write("{{{s}, {s}}}", .{ try self.newName(.list), try self.newName(.number) })
@@ -1053,12 +1063,21 @@ pub const ProgramMaker = struct {
         try self.write("{s} = {s}\n", .{ try self.newName(kind), value });
     }
 
+    /// An argument of a generic function. A sum in it does not compile yet
+    /// (#600), and neither does a union with a payload (#603).
+    fn genericArgument(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        return self.expression(kind, switch (kind) {
+            .number, .pair, .nest => 0,
+            else => depth,
+        });
+    }
+
     fn expression(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
         if (self.random.boolean()) if (self.pick(kind)) |name| return self.write("{s}", .{name});
         if (depth == 0) return self.leaf(kind);
-        if (self.below(12) == 0) {
+        if (kind != .cargo and self.below(12) == 0) {
             try self.write("G.same(", .{});
-            try self.expression(kind, depth - 1);
+            try self.genericArgument(kind, depth - 1);
             return self.write(")", .{});
         }
         if (self.below(4) == 0) return self.branch(kind, depth - 1);
@@ -1152,11 +1171,13 @@ pub const ProgramMaker = struct {
                 try self.write(")", .{});
             },
             .pair, .nest => {
+                const parts: [2]Kind = if (kind == .pair) .{ .list, .number } else .{ .pair, .rows };
                 const by_call = self.below(4) == 0;
                 try self.write("{s}", .{if (by_call) "G.both(" else "{"});
-                try self.expression(if (kind == .pair) .list else .pair, depth - 1);
-                try self.write(", ", .{});
-                try self.expression(if (kind == .pair) .number else .rows, depth - 1);
+                for (parts, 0..) |part, position| {
+                    if (position > 0) try self.write(", ", .{});
+                    if (by_call) try self.genericArgument(part, depth - 1) else try self.expression(part, depth - 1);
+                }
                 try self.write("{s}", .{if (by_call) ")" else "}"});
             },
             // As an argument or the result of a function a list is one that
@@ -1477,17 +1498,86 @@ fn checkPrograms(settings: Settings) !void {
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
 
-/// Everything but unions (#567) and lists that may be nil (#484).
-const kinds_that_work = [_]ProgramMaker.Kind{ .number, .list, .rows, .map, .pair, .nest, .holder, .closure };
+/// Programs that went wrong once and that the random ones hit too rarely.
+const known_programs = [_]ProgramMaker.Unit{
+    .{ .name = "FieldOfGenericResult", .source =
+    \\pub struct FieldOfGenericResult {
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    holder = G.same(%Holder{items: [seed], count: 3})
+    \\    _pair = {holder.items, 2}
+    \\    L.length(holder.items) + holder.count
+    \\  }
+    \\}
+    },
+    .{ .name = "UnionReadTwice", .source =
+    \\pub struct UnionReadTwice {
+    \\  pub fn emptied(cargo :: Cargo) -> Cargo {
+    \\    case cargo {
+    \\      Cargo.Load(_items) -> Cargo.Nothing
+    \\      Cargo.Nothing -> cargo
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    cargo = Cargo.Load([seed, 2])
+    \\    other = UnionReadTwice.emptied(cargo)
+    \\    first = case cargo {
+    \\      Cargo.Load(items) -> L.length(L.push(items, 9))
+    \\      Cargo.Nothing -> 0
+    \\    }
+    \\    second = case cargo {
+    \\      Cargo.Load(items) -> L.length(L.push(items, 8))
+    \\      Cargo.Nothing -> 0
+    \\    }
+    \\    third = case other {
+    \\      Cargo.Load(items) -> L.length(items)
+    \\      _ -> 5
+    \\    }
+    \\    first * 100 + second * 10 + third
+    \\  }
+    \\}
+    },
+    .{ .name = "TupleOrNil", .source =
+    \\pub struct TupleOrNil {
+    \\  pub fn pair(seed :: i64) -> {[i64], i64} | nil {
+    \\    case seed {
+    \\      2 -> nil
+    \\      _ -> {[seed, 2, 3], seed}
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    maybe = TupleOrNil.pair(seed)
+    \\    first = case maybe {
+    \\      nil -> 0
+    \\      {items, _} -> L.length(L.push(items, 9))
+    \\    }
+    \\    second = case maybe {
+    \\      nil -> 0
+    \\      {items, count} -> L.length(L.push(items, 8)) + count
+    \\    }
+    \\    first * 10 + second
+    \\  }
+    \\}
+    },
+};
+
+test "ownership machine: programs that went wrong once" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_]Settings{ .{}, .{ .mode = .release_fast }, .{ .model = .individual_no_refcount } }) |settings| {
+        try std.testing.expectEqual(@as(usize, 0), try countFailures(arena_state.allocator(), &known_programs, settings));
+    }
+}
 
 test "ownership machine: random programs give every reference back exactly once with counted references" {
-    try checkPrograms(.{ .kinds = &kinds_that_work });
+    try checkPrograms(.{});
 }
 
 test "ownership machine: random programs give every reference back exactly once in the release modes" {
-    try checkPrograms(.{ .kinds = &kinds_that_work, .mode = .release_fast });
+    try checkPrograms(.{ .mode = .release_fast });
 }
 
 test "ownership machine: random programs give every value back exactly once where sharing is copying" {
-    try checkPrograms(.{ .kinds = &kinds_that_work, .model = .individual_no_refcount });
+    try checkPrograms(.{ .model = .individual_no_refcount });
 }

@@ -15306,6 +15306,40 @@ test "P0-07 atom switch keeps pin rows reachable on every path" {
     try std.testing.expect(reachable.contains(2));
 }
 
+test "the arm for nil does not take the value apart for the arms behind it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // case value { nil -> 0  {_, _} -> 1  _ -> 2 }
+    const nil: MatchPattern = .{ .literal = .nil };
+    const wildcard: MatchPattern = .wildcard;
+    const pair: MatchPattern = .{ .tuple = &.{ &wildcard, &wildcard } };
+    const rows = [_]PatternRow{
+        .{ .patterns = &.{&nil}, .body_index = 0, .guard = null, .pending_bindings = &.{} },
+        .{ .patterns = &.{&pair}, .body_index = 1, .guard = null, .pending_bindings = &.{} },
+        .{ .patterns = &.{&wildcard}, .body_index = 2, .guard = null, .pending_bindings = &.{} },
+    };
+
+    var next_id: u32 = 1;
+    var bound = BoundScrutinees.init(allocator);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    const for_nil = decision.switch_literal.cases[0].next;
+    try std.testing.expect(for_nil.* == .success);
+    try std.testing.expectEqual(@as(u32, 0), for_nil.success.body_index);
+    try std.testing.expectEqual(@as(u32, 1), decision.switch_literal.default.check_tuple.success.success.body_index);
+}
+
 test "P0-07 tuple check keeps pin rows reachable on the default path" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

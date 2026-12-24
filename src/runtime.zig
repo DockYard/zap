@@ -30574,6 +30574,51 @@ test "a function beside a list in a tuple is no counted part of it" {
     ArcRuntime.releaseAny(std.testing.allocator, pair);
 }
 
+test "a union in a list or a map holds a reference, and whoever takes it out gets another" {
+    const Items = List(i64);
+    const Cargo = union(enum) { Nothing, Load: ?*const Items };
+    const items = Items.push(Items.empty(), 7);
+
+    // The containers take the references over that their elements hold.
+    ArcRuntime.retainAnyPersistent(Cargo{ .Load = items });
+    const cargos = List(Cargo).push(List(Cargo).push(List(Cargo).empty(), .{ .Load = items }), .Nothing);
+    const by_number = Map(i64, Cargo).put(Map(i64, Cargo).empty(), 1, .{ .Load = items });
+    const in_containers = ArcRuntime.refCountAny(items);
+
+    const first = List(Cargo).get(cargos, 0);
+    const second = Map(i64, Cargo).get(by_number, 1, .Nothing);
+    try std.testing.expectEqual(in_containers + 2, ArcRuntime.refCountAny(items));
+    ArcRuntime.releaseAny(std.testing.allocator, first);
+    ArcRuntime.releaseAny(std.testing.allocator, second);
+    try std.testing.expectEqual(in_containers, ArcRuntime.refCountAny(items));
+
+    List(Cargo).release(cargos);
+    try std.testing.expectEqual(in_containers - 1, ArcRuntime.refCountAny(items));
+    Map(i64, Cargo).release(by_number);
+    try std.testing.expectEqual(in_containers - 2, ArcRuntime.refCountAny(items));
+    Items.release(items);
+}
+
+test "a list or a struct that may be nil is counted like one that is there" {
+    const Items = List(i64);
+    const Basket = struct { items: ?*const Items, count: i64 };
+    const items = Items.push(Items.empty(), 7);
+    const maybe_items: ??*const Items = items;
+    const maybe_basket: ?Basket = .{ .items = items, .count = 1 };
+
+    ArcRuntime.retainAny(maybe_items);
+    ArcRuntime.retainAnyPersistent(maybe_basket);
+    try std.testing.expectEqual(@as(u32, 3), ArcRuntime.refCountAny(items));
+    ArcRuntime.releaseAny(std.testing.allocator, maybe_items);
+    ArcRuntime.freeAny(std.testing.allocator, maybe_basket);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+
+    ArcRuntime.releaseAny(std.testing.allocator, @as(??*const Items, null));
+    ArcRuntime.releaseAny(std.testing.allocator, @as(?Basket, null));
+    ArcRuntime.releaseAny(std.testing.allocator, @as(?i64, 1));
+    Items.release(items);
+}
+
 test "Phase 4 ABI: ARC manager is bound by default in test builds" {
     // The compile-time default of `active_manager_state.core` points at
     // the test-only ARC fallback in test builds. Production binaries
