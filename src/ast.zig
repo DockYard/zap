@@ -2295,6 +2295,12 @@ test "a struct name equals the text that it is written as" {
     try std.testing.expect(!plain_name.dottedEquals(&interner, "Fo"));
     try std.testing.expect(!plain_name.dottedEquals(&interner, "Foo.Bar_Baz"));
     try std.testing.expect(!(StructName{ .parts = &.{}, .span = span }).dottedEquals(&interner, ""));
+
+    // However long it is, each word counts.
+    const long_word = "A" ** 200;
+    const long_name = StructName{ .parts = &.{ try interner.intern(long_word), try interner.intern(long_word) }, .span = span };
+    try std.testing.expect(long_name.dottedEquals(&interner, long_word ++ "." ++ long_word));
+    try std.testing.expect(!long_name.dottedEquals(&interner, long_word ++ "." ++ "A" ** 199 ++ "B"));
 }
 
 test "P1-02-A: structSymbolPrefix escapes every segment's underscores and joins the segments with dots" {

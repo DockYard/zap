@@ -9999,13 +9999,7 @@ pub const HirBuilder = struct {
     /// `defaultedAppliedForBareName`.
     fn structDeclForTypeName(self: *const HirBuilder, name: ast.StringId) ?*const ast.StructDecl {
         for (self.graph.structs.items) |entry| {
-            if (entry.name.parts.len == 1) {
-                if (entry.name.parts[0] == name) return entry.decl;
-                continue;
-            }
-            const dotted = entry.name.joinedWith(self.allocator, self.interner, ".") catch continue;
-            defer self.allocator.free(dotted);
-            if (std.mem.eql(u8, dotted, self.interner.get(name))) return entry.decl;
+            if (entry.name.dottedEquals(self.interner, self.interner.get(name))) return entry.decl;
         }
         return null;
     }

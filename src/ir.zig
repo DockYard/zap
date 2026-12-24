@@ -16614,7 +16614,7 @@ pub const IrBuilder = struct {
         const graph = self.scope_graph orelse return false;
         for (graph.protocols.items) |proto_entry| {
             if (proto_entry.decl.type_params.len != 0) continue;
-            if (self.protocolNameEqualsText(proto_entry.name, protocol_name_text)) return true;
+            if (proto_entry.name.dottedEquals(self.interner, protocol_name_text)) return true;
         }
         return false;
     }
@@ -17808,11 +17808,6 @@ pub const IrBuilder = struct {
         return .{ .owned = try name.joinedWith(self.allocator, self.interner, ".") };
     }
 
-    fn protocolNameEqualsText(self: *const IrBuilder, name: ast.StructName, text: []const u8) bool {
-        const matched_len = self.protocolNamePrefixLengthInText(name, text) orelse return false;
-        return matched_len == text.len;
-    }
-
     fn protocolNameFamilyPrefixLength(
         self: *const IrBuilder,
         name: ast.StructName,
@@ -18075,7 +18070,7 @@ pub const IrBuilder = struct {
         for (graph.protocols.items) |proto_entry| {
             // `protocol_name_text` is the protocol's type name
             // (`declarationTypeName`), as `.protocol_box` names carry it.
-            if (!self.protocolNameEqualsText(proto_entry.name, protocol_name_text)) continue;
+            if (!proto_entry.name.dottedEquals(self.interner, protocol_name_text)) continue;
 
             // Concrete type arguments carried by the receiver existential
             // (`Callable({i64}, i64)` -> `[{i64}, i64]`), used to resolve

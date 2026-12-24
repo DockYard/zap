@@ -9369,10 +9369,7 @@ pub const TypeChecker = struct {
     fn checkRescuePatternVisibility(self: *TypeChecker, error_type: TypeId, span: ast.SourceSpan) !void {
         const struct_name = self.store.typeToStructName(error_type, self.interner) orelse return;
         for (self.graph.structs.items) |entry| {
-            const entry_name = try entry.name.joinedWith(self.allocator, self.interner, ".");
-            const matches_struct_name = std.mem.eql(u8, entry_name, struct_name);
-            self.allocator.free(entry_name);
-            if (!matches_struct_name) continue;
+            if (!entry.name.dottedEquals(self.interner, struct_name)) continue;
             if (entry.decl.is_private and self.isCrossStructReference(entry.scope_id)) {
                 try self.addRichError(
                     try std.fmt.allocPrint(
@@ -12324,18 +12321,9 @@ pub const TypeChecker = struct {
     /// default for EVERY parameter resolves to the `.applied` built from
     /// those defaults; null keeps the bare-declaration TypeId.
     fn defaultedAppliedForBareName(self: *TypeChecker, name: ast.StringId, base_type_id: TypeId) anyerror!?TypeId {
-        const decl = blk: {
-            for (self.graph.structs.items) |entry| {
-                if (entry.name.parts.len == 1) {
-                    if (entry.name.parts[0] == name) break :blk entry.decl;
-                    continue;
-                }
-                const dotted = entry.name.joinedWith(self.allocator, self.interner, ".") catch continue;
-                defer self.allocator.free(dotted);
-                if (std.mem.eql(u8, dotted, self.interner.get(name))) break :blk entry.decl;
-            }
-            break :blk null;
-        } orelse return null;
+        const decl = for (self.graph.structs.items) |entry| {
+            if (entry.name.dottedEquals(self.interner, self.interner.get(name))) break entry.decl;
+        } else return null;
         if (decl.type_params.len == 0) return null;
         if (decl.type_param_defaults.len != decl.type_params.len) return null;
         for (decl.type_param_defaults) |maybe_default| {
@@ -26710,46 +26698,6 @@ test "rescueClauseErrorType preserves semantic UNKNOWN as null for struct-patter
 
     try std.testing.expectEqual(@as(?TypeId, null), try checker.rescueClauseErrorType(clause));
     try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
-}
-
-test "checkRescuePatternVisibility propagates joined-name OOM for private error visibility" {
-    const source =
-        \\struct SecretError {}
-        \\pub struct Caller {
-        \\  pub fn run() -> i64 { 0 }
-        \\}
-    ;
-
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var parser = try Parser.init(alloc, source);
-    defer parser.deinit();
-    const program = try parser.parseProgram();
-
-    var collector = try Collector.init(alloc, parser.interner, null);
-    defer collector.deinit();
-    try collector.collectProgram(&program);
-
-    var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
-    defer checker.deinit();
-    try checker.checkProgram(&program);
-
-    const secret_error = resolveErrorTypeByName(&collector.graph, parser.interner, "SecretError").?;
-    const caller = findStructFunction(parser.interner, &program, "run").?;
-    enterStructScope(&checker, caller.owner);
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const original_allocator = checker.allocator;
-    checker.allocator = failing_allocator.allocator();
-    defer checker.allocator = original_allocator;
-
-    failing_allocator.fail_index = failing_allocator.alloc_index;
-    try std.testing.expectError(
-        error.OutOfMemory,
-        checker.checkRescuePatternVisibility(secret_error, .{ .start = 0, .end = 0 }),
-    );
 }
 
 test "storeRaisesRow propagates OOM from raises-row struct prefix construction" {

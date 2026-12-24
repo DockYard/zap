@@ -11739,44 +11739,6 @@ fn mergeArcOwnership(
     src.by_function.deinit(src.allocator);
 }
 
-/// Extract a single-struct ast.Program from the merged program.
-fn extractStructProgram(
-    alloc: std.mem.Allocator,
-    merged: *const ast.Program,
-    mod_name: []const u8,
-    interner: *const ast.StringInterner,
-) ?ast.Program {
-    for (merged.structs) |mod| {
-        // Build struct name string from parts
-        if (mod.name.parts.len == 1) {
-            if (std.mem.eql(u8, interner.get(mod.name.parts[0]), mod_name)) {
-                const mods = alloc.alloc(ast.StructDecl, 1) catch return null;
-                mods[0] = mod;
-                return .{ .structs = mods, .top_items = &.{} };
-            }
-        } else {
-            var buf: [256]u8 = undefined;
-            var pos: usize = 0;
-            for (mod.name.parts, 0..) |part, i| {
-                if (i > 0 and pos < buf.len) {
-                    buf[pos] = '.';
-                    pos += 1;
-                }
-                const s = interner.get(part);
-                const end = @min(pos + s.len, buf.len);
-                @memcpy(buf[pos..end], s[0 .. end - pos]);
-                pos = end;
-            }
-            if (std.mem.eql(u8, buf[0..pos], mod_name)) {
-                const mods = alloc.alloc(ast.StructDecl, 1) catch return null;
-                mods[0] = mod;
-                return .{ .structs = mods, .top_items = &.{} };
-            }
-        }
-    }
-    return null;
-}
-
 fn buildStructPrograms(
     alloc: std.mem.Allocator,
     program: *const ast.Program,
