@@ -521,10 +521,10 @@ const MonomorphContext = struct {
     /// in specialized copies where cloneExpr may not have fully substituted types.
     current_scan_params: ?[]const hir.TypedParam = null,
     /// True while the body of a generic function is scanned, also inside of a
-    /// function nested in it: a parameter has a free type variable. Each
-    /// specialization of that body is scanned again with concrete types. So an
-    /// argument whose type is not known here is no error yet, and an empty
-    /// literal is not taken for one of `i64`.
+    /// function nested in it: a parameter of the outermost one has a free type
+    /// variable. Each specialization of that body is scanned again with concrete
+    /// types. So an argument whose type is not known here is no error yet, and an
+    /// empty literal is not taken for one of `i64`.
     current_scan_is_generic: bool = false,
     /// Concrete types of the locals of the clause that is scanned
     /// (`scanClauseBudgeted`). When a local_set assigns from a call that was
@@ -2650,9 +2650,12 @@ const MonomorphContext = struct {
         }
 
         self.current_scan_params = clause.params;
-        for (clause.params) |param| {
+        // Only the outermost function is scanned again, for each of its
+        // specializations. A nested one can have a type variable as well, that
+        // of a parameter for a function, but it waits for nothing.
+        if (params_around == null) for (clause.params) |param| {
             if (try containsTypeVar(self.store, param.type_id, self.allocator)) self.current_scan_is_generic = true;
-        }
+        };
         if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth);
         try self.scanBlockBudgeted(clause.body, budget, depth);
     }
