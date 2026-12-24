@@ -393,7 +393,7 @@ fn evaluateManifestSourceUnits(
         .build_reader = reader,
     });
 
-    // Create CTFE interpreter with build capabilities and persistent cache
+    // Create CTFE interpreter with build capabilities
     if (progress) |reporter| reporter.stage("Manifest: evaluating build.zap", .{});
     var interp = try ctfe.Interpreter.init(alloc, &result.ir_program);
     defer interp.deinit();
@@ -402,8 +402,6 @@ fn evaluateManifestSourceUnits(
     interp.capabilities = ctfe.CapabilitySet.build;
     interp.build_opts = build_opts;
     interp.build_reader = reader;
-    interp.compile_options_hash = ctfe.hashCompileOptions(target_name, build_opts.get("optimize") orelse "release_safe");
-    try configureManifestPersistentCache(&interp, ".zap-cache/ctfe");
 
     // Find the manifest function by scanning IR functions for one ending in "__manifest"
     const manifest_id = findManifestFunction(&result.ir_program) orelse
@@ -503,36 +501,6 @@ fn emitManifestCtfeErrors(errors: []const zap.ctfe.CtfeError) std.mem.Allocator.
     for (errors) |err| {
         try zap.diagnostics.emitStderrFmtChecked("  ctfe error: {s}\n", .{err.message});
     }
-}
-
-fn configureManifestPersistentCache(
-    interp: *zap.ctfe.Interpreter,
-    cache_dir: []const u8,
-) std.Io.Dir.CreateDirPathError!void {
-    try std.Io.Dir.cwd().createDirPath(std.Options.debug_io, cache_dir);
-    interp.persistent_cache = zap.ctfe.PersistentCache.init(cache_dir);
-}
-
-test "builder manifest persistent cache setup propagates directory creation failure" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "blocked",
-        .data = "not a directory",
-    });
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    const blocked_cache_dir = try std.fs.path.join(alloc, &.{ tmp_path, "blocked", "ctfe" });
-
-    const program = testManifestIrProgram();
-    var interp = try zap.ctfe.Interpreter.init(alloc, &program);
-    defer interp.deinit();
-
-    try testing.expectError(error.NotDir, configureManifestPersistentCache(&interp, blocked_cache_dir));
-    try testing.expect(interp.persistent_cache == null);
 }
 
 test "builder manifest collect preserves OutOfMemory" {

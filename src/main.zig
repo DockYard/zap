@@ -7764,7 +7764,7 @@ fn buildTargetOnce(
 /// everything to a process-private temp directory.
 const OutputLayout = union(enum) {
     /// Historical manifest behavior: cwd-relative `zap-out/<kind>` for
-    /// the installed artifact and `.zap-cache` for backend/CTFE caches.
+    /// the installed artifact and `.zap-cache` for backend caches.
     manifest,
     /// Script behavior: every path rooted under `base_dir` (an
     /// absolute, process-private temp directory created by the script
@@ -8054,9 +8054,7 @@ fn compileAndLink(
     // `inputs.target_name` is only a cache/identity LABEL (e.g. the literal
     // `"script"` in script mode), so it must NOT drive `@target`: using it
     // would leave `@target.os` unresolvable under `zap run`. The native
-    // sentinel `"default"` resolves to the host triple in `target_triple`
-    // and `ctfe.hashCompileOptions`. This single value feeds both the CTFE
-    // cache key and the `@target` intrinsic — one channel, `config.target`.
+    // sentinel `"default"` resolves to the host triple in `target_triple`.
     const ctfe_target = compile_target orelse "default";
 
     const external_progress_parent = inputs.progress_parent != null;
@@ -8125,7 +8123,6 @@ fn compileAndLink(
         .manifest => ".zap-cache",
         .script => |s| try std.fs.path.join(alloc, &.{ s.base_dir, "zap-cache" }),
     };
-    const ctfe_cache_dir = try std.fs.path.join(alloc, &.{ backend_cache_dir, "ctfe" });
     const memory_cache_dir = try std.fs.path.join(alloc, &.{ backend_cache_dir, "memory" });
 
     var output_cache_node = ScopedProgressNode.start(progress, compile_parent_node, "Output/cache preparation");
@@ -8400,9 +8397,7 @@ fn compileAndLink(
         .frontend_optimize_mode = optimize_policy.frontend_optimize_mode,
         .struct_order = inputs.struct_order,
         .level_boundaries = inputs.level_boundaries,
-        .cache_dir = ctfe_cache_dir,
         .ctfe_target = ctfe_target,
-        .ctfe_optimize = @tagName(config.optimize),
         .io = global_io,
         .declared_caps = resolved_manager.declared_caps,
         .spawn_manager_resolver = spawn_manager_accumulator.resolver(),
@@ -10651,9 +10646,7 @@ const IncrementalWatchState = struct {
             .frontend_optimize_mode = self.frontend_optimize_mode,
             .struct_order = manifest_sources.struct_order,
             .level_boundaries = manifest_sources.level_boundaries,
-            .cache_dir = ".zap-cache/ctfe",
             .ctfe_target = target_name,
-            .ctfe_optimize = @tagName(config.optimize),
             .io = global_io,
             // Threading the cached `declared_caps` here is the key
             // Phase 6 plumbing: `compileProjectFrontend` forwards it
