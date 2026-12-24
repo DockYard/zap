@@ -43,6 +43,9 @@
 #   15) Two targets whose programs have the same name (#541). Their daemons used
 #      to link in the same directory, so one could keep what the other had
 #      linked for the program of its own target.
+#   16) Two scripts, and two single test files, with the same text in different
+#      directories (#591). Their macros read the files beside them, but the
+#      second one used to get the program of the first.
 #
 # A compiler that is to have an input changed under it is stopped (SIGSTOP)
 # once it has read the input, and goes on after the change. If it has finished
@@ -839,6 +842,45 @@ two_targets_with_one_program_name() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# 16) copies of a script
+# ---------------------------------------------------------------------------
+
+check_copies() {
+  # check_copies <kind> <file> <zap command> — one copy of the file for each
+  # year. They have the same path from their own directories, and another one
+  # from the directory above.
+  local kind=$1 name=$2 command=$3 year
+  for year in 2025 2026; do
+    mkdir -p "$section_dir/$kind/$year/assets"
+    cp "$repo_root/script_fixtures/$name" "$section_dir/$kind/$year/"
+    printf %s "$year" >"$section_dir/$kind/$year/assets/note.txt"
+  done
+  for year in 2025 2026; do
+    output=$(cd "$section_dir/$kind" && "$ZAP" "$command" "$year/$name" 2>&1)
+    code=$?
+    expect_line "a $kind is compiled from the file beside it ($year)" "file: $year"
+  done
+  for year in 2025 2026; do
+    output=$(cd "$section_dir/$kind" && "$ZAP" "$command" "$year/$name" 2>&1)
+    code=$?
+    expect_line "and runs its own program again ($year)" "file: $year"
+    expect_kept "without another compile"
+  done
+  for year in 2025 2026 2025; do
+    output=$(cd "$section_dir/$kind/$year" && "$ZAP" "$command" "$name" 2>&1)
+    code=$?
+    expect_line "also from its own directory ($year)" "file: $year"
+  done
+  expect_kept "where both programs are kept"
+}
+
+copies_of_scripts_and_single_tests() {
+  export ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
+  check_copies script cached_inputs_script.zap run
+  check_copies "test file" cached_inputs_test.zap test
+}
+
 start_section changes_between_builds
 start_section changes_during_a_build
 start_section changes_under_a_daemon
@@ -854,6 +896,7 @@ start_section managers_under_a_watch_session
 start_section managers_of_scripts_and_single_tests
 start_section functions_of_the_manifest
 start_section two_targets_with_one_program_name
+start_section copies_of_scripts_and_single_tests
 
 if ! finish_sections; then
   echo "cached program inputs acceptance: FAIL"
