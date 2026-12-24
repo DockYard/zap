@@ -285,6 +285,9 @@ test "manifest cache invalidates dependency edits consistently with clean test b
     defer incremental_fail.deinit();
     try expectBoolDepFailures(incremental_fail);
 
+    // The daemon is found through `.zap-cache`; stop it before deleting
+    // the cache, so the clean build below starts with a new one.
+    shutdownManifestDaemons(allocator, zap_binary, project_root);
     try tmp_dir.dir.deleteTree(getTestIo(), ".zap-cache");
 
     var clean_fail = try runZapTest(allocator, zap_binary, project_root, repo_lib);
