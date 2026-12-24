@@ -9,6 +9,8 @@ pub struct TwoManagerProof {
   pub fn witness_child(_args :: [String]) -> u8 {
     child = Process.spawn(&TwoManagerProof.worker/0, Custom.BulkArena)
     IO.puts("Custom.BulkArena child: #{TwoManagerProof.total_of(child.raw)}")
+    splitting_child = Process.spawn(&TwoManagerProof.splitter/0, Custom.BulkArena)
+    IO.puts("Custom.BulkArena child that splits: #{TwoManagerProof.total_of(splitting_child.raw)}")
     0
   }
 
@@ -19,12 +21,6 @@ pub struct TwoManagerProof {
     IO.puts("Memory.ORC child: #{TwoManagerProof.total_of(orc_child.raw)}")
     tracking_child = Process.spawn(&TwoManagerProof.worker/0, Memory.Tracking)
     IO.puts("Memory.Tracking child: #{TwoManagerProof.total_of(tracking_child.raw)}")
-    0
-  }
-
-  pub fn splitting_child(_args :: [String]) -> u8 {
-    child = Process.spawn(&TwoManagerProof.splitter/0, Custom.BulkArena)
-    IO.puts("Custom.BulkArena child: #{TwoManagerProof.total_of(child.raw)}")
     0
   }
 

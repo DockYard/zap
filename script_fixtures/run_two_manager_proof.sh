@@ -97,13 +97,15 @@ echo "============================================================"
 for mode in Debug ReleaseFast; do
   echo
   echo "== T1: a Custom.BulkArena child takes its cells from its own heap ($mode) =="
-  # Alone, the manager has three heaps in this order: the driver thread's, the
-  # root process's and the child's.
+  # Alone, the manager has four heaps in this order: the driver thread's, the
+  # root process's and those of the two children.
   build_and_run witness_child Custom.BulkArena "$mode"
-  expect_lines "the program works with Custom.BulkArena alone" "Custom.BulkArena child: 104"
+  expect_lines "the program works with Custom.BulkArena alone" \
+    "Custom.BulkArena child: 104" "Custom.BulkArena child that splits: 1000"
   expected_blocks=$(blocks_of_heap 3)
   build_and_run witness_child Memory.ARC "$mode"
-  expect_lines "the child works under a Memory.ARC manifest" "Custom.BulkArena child: 104"
+  expect_lines "the children work under a Memory.ARC manifest" \
+    "Custom.BulkArena child: 104" "Custom.BulkArena child that splits: 1000"
   child_blocks=$(blocks_of_heap 1)
   if [ -n "$child_blocks" ] && [ "$child_blocks" = "$expected_blocks" ]; then
     pass "every cell of the child comes from its own manager ($child_blocks blocks)"
@@ -112,9 +114,7 @@ for mode in Debug ReleaseFast; do
       "expected ${expected_blocks:-no} blocks as with Custom.BulkArena alone, the child's heap handed out ${child_blocks:-none}"
   fi
 
-  build_and_run splitting_child Memory.ARC "$mode"
-  expect_lines "a child splits a string into a thousand parts" "Custom.BulkArena child: 1000"
-  child_blocks=$(blocks_of_heap 1)
+  child_blocks=$(blocks_of_heap 2)
   if [ -n "$child_blocks" ] && [ "$child_blocks" -lt 100 ]; then
     pass "the runtime grows the list of the parts in place ($child_blocks blocks)"
   else
