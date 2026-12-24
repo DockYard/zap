@@ -2948,12 +2948,14 @@ const ConsumeSiteRewriter = struct {
                 // matching `release{value=arg_local}`. Stop at the
                 // first non-release / non-arc-bookkeeping
                 // instruction — the IrBuilder packs all post-call
-                // releases together, so any other instruction means
-                // the search exhausted.
+                // releases together, behind the unwrap of the result
+                // of a call that can raise, so any other instruction
+                // means the search exhausted.
                 var k: usize = i + 1;
                 while (k < stream.len) : (k += 1) {
                     const peek = rebuilt_children.items[k] orelse stream[k];
                     switch (peek) {
+                        .unwrap_error_union => {},
                         .release => |rel| {
                             if (rel.value == arg_local) {
                                 try drop_release.put(self.allocator, k, {});
@@ -6343,6 +6345,18 @@ test "arc_ownership: moves through owned local_get chain feeding move_value" {
 // ============================================================
 
 test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value and drops release for owned-convention call slot" {
+    try expectConsumedArgumentForTest(&.{});
+}
+
+test "arc_ownership: a call that can raise takes its argument over like any other" {
+    // The result is unwrapped before the caller's releases (#625).
+    try expectConsumedArgumentForTest(&.{.{ .unwrap_error_union = .{ .dest = 2, .source = 2, .mode = .propagate } }});
+    try expectConsumedArgumentForTest(&.{.{ .unwrap_error_union = .{ .dest = 2, .source = 2, .mode = .route_to_handler } }});
+}
+
+/// Expect that a caller moves its argument into a function that owns it, and
+/// releases it no more. `after_call` stands between the call and the release.
+fn expectConsumedArgumentForTest(after_call: []const ir.Instruction) !void {
     // Build a 2-function program:
     //   * `target_func`: declares a single ARC-managed parameter with
     //     `.owned` convention.
@@ -6382,13 +6396,13 @@ test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value
         .result_convention = .trivial,
     };
 
-    // Caller: const_int %0 ; share_value %1 <- %0 ; call_named "target" args=[%1] dest=%2 ; release %1
+    // Caller: const_int %0 ; share_value %1 <- %0 ; call_named "target" args=[%1] dest=%2 ; `after_call` ; release %1
     // After rewrite: const_int %0 ; move_value %1 <- %0 ; call_named ... args=[%1] dest=%2
     const caller_args = try arena.alloc(ir.LocalId, 1);
     caller_args[0] = 1;
     const caller_arg_modes = try arena.alloc(ir.ValueMode, 1);
     caller_arg_modes[0] = .share;
-    const caller_instrs = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
+    const call = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
         .{ .share_value = .{ .dest = 1, .source = 0 } },
         .{ .call_named = .{
@@ -6397,8 +6411,11 @@ test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value
             .args = caller_args,
             .arg_modes = caller_arg_modes,
         } },
-        .{ .release = .{ .value = 1 } },
-        .{ .ret = .{ .value = null } },
+    };
+    const caller_instrs = try std.mem.concat(arena, ir.Instruction, &.{
+        &call,
+        after_call,
+        &.{ .{ .release = .{ .value = 1 } }, .{ .ret = .{ .value = null } } },
     });
     const caller_blocks = try arena.alloc(ir.Block, 1);
     caller_blocks[0] = .{ .label = 0, .instructions = caller_instrs };
