@@ -976,6 +976,8 @@ const FileClockForTest = struct {
     var vtable: Io.VTable = undefined;
     var now_nanos: i96 = undefined;
     var saved_nanos: std.AutoHashMapUnmanaged(Io.File.INode, i96) = undefined;
+    /// The files that were changed in another way since, or in more ways.
+    var changed_nanos: std.AutoHashMapUnmanaged(Io.File.INode, i96) = undefined;
     /// Runs once, after the next look at the state of an open file.
     var after_next_stat: ?*const fn () void = undefined;
 
@@ -985,12 +987,14 @@ const FileClockForTest = struct {
         vtable.dirStatFile = dirStatFile;
         now_nanos = 1_000 * std.time.ns_per_s;
         saved_nanos = .empty;
+        changed_nanos = .empty;
         after_next_stat = null;
         return .{ .userdata = testing.io.userdata, .vtable = &vtable };
     }
 
     fn end() void {
         saved_nanos.deinit(testing.allocator);
+        changed_nanos.deinit(testing.allocator);
     }
 
     fn tick(seconds: i96) void {
@@ -999,17 +1003,39 @@ const FileClockForTest = struct {
 
     /// Writes the file at the present time.
     fn save(path: []const u8, content: []const u8) void {
+        write(path, content);
+        note(&saved_nanos, path);
+        note(&changed_nanos, path);
+    }
+
+    /// Writes the file and puts back the time at which it was saved before, as
+    /// `cp -p` does with the time of its source.
+    fn saveWithOldTime(path: []const u8, content: []const u8) void {
+        write(path, content);
+        note(&changed_nanos, path);
+    }
+
+    /// Gives the file another name. To its times that is what another owner,
+    /// other permissions or an attribute are.
+    fn link(path: []const u8, other_path: []const u8) void {
+        Io.Dir.hardLink(.cwd(), path, .cwd(), other_path, testing.io, .{}) catch @panic("could not link a file");
+        note(&changed_nanos, path);
+    }
+
+    fn write(path: []const u8, content: []const u8) void {
         Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = content }) catch @panic("could not save a file");
-        const stat = Io.Dir.cwd().statFile(testing.io, path, .{}) catch @panic("could not look at a saved file");
-        saved_nanos.put(testing.allocator, stat.inode, now_nanos) catch @panic("out of memory");
+    }
+
+    fn note(times: *std.AutoHashMapUnmanaged(Io.File.INode, i96), path: []const u8) void {
+        const stat = Io.Dir.cwd().statFile(testing.io, path, .{}) catch @panic("could not look at a file");
+        times.put(testing.allocator, stat.inode, now_nanos) catch @panic("out of memory");
     }
 
     fn withVirtualTimes(stat: Io.File.Stat) Io.File.Stat {
         var virtual = stat;
         // A file that no test has saved was created now.
-        const time: Io.Timestamp = .fromNanoseconds(saved_nanos.get(stat.inode) orelse now_nanos);
-        virtual.mtime = time;
-        virtual.ctime = time;
+        virtual.mtime = .fromNanoseconds(saved_nanos.get(stat.inode) orelse now_nanos);
+        virtual.ctime = .fromNanoseconds(changed_nanos.get(stat.inode) orelse now_nanos);
         return virtual;
     }
 
@@ -1066,6 +1092,13 @@ const BuildForTest = struct {
 
     fn pathTo(build: *BuildForTest, name: []const u8) ![]const u8 {
         return std.fs.path.join(build.path_arena.allocator(), &.{ build.root, name });
+    }
+
+    /// What a watch session finds touched since the build has read it.
+    fn expectTouched(build: *BuildForTest, expected: []const []const u8) !void {
+        const touched = try build.reader.touchedSubjects(testing.allocator);
+        defer testing.allocator.free(touched);
+        try testing.expectEqualDeep(expected, touched);
     }
 
     fn expectChange(build: *BuildForTest, dependency: Dependency, expected: ?Change, expected_files_hashed: usize) !void {
@@ -1383,19 +1416,37 @@ test "a file that is saved while the Zig compiler reads it is noticed, also when
     try testing.expectEqualStrings(part_path, (try build.reader.changeUnderZig()).?.subject());
 }
 
+test "another name for a file is no change, and an old time does not hide one" {
+    var build = try BuildForTest.begin();
+    defer build.end();
+    const path = try build.pathTo("manager.zig");
+    // Whether or not the times of the file prove anything (`provenState`).
+    for ([_]i96{ 0, 60 }, [_][]const u8{ "link.zig", "second_link.zig" }) |age_seconds, link_name| {
+        FileClockForTest.save(path, "old");
+        FileClockForTest.tick(age_seconds);
+        try build.beginAgain();
+        _ = try build.reader.readFileForZig(path);
+        const dependency = (try build.reader.fileDependency(path)).?;
+
+        FileClockForTest.tick(1);
+        FileClockForTest.link(path, try build.pathTo(link_name));
+        try testing.expectEqual(null, try build.reader.changeUnderZig());
+        try build.expectTouched(&.{});
+        try build.expectChange(dependency, null, 1);
+
+        FileClockForTest.saveWithOldTime(path, "new");
+        try testing.expectEqualStrings(path, (try build.reader.changeUnderZig()).?.subject());
+        try build.expectTouched(&.{path});
+        try build.expectChange(dependency, .file_content_changed, 1);
+    }
+}
+
 test "a watch session sees what is touched after a build has read it" {
     var build = try BuildForTest.begin();
     defer build.end();
     try build.tmp_dir.dir.createDirPath(testing.io, "lib");
     const app_path = try build.pathTo("lib/app.zap");
     const lock_path = try build.pathTo("zap.lock");
-    const Touch = struct {
-        fn expect(reader: *const Reader, expected: []const []const u8) !void {
-            const touched = try reader.touchedSubjects(testing.allocator);
-            defer testing.allocator.free(touched);
-            try testing.expectEqualDeep(expected, touched);
-        }
-    };
     FileClockForTest.save(app_path, "old");
     // Whether or not the times of the file prove anything (`provenState`).
     for ([_]i96{ 0, 60 }) |age_seconds| {
@@ -1408,14 +1459,14 @@ test "a watch session sees what is touched after a build has read it" {
         // What the build writes itself is no reason to build again.
         FileClockForTest.save(lock_path, "locked");
         try build.reader.recordWrittenFile(lock_path, "locked");
-        try Touch.expect(&build.reader, &.{});
+        try build.expectTouched(&.{});
 
         FileClockForTest.tick(1);
         FileClockForTest.save(app_path, "old");
-        try Touch.expect(&build.reader, &.{app_path});
+        try build.expectTouched(&.{app_path});
         FileClockForTest.save(try build.pathTo("lib/extra.zap"), "text");
         FileClockForTest.save(lock_path, "edited");
-        try Touch.expect(&build.reader, &.{ try build.pathTo("lib"), app_path, lock_path });
+        try build.expectTouched(&.{ try build.pathTo("lib"), app_path, lock_path });
 
         try build.tmp_dir.dir.deleteFile(testing.io, "lib/extra.zap");
         try build.tmp_dir.dir.deleteFile(testing.io, "zap.lock");

@@ -24,7 +24,8 @@
 #   5) Scripts and single test files, which have a cache of their own.
 #   6) A memory manager that is saved while a script or a test file is
 #      compiled with it. The Zig compiler reads it, not zap, so zap compiles
-#      again.
+#      again. A second name for the file, as a backup with hard links gives
+#      it, changes its state and not its content, so that is no reason to.
 #   7) Two targets whose programs have the same name (#541). Their daemons used
 #      to link in the same directory, so one could keep what the other had
 #      linked for the program of its own target.
@@ -463,6 +464,7 @@ copy_library() {
 }
 
 comment_manager() { printf '// A comment.\n' >>"$library/src/memory/arc/manager.zig"; }
+link_manager() { ln "$library/src/memory/arc/manager.zig" "$section_dir/linked_manager.zig"; }
 
 staged() {
   # staged <pattern> — whether zap has a file at such a path in the directory
@@ -494,12 +496,26 @@ saved_manager() {
   fi
 }
 
+linked_manager() {
+  # linked_manager — the manager gets a second name while zap compiles the
+  # script.
+  export ZAP_SCRIPT_CACHE_DIR="$section_dir/cache of a linked manager"
+  run_with_change_when frontend_has_staged_the_runtime link_manager has_not_linked run cached_inputs_script.zap
+  expect_line "a script runs whose memory manager got a second name during its build" "file: one"
+  if [ "$built" = yes ] && ! printf '%s\n' "$output" | grep -qF "was changed during the build"; then
+    echo "  PASS: zap has compiled the script once"
+  else
+    report_failure "zap has compiled the script once" "the manager got its second name: $built"
+  fi
+}
+
 saved_memory_managers() {
   copy_project cached_inputs_project
   copy_library
   cp "$repo_root"/script_fixtures/cached_inputs_script.zap "$repo_root"/script_fixtures/cached_inputs_test.zap "$project/"
   saved_manager script run cached_inputs_script.zap
   saved_manager "test file" test cached_inputs_test.zap
+  linked_manager
 }
 
 # ---------------------------------------------------------------------------
