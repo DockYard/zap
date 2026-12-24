@@ -520,9 +520,18 @@ const MonomorphContext = struct {
     /// Current function params during scan — used to resolve param_get types
     /// in specialized copies where cloneExpr may not have fully substituted types.
     current_scan_params: ?[]const hir.TypedParam = null,
-    /// Tracks concrete types for local variables during scanning.
-    /// When a local_set assigns from a call that was specialized, the local
-    /// gets the concrete return type. Later local_get references can use this.
+    /// True while the body of a generic function is scanned, also inside of a
+    /// function nested in it: a parameter of the outermost one has a free type
+    /// variable. Each specialization of that body is scanned again with concrete
+    /// types. So an argument whose type is not known here is no error yet, and an
+    /// empty literal is not taken for one of `i64`.
+    current_scan_is_generic: bool = false,
+    /// Concrete types of the locals of the clause that is scanned
+    /// (`scanClauseBudgeted`). When a local_set assigns from a call that was
+    /// specialized, the local gets the concrete return type. Later local_get
+    /// references can use this. HIR gives every local of a clause a number of
+    /// its own (`HirBuilder.next_local`), so what an arm of a `case` or a
+    /// `rescue` records needs no undoing when the arm ends.
     local_types: std.AutoHashMap(u32, TypeId),
     /// Active substitution map during cloning. Set by cloneGroupWithSubs,
     /// used by cloneExpr/cloneDecision to substitute type_ids.
@@ -1932,21 +1941,6 @@ const MonomorphContext = struct {
         return self.runtimeTypePredicate(type_id, .monomorphization_ready);
     }
 
-    /// True when the function body currently being scanned is itself generic
-    /// — at least one of its parameters still carries a free type variable.
-    /// The empty-literal `i64` fallback in `resolveCallArgumentType` keys off
-    /// this: that guess is only sound once the surrounding body is concrete
-    /// (the transitive pass), never during the single generic pass over the
-    /// original body. `current_scan_params` is null outside a scan, in which
-    /// case there is no generic context to worry about.
-    fn currentScanIsGeneric(self: *const MonomorphContext) TypeWalkError!bool {
-        const params = self.current_scan_params orelse return false;
-        for (params) |param| {
-            if (try containsTypeVar(self.store, param.type_id, self.allocator)) return true;
-        }
-        return false;
-    }
-
     fn resolveCallArgumentType(
         self: *const MonomorphContext,
         arg: hir.CallArg,
@@ -2065,7 +2059,7 @@ const MonomorphContext = struct {
                 // poisons every downstream call's element type. Suppress the
                 // fallback here and let the concrete transitive pass infer the
                 // element from the real argument.
-                const allow_empty_default = allow_default_empty_protocol_list and !(try self.currentScanIsGeneric());
+                const allow_empty_default = allow_default_empty_protocol_list and !self.current_scan_is_generic;
                 const effective_param_type = if (subs) |active_subs| try active_subs.applyToType(self.store, pt) else pt;
                 const param_typ = self.store.getType(effective_param_type);
                 switch (param_typ) {
@@ -2248,21 +2242,6 @@ const MonomorphContext = struct {
             },
             else => return null,
         }
-    }
-
-    fn cloneLocalTypes(self: *const MonomorphContext) !std.AutoHashMap(u32, TypeId) {
-        var snapshot = std.AutoHashMap(u32, TypeId).init(self.allocator);
-        var it = self.local_types.iterator();
-        while (it.next()) |entry| {
-            try snapshot.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
-        return snapshot;
-    }
-
-    fn restoreLocalTypes(self: *MonomorphContext, snapshot: *std.AutoHashMap(u32, TypeId)) void {
-        self.local_types.deinit();
-        self.local_types = snapshot.*;
-        snapshot.* = std.AutoHashMap(u32, TypeId).init(self.allocator);
     }
 
     fn recordCaseBindingType(
@@ -2504,7 +2483,7 @@ const MonomorphContext = struct {
         for (args, arg_types) |arg, *arg_type| {
             arg_type.* = try self.resolveCallArgumentType(arg, null, null, false);
             if (try self.typeArgIsMonomorphizationReady(arg_type.*)) continue;
-            if (!(try self.currentScanIsGeneric())) {
+            if (!self.current_scan_is_generic) {
                 try self.appendError(span, "cannot choose a clause of `{s}/{d}`: the type of an argument is not known here", .{ self.interner.get(group.name), group.arity });
             }
             return null;
@@ -2644,11 +2623,41 @@ const MonomorphContext = struct {
     /// Scan one clause for calls to specialize: its guard, then its body, with
     /// its parameters in scope. A call in a guard is a call like any other.
     fn scanClause(self: *MonomorphContext, clause: hir.Clause) error{OutOfMemory}!void {
+        var budget = HirWalkBudget{};
+        self.scanClauseBudgeted(clause, &budget, 0) catch |err| {
+            try self.appendWalkBudgetError(blockSpan(clause.body), "HIR scan", err);
+        };
+    }
+
+    /// A closure or a named function in the body of another one is a function of
+    /// its own: it numbers its parameters and locals from 0 again. So what is
+    /// known about those of the function around it is set aside for the scan.
+    fn scanClauseBudgeted(
+        self: *MonomorphContext,
+        clause: hir.Clause,
+        budget: *HirWalkBudget,
+        depth: u32,
+    ) MonomorphWalkError!void {
+        const params_around = self.current_scan_params;
+        const is_generic_around = self.current_scan_is_generic;
+        const local_types_around = self.local_types;
+        self.local_types = std.AutoHashMap(u32, TypeId).init(self.allocator);
+        defer {
+            self.current_scan_params = params_around;
+            self.current_scan_is_generic = is_generic_around;
+            self.local_types.deinit();
+            self.local_types = local_types_around;
+        }
+
         self.current_scan_params = clause.params;
-        defer self.current_scan_params = null;
-        self.local_types.clearRetainingCapacity();
-        if (clause.refinement) |refinement| try self.scanExpr(refinement);
-        try self.scanBlock(clause.body);
+        // Only the outermost function is scanned again, for each of its
+        // specializations. A nested one can have a type variable as well, that
+        // of a parameter for a function, but it waits for nothing.
+        if (params_around == null) for (clause.params) |param| {
+            if (try containsTypeVar(self.store, param.type_id, self.allocator)) self.current_scan_is_generic = true;
+        };
+        if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth);
+        try self.scanBlockBudgeted(clause.body, budget, depth);
     }
 
     fn scanBlock(self: *MonomorphContext, block: *const hir.Block) error{OutOfMemory}!void {
@@ -2683,27 +2692,8 @@ const MonomorphContext = struct {
                         }
                     }
                 },
-                .function_group => |fg| {
-                    // Nested function groups (anonymous closures, named
-                    // inner fns) have their own local index space — they
-                    // reset HIR's `next_local` counter on entry. Without
-                    // isolating the `local_types` map across that
-                    // boundary, a nested `local_set idx=N` overwrites the
-                    // outer scope's `local_types[N]`, corrupting type
-                    // information for the caller's locals (e.g., the
-                    // outer `pairs` at idx=0 gets clobbered by the
-                    // closure's destructure-assigned `value_local` also
-                    // at idx=0). Snapshot and restore around each clause
-                    // so each function's local-type tracking stays
-                    // isolated.
-                    for (fg.clauses) |clause| {
-                        var snapshot = try self.cloneLocalTypes();
-                        defer snapshot.deinit();
-                        self.local_types.clearRetainingCapacity();
-                        if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth + 1);
-                        try self.scanBlockBudgeted(clause.body, budget, depth + 1);
-                        self.restoreLocalTypes(&snapshot);
-                    }
+                .function_group => |group| {
+                    for (group.clauses) |clause| try self.scanClauseBudgeted(clause, budget, depth + 1);
                 },
             }
         }
@@ -2948,7 +2938,7 @@ const MonomorphContext = struct {
                 if (selected_clause.bounded_variables.len > 0) {
                     if (self.store.violatedTypeBound(selected_clause.bounded_variables, &subs, self.interner)) |violation| {
                         const binding_is_concrete = if (violation.binding) |binding| try self.typeArgIsMonomorphizationReady(binding) else false;
-                        if (!binding_is_concrete and try self.currentScanIsGeneric()) return;
+                        if (!binding_is_concrete and self.current_scan_is_generic) return;
                         if (binding_is_concrete) {
                             try self.appendError(expr.span, "no clause of `{s}/{d}` accepts this call's argument types", .{ self.interner.get(generic_group.name), generic_group.arity });
                         } else {
@@ -3184,9 +3174,6 @@ const MonomorphContext = struct {
                 try self.scanExprBudgeted(cd.scrutinee, budget, depth + 1);
                 const scrutinee_type = try self.effectiveExprType(cd.scrutinee);
                 for (cd.arms) |arm| {
-                    var local_type_snapshot = try self.cloneLocalTypes();
-                    defer local_type_snapshot.deinit();
-
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
                         self.recordCasePatternLocalTypesBudgeted(pattern, scrutinee_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
@@ -3196,7 +3183,6 @@ const MonomorphContext = struct {
                     }
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
-                    self.restoreLocalTypes(&local_type_snapshot);
                 }
             },
             .try_rescue => |tr| {
@@ -3205,8 +3191,6 @@ const MonomorphContext = struct {
                 try self.scanExprBudgeted(tr.take_raise_call, budget, depth + 1);
                 const error_type = try self.effectiveExprType(tr.take_raise_call);
                 for (tr.arms) |arm| {
-                    var local_type_snapshot = try self.cloneLocalTypes();
-                    defer local_type_snapshot.deinit();
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
                         self.recordCasePatternLocalTypesBudgeted(pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
@@ -3216,7 +3200,6 @@ const MonomorphContext = struct {
                     }
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
-                    self.restoreLocalTypes(&local_type_snapshot);
                 }
                 if (tr.after_block) |cleanup| try self.scanBlockBudgeted(cleanup, budget, depth + 1);
             },
