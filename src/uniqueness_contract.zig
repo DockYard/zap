@@ -200,6 +200,7 @@ fn onlyReads(positions: []const usize, unique_if: ?[]const usize) Contract {
 }
 
 const testing = std.testing;
+const test_child_process = @import("test_child_process.zig");
 
 test "uniqueness_contract: joining keeps what is true of both functions" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -314,4 +315,47 @@ test "uniqueness_contract: what the runtime's map functions do" {
     const held = Map.retain(Maps.make());
     try testing.expectEqual(held, Map.merge(held, null));
     try testing.expectEqual(held, Map.merge(null, Map.retain(held)));
+}
+
+/// The runtime functions that change a collection in place because the compiler
+/// says that nothing else refers to it.
+const UncheckedChange = enum { list_set, list_push, list_pop, list_append, list_slice, map_put, map_delete, map_merge };
+
+const broken_promise_key = "ZAP_TEST_BROKEN_PROMISE";
+const broken_promise_label = "uniqueness_contract: a change in place of a collection with two owners, in a child process";
+const broken_promise_name = test_child_process.exactTestName(@This(), broken_promise_label);
+
+test "uniqueness_contract: a change in place of a collection with two owners, in a child process" {
+    try test_child_process.requireExactChild(broken_promise_name);
+    const runtime = @import("runtime.zig");
+    const List = runtime.List(i64);
+    const Map = runtime.Map(i64, i64);
+    var environment = try testing.environ.createMap(testing.allocator);
+    defer environment.deinit();
+    const list = List.retain(List.push(List.push(null, 1), 2));
+    const map = Map.retain(Map.put(Map.put(null, 1, 10), 2, 20));
+    switch (std.meta.stringToEnum(UncheckedChange, environment.get(broken_promise_key).?).?) {
+        .list_set => _ = List.set_owned_unchecked(list, 0, 9),
+        .list_push => _ = List.push_owned_unchecked(list, 9),
+        .list_pop => _ = List.pop_owned_unchecked(list),
+        .list_append => _ = List.append_owned_unchecked(list, null),
+        .list_slice => _ = List.slice_owned_unchecked(list, 1),
+        .map_put => _ = Map.put_owned_unchecked(map, 1, 9),
+        .map_delete => _ = Map.delete_owned_unchecked(map, 1),
+        .map_merge => _ = Map.merge_owned_unchecked(map, null),
+    }
+}
+
+test "uniqueness_contract: a binary with safety checks stops when the compiler was wrong" {
+    if (comptime !test_child_process.supported) return error.SkipZigTest;
+    for (std.enums.values(UncheckedChange)) |change| {
+        errdefer std.debug.print("{t}\n", .{change});
+        var environment = try testing.environ.createMap(testing.allocator);
+        defer environment.deinit();
+        try environment.put(broken_promise_key, @tagName(change));
+        var result = try test_child_process.runExact(testing.allocator, broken_promise_name, .{ .environ_map = &environment });
+        defer result.deinit(testing.allocator);
+        try testing.expect(result.outcome == .abnormal);
+        try testing.expect(std.mem.indexOf(u8, result.stderr, "something else refers to") != null);
+    }
 }
