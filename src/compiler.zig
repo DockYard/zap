@@ -11814,7 +11814,7 @@ fn buildStructPrograms(
                 .priv_impl_decl => |id| id,
                 else => continue,
             };
-            if (structNameMatchesString(impl.target_type, name, interner)) {
+            if (impl.target_type.dottedEquals(interner, name)) {
                 try struct_top_items.append(alloc, item);
             }
         }
@@ -11865,7 +11865,7 @@ fn residualTopItems(
         };
         var claimed = false;
         for (struct_names.items) |name| {
-            if (structNameMatchesString(impl.target_type, name, interner)) {
+            if (impl.target_type.dottedEquals(interner, name)) {
                 claimed = true;
                 break;
             }
@@ -11873,22 +11873,6 @@ fn residualTopItems(
         if (!claimed) try residual.append(alloc, item);
     }
     return try residual.toOwnedSlice(alloc);
-}
-
-/// Compare an AST StructName against a dotted string like "Integer" or "Foo.Bar".
-fn structNameMatchesString(name: ast.StructName, target: []const u8, interner: *const ast.StringInterner) bool {
-    var idx: usize = 0;
-    for (name.parts, 0..) |part, part_idx| {
-        const part_str = interner.get(part);
-        if (idx + part_str.len > target.len) return false;
-        if (!std.mem.eql(u8, target[idx .. idx + part_str.len], part_str)) return false;
-        idx += part_str.len;
-        if (part_idx + 1 < name.parts.len) {
-            if (idx >= target.len or target[idx] != '.') return false;
-            idx += 1;
-        }
-    }
-    return idx == target.len;
 }
 
 fn buildCompilationUnits(
@@ -14877,7 +14861,7 @@ test "residualTopItems excludes impls claimed by struct programs" {
             else => continue,
         };
         residual_impls += 1;
-        try std.testing.expect(structNameMatchesString(impl.target_type, "Gadget", parser.interner));
+        try std.testing.expect(impl.target_type.dottedEquals(parser.interner, "Gadget"));
     }
     try std.testing.expectEqual(@as(usize, 1), residual_impls);
 }

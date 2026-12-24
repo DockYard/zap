@@ -3650,14 +3650,14 @@ pub const TypeChecker = struct {
         if (protocol_name.parts.len == 0) return false;
         const typ = self.store.getType(type_id);
         if (typ != .protocol_constraint) return false;
-        return try self.structNameMatchesTypeName(protocol_name, self.interner.get(typ.protocol_constraint.protocol_name));
+        return protocol_name.dottedEquals(self.interner, self.interner.get(typ.protocol_constraint.protocol_name));
     }
 
     fn implTargetForProtocolArgument(self: *const TypeChecker, protocol_name: ast.StructName, arg_type: TypeId) std.mem.Allocator.Error!?ast.StructName {
         const target_type_name = self.store.typeToStructName(arg_type, self.interner) orelse return null;
         for (self.graph.impls.items) |entry| {
             if (!self.structNamesEqual(entry.protocol_name, protocol_name)) continue;
-            if (try self.structNameMatchesTypeName(entry.target_type, target_type_name)) return entry.target_type;
+            if (entry.target_type.dottedEquals(self.interner, target_type_name)) return entry.target_type;
         }
         return null;
     }
@@ -3666,8 +3666,8 @@ pub const TypeChecker = struct {
         const target_type_name = self.store.typeToStructName(arg_type, self.interner) orelse return null;
         const protocol_type_name = self.interner.get(protocol_name);
         for (self.graph.impls.items) |entry| {
-            if (!(try self.structNameMatchesTypeName(entry.protocol_name, protocol_type_name))) continue;
-            if (try self.structNameMatchesTypeName(entry.target_type, target_type_name)) return entry.target_type;
+            if (!entry.protocol_name.dottedEquals(self.interner, protocol_type_name)) continue;
+            if (entry.target_type.dottedEquals(self.interner, target_type_name)) return entry.target_type;
         }
         return null;
     }
@@ -4222,17 +4222,6 @@ pub const TypeChecker = struct {
         if (type_id >= self.store.types.items.len) return false;
         const typ = self.store.getType(type_id);
         return typ == .struct_type and typ.struct_type.fields.len == 0;
-    }
-
-    fn structNameMatchesTypeName(self: *const TypeChecker, struct_name: ast.StructName, type_name: []const u8) std.mem.Allocator.Error!bool {
-        if (struct_name.parts.len == 0) return false;
-        if (struct_name.parts.len == 1) {
-            return std.mem.eql(u8, self.interner.get(struct_name.parts[0]), type_name);
-        }
-
-        const dotted_name = try struct_name.joinedWith(self.allocator, self.interner, ".");
-        defer self.allocator.free(dotted_name);
-        return std.mem.eql(u8, dotted_name, type_name);
     }
 
     fn internDottedStructName(self: *TypeChecker, struct_name: ast.StructName) !ast.StringId {
@@ -12498,7 +12487,7 @@ pub const TypeChecker = struct {
 
                 // Check if this is a protocol name.
                 for (self.graph.protocols.items) |proto| {
-                    if (proto.name.parts.len > 0 and (try self.structNameMatchesTypeName(proto.name, name))) {
+                    if (proto.name.parts.len > 0 and proto.name.dottedEquals(self.interner, name)) {
                         // Protocol constraint — resolve type params and create constraint type
                         var type_params: std.ArrayList(TypeId) = .empty;
                         errdefer type_params.deinit(self.allocator);
@@ -16646,28 +16635,6 @@ test "registerUserTypes preserves semantic UNKNOWN placeholders for any field an
     const union_type = store.getType(union_type_id).tagged_union;
     try std.testing.expectEqual(@as(usize, 1), union_type.variants.len);
     try std.testing.expectEqual(TypeStore.UNKNOWN, union_type.variants[0].type_id.?);
-}
-
-test "structNameMatchesTypeName propagates OutOfMemory for dotted struct names" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    const namespace_name = try interner.intern("Zap");
-    const struct_name = try interner.intern("Thing");
-    const name_parts = [_]ast.StringId{ namespace_name, struct_name };
-
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
-    defer graph.deinit();
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var checker = TypeChecker.initWithSharedStore(failing_allocator.allocator(), &store, &interner, &graph);
-    defer checker.deinit();
-
-    try std.testing.expectError(
-        error.OutOfMemory,
-        checker.structNameMatchesTypeName(.{ .parts = &name_parts, .span = testNodeMeta().span }, "Zap.Thing"),
-    );
 }
 
 test "function reference diagnostic preserves dotted missing target name" {

@@ -5382,27 +5382,7 @@ pub const Interpreter = struct {
     }
 
     fn structNameMatches(self: *Interpreter, name: ast.StructName, target: []const u8) bool {
-        const int = self.interner orelse return false;
-        // Build the full name from parts and compare
-        if (name.parts.len == 1) {
-            return std.mem.eql(u8, int.get(name.parts[0]), target);
-        }
-        // Multi-part: join with "."
-        var buf: [256]u8 = undefined;
-        var pos: usize = 0;
-        for (name.parts, 0..) |part, i| {
-            if (i > 0) {
-                if (pos < buf.len) {
-                    buf[pos] = '.';
-                    pos += 1;
-                }
-            }
-            const s = int.get(part);
-            const end = @min(pos + s.len, buf.len);
-            @memcpy(buf[pos..end], s[0 .. end - pos]);
-            pos = end;
-        }
-        return std.mem.eql(u8, buf[0..pos], target);
+        return name.dottedEquals(self.interner orelse return false, target);
     }
 
     fn structNameMatchesByScope(self: *Interpreter, graph: *const scope.ScopeGraph, type_scope_id: scope.ScopeId, mod_name_str: []const u8) bool {
@@ -7102,7 +7082,7 @@ pub fn evaluateStructAttributesInOrder(
     for (struct_order) |mod_name| {
         // Find the struct entry matching this name
         for (graph.structs.items) |*mod_entry| {
-            if (structNameMatchesStr(mod_entry.name, mod_name, interner)) {
+            if (mod_entry.name.dottedEquals(interner, mod_name)) {
                 // Evaluate struct-level attributes
                 for (mod_entry.attributes.items) |*attr| {
                     if (attr.computed_value != null) continue;
@@ -7172,7 +7152,7 @@ pub fn evaluateComputedAttributesForStruct(
     var failed: u32 = 0;
 
     for (graph.structs.items) |*mod_entry| {
-        if (!structNameMatchesStr(mod_entry.name, struct_name, interner)) continue;
+        if (!mod_entry.name.dottedEquals(interner, struct_name)) continue;
 
         for (mod_entry.attributes.items) |*attr| {
             if (attr.computed_value != null) continue;
@@ -7199,26 +7179,6 @@ pub fn evaluateComputedAttributesForStruct(
     }
 
     return finishEvalAttrResult(alloc, &interp, evaluated, failed);
-}
-
-fn structNameMatchesStr(name: ast.StructName, target: []const u8, interner: *const ast.StringInterner) bool {
-    if (name.parts.len == 1) {
-        return std.mem.eql(u8, interner.get(name.parts[0]), target);
-    }
-    // Multi-part: join with "."
-    var buf: [256]u8 = undefined;
-    var pos: usize = 0;
-    for (name.parts, 0..) |part, i| {
-        if (i > 0 and pos < buf.len) {
-            buf[pos] = '.';
-            pos += 1;
-        }
-        const s = interner.get(part);
-        const end = @min(pos + s.len, buf.len);
-        @memcpy(buf[pos..end], s[0 .. end - pos]);
-        pos = end;
-    }
-    return std.mem.eql(u8, buf[0..pos], target);
 }
 
 fn evaluateAttributeForResult(
@@ -7803,7 +7763,7 @@ fn findStructScopeByNameForCache(
     struct_name: []const u8,
 ) ?scope.ScopeId {
     for (graph.structs.items) |mod_entry| {
-        if (structNameMatchesStr(mod_entry.name, struct_name, interner)) {
+        if (mod_entry.name.dottedEquals(interner, struct_name)) {
             return mod_entry.scope_id;
         }
     }

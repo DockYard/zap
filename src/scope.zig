@@ -1280,19 +1280,10 @@ pub const ScopeGraph = struct {
             if (entry.scope_id != nested.scope_id) continue;
             // The type of `Outer` itself is registered in the same scope.
             const is_outer_itself = nested.kind == .struct_type and nested.kind.struct_type == entry.decl;
-            const is_named_outer = isWrittenName(interner, entry.name, text[0..last_dot]);
+            const is_named_outer = entry.name.dottedEquals(interner, text[0..last_dot]);
             return if (is_named_outer and !is_outer_itself) nested_type_id else null;
         }
         return null;
-    }
-
-    fn isWrittenName(interner: *const ast.StringInterner, name: ast.StructName, text: []const u8) bool {
-        var written_parts = std.mem.splitScalar(u8, text, '.');
-        for (name.parts) |part| {
-            const written_part = written_parts.next() orelse return false;
-            if (!std.mem.eql(u8, written_part, interner.get(part))) return false;
-        }
-        return written_parts.next() == null;
     }
 
     /// The struct that `decl` extends, or null when it extends none, or one that
@@ -1328,7 +1319,7 @@ pub const ScopeGraph = struct {
         defer full_names.deinit(allocator);
         if (kind == .type) {
             for (self.structs.items) |entry| {
-                if (isWrittenName(interner, entry.name, name)) {
+                if (entry.name.dottedEquals(interner, name)) {
                     return try std.fmt.allocPrint(allocator, "`{s}` holds only functions, so no value has that type", .{name});
                 }
                 if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));

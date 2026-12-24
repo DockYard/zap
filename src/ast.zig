@@ -428,6 +428,22 @@ pub const StructName = struct {
         return self.parts.len > 0 and position == text.len;
     }
 
+    /// True when `text` is this name in its dotted form (`toDottedString`),
+    /// compared without allocating.
+    pub fn dottedEquals(self: StructName, interner: *const StringInterner, text: []const u8) bool {
+        var position: usize = 0;
+        for (self.parts, 0..) |part, index| {
+            if (index > 0) {
+                if (position >= text.len or text[position] != '.') return false;
+                position += 1;
+            }
+            const part_text = interner.get(part);
+            if (!std.mem.startsWith(u8, text[position..], part_text)) return false;
+            position += part_text.len;
+        }
+        return self.parts.len > 0 and position == text.len;
+    }
+
     /// Intern the dotted spelling of this name (`Foo.Bar`). A one-part name is
     /// its part's own id, so only a dotted name allocates.
     pub fn internDotted(self: StructName, alloc: std.mem.Allocator, interner: *StringInterner) !StringId {
@@ -2263,6 +2279,23 @@ test "module-naming: nativeModuleName is one injective encoding for every module
     try std.testing.expect(underscored_name.symbolPrefixEquals(&interner, "Foo__Bar"));
     try std.testing.expect(!underscored_name.symbolPrefixEquals(&interner, "Foo_Bar"));
     try std.testing.expect(!underscored_name.symbolPrefixEquals(&interner, "Foo.Bar"));
+}
+
+test "a struct name equals the text that it is written as" {
+    var interner = StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const span: SourceSpan = .{ .start = 0, .end = 0 };
+    const dotted_name = StructName{ .parts = &.{ try interner.intern("Foo"), try interner.intern("Bar_Baz") }, .span = span };
+    try std.testing.expect(dotted_name.dottedEquals(&interner, "Foo.Bar_Baz"));
+    for ([_][]const u8{ "", "Foo", "Foo.", "Foo.Bar", "Foo_Bar_Baz", "Bar_Baz", "Foo.Bar_Baz.", "Foo.Bar_Baz.Qux", "FooXBar_Baz" }) |other| {
+        errdefer std.debug.print("compared with `{s}`\n", .{other});
+        try std.testing.expect(!dotted_name.dottedEquals(&interner, other));
+    }
+    const plain_name = StructName{ .parts = &.{try interner.intern("Foo")}, .span = span };
+    try std.testing.expect(plain_name.dottedEquals(&interner, "Foo"));
+    try std.testing.expect(!plain_name.dottedEquals(&interner, "Fo"));
+    try std.testing.expect(!plain_name.dottedEquals(&interner, "Foo.Bar_Baz"));
+    try std.testing.expect(!(StructName{ .parts = &.{}, .span = span }).dottedEquals(&interner, ""));
 }
 
 test "P1-02-A: structSymbolPrefix escapes every segment's underscores and joins the segments with dots" {

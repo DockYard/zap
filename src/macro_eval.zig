@@ -4909,7 +4909,7 @@ fn protocolRequiredFunctionsIntrinsic(env: *Env, args: []const CtValue) MacroEva
 
     var protocol_decl: ?*const ast.ProtocolDecl = null;
     for (ctx.graph.protocols.items) |entry| {
-        if (!structNameMatches(ctx.interner, entry.name, protocol_name)) continue;
+        if (!entry.name.dottedEquals(ctx.interner, protocol_name)) continue;
         protocol_decl = entry.decl;
         break;
     }
@@ -4991,12 +4991,12 @@ fn structInfoIntrinsic(env: *Env, args: []const CtValue) MacroEvalError!CtValue 
     // `struct_info` intrinsic answers for any of them — refs returned
     // from the source-graph reflection intrinsics are interchangeable.
     for (ctx.graph.structs.items) |entry| {
-        if (!structNameMatches(ctx.interner, entry.name, struct_name)) continue;
+        if (!entry.name.dottedEquals(ctx.interner, struct_name)) continue;
         const doc_text = (try extractDocAttributeText(env.alloc, ctx.interner, entry.attributes)) orelse "";
         return makeDeclInfoMapWithDoc(env, ctx, struct_name, entry.decl.meta, entry.decl.is_private, doc_text);
     }
     for (ctx.graph.protocols.items) |entry| {
-        if (!structNameMatches(ctx.interner, entry.name, struct_name)) continue;
+        if (!entry.name.dottedEquals(ctx.interner, struct_name)) continue;
         return makeDeclInfoMap(env, ctx, struct_name, entry.decl.meta, entry.decl.is_private, entry.attributes);
     }
     for (ctx.graph.types.items) |type_entry| {
@@ -5734,24 +5734,9 @@ fn stripHeredocCommonIndent(alloc: Allocator, text: []const u8) Allocator.Error!
 
 fn findStructScopeByName(graph: *const scope.ScopeGraph, interner: *const ast.StringInterner, name: []const u8) ?scope.ScopeId {
     for (graph.structs.items) |struct_entry| {
-        if (structNameMatches(interner, struct_entry.name, name)) return struct_entry.scope_id;
+        if (struct_entry.name.dottedEquals(interner, name)) return struct_entry.scope_id;
     }
     return null;
-}
-
-fn structNameMatches(interner: *const ast.StringInterner, name: ast.StructName, target: []const u8) bool {
-    var index: usize = 0;
-    for (name.parts, 0..) |part, part_index| {
-        const part_name = interner.get(part);
-        if (index + part_name.len > target.len) return false;
-        if (!std.mem.eql(u8, target[index .. index + part_name.len], part_name)) return false;
-        index += part_name.len;
-        if (part_index + 1 < name.parts.len) {
-            if (index >= target.len or target[index] != '.') return false;
-            index += 1;
-        }
-    }
-    return index == target.len;
 }
 
 fn pathFilterContains(alloc: Allocator, paths: []const []const u8, path: []const u8) Allocator.Error!bool {

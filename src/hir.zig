@@ -10110,7 +10110,7 @@ pub const HirBuilder = struct {
                 }
                 // Check if this is a protocol name — create a protocol_constraint type
                 for (self.graph.protocols.items) |proto| {
-                    if (proto.name.parts.len > 0 and (try self.structNameMatchesText(proto.name, name_str))) {
+                    if (proto.name.parts.len > 0 and proto.name.dottedEquals(self.interner, name_str)) {
                         // Resolve type parameters (e.g., Enumerable(member) → [type_var_for_member])
                         var type_params: std.ArrayList(types_mod.TypeId) = .empty;
                         errdefer type_params.deinit(self.allocator);
@@ -10390,17 +10390,6 @@ pub const HirBuilder = struct {
     /// builder's `structNameToPrefix` uses (`ast.StructName.symbolPrefix`).
     fn structNameToString(self: *const HirBuilder, name: ast.StructName) ![]const u8 {
         return name.symbolPrefix(self.allocator, self.interner);
-    }
-
-    fn structNameMatchesText(self: *const HirBuilder, name: ast.StructName, text: []const u8) !bool {
-        if (name.parts.len == 0) return false;
-        if (name.parts.len == 1) {
-            return std.mem.eql(u8, self.interner.get(name.parts[0]), text);
-        }
-
-        const dotted = try name.joinedWith(self.allocator, self.interner, ".");
-        defer self.allocator.free(dotted);
-        return std.mem.eql(u8, dotted, text);
     }
 
     /// Build the canonical `.applied { base, args }` TypeId for a
@@ -10855,15 +10844,15 @@ pub const HirBuilder = struct {
     fn hasImpl(self: *const HirBuilder, protocol_name: ast.StructName, target_name: []const u8) !?ast.StructName {
         for (self.graph.impls.items) |entry| {
             if (!self.structNamesEqual(entry.protocol_name, protocol_name)) continue;
-            if (try self.structNameMatchesText(entry.target_type, target_name)) return entry.target_type;
+            if (entry.target_type.dottedEquals(self.interner, target_name)) return entry.target_type;
         }
         return null;
     }
 
     fn hasImplByText(self: *const HirBuilder, protocol_name: []const u8, target_name: []const u8) !?ast.StructName {
         for (self.graph.impls.items) |entry| {
-            if (!(try self.structNameMatchesText(entry.protocol_name, protocol_name))) continue;
-            if (try self.structNameMatchesText(entry.target_type, target_name)) return entry.target_type;
+            if (!entry.protocol_name.dottedEquals(self.interner, protocol_name)) continue;
+            if (entry.target_type.dottedEquals(self.interner, target_name)) return entry.target_type;
         }
         return null;
     }
@@ -12712,36 +12701,6 @@ test "resolveProtocolParamOwnerships distinguishes no match from OutOfMemory" {
     try std.testing.expectError(
         error.OutOfMemory,
         failing_builder.resolveProtocolParamOwnerships("Readable", "read", 1),
-    );
-}
-
-test "multi-segment struct matching distinguishes no match from OutOfMemory" {
-    const meta = makeHirTestMeta();
-
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    var store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
-    defer graph.deinit();
-
-    const outer_name_id = try interner.intern("Outer");
-    const inner_name_id = try interner.intern("Inner");
-    const parts = [_]ast.StringId{ outer_name_id, inner_name_id };
-    const struct_name = makeHirTestStructName(&parts, meta.span);
-
-    var builder = HirBuilder.init(std.testing.allocator, &interner, &graph, &store);
-    defer builder.deinit();
-
-    try std.testing.expect(!(try builder.structNameMatchesText(struct_name, "Outer.Other")));
-    try std.testing.expect(try builder.structNameMatchesText(struct_name, "Outer.Inner"));
-
-    var text_failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var text_failing_builder = HirBuilder.init(text_failing_allocator.allocator(), &interner, &graph, &store);
-    defer text_failing_builder.deinit();
-    try std.testing.expectError(
-        error.OutOfMemory,
-        text_failing_builder.structNameMatchesText(struct_name, "Outer.Inner"),
     );
 }
 
