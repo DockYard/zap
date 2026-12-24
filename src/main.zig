@@ -18989,6 +18989,24 @@ test "a build does without a manifest daemon that ends in the middle of it" {
     try testing.expect(VirtualTimeForTest.sleptMs() < 1_000);
 }
 
+test "a request that the manifest daemon does not get is taken back" {
+    const Scene = ManifestDaemonSceneForTest;
+    try Scene.begin(VirtualTimeForTest.nothing);
+    defer Scene.end();
+    const daemon = try IdleManifestDaemonForTest.begin();
+    defer daemon.end();
+    // It has read nothing for so long that its endpoint is full.
+    const lines: [4096]u8 = @splat('\n');
+    while (std.c.write(daemon.endpoint.keepalive_write_fd, &lines, lines.len) > 0) {}
+
+    const result = try buildWithManifestDaemonForTest();
+    try testing.expectEqual(ManifestDaemonFallbackReason.daemon_unavailable, result.fallback);
+    try testing.expectEqual(ManifestDaemonWarmResult.not_needed, try warmManifestDaemonForTest(Scene.launchGatedDaemon));
+    const pending_requests = try pendingManifestDaemonRequests(testing.allocator, Scene.identity);
+    defer testing.allocator.free(pending_requests);
+    try testing.expectEqual(@as(usize, 0), pending_requests.len);
+}
+
 test "a build clears the manifest daemon's log unless another client may still read it" {
     const Scene = ManifestDaemonSceneForTest;
     try Scene.begin(Scene.killLaunchedDaemon);
