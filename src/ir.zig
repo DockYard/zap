@@ -28307,14 +28307,8 @@ test "CD-03: a protocol method has one result type: in its impl, in its vtable s
         try std.testing.expectEqual(@as(usize, 1), calls);
     }
     // The impls' own functions, which the slots stand for.
-    for ([_][]const u8{ "Door.close__1", "Door.push__2", "Drawer.Drawer__push____i64__2" }) |symbol| {
-        const function = for (program.functions) |function| {
-            const qualified = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ function.struct_name orelse "", function.local_name });
-            if (std.mem.eql(u8, qualified, symbol)) break function;
-        } else {
-            std.debug.print("no function {s}\n", .{symbol});
-            return error.MissingImplFunction;
-        };
+    for ([_][2][]const u8{ .{ "Door", "close" }, .{ "Door", "push" }, .{ "Drawer", "push" } }) |names| {
+        const function = try implFunctionForTest(program, names[0], names[1]);
         try std.testing.expect(zigTypeEql(.nil, function.return_type));
     }
     if (mismatched) return error.TestUnexpectedResult;
@@ -28449,13 +28443,19 @@ test "CD-03: a vtable slot names the types that the impl's function has, whateve
     if (mismatched) return error.TestUnexpectedResult;
 }
 
+/// The function of an impl for `struct_name` that the source calls `source_name`.
+fn implFunctionForTest(program: Program, struct_name: []const u8, source_name: []const u8) !Function {
+    for (program.functions) |function| {
+        if (!std.mem.eql(u8, function.struct_name orelse continue, struct_name)) continue;
+        if (std.mem.eql(u8, function.source_name, source_name)) return function;
+    }
+    return error.MissingImplFunction;
+}
+
 /// Whether `slot` has the parameter and result types of the function
 /// `struct_name.source_name`, whose first parameter is the receiver.
 fn slotHasFunctionTypesForTest(program: Program, slot: ProtocolVTableMethod, struct_name: []const u8, source_name: []const u8) !bool {
-    const function = for (program.functions) |function| {
-        if (!std.mem.eql(u8, function.struct_name orelse continue, struct_name)) continue;
-        if (std.mem.eql(u8, function.source_name, source_name)) break function;
-    } else return error.MissingImplFunction;
+    const function = try implFunctionForTest(program, struct_name, source_name);
     for (slot.extra_param_types, function.params[1..]) |slot_param, function_param| {
         if (!zigTypeEql(slot_param, function_param.type_expr)) return false;
     }
