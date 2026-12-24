@@ -225,13 +225,15 @@ fn verifyStream(
     }
 }
 
-/// V6: every self-recursive `.call_named` whose result feeds directly
+/// V6: every self-recursive call, by name (`.call_named`) or by id
+/// (`.call_direct`), whose result feeds directly
 /// into a `.ret` (i.e., it stands in tail position) MUST be reachable
 /// to the IrBuilder's tail-call rewriter. The rewriter walks past
 /// trailing tail-mappable instructions (releases, retains,
-/// borrow_value, copy_value, move_value) — anything else between the
+/// borrow_value, copy_value, move_value) and the unwrap that hands a
+/// raise on — anything else between the
 /// call and the return blocks the rewrite, leaving a regular
-/// `call_named + ret` pair that the runtime would execute as an
+/// call + `ret` pair that the runtime would execute as an
 /// unbounded stack-growing recursion. This invariant catches the
 /// regression at compile time so future ownership-pass changes that
 /// introduce non-tail-mappable instructions in the trailing path
@@ -239,7 +241,7 @@ fn verifyStream(
 /// (e.g., k-nucleotide's `count_kmers_loop`).
 ///
 /// The check is scoped to a single instruction stream. Walk forward;
-/// when we observe a `.call_named` to self, remember its dest. If a
+/// when we observe a call to self, remember its dest. If a
 /// `.ret` whose value matches that dest appears later in the same
 /// stream, every instruction strictly between the call and the ret
 /// must be in the tail-mappable set. The first non-tail-mappable
@@ -257,12 +259,7 @@ fn verifyTailCallRewritability(
     const function = ctx.function;
     var index: usize = 0;
     while (index < stream.len) : (index += 1) {
-        const call_instr = stream[index];
-        const call_dest: ir.LocalId, const call_name: []const u8 = switch (call_instr) {
-            .call_named => |cn| .{ cn.dest, cn.name },
-            else => continue,
-        };
-        if (!std.mem.eql(u8, call_name, function.name)) continue;
+        const call_dest = resultOfSelfCall(function, stream[index]) orelse continue;
 
         // Look forward for a `.ret` whose value is the call's dest.
         // Any instruction strictly between the call and that `ret`
@@ -282,7 +279,7 @@ fn verifyTailCallRewritability(
                 var between_index: usize = index + 1;
                 while (between_index < probe) : (between_index += 1) {
                     const between = stream[between_index];
-                    if (!isTailMappableTrailingInstr(between)) {
+                    if (!isTailMappableTrailingInstr(between) and !handsRaiseOn(between)) {
                         emitTailCallRewritabilityDiagnostic(
                             function,
                             index,
@@ -295,6 +292,9 @@ fn verifyTailCallRewritability(
                 }
                 break;
             }
+            // A raise that this function handles needs its frame: the call
+            // is in no tail position.
+            if (handlesRaiseOf(next, call_dest)) break;
             // A non-ret instruction along the way is fine on its own
             // (it might itself be tail-mappable or might break tail
             // position). The decision waits until we either hit the
@@ -304,7 +304,7 @@ fn verifyTailCallRewritability(
         }
     }
 
-    // Phase E.7: structural V6 — catch self-recursive `call_named`
+    // Phase E.7: structural V6 — catch self-recursive call
     // sites buried inside an `if_expr` / `switch_literal` arm whose
     // arm-result is the call's dest, with the enclosing branch's
     // dest feeding the function's `ret`. This is the structural
@@ -359,7 +359,7 @@ fn verifyTailCallRewritability(
                 // recursing `guard_block` bodies) and each non-flat arm.
                 // Every `case_break` leaf stands in tail position (the
                 // whole construct feeds the function's `ret`), so a
-                // residual self-recursive `call_named` producing a
+                // residual self-recursive call producing a
                 // leaf's value must have been collapsed to `tail_call`
                 // by `tryRewriteTailThroughBranch`'s `.case_block` arm.
                 try verifyCaseBreakLeavesTailCallRewritten(function, struct_index, cb.pre_instrs);
@@ -377,7 +377,7 @@ fn verifyTailCallRewritability(
 /// instruction stream — recursing into `guard_block` bodies (the tree's
 /// branching structure) — and, at each `case_break` value marker (always
 /// the trailing instruction of the leaf stream it terminates), flag a
-/// self-recursive `.call_named` whose result IS the leaf's value.
+/// self-recursive call whose result IS the leaf's value.
 ///
 /// Because the enclosing `case_block` is in confirmed tail position (its
 /// `dest` feeds the function's `ret`), every `case_break` leaf value is
@@ -391,11 +391,8 @@ fn verifyTailCallRewritability(
 /// lets this catch a self-call separated from its `case_break` by a
 /// non-tail-mappable instruction.
 ///
-/// Mirrors `verifyArmTailCallRewritten` (call_named-only, matching the
-/// existing structural check's scope) but adapted to the `case_break`
-/// leaf convention. `call_direct` self-recursion is out of scope here
-/// exactly as it is for the `if_expr` / `switch_literal` structural
-/// check.
+/// Mirrors `verifyArmTailCallRewritten` but adapted to the `case_break`
+/// leaf convention.
 fn verifyCaseBreakLeavesTailCallRewritten(
     function: *const ir.Function,
     enclosing_branch_index: usize,
@@ -415,19 +412,41 @@ fn verifyCaseBreakLeavesTailCallRewritten(
     const leaf_value = last.case_break.value orelse return;
 
     // Scan the leaf body (everything before the `case_break` marker) for
-    // a self-recursive `call_named` whose dest is the leaf's value.
+    // a self-recursive call whose dest is the leaf's value.
     const leaf_body = stream[0 .. stream.len - 1];
     for (leaf_body, 0..) |instr, instr_index| {
-        switch (instr) {
-            .call_named => |cn| {
-                if (cn.dest == leaf_value and std.mem.eql(u8, cn.name, function.name)) {
-                    emitStructuralTailCallDiagnostic(function, enclosing_branch_index, instr_index);
-                    return error.ArcInvariantViolation;
-                }
-            },
-            else => {},
-        }
+        const call_dest = resultOfSelfCall(function, instr) orelse continue;
+        if (call_dest != leaf_value) continue;
+        const is_handled = for (leaf_body[instr_index + 1 ..]) |later| {
+            if (handlesRaiseOf(later, call_dest)) break true;
+        } else false;
+        if (is_handled) continue;
+        emitStructuralTailCallDiagnostic(function, enclosing_branch_index, instr_index);
+        return error.ArcInvariantViolation;
     }
+}
+
+/// What `instruction` gives back where it is a call of `function` itself, by
+/// its name or by its id.
+fn resultOfSelfCall(function: *const ir.Function, instruction: ir.Instruction) ?ir.LocalId {
+    const result = switch (instruction) {
+        .call_named => |call| call.dest,
+        .call_direct => |call| call.dest,
+        else => return null,
+    };
+    return if (ir.IrBuilder.selfTailCall(instruction, function.name, function.id, result) != null) result else null;
+}
+
+/// Whether `instruction` unwraps the result of a call and hands a raise on to
+/// the caller of the function. The rewriter drops it together with the call.
+fn handsRaiseOn(instruction: ir.Instruction) bool {
+    return instruction == .unwrap_error_union and instruction.unwrap_error_union.mode == .propagate;
+}
+
+/// Whether `instruction` handles a raise of the call that gave `result`.
+fn handlesRaiseOf(instruction: ir.Instruction, result: ir.LocalId) bool {
+    return instruction == .unwrap_error_union and instruction.unwrap_error_union.source == result and
+        !handsRaiseOn(instruction);
 }
 
 /// Phase E.9 V7: caller-callee convention agreement at every call
@@ -627,7 +646,7 @@ fn emitV7Diagnostic(
 }
 
 /// Phase E.7 helper: assert that an arm in tail position does NOT
-/// contain an unrewritten self-recursive call_named at its tail.
+/// contain an unrewritten self-recursive call at its tail.
 /// The arm is in tail position when the enclosing if_expr /
 /// switch_literal's `dest` feeds the function's `ret`. The arm
 /// itself is "the tail" when its `arm_result` is the local consumed
@@ -636,7 +655,7 @@ fn emitV7Diagnostic(
 ///
 /// The check walks backward from the arm body's tail, skipping past
 /// tail-mappable trailing instructions, and verifies the resulting
-/// position is NOT a self-recursive `call_named` whose dest equals
+/// position is NOT a self-recursive call whose dest equals
 /// `arm_result`. Such a residue means the rewriter could not (or
 /// did not) fire on this arm; deep recursion through this code path
 /// will blow the stack at runtime.
@@ -646,29 +665,25 @@ fn verifyArmTailCallRewritten(
     body: []const ir.Instruction,
     arm_result: ?ir.LocalId,
 ) VerifyError!void {
-    const expected_dest = arm_result orelse return;
-    if (body.len == 0) return;
+    var expected_dest = arm_result orelse return;
     var probe: usize = body.len;
     while (probe > 0 and isTailMappableTrailingInstr(body[probe - 1])) : (probe -= 1) {}
-    if (probe == 0) return;
-    const candidate = body[probe - 1];
-    switch (candidate) {
-        .call_named => |cn| {
-            if (cn.dest != expected_dest) return;
-            if (!std.mem.eql(u8, cn.name, function.name)) return;
-            // V6 structural violation: the arm's tail is a self-
-            // recursive call_named whose result is the arm's merge
-            // value, but the rewriter did not collapse it into a
-            // tail_call. Diagnose with enough context to localise.
-            emitStructuralTailCallDiagnostic(function, enclosing_branch_index, probe - 1);
-            return error.ArcInvariantViolation;
-        },
-        else => return,
+    if (probe > 0 and handsRaiseOn(body[probe - 1]) and body[probe - 1].unwrap_error_union.dest == expected_dest) {
+        probe -= 1;
+        expected_dest = body[probe].unwrap_error_union.source;
     }
+    if (probe == 0) return;
+    if (resultOfSelfCall(function, body[probe - 1]) != expected_dest) return;
+    // V6 structural violation: the arm's tail is a self-
+    // recursive call whose result is the arm's merge
+    // value, but the rewriter did not collapse it into a
+    // tail_call. Diagnose with enough context to localise.
+    emitStructuralTailCallDiagnostic(function, enclosing_branch_index, probe - 1);
+    return error.ArcInvariantViolation;
 }
 
 /// Emit a V6 diagnostic for the structural shape — a self-recursive
-/// `call_named` at the tail of an `if_expr` / `switch_literal` arm
+/// call at the tail of an `if_expr` / `switch_literal` arm
 /// that the IrBuilder's `tryRewriteTailThroughBranch` did not lower
 /// to a `tail_call`.
 fn emitStructuralTailCallDiagnostic(
@@ -2143,6 +2158,95 @@ test "arc_verifier: V6 walks into nested switch_return arms" {
 
     const result = verifyFunctionStandalone(allocator, &function);
     try testing.expectError(error.ArcInvariantViolation, result);
+}
+
+/// Verify a function with the id 0 whose body is `instructions`.
+fn verifyLoopForTest(instructions: []const ir.Instruction) !void {
+    const ownership = [_]ir.OwnershipClass{ .owned, .owned, .owned, .owned };
+    var function = try buildTestFunction(testing.allocator, "looping", instructions, &ownership, &.{}, .trivial);
+    defer freeTestFunction(testing.allocator, &function);
+    try verifyFunctionStandalone(testing.allocator, &function);
+}
+
+test "arc_verifier: V6 covers the direct call of a function to itself" {
+    // The helper of a `for` calls itself by its id. A call of another function
+    // is none of the rule's business, whatever follows it.
+    var guard = SuppressDiagnostics.init();
+    defer guard.deinit();
+    const own_id = 0;
+    for ([_]ir.FunctionId{ own_id, 7 }) |called| {
+        const call = [_]ir.Instruction{
+            .{ .call_direct = .{ .dest = 1, .function = called, .args = &.{}, .arg_modes = &.{} } },
+        };
+        const raising_call = call ++ [_]ir.Instruction{
+            .{ .unwrap_error_union = .{ .dest = 1, .source = 1, .mode = .propagate } },
+        };
+        const blocked_call = raising_call ++ [_]ir.Instruction{
+            .{ .struct_init = .{ .dest = 3, .type_name = "T", .fields = &.{} } },
+        };
+        const leaf = blocked_call ++ [_]ir.Instruction{.{ .case_break = .{ .value = 1 } }};
+        const shapes = [_][]const ir.Instruction{
+            &(blocked_call ++ [_]ir.Instruction{.{ .ret = .{ .value = 1 } }}),
+            &.{
+                .{ .if_expr = .{ .dest = 1, .condition = 2, .then_instrs = &call, .then_result = 1, .else_instrs = &.{}, .else_result = 3 } },
+                .{ .ret = .{ .value = 1 } },
+            },
+            &.{
+                .{ .if_expr = .{ .dest = 1, .condition = 2, .then_instrs = &.{}, .then_result = 3, .else_instrs = &raising_call, .else_result = 1 } },
+                .{ .ret = .{ .value = 1 } },
+            },
+            &.{
+                .{ .switch_literal = .{
+                    .dest = 1,
+                    .scrutinee = 0,
+                    .cases = &.{.{ .value = .{ .int = 0 }, .body_instrs = &call, .result = 1 }},
+                    .default_instrs = &.{},
+                    .default_result = null,
+                } },
+                .{ .ret = .{ .value = 1 } },
+            },
+            &.{
+                .{ .case_block = .{
+                    .dest = 1,
+                    .pre_instrs = &.{.{ .guard_block = .{ .condition = 2, .body = &leaf } }},
+                    .arms = &.{},
+                    .default_instrs = &.{},
+                    .default_result = null,
+                } },
+                .{ .ret = .{ .value = 1 } },
+            },
+        };
+        for (shapes, 0..) |instructions, index| {
+            errdefer std.debug.print("shape {d}, call of function {d}\n", .{ index, called });
+            const result = verifyLoopForTest(instructions);
+            if (called == own_id) try testing.expectError(error.ArcInvariantViolation, result) else try result;
+        }
+    }
+}
+
+test "arc_verifier: V6 leaves a call alone whose raise its function handles" {
+    // The frame is needed for the handler, so this is no tail position.
+    const handled_call = [_]ir.Instruction{
+        .{ .call_direct = .{ .dest = 1, .function = 0, .args = &.{}, .arg_modes = &.{} } },
+        .{ .unwrap_error_union = .{ .dest = 1, .source = 1, .mode = .route_to_handler } },
+        .{ .struct_init = .{ .dest = 3, .type_name = "T", .fields = &.{} } },
+    };
+    const leaf = handled_call ++ [_]ir.Instruction{.{ .case_break = .{ .value = 1 } }};
+    try verifyLoopForTest(&(handled_call ++ [_]ir.Instruction{.{ .ret = .{ .value = 1 } }}));
+    try verifyLoopForTest(&.{
+        .{ .if_expr = .{ .dest = 1, .condition = 2, .then_instrs = handled_call[0..2], .then_result = 1, .else_instrs = &.{}, .else_result = 3 } },
+        .{ .ret = .{ .value = 1 } },
+    });
+    try verifyLoopForTest(&.{
+        .{ .case_block = .{
+            .dest = 1,
+            .pre_instrs = &.{.{ .guard_block = .{ .condition = 2, .body = &leaf } }},
+            .arms = &.{},
+            .default_instrs = &.{},
+            .default_result = null,
+        } },
+        .{ .ret = .{ .value = 1 } },
+    });
 }
 
 test "arc_verifier: rejects unrewritten structural tail-call inside switch_literal arm (V6 Phase E.7)" {

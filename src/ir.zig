@@ -9897,7 +9897,7 @@ pub const IrBuilder = struct {
     /// check alone, and rewriting a sibling-function call (e.g. `add_ten(0)`
     /// in a `case` arm of `compute`) into `tail_call name=compute` would
     /// recurse without end.
-    fn selfTailCall(instruction: Instruction, func_name: []const u8, enclosing_function_id: FunctionId, expected_dest: LocalId) ?SelfTailCall {
+    pub fn selfTailCall(instruction: Instruction, func_name: []const u8, enclosing_function_id: FunctionId, expected_dest: LocalId) ?SelfTailCall {
         return switch (instruction) {
             .call_named => |call| if (std.mem.eql(u8, call.name, func_name) and call.dest == expected_dest)
                 .{ .args = call.args, .name = call.name }
