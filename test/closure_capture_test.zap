@@ -42,6 +42,16 @@ pub struct ClosureCaptureTest.Basket {
 }
 
 @doc = """
+  A struct that holds another one of its kind, so that it is a counted value
+  itself.
+  """
+
+pub struct ClosureCaptureTest.Tree {
+  value :: i64
+  left :: ClosureCaptureTest.Tree | nil
+}
+
+@doc = """
   A union that can hold a list.
   """
 
@@ -85,6 +95,14 @@ pub struct ClosureCaptureTest.Values {
 
   pub fn basket(first :: i64) -> ClosureCaptureTest.Basket {
     %ClosureCaptureTest.Basket{items: list(first), owner: text(first)}
+  }
+
+  @doc = """
+    A struct that holds another one of its kind.
+    """
+
+  pub fn tree(first :: i64) -> ClosureCaptureTest.Tree {
+    %ClosureCaptureTest.Tree{value: first, left: %ClosureCaptureTest.Tree{value: first + 1, left: nil}}
   }
 
   @doc = """
@@ -236,6 +254,12 @@ pub struct ClosureCaptureTest {
     test("struct with a list and a string") {
       assert_no_leaks {
         assert(reads_basket(1) == 70)
+      }
+    }
+
+    test("struct that holds another one of its kind") {
+      assert_no_leaks {
+        assert(reads_tree(1) == 30)
       }
     }
 
@@ -424,6 +448,17 @@ pub struct ClosureCaptureTest {
   fn reads_basket(first :: i64) -> i64 {
     captured = ClosureCaptureTest.Values.basket(first)
     ClosureCaptureTest.Caller.many(fn(number :: i64) -> i64 { number + List.length(captured.items) + String.length(captured.owner) }, 5)
+  }
+
+  fn reads_tree(first :: i64) -> i64 {
+    captured = ClosureCaptureTest.Values.tree(first)
+    left = captured.left
+    ClosureCaptureTest.Caller.many(fn(number :: i64) -> i64 {
+      case left {
+        nil -> 0
+        tree -> number + captured.value + tree.value
+      }
+    }, 5)
   }
 
   fn reads_labelled(first :: i64) -> i64 {
