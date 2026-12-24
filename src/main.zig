@@ -572,7 +572,7 @@ const KeptScriptArtifact = struct {
     label: []const u8,
     config: zap.builder.BuildConfig,
     artifacts_dir: []const u8,
-    /// See `build_cache.recordProgramKeyHex`.
+    /// See `build_cache.recordKeyHex`.
     known_key: []const u8,
     filename: []const u8,
     run_args: []const []const u8,
@@ -583,8 +583,8 @@ const KeptScriptArtifact = struct {
     /// mirroring the manifest path's `[cached]` signal), so the program's own
     /// stdout is never polluted.
     fn runIfPresent(kept: KeptScriptArtifact, allocator: std.mem.Allocator, alloc: std.mem.Allocator, reader: *build_inputs.Reader) !void {
-        const key = build_cache.recordedProgramKeyHex(alloc, reader, kept.artifacts_dir, kept.known_key) catch |err| {
-            std.debug.print("Error: could not check the compile-time inputs of the {s} in {s}: {s}\n", .{ kept.label, kept.artifacts_dir, @errorName(err) });
+        const key = build_cache.recordedKeyHex(alloc, reader, kept.artifacts_dir, kept.known_key) catch |err| {
+            std.debug.print("Error: could not check what the {s} in {s} was compiled from: {s}\n", .{ kept.label, kept.artifacts_dir, @errorName(err) });
             std.process.exit(1);
         } orelse return;
         const published_path = try std.fs.path.join(alloc, &.{ kept.artifacts_dir, key, kept.filename });
@@ -623,8 +623,8 @@ const KeptScriptArtifact = struct {
         staged_path: []const u8,
         staging: BuildStaging,
     ) !noreturn {
-        const key = build_cache.recordProgramKeyHex(alloc, reader, kept.artifacts_dir, kept.known_key) catch |err| {
-            std.debug.print("Error: could not record the compile-time inputs of the {s} in {s}: {s}\n", .{ kept.label, kept.artifacts_dir, @errorName(err) });
+        const key = build_cache.recordKeyHex(alloc, kept.artifacts_dir, kept.known_key, reader.compile_time.items) catch |err| {
+            std.debug.print("Error: could not record in {s} what the {s} was compiled from: {s}\n", .{ kept.artifacts_dir, kept.label, @errorName(err) });
             std.process.exit(1);
         };
         const key_dir = try std.fs.path.join(alloc, &.{ kept.artifacts_dir, key });
@@ -7872,7 +7872,7 @@ fn emitManifestCacheKeyFailureDiagnostic(failure: ManifestCacheKeyFailure, err: 
 }
 
 /// The key for everything that is known before the program is compiled. What
-/// its compile-time code reads comes on top (`build_cache.recordProgramKey`).
+/// its compile-time code reads comes on top (`build_cache.recordKeyHex`).
 fn computeManifestCacheKeyHex(
     alloc: std.mem.Allocator,
     inputs: CompileAndLinkInputs,
@@ -8368,8 +8368,8 @@ fn compileAndLink(
     if (inputs.manifest_cache != null) {
         var artifact_cache_node = ScopedProgressNode.start(progress, compile_parent_node, "Artifact cache check");
         defer artifact_cache_node.deinit();
-        const recorded_key_hex = build_cache.recordedProgramKeyHex(alloc, inputs.reader, artifacts_dir, known_key_hex) catch |err| {
-            std.debug.print("Error: could not check the compile-time inputs in {s}: {s}\n", .{ artifacts_dir, @errorName(err) });
+        const recorded_key_hex = build_cache.recordedKeyHex(alloc, inputs.reader, artifacts_dir, known_key_hex) catch |err| {
+            std.debug.print("Error: could not check what the program in {s} was compiled from: {s}\n", .{ artifacts_dir, @errorName(err) });
             std.process.exit(1);
         };
         const recorded_artifact_path: ?[]const u8 = if (recorded_key_hex) |cache_key_hex|
@@ -8691,8 +8691,8 @@ fn compileAndLink(
     if (inputs.manifest_cache) |manifest_cache| {
         var publish_node = ScopedProgressNode.start(progress, compile_parent_node, "Artifact publish");
         defer publish_node.deinit();
-        const cache_key_hex = build_cache.recordProgramKeyHex(alloc, inputs.reader, artifacts_dir, known_key_hex) catch |err| {
-            std.debug.print("Error: could not record the compile-time inputs in {s}: {s}\n", .{ artifacts_dir, @errorName(err) });
+        const cache_key_hex = build_cache.recordKeyHex(alloc, artifacts_dir, known_key_hex, inputs.reader.compile_time.items) catch |err| {
+            std.debug.print("Error: could not record in {s} what the program was compiled from: {s}\n", .{ artifacts_dir, @errorName(err) });
             endFailedPublication(maybe_staging);
         };
         const cached_path = try build_cache.artifactPath(alloc, backend_cache_dir, cache_key_hex, output_filename);
@@ -9197,7 +9197,7 @@ const BuildCacheOptions = struct {
     /// `runtime_concurrency` gate and the concurrency kernel object
     /// key into artifact identity. Version 9 leaves what the compile-time
     /// code of the program reads to the key of the program
-    /// (`build_cache.recordProgramKeyHex`).
+    /// (`build_cache.recordKeyHex`).
     const CONTROL_VERSION: u16 = 9;
 
     fn runtimeFlags(self: BuildCacheOptions) u16 {
@@ -9342,7 +9342,7 @@ const SCRIPT_CONTENT_KEY_MAGIC: u32 = 0x5a_53_43_31; // "ZSC1"
 // artifacts produced through the removed `zap_structs` reparsed-source
 // path must never be reused.
 // v6: this key is only the known part of a program's key
-// (`build_cache.recordProgramKeyHex`).
+// (`build_cache.recordKeyHex`).
 const SCRIPT_CONTENT_KEY_VERSION: u16 = 6;
 
 fn hashUpdateLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
@@ -11033,7 +11033,7 @@ const IncrementalWatchState = struct {
         const known_key_hex = computeManifestCacheKeyHex(alloc, metadata_inputs, config, self.active_manager_source_path, self.concurrency_kernel_key, null) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         const artifacts_dir = try build_cache.artifactsDirectory(alloc, ".zap-cache");
-        const cache_key_hex = build_cache.recordProgramKeyHex(alloc, reader, artifacts_dir, known_key_hex) catch |err|
+        const cache_key_hex = build_cache.recordKeyHex(alloc, artifacts_dir, known_key_hex, reader.compile_time.items) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         const output_filename = buildArtifactFilename(alloc, config) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
