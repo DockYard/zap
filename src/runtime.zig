@@ -14125,6 +14125,57 @@ pub const ArcRuntime = struct {
         }
     }
 
+    /// The value of type `T` that holds nothing: 0, false, no text, no list, and
+    /// a tuple, struct or union made of such values. A release of it does nothing.
+    ///
+    /// It stands for the result of a call that raised inside a `try`. The names
+    /// it is bound to are released at the end of their scope like all others,
+    /// and the rest of the body may work with it before the landing pad takes
+    /// over.
+    pub fn emptyValue(comptime T: type) T {
+        if (comptime isProtocolBox(T)) return ProtocolBox.none;
+        switch (@typeInfo(T)) {
+            .void => return {},
+            .bool => return false,
+            .int, .float => return 0,
+            .optional => return null,
+            .@"enum" => |info| return @field(T, info.fields[0].name),
+            .pointer => |info| if (info.size == .slice and info.sentinel_ptr == null) return &.{},
+            .@"struct" => |info| {
+                var value: T = undefined;
+                inline for (info.fields) |field| {
+                    if (!field.is_comptime) @field(value, field.name) = emptyValue(field.type);
+                }
+                return value;
+            },
+            .@"union" => |info| {
+                const variant = comptime for (info.fields) |field| {
+                    if (hasEmptyValue(field.type)) break field;
+                } else info.fields[0];
+                return @unionInit(T, variant.name, emptyValue(variant.type));
+            },
+            else => {},
+        }
+        // A pointer that is never null, for example to a function, has none.
+        return undefined;
+    }
+
+    /// Whether `emptyValue` has one for `T`.
+    fn hasEmptyValue(comptime T: type) bool {
+        if (isProtocolBox(T)) return true;
+        return switch (@typeInfo(T)) {
+            .void, .bool, .int, .float, .optional, .@"enum" => true,
+            .pointer => |info| info.size == .slice and info.sentinel_ptr == null,
+            .@"struct" => |info| for (info.fields) |field| {
+                if (!field.is_comptime and !hasEmptyValue(field.type)) break false;
+            } else true,
+            .@"union" => |info| for (info.fields) |field| {
+                if (hasEmptyValue(field.type)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
     /// Walk every field of an aggregate value at comptime and deep-retain
     /// any indirect-storage Arc'd children encountered. Mirrors
     /// `releaseChildrenAny` exactly — every field shape that the release
@@ -30483,6 +30534,26 @@ test "ArcRuntime.releaseAny invokes per-type deep-walk on the zero-transition" {
     // Second release decrements 1 -> 0; the manager invokes deep_walk
     // (no children for i64) and returns the slot to the slab pool.
     ArcRuntime.releaseAny(alloc, val);
+}
+
+test "the empty value of a type can be used and released" {
+    const Items = List(i64);
+    const Holder = struct { items: ?*const Items, count: i64 };
+    const Tree = union(enum) { node: *const Holder, leaf: ?*const Items, empty };
+    const Values = struct { ?*const Items, std.meta.Tuple(&.{ Holder, []const u8 }), Tree, ProtocolBox, ?*const Holder, f64, bool };
+
+    const value = ArcRuntime.emptyValue(Values);
+    try std.testing.expectEqual(null, value[0]);
+    try std.testing.expectEqual(Holder{ .items = null, .count = 0 }, value[1][0]);
+    try std.testing.expectEqualStrings("", value[1][1]);
+    try std.testing.expectEqual(Tree{ .leaf = null }, value[2]);
+    try std.testing.expect(!value[3].isPresent());
+    try std.testing.expectEqual(null, value[4]);
+    try std.testing.expectEqual(0, value[5]);
+    try std.testing.expect(!value[6]);
+    ArcRuntime.retainAnyPersistent(value);
+    ArcRuntime.releaseAny(std.testing.allocator, value);
+    ArcRuntime.releaseAny(std.testing.allocator, value);
 }
 
 test "a function beside a list in a tuple is no counted part of it" {

@@ -1736,87 +1736,27 @@ pub const ZirDriver = struct {
         return ref;
     }
 
-    /// Resolve any Zap type to a ZIR type ref for use inside compound type
-    /// declarations (e.g., tuple element types). Emits import instructions
-    /// for complex types that need runtime type resolution.
-    /// Phase 3.b — emit `@as(T, undefined)` and return its Ref. Used as the
-    /// never-read catch value on the dead error edge of a `route_to_handler`
-    /// error-union unwrap (the enclosing `try` landing pad takes the error
-    /// path; this value only gives the `catch` block a clean peer type).
-    fn emitTypedUndefRef(self: *ZirDriver, payload_type: ir.ZigType) BuildError!u32 {
-        const ty_ref = try self.emitImportedTypeRef(payload_type);
-        const ref = zir_builder_emit_as(self.handle, ty_ref, @intFromEnum(Zir.Inst.Ref.undef));
+    /// Emit the value that an unwrap of a raising call yields when the call
+    /// raised, inside a `try`.
+    ///
+    /// The boxed error is in the side-channel, and the landing pad of the
+    /// enclosing `try` takes over with the `raise_occurred()` check behind the
+    /// body. Until then the rest of the body runs with this value, and the names
+    /// it is bound to are released at the end of their scope like all others.
+    /// So it is a value to work with that owns nothing, all the way through
+    /// tuples and structs.
+    fn emitEmptyValue(self: *ZirDriver, payload_type: ir.ZigType) BuildError!u32 {
+        const type_ref = try self.emitImportedTypeRef(payload_type);
+        const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
+        if (rt_import == error_ref) return error.EmitFailed;
+        const arc_runtime = emitRuntimeNamespaceField(self.handle, rt_import, runtime_ns.arc_runtime);
+        if (arc_runtime == error_ref) return error.EmitFailed;
+        const name = "emptyValue";
+        const value_fn = zir_builder_emit_field_val(self.handle, arc_runtime, name.ptr, name.len);
+        if (value_fn == error_ref) return error.EmitFailed;
+        const ref = zir_builder_emit_call_ref(self.handle, value_fn, &.{type_ref}, 1);
         if (ref == error_ref) return error.EmitFailed;
         return ref;
-    }
-
-    /// Emit the catch value for a `route_to_handler` error-union unwrap.
-    ///
-    /// On the error edge the unwrapped payload is NEVER read — the boxed error
-    /// is in the TLS side-channel and the enclosing `try`'s landing pad takes
-    /// over via the following `raise_occurred()` check. The straight-line try-
-    /// body remainder (a `local_set` of this dest, then the dispatch `if`) still
-    /// EXECUTES on the error path before the landing pad fires, and a dead
-    /// ARC-managed local bound to this value gets a scope-exit release. So the
-    /// catch value MUST be release-safe — `@as(T, undefined)` is a garbage
-    /// non-null pointer whose `release` dereferences a bogus ArcHeader (observed
-    /// as a bus_error in `List(T).release` when a `for`-comprehension list in a
-    /// `try` body is released on the raise path). For ARC-managed payloads we
-    /// therefore emit a canonical EMPTY value whose release is a no-op:
-    ///   * `List(T)` / `Map(K,V)` → `.empty()` (the null cell pointer; the
-    ///     runtime `release(null)` returns early).
-    ///   * `?T` / `*const T` (recursive-struct storage) → `null`.
-    ///   * `ProtocolBox` → a zeroed box (`data_ptr`/`vtable` both null; the
-    ///     runtime `releaseProtocolBoxValue` no-ops on a null `data_ptr`).
-    /// Non-ARC scalar payloads are never released, so `@as(T, undefined)` is
-    /// still correct (and avoids needless instructions) for them.
-    fn emitReleaseSafeCatchValue(self: *ZirDriver, payload_type: ir.ZigType) BuildError!u32 {
-        switch (payload_type) {
-            .list => {
-                const list_cell = try self.emitListCellRef(getListElementType(payload_type));
-                const empty_fn = zir_builder_emit_field_val(self.handle, list_cell, "empty", 5);
-                if (empty_fn == error_ref) return error.EmitFailed;
-                const empty_val = zir_builder_emit_call_ref(self.handle, empty_fn, &.{}, 0);
-                if (empty_val == error_ref) return error.EmitFailed;
-                return empty_val;
-            },
-            .map => |mt| {
-                const map_cell = try self.emitMapCellRef(mt.key.*, mt.value.*);
-                const empty_fn = zir_builder_emit_field_val(self.handle, map_cell, "empty", 5);
-                if (empty_fn == error_ref) return error.EmitFailed;
-                const empty_val = zir_builder_emit_call_ref(self.handle, empty_fn, &.{}, 0);
-                if (empty_val == error_ref) return error.EmitFailed;
-                return empty_val;
-            },
-            .optional, .ptr => {
-                // A nullable pointer slot: `@as(?T, null)` / a recursive-struct
-                // `?*const T` storage slot. `null` releases as a no-op.
-                const ty_ref = try self.emitImportedTypeRef(payload_type);
-                const ref = zir_builder_emit_as(self.handle, ty_ref, @intFromEnum(Zir.Inst.Ref.null_value));
-                if (ref == error_ref) return error.EmitFailed;
-                return ref;
-            },
-            .protocol_box => {
-                // A zeroed `ProtocolBox` ({data_ptr: null, vtable: null}); the
-                // runtime's box release no-ops on a null inner data pointer.
-                return try self.emitZeroedProtocolBox();
-            },
-            else => return try self.emitTypedUndefRef(payload_type),
-        }
-    }
-
-    /// Emit a zeroed `runtime.ProtocolBox` value —
-    /// `ProtocolBox{ .data_ptr = null, .vtable = null }`. Used as the
-    /// release-safe catch value on a `route_to_handler` unwrap whose payload is
-    /// a protocol existential (see `emitReleaseSafeCatchValue`); the runtime's
-    /// box release is null-guarded on `data_ptr`, so a null-fields box releases
-    /// as a no-op (where `@as(ProtocolBox, undefined)` would deref a garbage
-    /// inner pointer).
-    fn emitZeroedProtocolBox(self: *ZirDriver) BuildError!u32 {
-        return self.emitProtocolBoxValue(
-            @intFromEnum(Zir.Inst.Ref.null_value),
-            @intFromEnum(Zir.Inst.Ref.null_value),
-        );
     }
 
     /// Phase 3.b — emit a call to `Kernel.abort_recoverable_raise()` and
@@ -1825,7 +1765,7 @@ pub const ZirDriver = struct {
     /// the Phase 2 crash report (`** (kind) message` + backtrace). The
     /// function is `noreturn`, so Zig accepts its result as the catch value
     /// of any payload type. `payload_type` is currently unused (the call
-    /// diverges) but kept for symmetry with `emitTypedUndefRef`.
+    /// diverges) but kept for symmetry with `emitEmptyValue`.
     fn emitAbortRecoverableRaise(self: *ZirDriver, payload_type: ir.ZigType) BuildError!u32 {
         _ = payload_type;
         // `Kernel.abort_recoverable_raise/0` is a Zap stdlib function (it
@@ -1862,6 +1802,9 @@ pub const ZirDriver = struct {
         return integer_type;
     }
 
+    /// Resolve any Zap type to a ZIR type ref for use inside compound type
+    /// declarations (e.g., tuple element types). Emits import instructions
+    /// for complex types that need runtime type resolution.
     fn emitImportedTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
         // Try primitive mapping first
         const simple = mapReturnType(zig_type);
@@ -7832,19 +7775,9 @@ pub const ZirDriver = struct {
                         try self.setLocal(ueu.dest, unwrapped);
                     },
                     .route_to_handler => {
-                        // `source catch <release-safe sentinel>` — on error the
-                        // boxed payload is already in the TLS side-channel and
-                        // the enclosing `try`'s landing pad (the following
-                        // `raise_occurred()` check) takes over, so this value is
-                        // never READ. It is, however, still bound into the
-                        // straight-line try-body remainder and a dead ARC-managed
-                        // binding gets a scope-exit release on the (taken) raise
-                        // path — so the catch value MUST be release-safe. An
-                        // `@as(T, undefined)` ARC value is a garbage non-null
-                        // pointer whose release derefs a bogus ArcHeader; we emit
-                        // a canonical empty/null sentinel instead (see
-                        // `emitReleaseSafeCatchValue`).
-                        const catch_value = try self.emitReleaseSafeCatchValue(ueu.payload_type);
+                        // `source catch <the empty value>`: the
+                        // landing pad of the enclosing `try` takes over.
+                        const catch_value = try self.emitEmptyValue(ueu.payload_type);
                         const unwrapped = zir_builder_emit_catch(self.handle, source_ref, catch_value);
                         if (unwrapped == error_ref) return error.EmitFailed;
                         try self.setLocal(ueu.dest, unwrapped);
