@@ -30461,6 +30461,20 @@ test "a function beside a list in a tuple is no counted part of it" {
     ArcRuntime.releaseAny(std.testing.allocator, pair);
 }
 
+test "a string literal beside a list in a tuple is no counted part of it" {
+    const Items = List(i64);
+    const items = Items.push(Items.empty(), 7);
+    const pair: struct { ?*const Items, *const [5:0]u8 } = .{ items, "seven" };
+
+    try std.testing.expect(!ArcRuntime.compilerCountsType(*const [5:0]u8));
+    ArcRuntime.retainAnyPersistent(pair);
+    try std.testing.expectEqual(@as(u32, 2), ArcRuntime.refCountAny(items));
+    ArcRuntime.releaseAny(std.testing.allocator, pair);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+    try std.testing.expectEqualStrings("seven", pair[1]);
+    ArcRuntime.releaseAny(std.testing.allocator, pair);
+}
+
 test "a union in a list or a map holds a reference, and whoever takes it out gets another" {
     const Items = List(i64);
     const Cargo = union(enum) { Nothing, Load: ?*const Items };
