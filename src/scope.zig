@@ -1301,8 +1301,10 @@ pub const ScopeGraph = struct {
         };
     }
 
-    /// What a name is meant to name, for the message about one that does not.
-    pub const NamedKind = enum { type, protocol };
+    /// What a name is meant to name, for the message about one that does not. A
+    /// struct is meant where its fields are: in a literal, an update, a pattern
+    /// and after `extends`.
+    pub const NamedKind = enum { type, struct_with_fields, protocol };
 
     /// What to say about `name`, which names no `kind`: what it names instead,
     /// the full names that end in its last word, or null. The caller owns the
@@ -1319,7 +1321,7 @@ pub const ScopeGraph = struct {
         const last_word = name[if (std.mem.lastIndexOfScalar(u8, name, '.')) |last_dot| last_dot + 1 else 0..];
         var full_names: std.ArrayListUnmanaged(ast.StringId) = .empty;
         defer full_names.deinit(allocator);
-        if (kind == .type) {
+        if (kind != .protocol) {
             for (self.structs.items) |entry| {
                 if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));
             }
@@ -1335,8 +1337,11 @@ pub const ScopeGraph = struct {
             if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));
         }
         if (full_names.items.len == 0) {
-            if (kind != .type or ast.MacroSpliceKind.fromSyntaxName(name) == null) return null;
-            return try std.fmt.allocPrint(allocator, "`{s}` is a kind of syntax, which only a macro takes and returns", .{name});
+            if (kind == .protocol or ast.MacroSpliceKind.fromSyntaxName(name) == null) return null;
+            return try std.fmt.allocPrint(allocator, "`{s}` is a kind of syntax, which only a macro takes and returns{s}", .{
+                name,
+                if (kind == .type) "; write `any` for a value of every type" else "",
+            });
         }
 
         var text: std.ArrayListUnmanaged(u8) = .empty;
@@ -1366,7 +1371,11 @@ pub const ScopeGraph = struct {
             };
         }
         if (!self.isStructOfFunctions(interner, name)) return null;
-        return if (kind == .protocol) "is a struct" else "holds only functions, so no value has that type";
+        return switch (kind) {
+            .type => "holds only functions, so no value has that type",
+            .struct_with_fields => "has no fields",
+            .protocol => "is a struct",
+        };
     }
 
     /// Whether `name` is the full name of a struct that is no type, since it has

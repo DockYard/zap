@@ -236,7 +236,10 @@ pub const Collector = struct {
     fn reportUnknownName(self: *Collector, kind: scope.ScopeGraph.NamedKind, name: ast.StructName, declaration_span: ast.SourceSpan) !void {
         const written_name = try self.formatStructName(name);
         defer self.allocator.free(written_name);
-        const message = try std.fmt.allocPrint(self.allocator, "I cannot find a {t} named `{s}`", .{ kind, written_name });
+        const message = try std.fmt.allocPrint(self.allocator, "I cannot find a {s} named `{s}`", .{
+            if (kind == .protocol) "protocol" else "type",
+            written_name,
+        });
         errdefer self.allocator.free(message);
         const help = try self.graph.unknownNameHelp(self.allocator, @constCast(self.interner), kind, written_name);
         errdefer if (help) |text| self.allocator.free(text);
@@ -1597,7 +1600,7 @@ pub const Collector = struct {
 
             // Find parent type
             const parent_type_id = (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), parent_name)) orelse {
-                try self.reportUnknownName(.type, parent_name, sd.meta.span);
+                try self.reportUnknownName(.struct_with_fields, parent_name, sd.meta.span);
                 continue;
             };
 
@@ -1636,7 +1639,7 @@ pub const Collector = struct {
                 // A nested struct has no functions to copy, and that a type which
                 // is no struct has none either, `resolveNestedStructExtends` says.
                 if ((try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), parent_name)) == null) {
-                    try self.reportUnknownName(.type, parent_name, mod.meta.span);
+                    try self.reportUnknownName(.struct_with_fields, parent_name, mod.meta.span);
                 }
                 continue;
             };
@@ -4770,6 +4773,17 @@ test "the help for a parent, an impl's target and its protocol says what the nam
         \\  height :: i64 = 2
         \\}
         , .kind = "type", .name = "Shapes.Sized", .help = "`Shapes.Sized` is a protocol" },
+        // A list is a type, but there is nothing in it to extend.
+        .{ .code =
+        \\@native_type = "list"
+        \\pub struct List(t) {
+        \\  pub fn size(_list :: List(t)) -> i64 { 1 }
+        \\}
+        \\
+        \\pub struct Crate extends NAME {
+        \\  height :: i64 = 2
+        \\}
+        , .kind = "type", .name = "List", .help = "`List` has no fields" },
         .{ .code =
         \\pub impl Shapes.Sized for NAME {
         \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }

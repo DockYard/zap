@@ -3757,17 +3757,24 @@ pub const TypeChecker = struct {
         const type_text = try struct_name.joinedWith(self.allocator, self.interner, ".");
         defer self.allocator.free(type_text);
         try self.reportUnknownTypeName(
+            .struct_with_fields,
             type_text,
             span,
             "type references must name a known builtin type or declared struct",
         );
     }
 
-    /// Report that no type is called `name`, written at `span`. `help` is for a
+    /// Report that no `kind` is called `name`, written at `span`. `help` is for a
     /// name that no declared name ends in.
-    fn reportUnknownTypeName(self: *TypeChecker, name: []const u8, span: ast.SourceSpan, help: ?[]const u8) !void {
-        var name_help = (try self.graph.unknownNameHelp(self.allocator, @constCast(self.interner), .type, name)) orelse help;
-        if (self.graph.isStructOfFunctions(self.interner, name)) {
+    fn reportUnknownTypeName(
+        self: *TypeChecker,
+        kind: scope_mod.ScopeGraph.NamedKind,
+        name: []const u8,
+        span: ast.SourceSpan,
+        help: ?[]const u8,
+    ) !void {
+        var name_help = (try self.graph.unknownNameHelp(self.allocator, @constCast(self.interner), kind, name)) orelse help;
+        if (kind == .type and self.graph.isStructOfFunctions(self.interner, name)) {
             // The numbers have types with other names than the struct that holds
             // the functions for them.
             for ([_]TypeId{ TypeStore.I64, TypeStore.F64 }) |number_type| {
@@ -12531,7 +12538,7 @@ pub const TypeChecker = struct {
                 else
                     null;
 
-                try self.reportUnknownTypeName(name, type_expr.getMeta().span, help_text);
+                try self.reportUnknownTypeName(.type, name, type_expr.getMeta().span, help_text);
                 return TypeStore.ERROR;
             },
             .variable => |tv| {
@@ -19283,7 +19290,7 @@ test "the last word of a type's name is refused wherever a type is written" {
         };
         // So is a kind of syntax, which only a macro takes.
         for ([_][]const u8{ "Expr", "Pat", "Type", "Decl", "Ident", "Block" }) |kind| {
-            const help = try std.fmt.allocPrint(std.testing.allocator, "`{s}` is a kind of syntax, which only a macro takes and returns", .{kind});
+            const help = try std.fmt.allocPrint(std.testing.allocator, "`{s}` is a kind of syntax, which only a macro takes and returns; write `any` for a value of every type", .{kind});
             defer std.testing.allocator.free(help);
             expectUnknownTypeNameForTest(program, kind, help) catch |err| {
                 if (err == error.OutOfMemory) return err;
@@ -19355,6 +19362,28 @@ test "the help for a name that is no type says what it is" {
         .{ .name = "Shapes.Maker", .help = "`Shapes.Maker` holds only functions, so no value has that type", .code =
         \\pub struct Probe {
         \\  pub fn run(_value :: TYPE) -> i64 { 1 }
+        \\}
+        },
+        // Where a struct is meant, its fields are what matters: a type that is
+        // built in, such as a list, has a struct that holds only functions, too.
+        .{ .name = "Shapes.Maker", .help = "`Shapes.Maker` has no fields", .code =
+        \\pub struct Probe {
+        \\  pub fn run(box :: Shapes.Box) -> i64 { %TYPE{box | width: 2}.width }
+        \\}
+        },
+        .{ .name = "List", .help = "`List` has no fields", .code =
+        \\@native_type = "list"
+        \\pub struct List(t) {
+        \\  pub fn size(_list :: List(t)) -> i64 { 1 }
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn run(numbers :: [i64]) -> i64 { %TYPE{numbers | width: 1}.width }
+        \\}
+        },
+        .{ .name = "Expr", .help = "`Expr` is a kind of syntax, which only a macro takes and returns", .code =
+        \\pub struct Probe {
+        \\  pub fn run() -> i64 { %TYPE{width: 2}.width }
         \\}
         },
         // What a name names is never the help for the same name.
