@@ -205,7 +205,6 @@ extern "c" fn zir_builder_end_named_struct_decl(handle: ?*ZirBuilderHandle) i32;
 extern "c" fn zir_builder_begin_const_decl(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32) i32;
 extern "c" fn zir_builder_end_const_decl(handle: ?*ZirBuilderHandle, value_ref: u32) i32;
 extern "c" fn zir_builder_emit_param_decl_val_type(handle: ?*ZirBuilderHandle, param_name_ptr: [*]const u8, param_name_len: u32, type_name_ptr: [*]const u8, type_name_len: u32) u32;
-extern "c" fn zir_builder_emit_param_optional_this_type(handle: ?*ZirBuilderHandle, param_name_ptr: [*]const u8, param_name_len: u32) u32;
 
 // Emit a parameter whose type is the root struct of an imported file:
 // `param_name: @import(import_name)` — file-IS-the-struct flavor with no
@@ -4959,86 +4958,6 @@ pub const ZirDriver = struct {
         }
     }
 
-    /// Emit a param with declared type `?Inner` via a fork helper that
-    /// emits decl_val/@This + optional_type + break_inline directly
-    /// inside the param's type body. This sidesteps the body-tracking
-    /// dance `emitImportedTypeRef` would otherwise force on us — the
-    /// fork's `addParamOptionalDeclValType` mirrors the pattern the
-    /// non-optional `addParamDeclValType` already uses for sibling
-    /// nominal types.
-    fn emitOptionalParam(self: *ZirDriver, param: ir.Param, inner_type: ir.ZigType) !u32 {
-        if (inner_type != .struct_ref) {
-            // Non-struct optional inner types are out of scope for the
-            // dispatch shape this helper exists for. Fall back to
-            // anytype rather than emit malformed ZIR.
-            const ref = zir_builder_emit_param(
-                self.handle,
-                param.name.ptr,
-                @intCast(param.name.len),
-                @intFromEnum(Zir.Inst.Ref.none),
-            );
-            if (ref == error_ref) return error.EmitFailed;
-            return ref;
-        }
-
-        const sname = inner_type.struct_ref;
-        const current_struct = self.current_emit_struct orelse {
-            // No emission context: emit as anytype (caller's burden).
-            const ref = zir_builder_emit_param(
-                self.handle,
-                param.name.ptr,
-                @intCast(param.name.len),
-                @intFromEnum(Zir.Inst.Ref.none),
-            );
-            if (ref == error_ref) return error.EmitFailed;
-            return ref;
-        };
-
-        const cls = classifyTypeDef(sname, current_struct);
-
-        switch (cls) {
-            .primary => {
-                const ref = zir_builder_emit_param_optional_this_type(
-                    self.handle,
-                    param.name.ptr,
-                    @intCast(param.name.len),
-                );
-                if (ref == error_ref) return error.EmitFailed;
-                return ref;
-            },
-            .foreign => {
-                // Foreign optional struct: `?@import(struct_name).short`
-                // (or `?@import(name)` for foreign root structs).
-                // Fall through to the streaming `param_type_body` API
-                // since the fork doesn't have a one-shot helper for
-                // every shape — emit the body insts via the existing
-                // `emitImportedTypeRef` helper, which already handles
-                // foreign import + field_val and optional wrapping.
-                const optional_zig_type: ir.ZigType = blk: {
-                    const inner_ptr = try self.allocator.create(ir.ZigType);
-                    inner_ptr.* = inner_type;
-                    break :blk .{ .optional = inner_ptr };
-                };
-                var support_inst_indices: std.ArrayListUnmanaged(u32) = .empty;
-                defer support_inst_indices.deinit(self.allocator);
-                const before = zir_builder_get_body_inst_count(self.handle);
-                const opt_ref = try self.emitImportedTypeRef(optional_zig_type);
-                try self.captureBodyInsts(before, &support_inst_indices);
-
-                const ref = zir_builder_emit_param_type_body(
-                    self.handle,
-                    param.name.ptr,
-                    @intCast(param.name.len),
-                    support_inst_indices.items.ptr,
-                    @intCast(support_inst_indices.items.len),
-                    opt_ref,
-                );
-                if (ref == error_ref) return error.EmitFailed;
-                return ref;
-            },
-        }
-    }
-
     /// Emit a parameter typed `zap_runtime.ProtocolBox` for a
     /// `protocol_constraint(P)` (existential) parameter. The box type is
     /// produced by `emitProtocolBoxTypeRef` (an `@import("zap_runtime")`
@@ -5283,20 +5202,23 @@ pub const ZirDriver = struct {
     }
 
     fn emitTypedParam(self: *ZirDriver, param: ir.Param) !u32 {
-        // A recursive struct, an enum, a union with payloads and a tuple
-        // have one concrete type, which `emitParamOfZigType` builds inside
-        // the parameter's type body. None of them may be `anytype`: an
-        // `anytype` parameter makes the whole function GENERIC, and a
-        // generic function has no pointer representation. A closure over
-        // such a parameter that is called through the runtime's bare-fn
-        // bridge (`Kernel.callCallableN` -> `callBareN`'s
-        // `@call(.auto, &callable, .{...})`) is then rejected ("generic
-        // function being called must be comptime-known"), as is a method
-        // called through a vtable slot.
+        // A recursive struct, an enum, a union with payloads, a tuple and
+        // a value that may be nil have one concrete type, which
+        // `emitParamOfZigType` builds inside the parameter's type body. None
+        // of them may be `anytype`: an `anytype` parameter makes the whole
+        // function GENERIC, and a generic function has no pointer
+        // representation. A closure over such a parameter that is called
+        // through the runtime's bare-fn bridge (`Kernel.callCallableN` ->
+        // `callBareN`'s `@call(.auto, &callable, .{...})`) is then rejected
+        // ("generic function being called must be comptime-known"), as is a
+        // method called through a vtable slot. And an `anytype` has the type
+        // of the argument: a number, which cannot be compared with null, or
+        // a list, whose null is an empty list and not nil.
         if (self.zigTypeIsRecursiveStruct(param.type_expr) or
             self.zigTypeIsEnum(param.type_expr) or
             self.zigTypeIsUnion(param.type_expr) or
-            param.type_expr == .tuple)
+            param.type_expr == .tuple or
+            (param.type_expr == .optional and param.type_expr.optional.* != .any))
         {
             return try self.emitParamOfZigType(param.name, param.type_expr);
         }
@@ -5368,14 +5290,6 @@ pub const ZirDriver = struct {
                     }
                 }
             }
-        }
-        // Optional params (`?T`) need an explicit type body so the
-        // dispatcher (and any downstream null-check) sees the param as
-        // `?T`, not `anytype`. Emit
-        //   param body { inner_ref = T-type-ref ; opt_ref = optional_type(inner_ref) ; break opt_ref }
-        // and pass the body to `zir_builder_emit_param_type_body`.
-        if (std.meta.activeTag(param.type_expr) == .optional) {
-            return try self.emitOptionalParam(param, param.type_expr.optional.*);
         }
         // Map and list params use anytype. Generic container types like
         // List(T) and Map(K, V) can't be expressed as named imports.
