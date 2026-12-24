@@ -875,11 +875,7 @@ pub const Parser = struct {
         const type_params = type_param_header.names;
 
         // Parse optional extends
-        var parent: ?ast.StringId = null;
-        if (self.match(.keyword_extends)) {
-            const parent_tok = try self.expect(.type_identifier);
-            parent = try self.internToken(parent_tok);
-        }
+        const parent = if (self.match(.keyword_extends)) try self.parseStructName() else null;
 
         // Accept { to open the struct body
         const close_brace = use_brace_syntax or self.check(.left_brace);
@@ -1688,53 +1684,6 @@ pub const Parser = struct {
         };
     }
 
-    /// Peek ahead to determine if a struct declaration is field-only (data struct)
-    /// versus a struct-like struct with items (functions, macros, etc.).
-    /// Returns true if the struct body starts with `identifier ::` (field declaration).
-    fn isFieldOnlyStruct(self: *Parser) bool {
-        const saved = self.saveLexerState();
-        defer self.restoreLexerState(saved);
-
-        // Skip past pub/struct keywords
-        if (self.check(.keyword_pub)) _ = self.advance();
-        if (self.check(.keyword_struct)) _ = self.advance();
-
-        // Skip dotted name (e.g., Foo.Bar)
-        if (self.check(.type_identifier)) {
-            _ = self.advance();
-            while (self.check(.dot)) {
-                _ = self.advance();
-                if (self.check(.type_identifier) or self.check(.identifier)) {
-                    _ = self.advance();
-                } else break;
-            }
-        }
-
-        // Skip optional extends
-        if (self.check(.keyword_extends)) {
-            _ = self.advance();
-            if (self.check(.type_identifier)) _ = self.advance();
-        }
-
-        // Now we should be at `{`
-        if (!self.check(.left_brace)) return false;
-        _ = self.advance();
-
-        // Skip newlines inside the brace
-        while (self.check(.newline)) _ = self.advance();
-
-        // If the first token after `{` is an identifier followed by `::`, it's field-only
-        if (self.check(.identifier)) {
-            _ = self.advance();
-            return self.check(.double_colon);
-        }
-
-        // Empty struct `{}` is a field-only struct
-        if (self.check(.right_brace)) return true;
-
-        return false;
-    }
-
     // ============================================================
     // Type declarations
     // ============================================================
@@ -1857,68 +1806,6 @@ pub const Parser = struct {
         return self.create(ast.StructDecl, .{
             .meta = .{ .span = ast.SourceSpan.merge(start, self.previousSpan()) },
             .name = name,
-            .fields = try fields.toOwnedSlice(self.allocator),
-        });
-    }
-
-    fn parseTopLevelStructDecl(self: *Parser) !*const ast.StructDecl {
-        const start = self.currentSpan();
-        if (self.check(.keyword_pub)) _ = self.advance();
-        _ = try self.expect(.keyword_struct);
-
-        // Parse name via parseStructName for dotted names support
-        const name = try self.parseStructName();
-
-        // Parse optional extends
-        var parent: ?ast.StringId = null;
-        if (self.match(.keyword_extends)) {
-            const parent_tok = try self.expect(.type_identifier);
-            parent = try self.internToken(parent_tok);
-        }
-
-        _ = try self.expectAt(.left_brace, start);
-        self.skipNewlines();
-
-        var fields: std.ArrayList(ast.StructFieldDecl) = .empty;
-
-        while (!self.check(.right_brace) and !self.check(.eof)) {
-            self.skipNewlines();
-            if (self.check(.right_brace)) break;
-
-            const field_tok = try self.expectStructFieldName();
-            const field_name = try self.internToken(field_tok);
-            _ = try self.expect(.double_colon);
-            const type_expr = try self.parseTypeExpr();
-
-            var default: ?*const ast.Expr = null;
-            if (self.match(.equal)) {
-                default = try self.parseExpr();
-            }
-
-            try fields.append(self.allocator, .{
-                .meta = .{ .span = ast.SourceSpan.merge(ast.SourceSpan.from(field_tok.loc), self.previousSpan()) },
-                .name = field_name,
-                .type_expr = type_expr,
-                .default = default,
-            });
-
-            if (!self.match(.comma)) {
-                self.skipNewlines();
-                if (!self.check(.right_brace)) {
-                    // Allow newline-separated fields too
-                }
-            } else {
-                self.skipNewlines();
-            }
-        }
-
-        self.skipNewlines();
-        _ = try self.expectAt(.right_brace, start);
-
-        return self.create(ast.StructDecl, .{
-            .meta = .{ .span = ast.SourceSpan.merge(start, self.previousSpan()) },
-            .name = name,
-            .parent = parent,
             .fields = try fields.toOwnedSlice(self.allocator),
         });
     }
@@ -7850,7 +7737,7 @@ test "parse defstruct extends" {
         \\  color :: String
         \\}
         \\
-        \\pub struct Circle extends Shape {
+        \\pub struct Circle extends Drawing.Shape {
         \\  radius :: f64
         \\}
     ;
@@ -7863,7 +7750,11 @@ test "parse defstruct extends" {
     const program = try parser.parseProgram();
     try std.testing.expectEqual(@as(usize, 2), program.top_items.len);
     const circle = program.top_items[1].struct_decl;
-    try std.testing.expect(circle.parent != null);
+    const parent = circle.parent.?;
+    try std.testing.expectEqual(@as(usize, 2), parent.parts.len);
+    try std.testing.expectEqualStrings("Drawing", parser.interner.get(parent.parts[0]));
+    try std.testing.expectEqualStrings("Shape", parser.interner.get(parent.parts[1]));
+    try std.testing.expectEqualStrings("Drawing.Shape", source[parent.span.start..parent.span.end]);
     try std.testing.expectEqual(@as(usize, 1), circle.fields.len);
 }
 

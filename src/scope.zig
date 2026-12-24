@@ -1252,11 +1252,10 @@ pub const ScopeGraph = struct {
         return self.type_name_to_id.get(name);
     }
 
-    /// The type that source means by `name` where it builds, updates or
-    /// matches a struct: the type of that full name, or, for `Outer.Inner`,
-    /// the type `Inner` declared in the struct `Outer`, which is registered as
-    /// `Inner` alone. The last part of a name never stands for the whole name,
-    /// which it can share with any number of other types.
+    /// The type that source means by `name`: the type of that full name, or, for
+    /// `Outer.Inner`, the type `Inner` declared in the struct `Outer`, which is
+    /// registered as `Inner` alone. The last part of a name never stands for the
+    /// whole name, which it can share with any number of other types.
     pub fn resolveTypeByStructName(
         self: *const ScopeGraph,
         allocator: std.mem.Allocator,
@@ -1264,20 +1263,102 @@ pub const ScopeGraph = struct {
         name: ast.StructName,
     ) std.mem.Allocator.Error!?TypeId {
         if (name.parts.len == 0) return null;
-        if (self.resolveTypeByName(try name.internDotted(allocator, interner))) |type_id| return type_id;
-        if (name.parts.len == 1) return null;
+        return self.resolveTypeByWrittenName(interner, try name.internDotted(allocator, interner));
+    }
 
-        const last = name.parts.len - 1;
-        const outer: ast.StructName = .{ .parts = name.parts[0..last], .span = name.span };
-        const nested_type_id = self.resolveTypeByName(name.parts[last]) orelse return null;
+    /// `resolveTypeByStructName` for a name that is one text, dots and all, the
+    /// way a type annotation has it.
+    pub fn resolveTypeByWrittenName(self: *const ScopeGraph, interner: *const ast.StringInterner, name: ast.StringId) ?TypeId {
+        if (self.resolveTypeByName(name)) |type_id| return type_id;
+
+        const text = interner.get(name);
+        const last_dot = std.mem.lastIndexOfScalar(u8, text, '.') orelse return null;
+        const inner_name = interner.lookupExisting(text[last_dot + 1 ..]) orelse return null;
+        const nested_type_id = self.resolveTypeByName(inner_name) orelse return null;
         const nested = &self.types.items[nested_type_id];
         for (self.structs.items) |*entry| {
-            if (!structNamesMatch(entry.name, outer)) continue;
+            if (entry.scope_id != nested.scope_id) continue;
             // The type of `Outer` itself is registered in the same scope.
             const is_outer_itself = nested.kind == .struct_type and nested.kind.struct_type == entry.decl;
-            return if (nested.scope_id == entry.scope_id and !is_outer_itself) nested_type_id else null;
+            const is_named_outer = isWrittenName(interner, entry.name, text[0..last_dot]);
+            return if (is_named_outer and !is_outer_itself) nested_type_id else null;
         }
         return null;
+    }
+
+    fn isWrittenName(interner: *const ast.StringInterner, name: ast.StructName, text: []const u8) bool {
+        var written_parts = std.mem.splitScalar(u8, text, '.');
+        for (name.parts) |part| {
+            const written_part = written_parts.next() orelse return false;
+            if (!std.mem.eql(u8, written_part, interner.get(part))) return false;
+        }
+        return written_parts.next() == null;
+    }
+
+    /// The struct that `decl` extends, or null when it extends none, or one that
+    /// does not exist, which the collector reports.
+    pub fn parentStruct(
+        self: *const ScopeGraph,
+        allocator: std.mem.Allocator,
+        interner: *ast.StringInterner,
+        decl: *const ast.StructDecl,
+    ) std.mem.Allocator.Error!?*const ast.StructDecl {
+        const type_id = (try self.resolveTypeByStructName(allocator, interner, decl.parent orelse return null)) orelse return null;
+        return switch (self.types.items[type_id].kind) {
+            .struct_type => |parent| parent,
+            else => null,
+        };
+    }
+
+    /// What a name is meant to name, for the message about one that does not.
+    pub const NamedKind = enum { type, protocol };
+
+    /// What to say about `name`, which names no `kind`: that it is a struct
+    /// without values, the full names that end in its last word, or null. The
+    /// caller owns the text.
+    pub fn unknownNameHelp(
+        self: *const ScopeGraph,
+        allocator: std.mem.Allocator,
+        interner: *ast.StringInterner,
+        kind: NamedKind,
+        name: []const u8,
+    ) std.mem.Allocator.Error!?[]const u8 {
+        const last_word = name[if (std.mem.lastIndexOfScalar(u8, name, '.')) |last_dot| last_dot + 1 else 0..];
+        var full_names: std.ArrayListUnmanaged(ast.StringId) = .empty;
+        defer full_names.deinit(allocator);
+        if (kind == .type) {
+            for (self.structs.items) |entry| {
+                if (isWrittenName(interner, entry.name, name)) {
+                    return try std.fmt.allocPrint(allocator, "`{s}` holds only functions, so no value has that type", .{name});
+                }
+                if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));
+            }
+            for (self.types.items) |entry| {
+                const type_name = interner.get(entry.name);
+                const word_start = if (std.mem.lastIndexOfScalar(u8, type_name, '.')) |last_dot| last_dot + 1 else 0;
+                if (!std.mem.eql(u8, type_name[word_start..], last_word)) continue;
+                // A struct type is among the structs already.
+                if (std.mem.indexOfScalar(ast.StringId, full_names.items, entry.name) == null) try full_names.append(allocator, entry.name);
+            }
+        }
+        for (self.protocols.items) |entry| {
+            if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));
+        }
+        if (full_names.items.len == 0) return null;
+
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer text.deinit(allocator);
+        try text.appendSlice(allocator, "did you mean ");
+        for (full_names.items, 0..) |full_name, index| {
+            if (index > 0) try text.appendSlice(allocator, if (index + 1 == full_names.items.len) " or " else ", ");
+            try text.print(allocator, "`{s}`", .{interner.get(full_name)});
+        }
+        try text.append(allocator, '?');
+        return try text.toOwnedSlice(allocator);
+    }
+
+    fn endsInWord(interner: *const ast.StringInterner, name: ast.StructName, word: []const u8) bool {
+        return name.parts.len > 0 and std.mem.eql(u8, interner.get(name.parts[name.parts.len - 1]), word);
     }
 
     pub fn registerStruct(self: *ScopeGraph, name: ast.StructName, scope_id: ScopeId, decl: *const ast.StructDecl) !void {

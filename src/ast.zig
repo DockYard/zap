@@ -519,7 +519,7 @@ pub const TypeParam = struct {
 pub const StructDecl = struct {
     meta: NodeMeta,
     name: StructName,
-    parent: ?StringId = null,
+    parent: ?StructName = null,
     /// Optional type parameters declared on the struct header, e.g. `T` in
     /// `pub struct Box(T) { value :: T }`. Each entry is a bare type-variable
     /// name visible inside the struct's field type expressions, function

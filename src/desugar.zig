@@ -2936,12 +2936,8 @@ pub const Desugarer = struct {
     /// the struct declares again is the parent's.
     fn collectAllStructFields(self: *const Desugarer, decl: *const ast.StructDecl) !CollectedStructFields {
         const graph = self.graph orelse return CollectedStructFields.borrowed(decl.fields);
-        const parent_type_id = graph.resolveTypeByName(decl.parent orelse return CollectedStructFields.borrowed(decl.fields)) orelse
+        const parent_decl = (try graph.parentStruct(self.allocator, self.interner, decl)) orelse
             return CollectedStructFields.borrowed(decl.fields);
-        const parent_decl = switch (graph.types.items[parent_type_id].kind) {
-            .struct_type => |parent_decl| parent_decl,
-            else => return CollectedStructFields.borrowed(decl.fields),
-        };
 
         const inherited = try self.collectAllStructFields(parent_decl);
         defer inherited.deinit(self.allocator);
@@ -5090,13 +5086,13 @@ test "collectAllStructFields includes inherited fields in parent-first order" {
     const parent_decl = ast.StructDecl{
         .meta = meta,
         .name = .{ .parts = parent_parts[0..], .span = meta.span },
-        .parent = root_name,
+        .parent = root_decl.name,
         .fields = parent_fields[0..],
     };
     const child_decl = ast.StructDecl{
         .meta = meta,
         .name = .{ .parts = child_parts[0..], .span = meta.span },
-        .parent = parent_name,
+        .parent = parent_decl.name,
         .fields = child_fields[0..],
     };
 
@@ -5153,7 +5149,7 @@ test "struct update propagates OOM while collecting inherited fields" {
     const child_decl = ast.StructDecl{
         .meta = meta,
         .name = .{ .parts = child_parts[0..], .span = meta.span },
-        .parent = parent_name,
+        .parent = parent_decl.name,
         .fields = child_fields[0..],
     };
 

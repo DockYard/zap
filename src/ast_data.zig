@@ -2442,6 +2442,7 @@ fn deinitDecodedOpaqueDecl(alloc: Allocator, decl: *const ast.OpaqueDecl) void {
 fn deinitDecodedStructDecl(alloc: Allocator, decl: *const ast.StructDecl) void {
     const mutable = @constCast(decl);
     deinitDecodedStructName(alloc, mutable.name);
+    if (mutable.parent) |parent| deinitDecodedStructName(alloc, parent);
     freeDecodedSlice(alloc, mutable.type_params);
     deinitDecodedTypeParamDefaults(alloc, mutable.type_param_defaults);
     deinitDecodedStructItemSlice(alloc, mutable.items);
@@ -6096,7 +6097,7 @@ fn structDeclToCtValue(
     defer meta_pairs.deinit();
     try meta_pairs.append(try visibilityPair(alloc, store, !decl.is_private));
     if (decl.parent) |parent| {
-        try meta_pairs.append(try makeKeywordPair(alloc, store, "extends", .{ .atom = interner.get(parent) }));
+        try meta_pairs.append(try makeKeywordPair(alloc, store, "extends", try structNameToCtValue(alloc, interner, store, parent)));
     }
     if (decl.type_params.len != 0) {
         try meta_pairs.append(try makeKeywordPair(alloc, store, "type_params", try typeParamsToCtValue(alloc, interner, store, decl.type_params, decl.type_param_defaults)));
@@ -6488,10 +6489,11 @@ fn ctValueToStructDeclBudgeted(
     else
         try ctValueToStructName(alloc, interner, arg_elems[0], unplaced.span);
     errdefer deinitDecodedStructName(alloc, name);
-    const parent: ?ast.StringId = if (keywordValue(meta_value, "extends")) |parent_name| blk: {
-        if (parent_name != .atom) return error.InvalidCtValueShape;
-        break :blk try interner.intern(parent_name.atom);
-    } else null;
+    const parent = if (keywordValue(meta_value, "extends")) |parent_name|
+        try ctValueToStructName(alloc, interner, parent_name, unplaced.span)
+    else
+        null;
+    errdefer if (parent) |parent_name| deinitDecodedStructName(alloc, parent_name);
     const type_params: DecodedTypeParams = if (keywordValue(meta_value, "type_params")) |params|
         try ctValueToTypeParamsBudgeted(alloc, interner, params, budget)
     else

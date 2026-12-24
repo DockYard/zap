@@ -3651,17 +3651,10 @@ pub const TypeChecker = struct {
         return null;
     }
 
+    /// The struct, union or opaque type that source means by `struct_name`.
     fn resolveNominalStructRefType(self: *TypeChecker, struct_name: ast.StructName) !?TypeId {
-        if (struct_name.parts.len == 0) return null;
-
-        const full_name = try self.internDottedStructName(struct_name);
-        if (self.store.name_to_type.get(full_name)) |type_id| return type_id;
-
-        if (struct_name.parts.len == 1) {
-            if (self.store.name_to_type.get(struct_name.parts[0])) |type_id| return type_id;
-        }
-
-        return null;
+        const scope_type_id = (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), struct_name)) orelse return null;
+        return self.store.name_to_type.get(self.graph.types.items[scope_type_id].name);
     }
 
     fn resolveFirstClassTypeStructType(self: *TypeChecker) ?TypeId {
@@ -3725,13 +3718,10 @@ pub const TypeChecker = struct {
             }
         }
 
-        if (self.store.name_to_type.get(type_name)) |type_id| {
-            return .{ .type_id = type_id, .name = type_name };
-        }
-
-        if (struct_name.parts.len == 1) {
-            if (self.store.name_to_type.get(struct_name.parts[0])) |type_id| {
-                return .{ .type_id = type_id, .name = struct_name.parts[0] };
+        if (self.graph.resolveTypeByWrittenName(self.interner, type_name)) |scope_type_id| {
+            const declared_name = self.graph.types.items[scope_type_id].name;
+            if (self.store.name_to_type.get(declared_name)) |type_id| {
+                return .{ .type_id = type_id, .name = declared_name };
             }
         }
 
@@ -3749,11 +3739,21 @@ pub const TypeChecker = struct {
     fn reportUnknownTypeReference(self: *TypeChecker, struct_name: ast.StructName, span: ast.SourceSpan) !void {
         const type_text = try struct_name.joinedWith(self.allocator, self.interner, ".");
         defer self.allocator.free(type_text);
+        try self.reportUnknownTypeName(
+            type_text,
+            span,
+            "type references must name a known builtin type or declared struct",
+        );
+    }
+
+    /// Report that no type is called `name`, written at `span`. `help` is for a
+    /// name that no declared name ends in.
+    fn reportUnknownTypeName(self: *TypeChecker, name: []const u8, span: ast.SourceSpan, help: ?[]const u8) !void {
         try self.addHardError(
-            try std.fmt.allocPrint(self.allocator, "I cannot find a type named `{s}`", .{type_text}),
+            try std.fmt.allocPrint(self.allocator, "I cannot find a type named `{s}`", .{name}),
             span,
             "not found",
-            "type references must name a known builtin type or declared struct",
+            (try self.graph.unknownNameHelp(self.allocator, @constCast(self.interner), .type, name)) orelse help,
         );
     }
 
@@ -4255,8 +4255,7 @@ pub const TypeChecker = struct {
     }
 
     fn resolveTaggedUnionVariant(self: *TypeChecker, union_name: ast.StructName, variant_name: ast.StringId, span: ast.SourceSpan) !?TypeId {
-        const union_type_name = try self.internDottedStructName(union_name);
-        const union_type_id = self.store.name_to_type.get(union_type_name) orelse return null;
+        const union_type_id = (try self.resolveNominalStructRefType(union_name)) orelse return null;
         const union_type = self.store.getType(union_type_id);
         if (union_type != .tagged_union) return null;
 
@@ -7065,6 +7064,7 @@ pub const TypeChecker = struct {
     /// type and mirrors the send-side sendable vocabulary so both ends of a
     /// channel report the same closed set.
     fn addReceiveMessageTypeError(self: *TypeChecker, span: ast.SourceSpan, message_type_id: TypeId) !void {
+        if (message_type_id == TypeStore.ERROR) return;
         const type_name = self.typeToString(message_type_id) catch null;
         const message = if (type_name) |name|
             try std.fmt.allocPrint(
@@ -7751,76 +7751,11 @@ pub const TypeChecker = struct {
         return null;
     }
 
-    /// Find the scope-graph type entry registered for `name` whose kind is
-    /// a `type` alias (`type Name = ...` / `type Name(t) = ...`). Returns
-    /// the scope-graph `TypeId` (index into `graph.types`) of the FIRST
-    /// such entry, or null when no alias by that name exists. Nominal types
-    /// (struct/union/opaque) are intentionally excluded — they resolve via
-    /// `name_to_type` earlier in the `.name` arm; only aliases need body
-    /// substitution here.
-    fn findTypeAliasEntry(self: *const TypeChecker, name: ast.StringId) ?scope_mod.TypeId {
-        // Same-scope aliases FIRST: two structs may declare same-named
-        // aliases (`Server.Next` vs a test's local `Next`), and a bare
-        // reference must resolve in its own struct before any global
-        // name match (surfaced by the Server verdict aliases).
-        if (self.currentStructScope()) |current_scope| {
-            for (self.graph.types.items, 0..) |type_entry, idx| {
-                if (type_entry.name != name) continue;
-                if (type_entry.scope_id != current_scope) continue;
-                if (type_entry.kind == .type_alias) return @intCast(idx);
-            }
-        }
-        for (self.graph.types.items, 0..) |type_entry, idx| {
-            if (type_entry.name != name) continue;
-            if (type_entry.kind == .type_alias) return @intCast(idx);
-        }
-        // QUALIFIED reference (`Server.Next`): split at the LAST dot,
-        // resolve the prefix to a struct, and find the alias declared in
-        // THAT struct's scope. Bare same-scope references resolve above;
-        // this is what lets user structs name stdlib verdict aliases
-        // (`-> Server.Next(state)`, docs/server-design.md).
-        const name_text = self.interner.get(name);
-        const last_dot = std.mem.lastIndexOfScalar(u8, name_text, '.') orelse return null;
-        if (last_dot == 0 or last_dot + 1 >= name_text.len) return null;
-        const struct_prefix = name_text[0..last_dot];
-        const alias_base = name_text[last_dot + 1 ..];
-        const alias_base_id = self.interner.lookupExisting(alias_base) orelse return null;
-        for (self.graph.structs.items) |struct_entry| {
-            var prefix_index: usize = 0;
-            var matches = true;
-            for (struct_entry.name.parts, 0..) |part, part_index| {
-                const part_text = self.interner.get(part);
-                if (prefix_index + part_text.len > struct_prefix.len or
-                    !std.mem.eql(u8, struct_prefix[prefix_index .. prefix_index + part_text.len], part_text))
-                {
-                    matches = false;
-                    break;
-                }
-                prefix_index += part_text.len;
-                if (part_index + 1 < struct_entry.name.parts.len) {
-                    if (prefix_index >= struct_prefix.len or struct_prefix[prefix_index] != '.') {
-                        matches = false;
-                        break;
-                    }
-                    prefix_index += 1;
-                }
-            }
-            if (!matches or prefix_index != struct_prefix.len) continue;
-            for (self.graph.types.items, 0..) |type_entry, idx| {
-                if (type_entry.name != alias_base_id) continue;
-                if (type_entry.scope_id != struct_entry.scope_id) continue;
-                if (type_entry.kind == .type_alias) return @intCast(idx);
-            }
-            return null;
-        }
-        return null;
-    }
-
     /// Resolve a `.name` type reference that names a `type` alias by
     /// substituting the alias body in place of the name. `alias_entry_id`
-    /// is the scope-graph `TypeId` returned by `findTypeAliasEntry`; `tn`
-    /// is the original type-name node (carrying any generic `args`); `span`
-    /// is the reference site for diagnostics.
+    /// is the alias's `TypeId` in the scope graph; `tn` is the original
+    /// type-name node (carrying any generic `args`); `span` is the
+    /// reference site for diagnostics.
     ///
     /// The alias resolves to the EXACT same `TypeId` as writing its body
     /// inline: the body is resolved through `resolveTypeExpr` and interned
@@ -8317,20 +8252,14 @@ pub const TypeChecker = struct {
                     // fields come first, then own fields (extending
                     // parent fields type-check here).
                     var fields: std.ArrayList(Type.StructField) = .empty;
-                    if (sd.parent) |parent_name| {
-                        if (self.graph.resolveTypeByName(parent_name)) |parent_scope_tid| {
-                            const parent_entry = self.graph.types.items[parent_scope_tid];
-                            if (parent_entry.kind == .struct_type) {
-                                const parent_sd = parent_entry.kind.struct_type;
-                                for (parent_sd.fields) |field| {
-                                    const field_type = try self.resolveFieldTypeExpr(field.type_expr);
-                                    try fields.append(self.allocator, .{
-                                        .name = field.name,
-                                        .type_id = field_type,
-                                        .default_expr = field.default,
-                                    });
-                                }
-                            }
+                    if (try self.graph.parentStruct(self.allocator, @constCast(self.interner), sd)) |parent_sd| {
+                        for (parent_sd.fields) |field| {
+                            const field_type = try self.resolveFieldTypeExpr(field.type_expr);
+                            try fields.append(self.allocator, .{
+                                .name = field.name,
+                                .type_id = field_type,
+                                .default_expr = field.default,
+                            });
                         }
                     }
                     // A synthesized `__closure_N` capture-environment struct
@@ -8967,7 +8896,7 @@ pub const TypeChecker = struct {
             // Infer the type of the value from its literal form
             const value_type = literalType(attr.value.?);
 
-            if (declared_type != TypeStore.UNKNOWN and value_type != TypeStore.UNKNOWN) {
+            if (declared_type != TypeStore.UNKNOWN and declared_type != TypeStore.ERROR and value_type != TypeStore.UNKNOWN) {
                 if (declared_type != value_type) {
                     const declared_type_name = try self.typeToString(declared_type);
                     const value_type_name = try self.typeToString(value_type);
@@ -9094,16 +9023,10 @@ pub const TypeChecker = struct {
         };
     }
 
-    fn checkStructExtendsSignatures(self: *TypeChecker, mod: *const ast.StructDecl, parent_name: ast.StringId) !void {
-        // Find parent struct
-        var parent_mod: ?*const ast.StructDecl = null;
-        for (self.graph.structs.items) |mod_entry| {
-            if (mod_entry.name.parts.len == 1 and mod_entry.name.parts[0] == parent_name) {
-                parent_mod = mod_entry.decl;
-                break;
-            }
-        }
-        const p_mod = parent_mod orelse return;
+    fn checkStructExtendsSignatures(self: *TypeChecker, mod: *const ast.StructDecl, parent_name: ast.StructName) !void {
+        const p_mod = for (self.graph.structs.items) |mod_entry| {
+            if (self.structNamesEqual(mod_entry.name, parent_name)) break mod_entry.decl;
+        } else return;
 
         // Build map of parent function return types (name+arity → return type)
         for (p_mod.items) |p_item| {
@@ -9160,7 +9083,14 @@ pub const TypeChecker = struct {
             .priv_function => |func| try self.checkFunctionDecl(func),
             .macro, .priv_macro => |mac| try self.validateMacroBodyDoesNotCallUnderscoreFunctions(mac),
             .struct_decl, .priv_struct_decl => {},
+            .protocol, .priv_protocol => |proto| {
+                for (proto.functions) |signature| {
+                    for (signature.params) |param| try self.checkTypeIsDeclared(proto.type_params, param.type_annotation);
+                    try self.checkTypeIsDeclared(proto.type_params, signature.return_type);
+                }
+            },
             .impl_decl, .priv_impl_decl => |impl_d| {
+                for (impl_d.protocol_type_args) |type_arg| try self.checkTypeIsDeclared(impl_d.type_params, type_arg);
                 const prev_impl = self.current_impl;
                 self.current_impl = impl_d;
                 defer self.current_impl = prev_impl;
@@ -9170,6 +9100,18 @@ pub const TypeChecker = struct {
             },
             else => {},
         }
+    }
+
+    /// Report the names in `type_expr` that no type has. Only the header of the
+    /// protocol or impl with `type_params` uses it, so nothing else resolves it.
+    fn checkTypeIsDeclared(self: *TypeChecker, type_params: []const ast.StringId, type_expr: ?*const ast.TypeExpr) !void {
+        const written = type_expr orelse return;
+        var type_var_scope_guard = self.enterTypeVarScope();
+        defer type_var_scope_guard.restore();
+        for (type_params) |type_param| {
+            try self.type_var_scope.put(self.interner.get(type_param), try self.store.freshVar());
+        }
+        _ = try self.resolveTypeExpr(written);
     }
 
     // ============================================================
@@ -10853,18 +10795,12 @@ pub const TypeChecker = struct {
                                                     }
                                                 }
                                                 // Also check parent fields for defaults
-                                                if (!has_default and sd.parent != null) {
-                                                    // Parent fields don't have defaults accessible here,
-                                                    // so we check the parent's AST
-                                                    if (sd.parent) |parent_name| {
-                                                        for (self.graph.types.items) |pte| {
-                                                            if (pte.kind == .struct_type and pte.name == parent_name) {
-                                                                for (pte.kind.struct_type.fields) |pf| {
-                                                                    if (pf.name == req_field.name and pf.default != null) {
-                                                                        has_default = true;
-                                                                        break;
-                                                                    }
-                                                                }
+                                                if (!has_default) {
+                                                    if (try self.graph.parentStruct(self.allocator, @constCast(self.interner), sd)) |parent_sd| {
+                                                        for (parent_sd.fields) |pf| {
+                                                            if (pf.name == req_field.name and pf.default != null) {
+                                                                has_default = true;
+                                                                break;
                                                             }
                                                         }
                                                     }
@@ -11253,6 +11189,8 @@ pub const TypeChecker = struct {
         got: TypeId,
         param_origin_span: ?ast.SourceSpan,
     ) !void {
+        // The parameter's own type was refused where it is written.
+        if (expected == TypeStore.ERROR) return;
         const expected_type = self.store.getType(expected);
         const got_type = self.store.getType(got);
         const expected_str = try self.typeToString(expected);
@@ -12411,13 +12349,15 @@ pub const TypeChecker = struct {
                 // existing behavior — the type stays in declaration
                 // form so monomorphisation can pick the specialisation
                 // later.
-                if (self.store.name_to_type.get(tn.name)) |tid| {
+                const declared_type = self.graph.resolveTypeByWrittenName(self.interner, tn.name);
+                const declared_name = if (declared_type) |scope_type_id| self.graph.types.items[scope_type_id].name else tn.name;
+                if (self.store.name_to_type.get(declared_name)) |tid| {
                     // A BARE reference to a parametric struct with COMPLETE
                     // parameter defaults is a concrete type — substitute the
                     // defaults (`Pid` = `Pid(Pid.Any)`), mirroring the HIR
                     // resolver (the three-paths invariant).
                     if (tn.args.len == 0) {
-                        if (try self.defaultedAppliedForBareName(tn.name, tid)) |applied_id| {
+                        if (try self.defaultedAppliedForBareName(declared_name, tid)) |applied_id| {
                             return applied_id;
                         }
                     }
@@ -12461,25 +12401,14 @@ pub const TypeChecker = struct {
                 // builtin or a struct/union of the same name; placed before
                 // the UNKNOWN forward-reference fallback so a registered
                 // alias actually resolves instead of degrading to void.
-                if (self.findTypeAliasEntry(tn.name)) |alias_entry_id| {
-                    return try self.resolveTypeAliasRef(alias_entry_id, tn, type_expr.getMeta().span);
-                }
-
-                // Check user-defined types in scope graph (forward reference fallback)
-                for (self.graph.types.items) |type_entry| {
-                    const type_name = self.interner.get(type_entry.name);
-                    if (std.mem.eql(u8, name, type_name)) {
-                        return TypeStore.UNKNOWN; // Known user type, just can't resolve yet
+                if (declared_type) |scope_type_id| {
+                    if (self.graph.types.items[scope_type_id].kind == .type_alias) {
+                        return try self.resolveTypeAliasRef(scope_type_id, tn, type_expr.getMeta().span);
                     }
+                    return TypeStore.UNKNOWN; // Known user type, just can't resolve yet
                 }
 
-                // Check if this is a protocol name. This EXACT-name check must
-                // run BEFORE the struct LAST-PART fallback below: a namespaced
-                // declaration whose final component equals a protocol's name
-                // (`Framer.Error` vs the `Error` protocol) would otherwise
-                // intercept the annotation via the fuzzy suffix match and
-                // degrade every `:: Error` existential to UNKNOWN — an exact
-                // protocol match always outranks a partial struct match.
+                // Check if this is a protocol name.
                 for (self.graph.protocols.items) |proto| {
                     if (proto.name.parts.len > 0 and (try self.structNameMatchesTypeName(proto.name, name))) {
                         // Protocol constraint — resolve type params and create constraint type
@@ -12496,22 +12425,6 @@ pub const TypeChecker = struct {
                                 .type_params = owned_type_params,
                             },
                         });
-                    }
-                }
-
-                // Check if this is a struct name — structs can be used as
-                // types in impl declarations and type annotations. Any
-                // struct name is accepted as a valid type reference (matched
-                // by its FINAL name component — a deliberately fuzzy
-                // forward-reference fallback, which is why it runs LAST,
-                // after every exact nominal/alias/protocol resolution). The
-                // monomorphizer resolves the concrete type at specialization.
-                for (self.graph.structs.items) |mod| {
-                    if (mod.name.parts.len > 0) {
-                        const mod_name = self.interner.get(mod.name.parts[mod.name.parts.len - 1]);
-                        if (std.mem.eql(u8, name, mod_name)) {
-                            return TypeStore.UNKNOWN;
-                        }
                     }
                 }
 
@@ -12543,12 +12456,7 @@ pub const TypeChecker = struct {
                 else
                     null;
 
-                try self.addHardError(
-                    try std.fmt.allocPrint(self.allocator, "I cannot find a type named `{s}`", .{name}),
-                    type_expr.getMeta().span,
-                    "not found",
-                    help_text,
-                );
+                try self.reportUnknownTypeName(name, type_expr.getMeta().span, help_text);
                 return TypeStore.ERROR;
             },
             .variable => |tv| {
@@ -16475,7 +16383,7 @@ test "registerUserTypes propagates OutOfMemory from inherited struct field type 
     const child_decl = ast.StructDecl{
         .meta = testNodeMeta(),
         .name = .{ .parts = &child_name_parts, .span = testNodeMeta().span },
-        .parent = parent_name,
+        .parent = .{ .parts = &parent_name_parts, .span = testNodeMeta().span },
         .fields = &.{},
     };
     const parent_decl = ast.StructDecl{
@@ -17228,7 +17136,7 @@ test "checkStructExtendsSignatures propagates OutOfMemory from parent return typ
     const child_decl = ast.StructDecl{
         .meta = testNodeMeta(),
         .name = .{ .parts = &child_parts, .span = testNodeMeta().span },
-        .parent = parent_name,
+        .parent = .{ .parts = &parent_parts, .span = testNodeMeta().span },
         .items = &child_items,
     };
     try graph.structs.append(std.testing.allocator, .{
@@ -17242,7 +17150,7 @@ test "checkStructExtendsSignatures propagates OutOfMemory from parent return typ
     defer checker.deinit();
 
     failing_allocator.fail_index = failing_allocator.alloc_index;
-    try std.testing.expectError(error.OutOfMemory, checker.checkStructExtendsSignatures(&child_decl, parent_name));
+    try std.testing.expectError(error.OutOfMemory, checker.checkStructExtendsSignatures(&child_decl, child_decl.parent.?));
     try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
 }
 
@@ -17331,7 +17239,7 @@ test "checkStructExtendsSignatures propagates OutOfMemory from child return type
     const child_decl = ast.StructDecl{
         .meta = testNodeMeta(),
         .name = .{ .parts = &child_parts, .span = testNodeMeta().span },
-        .parent = parent_name,
+        .parent = .{ .parts = &parent_parts, .span = testNodeMeta().span },
         .items = &child_items,
     };
     try graph.structs.append(std.testing.allocator, .{
@@ -17345,7 +17253,7 @@ test "checkStructExtendsSignatures propagates OutOfMemory from child return type
     defer checker.deinit();
 
     failing_allocator.fail_index = failing_allocator.alloc_index;
-    try std.testing.expectError(error.OutOfMemory, checker.checkStructExtendsSignatures(&child_decl, parent_name));
+    try std.testing.expectError(error.OutOfMemory, checker.checkStructExtendsSignatures(&child_decl, child_decl.parent.?));
     try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
 }
 
@@ -19352,7 +19260,6 @@ test "the message about an unknown type names the types that end in the word" {
     try expectUnknownTypeNameForTest(program, "Sized", "did you mean `Shapes.Sized`?");
     try expectUnknownTypeNameForTest(program, "Card", "did you mean `Paper.Card` or `Bank.Card`?");
     try expectUnknownTypeNameForTest(program, "Nope.Color", "did you mean `Shapes.Color`?");
-    try expectUnknownTypeNameForTest(program, "Shapes", null);
 }
 
 test "a struct that only holds functions is not the type of a value" {

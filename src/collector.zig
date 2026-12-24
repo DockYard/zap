@@ -230,6 +230,26 @@ pub const Collector = struct {
         });
     }
 
+    /// Report that no `kind` is called `name`, where the name is written: in the
+    /// declaration at `declaration_span`, which stands in for a name that a macro
+    /// wrote.
+    fn reportUnknownName(self: *Collector, kind: scope.ScopeGraph.NamedKind, name: ast.StructName, declaration_span: ast.SourceSpan) !void {
+        const written_name = try self.formatStructName(name);
+        defer self.allocator.free(written_name);
+        const message = try std.fmt.allocPrint(self.allocator, "I cannot find a {t} named `{s}`", .{ kind, written_name });
+        errdefer self.allocator.free(message);
+        const help = try self.graph.unknownNameHelp(self.allocator, @constCast(self.interner), kind, written_name);
+        errdefer if (help) |text| self.allocator.free(text);
+        try self.errors.append(self.allocator, .{
+            .severity = .@"error",
+            .domain = .name,
+            .message = message,
+            .span = if (name.span.end > name.span.start) name.span else declaration_span,
+            .label = "not found",
+            .help = help,
+        });
+    }
+
     fn enterAstWalkBudget(self: *Collector, budget: *CollectorAstWalkBudget, span: ast.SourceSpan) !void {
         budget.enter() catch |err| switch (err) {
             error.CollectorAstWalkBudgetExceeded => {
@@ -1083,12 +1103,16 @@ pub const Collector = struct {
         for (self.graph.impls.items) |impl_entry| {
             const impl_d = impl_entry.decl;
             const proto_entry = self.graph.findProtocol(impl_d.protocol_name) orelse {
-                const proto_name = try self.formatStructName(impl_d.protocol_name);
-                defer self.allocator.free(proto_name);
-                const msg = try std.fmt.allocPrint(self.allocator, "protocol '{s}' is not defined", .{proto_name});
-                try self.addError(msg, impl_d.meta.span);
+                try self.reportUnknownName(.protocol, impl_d.protocol_name, impl_d.meta.span);
                 continue;
             };
+            // The struct of a builtin type, `Integer`, holds only functions.
+            if (self.graph.findStructScope(impl_d.target_type) == null and
+                (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), impl_d.target_type)) == null)
+            {
+                try self.reportUnknownName(.type, impl_d.target_type, impl_d.meta.span);
+                continue;
+            }
 
             // Check each required protocol function is provided by the impl
             for (proto_entry.decl.functions) |sig| {
@@ -1572,11 +1596,8 @@ pub const Collector = struct {
             const parent_name = sd.parent orelse continue;
 
             // Find parent type
-            const parent_type_id = self.graph.resolveTypeByName(parent_name) orelse {
-                try self.addError(
-                    "unknown parent struct in extends",
-                    sd.meta.span,
-                );
+            const parent_type_id = (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), parent_name)) orelse {
+                try self.reportUnknownName(.type, parent_name, sd.meta.span);
                 continue;
             };
 
@@ -1590,30 +1611,19 @@ pub const Collector = struct {
             }
 
             // Detect cycles: walk the parent chain and check for self-reference
-            const child_name = type_entry.name;
-            var visited_parents = std.AutoHashMap(ast.StringId, void).init(self.allocator);
+            var visited_parents = std.AutoHashMap(*const ast.StructDecl, void).init(self.allocator);
             defer visited_parents.deinit();
-            var current_parent: ?ast.StringId = parent_name;
-            while (current_parent) |cp| {
-                if (cp == child_name or visited_parents.contains(cp)) {
+            var ancestor: ?*const ast.StructDecl = parent_entry.kind.struct_type;
+            while (ancestor) |struct_decl| {
+                if (struct_decl == sd or visited_parents.contains(struct_decl)) {
                     try self.addError(
                         "circular struct inheritance detected",
                         sd.meta.span,
                     );
                     break;
                 }
-                try visited_parents.put(cp, {});
-                // Walk up to grandparent
-                if (self.graph.resolveTypeByName(cp)) |cp_tid| {
-                    const cp_entry = self.graph.types.items[cp_tid];
-                    if (cp_entry.kind == .struct_type) {
-                        current_parent = cp_entry.kind.struct_type.parent;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
+                try visited_parents.put(struct_decl, {});
+                ancestor = try self.graph.parentStruct(self.allocator, @constCast(self.interner), struct_decl);
             }
         }
     }
@@ -1622,23 +1632,13 @@ pub const Collector = struct {
         // For each struct with a parent, copy parent's public function families
         for (program.structs) |*mod| {
             const parent_name = mod.parent orelse continue;
-
-            // Find parent struct by name
-            var parent_scope_id: ?scope.ScopeId = null;
-            for (self.graph.structs.items) |mod_entry| {
-                if (mod_entry.name.parts.len == 1 and mod_entry.name.parts[0] == parent_name) {
-                    parent_scope_id = mod_entry.scope_id;
-                    break;
+            const parent_sid = self.graph.findStructScope(parent_name) orelse {
+                // A nested struct has no functions to copy.
+                if ((try self.graph.parentStruct(self.allocator, @constCast(self.interner), mod)) == null) {
+                    try self.reportUnknownName(.type, parent_name, mod.meta.span);
                 }
-            }
-
-            if (parent_scope_id == null) {
-                try self.addError(
-                    "unknown parent struct in extends",
-                    mod.meta.span,
-                );
                 continue;
-            }
+            };
 
             // Find child struct scope
             var child_scope_id: ?scope.ScopeId = null;
@@ -1650,7 +1650,6 @@ pub const Collector = struct {
             }
 
             const child_sid = child_scope_id orelse continue;
-            const parent_sid = parent_scope_id.?;
 
             // Copy public function families from parent to child
             // First collect family keys to avoid iterator invalidation
@@ -2735,6 +2734,7 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
     const parent_name = try interner.intern("Parent");
     const child_name = try interner.intern("Child");
     const inherited_name = try interner.intern("inherited");
+    const own_name = try interner.intern("own");
 
     const parent_parts = [_]ast.StringId{parent_name};
     const child_parts = [_]ast.StringId{child_name};
@@ -2757,6 +2757,17 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
     const parent_items = [_]ast.StructItem{
         .{ .function = &inherited_function },
     };
+    // A struct that only holds functions is extended by one that does too.
+    var own_clauses = inherited_clauses;
+    var own_function = ast.FunctionDecl{
+        .meta = .{ .span = .{ .start = 40, .end = 50 } },
+        .name = own_name,
+        .clauses = &own_clauses,
+        .visibility = .public,
+    };
+    const child_items = [_]ast.StructItem{
+        .{ .function = &own_function },
+    };
     var structs = [_]ast.StructDecl{
         .{
             .meta = .{ .span = .{ .start = 0, .end = 30 } },
@@ -2766,7 +2777,8 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
         .{
             .meta = .{ .span = .{ .start = 31, .end = 60 } },
             .name = .{ .parts = &child_parts, .span = .{ .start = 31, .end = 36 } },
-            .parent = parent_name,
+            .parent = .{ .parts = &parent_parts, .span = .{ .start = 0, .end = 0 } },
+            .items = &child_items,
         },
     };
     const program = ast.Program{
@@ -2778,6 +2790,7 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
     defer collector.deinit();
 
     try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
 
     const parent_scope_id = collector.graph.findStructScope(structs[0].name) orelse return error.ExpectedParentStructScope;
     const child_scope_id = collector.graph.findStructScope(structs[1].name) orelse return error.ExpectedChildStructScope;
@@ -4722,13 +4735,6 @@ test "extends and impl need the full name of a struct and of a protocol" {
         .{ .code =
         \\pub struct Crate extends NAME {
         \\  pub fn size() -> i64 { 2 }
-        \\}
-        , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
-        .{ .code =
-        \\pub struct Outer {
-        \\  struct Inner extends NAME {
-        \\    height :: i64 = 2
-        \\  }
         \\}
         , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
         .{ .code =

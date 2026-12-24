@@ -2511,7 +2511,7 @@ fn fingerprintStructSurface(
     hasher.appendBool(struct_decl.is_private);
     appendStructName(&hasher, struct_decl.name, interner);
     hasher.appendBool(struct_decl.parent != null);
-    if (struct_decl.parent) |parent| hasher.appendBytes(interner.get(parent));
+    if (struct_decl.parent) |parent| appendStructName(&hasher, parent, interner);
 
     hasher.appendInt(u64, struct_decl.fields.len);
     for (struct_decl.fields) |field| {
@@ -13256,7 +13256,7 @@ fn remapStructName(alloc: std.mem.Allocator, name: *ast.StructName, remap: []con
 
 fn remapStructDecl(alloc: std.mem.Allocator, mod: *ast.StructDecl, remap: []const ast.StringId) RemapError!void {
     try remapStructName(alloc, &mod.name, remap);
-    if (mod.parent) |p| mod.parent = remap[p];
+    if (mod.parent) |*parent| try remapStructName(alloc, parent, remap);
     // Parametric type parameters on `pub struct Foo(T)` carry the
     // formal type-var names. Their interner IDs come from the unit's
     // LOCAL interner — remap to the global interner alongside the
