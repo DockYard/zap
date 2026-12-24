@@ -6948,6 +6948,150 @@ test "closure: returned/field closures leak-free under Memory.Tracking (Gap E AR
     try std.testing.expect(std.mem.indexOf(u8, r.stderr, "memory leak:") == null);
 }
 
+test "closure: captured values are there for every call, whatever the memory manager" {
+    // The environment owns what a closure captured. `test/closure_capture_test.zap`
+    // holds the body to that with the default manager; here every manager that
+    // frees single values has to agree with those that never do. Under
+    // Memory.Tracking a captured box used to be dropped before the first call,
+    // and a captured list was changed in place by `List.push`.
+    const source =
+        \\pub protocol Labelled {
+        \\  fn label(labelled) -> String
+        \\}
+        \\
+        \\pub struct Person {
+        \\  name :: String
+        \\}
+        \\
+        \\pub impl Labelled for Person {
+        \\  pub fn label(person :: Person) -> String {
+        \\    person.name
+        \\  }
+        \\}
+        \\
+        \\pub struct Tree {
+        \\  value :: i64
+        \\  left :: Tree | nil
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn many(callback :: fn(i64) -> i64, times :: i64) -> i64 {
+        \\    if times == 0 { 0 } else { callback(times) + many(callback, times - 1) }
+        \\  }
+        \\
+        \\  pub fn both(first :: fn(i64) -> i64, second :: fn(i64) -> i64) -> i64 {
+        \\    first(1) + second(2) + first(3) + second(4)
+        \\  }
+        \\
+        \\  pub fn list(first :: i64) -> i64 {
+        \\    captured = [first, first + 1, first + 2]
+        \\    both(fn(number :: i64) -> i64 { number + List.get(captured, 1) }, fn(number :: i64) -> i64 { number + List.get(captured, 2) })
+        \\  }
+        \\
+        \\  pub fn map(first :: i64) -> i64 {
+        \\    captured = %{one: first, two: first + 1}
+        \\    many(fn(number :: i64) -> i64 { number + Map.get(captured, :two, 0) }, 5)
+        \\  }
+        \\
+        \\  pub fn tree(first :: i64) -> i64 {
+        \\    captured = %Tree{value: first, left: %Tree{value: first + 1, left: nil}}
+        \\    many(fn(number :: i64) -> i64 { number + captured.value }, 5)
+        \\  }
+        \\
+        \\  pub fn labelled(name :: String) -> Labelled {
+        \\    %Person{name: name}
+        \\  }
+        \\
+        \\  pub fn box(name :: String) -> i64 {
+        \\    captured = labelled(name)
+        \\    many(fn(number :: i64) -> i64 { number + String.length(Labelled.label(captured)) }, 5)
+        \\  }
+        \\
+        \\  pub fn pushed(first :: i64) -> i64 {
+        \\    captured = [first, first + 1, first + 2]
+        \\    lengths = many(fn(number :: i64) -> i64 { List.length(List.push(captured, number)) }, 5)
+        \\    lengths * 100 + List.length(captured)
+        \\  }
+        \\
+        \\  pub fn held(first :: i64) -> i64 {
+        \\    captured = [first, first + 1, first + 2]
+        \\    many(fn(number :: i64) -> i64 {
+        \\      rows = [captured, captured]
+        \\      number + List.length(List.get(rows, 1))
+        \\    }, 5)
+        \\  }
+        \\
+        \\  pub fn replaced(callback :: fn(i64) -> i64, times :: i64) -> i64 {
+        \\    if times == 0 {
+        \\      callback(1)
+        \\    } else {
+        \\      items = [times, times + 1]
+        \\      replaced(fn(number :: i64) -> i64 { number + List.get(items, 0) }, times - 1)
+        \\    }
+        \\  }
+        \\
+        \\  pub fn named(captured :: [i64]) -> i64 {
+        \\    fn push(number :: i64) -> [i64] {
+        \\      List.push(captured, number)
+        \\    }
+        \\
+        \\    List.length(push(1)) * 100 + List.length(push(2)) * 10 + List.length(captured)
+        \\  }
+        \\
+        \\  pub fn passed_on(captured :: [i64]) -> i64 {
+        \\    fn walk(items :: [i64], times :: i64) -> i64 {
+        \\      if times == 0 { List.length(items) } else { walk(captured, times - 1) }
+        \\    }
+        \\
+        \\    walk([1], 5) * 10 + List.length(captured)
+        \\  }
+        \\}
+        \\
+        \\fn main(_args :: [String]) -> u8 {
+        \\  IO.puts("list #{Probe.list(1)} map #{Probe.map(1)} tree #{Probe.tree(1)} box #{Probe.box("ann")}")
+        \\  IO.puts("pushed #{Probe.pushed(1)} held #{Probe.held(1)} replaced #{Probe.replaced(fn(number :: i64) -> i64 { number }, 3)}")
+        \\  IO.puts("named #{Probe.named([1, 2, 3])} passed on #{Probe.passed_on([1, 2, 3])}")
+        \\  0
+        \\}
+    ;
+    const expected =
+        \\list 20 map 25 tree 20 box 30
+        \\pushed 2003 held 30 replaced 2
+        \\named 443 passed on 33
+        \\
+    ;
+    const allocator = std.testing.allocator;
+    const managers = [_][]const u8{ "Memory.ARC", "Memory.ORC", "Memory.Tracking", "Memory.Arena", "Memory.Leak" };
+    const modes = [_][]const u8{ "Debug", "ReleaseFast" };
+    for (managers) |manager| {
+        const memory_flag = try std.fmt.allocPrint(allocator, "-Dmemory={s}", .{manager});
+        defer allocator.free(memory_flag);
+        for (modes) |mode| {
+            const mode_flag = try std.fmt.allocPrint(allocator, "-Doptimize={s}", .{mode});
+            defer allocator.free(mode_flag);
+
+            var tmp_dir = std.testing.tmpDir(.{});
+            defer tmp_dir.cleanup();
+            var result = try runScriptInTmpWithFlags(
+                allocator,
+                &tmp_dir,
+                "closure_captures.zap",
+                source,
+                &.{ memory_flag, mode_flag, "-Druntime-concurrency=off" },
+                &.{},
+            );
+            defer result.deinit();
+
+            errdefer std.debug.print("{s} {s}: exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ manager, mode, result.exit_code, result.stdout, result.stderr });
+            try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+            try std.testing.expectEqualStrings(expected, result.stdout);
+            try std.testing.expect(std.mem.indexOf(u8, result.stderr, "INVALID FREE") == null);
+            try std.testing.expect(std.mem.indexOf(u8, result.stderr, "USE-AFTER-FREE") == null);
+            try std.testing.expect(std.mem.indexOf(u8, result.stderr, "memory leak:") == null);
+        }
+    }
+}
+
 // ============================================================
 // P2-J2 concurrency surface — compile-fail contracts. These pin the
 // static guarantees of `lib/process.zap` / `lib/pid.zap`: the typed

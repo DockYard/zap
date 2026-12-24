@@ -5125,6 +5125,79 @@ pub fn forEachInstructionInStream(
     try walker.walk(stream, context, visitFn);
 }
 
+/// `dest` as another name for the value of `source`.
+pub const AliasEdge = struct {
+    dest: LocalId,
+    source: LocalId,
+};
+
+/// The alias that `instruction` makes, if it only gives a value another name.
+/// Whether the alias takes a reference of its own is not told here.
+pub fn aliasEdge(instruction: Instruction) ?AliasEdge {
+    return switch (instruction) {
+        .local_get => |alias| .{ .dest = alias.dest, .source = alias.source },
+        .local_set => |alias| .{ .dest = alias.dest, .source = alias.value },
+        .borrow_value => |alias| .{ .dest = alias.dest, .source = alias.source },
+        .copy_value => |alias| .{ .dest = alias.dest, .source = alias.source },
+        .move_value => |alias| .{ .dest = alias.dest, .source = alias.source },
+        .share_value => |alias| .{ .dest = alias.dest, .source = alias.source },
+        else => null,
+    };
+}
+
+/// The locals of `stream` that hold a closure made there over a value that has
+/// to be released. `make_closure` lends the value to the closure's environment
+/// and the frame goes on owning it, so such a closure is good only while the
+/// frame that made it lives. `needsRelease` tells which captured locals hold
+/// such a value.
+pub fn collectClosuresOverFrameValues(
+    allocator: std.mem.Allocator,
+    stream: []const Instruction,
+    context: anytype,
+    comptime needsRelease: fn (@TypeOf(context), LocalId) bool,
+) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(LocalId, void) {
+    const FrameClosures = struct {
+        allocator: std.mem.Allocator,
+        context: @TypeOf(context),
+        closures: std.AutoHashMapUnmanaged(LocalId, void) = .empty,
+        changed: bool = false,
+        err: ?std.mem.Allocator.Error = null,
+
+        fn holdsFrameValue(self: *const @This(), captures: []const LocalId) bool {
+            for (captures) |capture| {
+                if (self.closures.contains(capture) or needsRelease(self.context, capture)) return true;
+            }
+            return false;
+        }
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            if (self.err != null) return;
+            const closure_local = if (instruction.* == .make_closure) blk: {
+                if (!self.holdsFrameValue(instruction.make_closure.captures)) return;
+                break :blk instruction.make_closure.dest;
+            } else blk: {
+                const alias = aliasEdge(instruction.*) orelse return;
+                if (!self.closures.contains(alias.source)) return;
+                break :blk alias.dest;
+            };
+            const entry = self.closures.getOrPut(self.allocator, closure_local) catch |err| {
+                self.err = err;
+                return;
+            };
+            if (!entry.found_existing) self.changed = true;
+        }
+    };
+
+    var found = FrameClosures{ .allocator = allocator, .context = context };
+    errdefer found.closures.deinit(allocator);
+    while (true) {
+        found.changed = false;
+        try forEachInstructionInStream(allocator, stream, &found, FrameClosures.visit);
+        if (found.err) |err| return err;
+        if (!found.changed) return found.closures;
+    }
+}
+
 const instruction_stream_inline_frame_capacity = 64;
 const instruction_stream_inline_child_capacity = 16;
 
@@ -6114,7 +6187,8 @@ pub const IrBuilder = struct {
     /// `computeLocalOwnership` treats these locals as `.owned` so verifier V6
     /// and V11 see the same transfer semantics the IR encodes.
     owned_transfer_locals: std.AutoHashMapUnmanaged(LocalId, void),
-    /// Locals whose value originated from a `param_get` instruction.
+    /// Locals whose value came into the function from outside: through a
+    /// parameter, or through the environment of a closure.
     /// Used by the call-builtin encoder to detect bridge calls inside
     /// generic Zap functions — those have `param: anytype` in the
     /// emitted Zig, so any post-monomorph nominal type (e.g.
@@ -6122,24 +6196,29 @@ pub const IrBuilder = struct {
     /// because the runtime value may carry a different generic
     /// instantiation (e.g. `Map(atom, term)`). Locals in this set
     /// route through the runtime's type-derived helpers instead.
+    /// Used by `isArcManagedLocal`, too: a value typed as a protocol box
+    /// that came in is a real box, whose owner is outside.
     param_backed_locals: std.AutoHashMap(LocalId, void),
-    /// Rescue-arm binding locals that alias the UNBOXED inner of a
-    /// recovered `Error` box (Phase 3.a Gap A) — `e` in
-    /// `e :: ConcreteError -> ...`. The binding is a BORROW of the box's
-    /// heap cell: `protocol_box_unbox` loads the concrete value by-value
-    /// without transferring ownership (the box still owns the cell and
-    /// deep-releases it via `<Protocol>VTable.drop` at the landing pad's
-    /// scope exit), so the alias must get NEITHER a retain at bind time
-    /// NOR a scope-exit release. Without this, `emitLocalGet`'s retain +
-    /// `computeLocalOwnership`'s `.owned` classification would schedule a
-    /// deep retain/release on the by-value struct, double-walking the
-    /// inner's ARC-managed fields (`message :: String`, `cause ::
-    /// Option(Error)`) against the box's own drop — heap corruption. The
-    /// arm body's own operations create their own owners where needed
-    /// (field extraction retains the field; `raise e` re-boxes a copy),
-    /// exactly as the struct-pattern path treats its borrowed scrutinee.
-    /// `computeLocalOwnership` reads this set to force `.borrowed`.
-    rescue_unboxed_borrow_locals: std.AutoHashMap(LocalId, void),
+    /// Locals that only name a value whose owner is elsewhere. Such a local
+    /// gets neither a retain where it is bound nor a release where the
+    /// function ends: `computeLocalOwnership` makes it `.borrowed`, whatever
+    /// its type says.
+    ///
+    ///   * Rescue-arm binding locals that alias the UNBOXED inner of a
+    ///     recovered `Error` box (Phase 3.a Gap A) -- `e` in
+    ///     `e :: ConcreteError -> ...`. `protocol_box_unbox` loads the concrete
+    ///     value by-value without transferring ownership (the box still owns
+    ///     the cell and deep-releases it via `<Protocol>VTable.drop` at the
+    ///     landing pad's scope exit). A retain or release of the by-value
+    ///     struct would double-walk the inner's ARC-managed fields
+    ///     (`message :: String`, `cause :: Option(Error)`) against the box's
+    ///     own drop -- heap corruption. The arm body's own operations create
+    ///     their own owners where needed (field extraction retains the field;
+    ///     `raise e` re-boxes a copy), exactly as the struct-pattern path
+    ///     treats its borrowed scrutinee.
+    ///   * The values a closure captured (`emitCanonicalCaptureLocals`): they
+    ///     belong to its environment, which outlives every call.
+    borrowed_locals: std.AutoHashMap(LocalId, void),
     /// Tuple-typed locals whose components may have been Term-promoted
     /// because they were extracted via a `via_helper` list operation
     /// (heterogeneous keyword list flowing through `anytype`). When a
@@ -6216,6 +6295,13 @@ pub const IrBuilder = struct {
     /// instead of manufacturing multiple raw `param_get` owners for the same
     /// slot.
     current_param_locals: std.AutoHashMap(u32, LocalId),
+    /// Canonical `capture_get` local for each value captured by the function
+    /// currently being lowered, by capture index (`emitCanonicalCaptureLocals`).
+    current_capture_locals: std.ArrayListUnmanaged(LocalId) = .empty,
+    /// While a lowered function's self-calls are rewritten into tail calls: the
+    /// locals that hold a closure over values of its frame
+    /// (`collectClosuresOverFrameValues`). Empty at any other time.
+    closures_over_frame_values: std.AutoHashMapUnmanaged(LocalId, void) = .empty,
     /// Scrutinee locals of the pattern matrix currently being lowered, keyed
     /// by scrutinee id. Non-null only while lowering an expression that a
     /// decision tree owns, which is the only context in which a
@@ -6391,7 +6477,7 @@ pub const IrBuilder = struct {
             .deep_release_owned_locals = .empty,
             .owned_transfer_locals = .empty,
             .param_backed_locals = std.AutoHashMap(LocalId, void).init(allocator),
-            .rescue_unboxed_borrow_locals = std.AutoHashMap(LocalId, void).init(allocator),
+            .borrowed_locals = std.AutoHashMap(LocalId, void).init(allocator),
             .term_tuple_locals = std.AutoHashMap(LocalId, ZigType).init(allocator),
             .current_param_locals = std.AutoHashMap(u32, LocalId).init(allocator),
             .current_struct_prefix = null,
@@ -6418,9 +6504,10 @@ pub const IrBuilder = struct {
         self.deep_release_owned_locals.deinit(self.allocator);
         self.owned_transfer_locals.deinit(self.allocator);
         self.param_backed_locals.deinit();
-        self.rescue_unboxed_borrow_locals.deinit();
+        self.borrowed_locals.deinit();
         self.term_tuple_locals.deinit();
         self.current_param_locals.deinit();
+        self.current_capture_locals.deinit(self.allocator);
         self.synthesized_type_defs.deinit(self.allocator);
         self.union_dispatches.deinit();
         self.known_function_names.deinit();
@@ -8542,7 +8629,7 @@ pub const IrBuilder = struct {
         self.deep_release_owned_locals.clearRetainingCapacity();
         self.owned_transfer_locals.clearRetainingCapacity();
         self.param_backed_locals.clearRetainingCapacity();
-        self.rescue_unboxed_borrow_locals.clearRetainingCapacity();
+        self.borrowed_locals.clearRetainingCapacity();
         self.term_tuple_locals.clearRetainingCapacity();
         self.current_param_locals.clearRetainingCapacity();
         self.current_param_types = .empty;
@@ -8611,6 +8698,7 @@ pub const IrBuilder = struct {
         const single_clause = [_]hir_mod.Clause{clause.*};
         self.next_local = try self.computeMaxBindingLocalForClauses(single_clause[0..], clause.debug_span);
         try self.emitCanonicalParamLocals(params.items, null);
+        try self.emitCanonicalCaptureLocals(group.captures);
 
         // Atom-literal params (`:async`): static routing selected this clause
         // by TYPE, but the literal itself is a runtime refinement — an atom
@@ -8767,7 +8855,7 @@ pub const IrBuilder = struct {
     /// (`clearRetainingCapacity` on `known_local_types`, `local_hir_types`,
     /// `materialized_closure_locals`, `boxed_existential_locals`,
     /// `deep_release_owned_locals`, `owned_transfer_locals`, `param_backed_locals`,
-    /// `rescue_unboxed_borrow_locals`, `term_tuple_locals`, and resets the
+    /// `borrowed_locals`, `term_tuple_locals`, and resets the
     /// `current_param_*` lists). Those maps drive `computeLocalOwnership` /
     /// `snapshotProtocolBoxLocals` — which run at the ENCLOSING function's
     /// finalize. Without a save/restore, building a nested closure (e.g. an
@@ -8807,12 +8895,13 @@ pub const IrBuilder = struct {
         const saved_deep_release_owned_locals = self.deep_release_owned_locals;
         const saved_owned_transfer_locals = self.owned_transfer_locals;
         const saved_param_backed_locals = self.param_backed_locals;
-        const saved_rescue_unboxed_borrow_locals = self.rescue_unboxed_borrow_locals;
+        const saved_borrowed_locals = self.borrowed_locals;
         const saved_term_tuple_locals = self.term_tuple_locals;
         const saved_current_param_types = self.current_param_types;
         const saved_current_param_hir_types = self.current_param_hir_types;
         const saved_current_param_unique_owners = self.current_param_unique_owners;
         const saved_current_param_locals = self.current_param_locals;
+        const saved_current_capture_locals = self.current_capture_locals;
         self.current_instrs = .empty;
         self.known_local_types = std.AutoHashMap(LocalId, ZigType).init(self.allocator);
         self.local_hir_types = std.AutoHashMap(LocalId, hir_mod.TypeId).init(self.allocator);
@@ -8821,12 +8910,13 @@ pub const IrBuilder = struct {
         self.deep_release_owned_locals = .empty;
         self.owned_transfer_locals = .empty;
         self.param_backed_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
-        self.rescue_unboxed_borrow_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
+        self.borrowed_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
         self.term_tuple_locals = std.AutoHashMap(LocalId, ZigType).init(self.allocator);
         self.current_param_types = .empty;
         self.current_param_hir_types = .empty;
         self.current_param_unique_owners = .empty;
         self.current_param_locals = std.AutoHashMap(u32, LocalId).init(self.allocator);
+        self.current_capture_locals = .empty;
         defer {
             self.known_local_types.deinit();
             self.known_local_types = saved_known_local_types;
@@ -8842,8 +8932,8 @@ pub const IrBuilder = struct {
             self.owned_transfer_locals = saved_owned_transfer_locals;
             self.param_backed_locals.deinit();
             self.param_backed_locals = saved_param_backed_locals;
-            self.rescue_unboxed_borrow_locals.deinit();
-            self.rescue_unboxed_borrow_locals = saved_rescue_unboxed_borrow_locals;
+            self.borrowed_locals.deinit();
+            self.borrowed_locals = saved_borrowed_locals;
             self.term_tuple_locals.deinit();
             self.term_tuple_locals = saved_term_tuple_locals;
             self.current_param_types.deinit(self.allocator);
@@ -8854,6 +8944,8 @@ pub const IrBuilder = struct {
             self.current_param_unique_owners = saved_current_param_unique_owners;
             self.current_param_locals.deinit();
             self.current_param_locals = saved_current_param_locals;
+            self.current_capture_locals.deinit(self.allocator);
+            self.current_capture_locals = saved_current_capture_locals;
             // Restore the enclosing function's raise-effect context (see the
             // save above). In the defer so an error inside the nested build
             // cannot leave the outer context corrupted.
@@ -8907,7 +8999,7 @@ pub const IrBuilder = struct {
         self.deep_release_owned_locals.clearRetainingCapacity();
         self.owned_transfer_locals.clearRetainingCapacity();
         self.param_backed_locals.clearRetainingCapacity();
-        self.rescue_unboxed_borrow_locals.clearRetainingCapacity();
+        self.borrowed_locals.clearRetainingCapacity();
         self.term_tuple_locals.clearRetainingCapacity();
         self.current_param_locals.clearRetainingCapacity();
         self.current_param_types = .empty;
@@ -9041,6 +9133,11 @@ pub const IrBuilder = struct {
         // ZIR backend's tail_call lowering picks musttail (TCO-safe
         // signatures) vs loopification (byref) — see `rewriteTailCalls`
         // doc for the dispatch rationale.
+        self.closures_over_frame_values = try collectClosuresOverFrameValues(self.allocator, entry_instrs_owner.?, self, isArcManagedLocal);
+        defer {
+            self.closures_over_frame_values.deinit(self.allocator);
+            self.closures_over_frame_values = .empty;
+        }
         const rewritten_entry_instrs = try self.rewriteTailCalls(entry_instrs_owner.?, name_str, func_id, params.items, return_type);
         self.allocator.free(entry_instrs_owner.?);
         entry_instrs_owner = rewritten_entry_instrs;
@@ -9175,7 +9272,7 @@ pub const IrBuilder = struct {
             self.deep_release_owned_locals.clearRetainingCapacity();
             self.owned_transfer_locals.clearRetainingCapacity();
             self.param_backed_locals.clearRetainingCapacity();
-            self.rescue_unboxed_borrow_locals.clearRetainingCapacity();
+            self.borrowed_locals.clearRetainingCapacity();
             self.term_tuple_locals.clearRetainingCapacity();
             // `current_param_types` / `_hir_types` / `_unique_owners` still
             // describe this function's parameters, which the variant shares.
@@ -9676,7 +9773,7 @@ pub const IrBuilder = struct {
                         else
                             r.value.?;
                         const linear_self_call: ?SelfTailCall = if (call_slot > 0 and linear_expected_dest != null)
-                            selfTailCall(result.items[call_slot - 1], func_name, enclosing_function_id, linear_expected_dest.?)
+                            self.selfTailCall(result.items[call_slot - 1], func_name, enclosing_function_id, linear_expected_dest.?)
                         else
                             null;
                         if (linear_self_call) |self_call| {
@@ -9897,18 +9994,26 @@ pub const IrBuilder = struct {
     /// check alone, and rewriting a sibling-function call (e.g. `add_ten(0)`
     /// in a `case` arm of `compute`) into `tail_call name=compute` would
     /// recurse without end.
-    fn selfTailCall(instruction: Instruction, func_name: []const u8, enclosing_function_id: FunctionId, expected_dest: LocalId) ?SelfTailCall {
-        return switch (instruction) {
+    ///
+    /// Null too when an argument is a closure over values of this frame. A
+    /// tail call ends the frame, and the frame releases those values, before
+    /// the callee runs.
+    fn selfTailCall(self: *const IrBuilder, instruction: Instruction, func_name: []const u8, enclosing_function_id: FunctionId, expected_dest: LocalId) ?SelfTailCall {
+        const self_call: SelfTailCall = switch (instruction) {
             .call_named => |call| if (std.mem.eql(u8, call.name, func_name) and call.dest == expected_dest)
                 .{ .args = call.args, .name = call.name }
             else
-                null,
+                return null,
             .call_direct => |call| if (call.function == enclosing_function_id and call.dest == expected_dest)
                 .{ .args = call.args, .name = func_name }
             else
-                null,
-            else => null,
+                return null,
+            else => return null,
         };
+        for (self_call.args) |arg| {
+            if (self.closures_over_frame_values.contains(arg)) return null;
+        }
+        return self_call;
     }
 
     const TailCallRewrite = struct {
@@ -10023,7 +10128,7 @@ pub const IrBuilder = struct {
             return_value.?;
         if (expected_call_dest == null) return .{ .instrs = body, .rewritten = false };
 
-        const sh = selfTailCall(call_instr, func_name, enclosing_function_id, expected_call_dest.?) orelse
+        const sh = self.selfTailCall(call_instr, func_name, enclosing_function_id, expected_call_dest.?) orelse
             return .{ .instrs = body, .rewritten = false };
 
         // Phase E.8 orphan-share fix — see `rewriteTailCalls` for
@@ -10497,6 +10602,7 @@ pub const IrBuilder = struct {
             else => null,
         };
         try self.emitCanonicalParamLocals(params, sum_dispatch_param);
+        try self.emitCanonicalCaptureLocals(group.captures);
 
         if (dispatch == .single_clause) {
             // A single clause every argument matches — no dispatch needed.
@@ -14242,7 +14348,7 @@ pub const IrBuilder = struct {
         //     loaded the value by-value without transferring ownership (the
         //     box still owns the heap cell and deep-releases it at scope exit),
         //     so `e` gets NO retain here and NO scope-exit release — recorded
-        //     in `rescue_unboxed_borrow_locals` so `computeLocalOwnership`
+        //     in `borrowed_locals` so `computeLocalOwnership`
         //     forces `.borrowed`. The arm body's own operations create owners
         //     where needed (a field read retains the field; `raise e` re-boxes
         //     a copy), exactly as the struct-pattern path treats its borrowed
@@ -14271,7 +14377,7 @@ pub const IrBuilder = struct {
                 if (self.local_hir_types.get(concrete_local)) |ht| {
                     try self.local_hir_types.put(binding.local_index, ht);
                 }
-                try self.rescue_unboxed_borrow_locals.put(binding.local_index, {});
+                try self.borrowed_locals.put(binding.local_index, {});
             }
         } else {
             for (arm.bindings) |binding| {
@@ -14281,7 +14387,7 @@ pub const IrBuilder = struct {
                     // per-arm `release error_local` emitted below — so the
                     // binding must not schedule its own release, which would
                     // double-free the box. Recorded in
-                    // `rescue_unboxed_borrow_locals` so `computeLocalOwnership`
+                    // `borrowed_locals` so `computeLocalOwnership`
                     // forces `.borrowed`. `Error.method(e)` still dispatches
                     // through the box's vtable, and a `raise e` re-stashes the
                     // box (the box itself, owned by this landing pad) — the
@@ -14296,7 +14402,7 @@ pub const IrBuilder = struct {
                     if (self.local_hir_types.get(error_local)) |ht| {
                         try self.local_hir_types.put(binding.local_index, ht);
                     }
-                    try self.rescue_unboxed_borrow_locals.put(binding.local_index, {});
+                    try self.borrowed_locals.put(binding.local_index, {});
                 }
             }
         }
@@ -14646,7 +14752,7 @@ pub const IrBuilder = struct {
         // second, conflicting scope-exit deep-release of the same inner fields.
         // The arm body's own consumers create owners where needed (a
         // `field_get` retains the extracted field; `raise e` re-boxes a copy).
-        try self.rescue_unboxed_borrow_locals.put(unboxed_local, {});
+        try self.borrowed_locals.put(unboxed_local, {});
         return unboxed_local;
     }
 
@@ -18576,14 +18682,10 @@ pub const IrBuilder = struct {
                 out[index] = .trivial;
                 continue;
             }
-            // A rescue-arm binding aliasing an unboxed `Error` box inner
-            // (Phase 3.a Gap A) is a BORROW: the box owns the heap cell and
-            // deep-releases it at scope exit, so the alias gets no scope-exit
-            // release. Force `.borrowed` even though its concrete-error struct
-            // type is ARC-managed (it carries `message :: String` /
-            // `cause :: Option(Error)` fields) — classifying it `.owned` would
-            // double-walk those fields against the box's own drop.
-            if (self.rescue_unboxed_borrow_locals.contains(index)) {
+            // The value belongs to an owner elsewhere, which releases it. A
+            // release here -- the type of a rescued error or of a captured
+            // list is ARC-managed -- would be one too many.
+            if (self.borrowed_locals.contains(index)) {
                 out[index] = .borrowed;
                 continue;
             }
@@ -18911,6 +19013,40 @@ pub const IrBuilder = struct {
 
             try self.param_backed_locals.put(dest, {});
             try self.current_param_locals.put(@intCast(param_index), dest);
+        }
+    }
+
+    /// Emit one entry-local for each value the function captured.
+    ///
+    /// A captured value belongs to the closure's environment, which outlives
+    /// every call, so the entry-local is a borrow for the whole body
+    /// (`borrowed_locals`). Like a parameter's (`emitCanonicalParamLocals`) it
+    /// is the only read of the value: a reference to the captured variable is
+    /// an alias of it, and the ARC passes decide for each alias between a
+    /// borrow and a copy of its own.
+    fn emitCanonicalCaptureLocals(self: *IrBuilder, captures: []const hir_mod.Capture) !void {
+        self.current_capture_locals.clearRetainingCapacity();
+        try self.current_capture_locals.ensureUnusedCapacity(self.allocator, captures.len);
+
+        for (captures, 0..) |capture, capture_index| {
+            const dest = self.next_local;
+            self.next_local += 1;
+
+            try self.current_instrs.append(self.allocator, .{
+                .capture_get = .{ .dest = dest, .index = @intCast(capture_index) },
+            });
+
+            const capture_type = try typeIdToZigTypeWithStore(capture.type_id, self.type_store);
+            if (capture_type != .any) {
+                try self.known_local_types.put(dest, capture_type);
+            }
+            try self.local_hir_types.put(dest, capture.type_id);
+            try self.param_backed_locals.put(dest, {});
+            if (self.isArcManagedLocal(dest)) {
+                try self.borrowed_locals.put(dest, {});
+            }
+
+            self.current_capture_locals.appendAssumeCapacity(dest);
         }
     }
 
@@ -21611,13 +21747,8 @@ pub const IrBuilder = struct {
                 vt_owner = null;
             },
             .capture_get => |index| {
-                try self.current_instrs.append(self.allocator, .{
-                    .capture_get = .{ .dest = dest, .index = index },
-                });
-                const capture_zig_type = try typeIdToZigTypeWithStore(expr.type_id, self.type_store);
-                if (capture_zig_type != .any) {
-                    try self.known_local_types.put(dest, capture_zig_type);
-                }
+                if (index >= self.current_capture_locals.items.len) return error.MissingCaptureStorage;
+                try self.emitLocalGet(dest, self.current_capture_locals.items[index]);
             },
             .closure_create => |cc| {
                 var capture_locals: std.ArrayList(LocalId) = .empty;
@@ -21660,8 +21791,8 @@ pub const IrBuilder = struct {
 
     /// Lower a call argument that the callee borrows.
     ///
-    /// A simple local or parameter reference already names storage whose
-    /// lifetime covers the call. Passing that existing local preserves borrow
+    /// A simple local, parameter or capture reference already names storage
+    /// whose lifetime covers the call. Passing that existing local preserves borrow
     /// mode without manufacturing a retained `local_get` alias. More complex
     /// expressions still lower normally: their producer owns whatever
     /// temporary value the borrowed call observes.
@@ -21669,6 +21800,10 @@ pub const IrBuilder = struct {
         return switch (expr.kind) {
             .local_get => |local| local,
             .param_get => |index| self.current_param_locals.get(index) orelse try self.lowerExpr(expr),
+            .capture_get => |index| if (index < self.current_capture_locals.items.len)
+                self.current_capture_locals.items[index]
+            else
+                error.MissingCaptureStorage,
             else => try self.lowerExpr(expr),
         };
     }
@@ -24900,6 +25035,133 @@ test "IR repeated unique parameter references reuse canonical param local" {
         try std.testing.expect(saw_repeated_reference_alias);
     }
     try std.testing.expect(saw_target);
+}
+
+test "IR a closure reads each captured value once, at its entry, and only borrows it" {
+    // A captured value belongs to the closure's environment, which outlives
+    // every call. Like a parameter it is read once, and every reference is an
+    // alias of that one local, so that the ownership passes give the alias
+    // what its use needs: a borrow, or a copy of its own.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn use(h :: Handle) -> Handle { h }
+        \\
+        \\  pub fn run(h :: Handle, number :: i64) -> Handle {
+        \\    kept = h
+        \\    reader = fn(more :: i64) -> Handle {
+        \\      case more > number {
+        \\        true -> Test.use(kept)
+        \\        false -> kept
+        \\      }
+        \\    }
+        \\    reader(1)
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const closure = for (program.functions) |*function| {
+        if (function.captures.len > 0) break function;
+    } else return error.MissingClosure;
+    try std.testing.expectEqual(@as(usize, 2), closure.captures.len);
+
+    const Reads = struct {
+        capture_reads: [2]usize = .{ 0, 0 },
+        capture_locals: [2]LocalId = .{ 0, 0 },
+        alias_counts: [2]usize = .{ 0, 0 },
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            switch (instruction.*) {
+                .capture_get => |capture_get| {
+                    self.capture_reads[capture_get.index] += 1;
+                    self.capture_locals[capture_get.index] = capture_get.dest;
+                },
+                .local_get => |local_get| for (self.capture_locals, 0..) |capture_local, index| {
+                    if (self.capture_reads[index] > 0 and local_get.source == capture_local) self.alias_counts[index] += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    var reads = Reads{};
+    try forEachInstruction(alloc, closure, &reads, Reads.visit);
+
+    try std.testing.expectEqual([2]usize{ 1, 1 }, reads.capture_reads);
+    var borrowed: usize = 0;
+    var trivial: usize = 0;
+    for (closure.captures, reads.capture_locals, reads.alias_counts) |capture, capture_local, alias_count| {
+        switch (closure.local_ownership[capture_local]) {
+            .borrowed => {
+                borrowed += 1;
+                try std.testing.expectEqual(@as(usize, 2), alias_count);
+            },
+            .trivial => {
+                trivial += 1;
+                try std.testing.expectEqual(ZigType.i64, capture.type_expr);
+                try std.testing.expectEqual(@as(usize, 1), alias_count);
+            },
+            .owned => return error.CapturedValueOwnedByTheCall,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), borrowed);
+    try std.testing.expectEqual(@as(usize, 1), trivial);
+}
+
+test "IR a self-call that passes a closure over this frame's values is no tail call" {
+    // The closure's environment holds `kept`, which this frame releases when
+    // it ends. A tail call ends the frame before the callee runs.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn over_handle(callback :: fn(i64) -> Handle, _h :: Handle, 0 :: i64) -> Handle {
+        \\    callback(1)
+        \\  }
+        \\
+        \\  pub fn over_handle(_callback :: fn(i64) -> Handle, h :: Handle, times :: i64) -> Handle {
+        \\    kept = h
+        \\    over_handle(fn(_number :: i64) -> Handle { kept }, h, times - 1)
+        \\  }
+        \\
+        \\  pub fn over_number(callback :: fn(i64) -> i64, 0 :: i64) -> i64 {
+        \\    callback(1)
+        \\  }
+        \\
+        \\  pub fn over_number(_callback :: fn(i64) -> i64, times :: i64) -> i64 {
+        \\    over_number(fn(number :: i64) -> i64 { number + times }, times - 1)
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var checked: usize = 0;
+    for (program.functions) |*function| {
+        if (std.mem.indexOf(u8, function.name, "over__handle") != null and function.captures.len == 0) {
+            try std.testing.expect(!bodyContainsTailCall(function.body));
+            checked += 1;
+        } else if (std.mem.indexOf(u8, function.name, "over__number") != null and function.captures.len == 0) {
+            // Its environment holds a number and nothing of the frame's.
+            try std.testing.expect(bodyContainsTailCall(function.body));
+            checked += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), checked);
 }
 
 test "IR local_get of non-ARC source does NOT emit retain" {

@@ -89,6 +89,9 @@ const uniqueness_signature = @import("uniqueness_signature.zig");
 //       do not carry a +1 reference to transfer, and treating them as
 //       consumable lets aggregate-store rewrites park dangling
 //       pointers while the real owner is still released later.
+//   V12. `.capture_get`'s local MUST NOT be `.owned`. The value belongs to
+//       the closure's environment, which outlives every call; a call that
+//       owned it would release it when it returns.
 //
 // On any violation, `verify` emits a Swift-OSSA-style diagnostic
 // via `std.log.err` and returns `error.ArcInvariantViolation`. The
@@ -345,14 +348,14 @@ fn verifyTailCallRewritability(
         // an unrewritten self-recursive tail-position call.
         switch (branch) {
             .if_expr => |ie| {
-                try verifyArmTailCallRewritten(function, struct_index, ie.then_instrs, ie.then_result);
-                try verifyArmTailCallRewritten(function, struct_index, ie.else_instrs, ie.else_result);
+                try verifyArmTailCallRewritten(ctx, struct_index, ie.then_instrs, ie.then_result);
+                try verifyArmTailCallRewritten(ctx, struct_index, ie.else_instrs, ie.else_result);
             },
             .switch_literal => |sl| {
                 for (sl.cases) |case| {
-                    try verifyArmTailCallRewritten(function, struct_index, case.body_instrs, case.result);
+                    try verifyArmTailCallRewritten(ctx, struct_index, case.body_instrs, case.result);
                 }
-                try verifyArmTailCallRewritten(function, struct_index, sl.default_instrs, sl.default_result);
+                try verifyArmTailCallRewritten(ctx, struct_index, sl.default_instrs, sl.default_result);
             },
             .case_block => |cb| {
                 // Phase E.7c: descend the decision tree (`pre_instrs`,
@@ -362,11 +365,11 @@ fn verifyTailCallRewritability(
                 // residual self-recursive `call_named` producing a
                 // leaf's value must have been collapsed to `tail_call`
                 // by `tryRewriteTailThroughBranch`'s `.case_block` arm.
-                try verifyCaseBreakLeavesTailCallRewritten(function, struct_index, cb.pre_instrs);
+                try verifyCaseBreakLeavesTailCallRewritten(ctx, struct_index, cb.pre_instrs);
                 for (cb.arms) |arm| {
-                    try verifyArmTailCallRewritten(function, struct_index, arm.body_instrs, arm.result);
+                    try verifyArmTailCallRewritten(ctx, struct_index, arm.body_instrs, arm.result);
                 }
-                try verifyArmTailCallRewritten(function, struct_index, cb.default_instrs, cb.default_result);
+                try verifyArmTailCallRewritten(ctx, struct_index, cb.default_instrs, cb.default_result);
             },
             else => unreachable,
         }
@@ -397,7 +400,7 @@ fn verifyTailCallRewritability(
 /// exactly as it is for the `if_expr` / `switch_literal` structural
 /// check.
 fn verifyCaseBreakLeavesTailCallRewritten(
-    function: *const ir.Function,
+    ctx: *VerifyContext,
     enclosing_branch_index: usize,
     stream: []const ir.Instruction,
 ) VerifyError!void {
@@ -405,7 +408,7 @@ fn verifyCaseBreakLeavesTailCallRewritten(
     // leaves inside them.
     for (stream) |instr| {
         if (instr == .guard_block) {
-            try verifyCaseBreakLeavesTailCallRewritten(function, enclosing_branch_index, instr.guard_block.body);
+            try verifyCaseBreakLeavesTailCallRewritten(ctx, enclosing_branch_index, instr.guard_block.body);
         }
     }
 
@@ -420,8 +423,9 @@ fn verifyCaseBreakLeavesTailCallRewritten(
     for (leaf_body, 0..) |instr, instr_index| {
         switch (instr) {
             .call_named => |cn| {
-                if (cn.dest == leaf_value and std.mem.eql(u8, cn.name, function.name)) {
-                    emitStructuralTailCallDiagnostic(function, enclosing_branch_index, instr_index);
+                if (cn.dest == leaf_value and std.mem.eql(u8, cn.name, ctx.function.name)) {
+                    if (try passesClosureOverFrameValues(ctx, cn.args)) continue;
+                    emitStructuralTailCallDiagnostic(ctx.function, enclosing_branch_index, instr_index);
                     return error.ArcInvariantViolation;
                 }
             },
@@ -641,7 +645,7 @@ fn emitV7Diagnostic(
 /// did not) fire on this arm; deep recursion through this code path
 /// will blow the stack at runtime.
 fn verifyArmTailCallRewritten(
-    function: *const ir.Function,
+    ctx: *VerifyContext,
     enclosing_branch_index: usize,
     body: []const ir.Instruction,
     arm_result: ?ir.LocalId,
@@ -655,16 +659,36 @@ fn verifyArmTailCallRewritten(
     switch (candidate) {
         .call_named => |cn| {
             if (cn.dest != expected_dest) return;
-            if (!std.mem.eql(u8, cn.name, function.name)) return;
+            if (!std.mem.eql(u8, cn.name, ctx.function.name)) return;
+            if (try passesClosureOverFrameValues(ctx, cn.args)) return;
             // V6 structural violation: the arm's tail is a self-
             // recursive call_named whose result is the arm's merge
             // value, but the rewriter did not collapse it into a
             // tail_call. Diagnose with enough context to localise.
-            emitStructuralTailCallDiagnostic(function, enclosing_branch_index, probe - 1);
+            emitStructuralTailCallDiagnostic(ctx.function, enclosing_branch_index, probe - 1);
             return error.ArcInvariantViolation;
         },
         else => return,
     }
+}
+
+/// Whether `args` hand a closure over values of the function's own frame to a
+/// self-call. That call is no tail call although it stands in tail position
+/// (`IrBuilder.selfTailCall`): the frame has to live until the callee is done
+/// with the closure.
+fn passesClosureOverFrameValues(ctx: *VerifyContext, args: []const ir.LocalId) VerifyError!bool {
+    for (ctx.function.body) |block| {
+        var closures = try ir.collectClosuresOverFrameValues(ctx.allocator, block.instructions, ctx.function, localNeedsRelease);
+        defer closures.deinit(ctx.allocator);
+        for (args) |arg| {
+            if (closures.contains(arg)) return true;
+        }
+    }
+    return false;
+}
+
+fn localNeedsRelease(function: *const ir.Function, local: ir.LocalId) bool {
+    return ownershipOf(function, local) != .trivial;
 }
 
 /// Emit a V6 diagnostic for the structural shape — a self-recursive
@@ -998,6 +1022,22 @@ fn verifyInstruction(
                     );
                     return error.ArcInvariantViolation;
                 }
+            }
+        },
+
+        // V12: a captured value belongs to the closure's environment, which
+        // outlives the call. Drop insertion releases an `.owned` local at
+        // every exit of the body, so once per call.
+        .capture_get => |cg| {
+            if (ownershipOf(function, cg.dest) == .owned) {
+                emitDiagnostic(
+                    function,
+                    "V12",
+                    "a captured value belongs to the closure's environment; the call must not own it",
+                    cg.dest,
+                    "capture_get",
+                );
+                return error.ArcInvariantViolation;
             }
         },
 
@@ -1647,6 +1687,41 @@ test "arc_verifier: rejects release of trivial local (V2)" {
 
     const result = verifyFunctionStandalone(allocator, &function);
     try testing.expectError(error.ArcInvariantViolation, result);
+}
+
+test "arc_verifier: rejects a captured value that the call owns (V12)" {
+    // V12: the environment owns a captured value for every call of the
+    // closure. An `.owned` local for it is released at each exit of the body,
+    // once per call.
+    const allocator = testing.allocator;
+    const instrs = [_]ir.Instruction{
+        .{ .capture_get = .{ .dest = 0, .index = 0 } },
+    };
+    const classes = [_]struct { class: ir.OwnershipClass, accepted: bool }{
+        .{ .class = .owned, .accepted = false },
+        .{ .class = .borrowed, .accepted = true },
+        .{ .class = .trivial, .accepted = true },
+    };
+    for (classes) |expected| {
+        var guard = SuppressDiagnostics.init();
+        defer guard.deinit();
+        var function = try buildTestFunction(
+            allocator,
+            "test_v12",
+            &instrs,
+            &.{expected.class},
+            &.{},
+            .trivial,
+        );
+        defer freeTestFunction(allocator, &function);
+
+        const result = verifyFunctionStandalone(allocator, &function);
+        if (expected.accepted) {
+            try result;
+        } else {
+            try testing.expectError(error.ArcInvariantViolation, result);
+        }
+    }
 }
 
 test "arc_verifier: rejects release of borrowed-convention parameter (V4)" {

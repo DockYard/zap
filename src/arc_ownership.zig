@@ -107,12 +107,14 @@ pub fn classifyAndNormalize(
 /// Side tables for the borrow-through-self-tail-arg classification
 /// (see `shouldBorrowThroughSelfTailArg`).
 ///
-///   * `borrowed_param_locals` — locals produced by a `param_get` of a
-///     parameter slot whose convention is `.borrowed`. These are the
+///   * `outer_value_locals` — locals produced by a `param_get` of a
+///     parameter slot whose convention is `.borrowed`, or by the
+///     `capture_get` of a counted value. These are the
 ///     only sources whose underlying object is guaranteed to outlive
 ///     the function's entire self-tail-recursion chain: the current
 ///     frame never owned the value, so its owner is a NON-tail
-///     ancestor frame that persists across every tail jump.
+///     ancestor frame, or the environment of the closure, and either
+///     persists across every tail jump.
 ///   * `self_tail_borrowed_args` — locals used as a `tail_call`
 ///     argument to THIS function in a slot whose param convention is
 ///     `.borrowed`. The callee borrows the slot (it never releases
@@ -144,7 +146,7 @@ pub fn classifyAndNormalize(
 ///     borrowed view of its payload: it owns nothing, so its operand is
 ///     the borrow itself and no drop releases it.
 const SelfTailBorrowThroughInfo = struct {
-    borrowed_param_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+    outer_value_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
     self_tail_borrowed_args: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
     field_get_objects: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
     alias_sources: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
@@ -154,7 +156,7 @@ const SelfTailBorrowThroughInfo = struct {
     borrowed_unions: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
 
     fn deinit(self: *SelfTailBorrowThroughInfo, allocator: std.mem.Allocator) void {
-        self.borrowed_param_locals.deinit(allocator);
+        self.outer_value_locals.deinit(allocator);
         self.self_tail_borrowed_args.deinit(allocator);
         self.field_get_objects.deinit(allocator);
         self.alias_sources.deinit(allocator);
@@ -177,7 +179,16 @@ const SelfTailBorrowThroughCollector = struct {
                 if (pg.index < self.function.param_conventions.len and
                     self.function.param_conventions[pg.index] == .borrowed)
                 {
-                    self.info.borrowed_param_locals.put(self.allocator, pg.dest, {}) catch {
+                    self.info.outer_value_locals.put(self.allocator, pg.dest, {}) catch {
+                        self.oom = true;
+                    };
+                }
+            },
+            .capture_get => |cg| {
+                if (cg.dest < self.function.local_ownership.len and
+                    self.function.local_ownership[cg.dest] == .borrowed)
+                {
+                    self.info.outer_value_locals.put(self.allocator, cg.dest, {}) catch {
                         self.oom = true;
                     };
                 }
@@ -306,7 +317,7 @@ fn resolveSelfTailBorrowedProjections(
         chain_aliases.clearRetainingCapacity();
         var link = wrapped_payload orelse argument;
         const rooted = while (true) {
-            if (info.borrowed_param_locals.contains(link)) break true;
+            if (info.outer_value_locals.contains(link)) break true;
             if (summary.get(link).total_use_count != 1) break false;
             if (info.field_get_objects.get(link)) |object| {
                 try chain_projections.append(allocator, link);
@@ -327,7 +338,8 @@ fn resolveSelfTailBorrowedProjections(
 ///
 /// True when `dest`'s ONLY use is a `tail_call` argument to the
 /// function itself in a `.borrowed` parameter slot, and `source` is a
-/// `.borrowed` parameter local of the current function. The correct
+/// `.borrowed` parameter local of the current function or the local of
+/// a value that the closure captured. The correct
 /// lowering is a plain `borrow_value` — no retain:
 ///
 ///   * The callee (this same function) treats the slot as borrowed and
@@ -335,9 +347,11 @@ fn resolveSelfTailBorrowedProjections(
 ///     retained temporary (`copy_value` + persistent retain, the
 ///     fallback lowering) has NO possible balancing release site. It
 ///     leaks one reference per recursion step.
-///   * The borrow is sound: the source is a borrowed PARAMETER, so the
+///   * The borrow is sound: the source is a borrowed PARAMETER or a
+///     captured value, so the
 ///     current frame never owned the object — its owning reference is
-///     held by a non-tail ancestor frame (or by a previously
+///     held by a non-tail ancestor frame, by the closure's environment
+///     (or by a previously
 ///     manufactured independent owner) that outlives the entire tail
 ///     chain. Frame-internal borrows (locals refined to `.borrowed` by
 ///     `shouldBorrow`) are deliberately excluded: their owner's
@@ -356,7 +370,7 @@ fn shouldBorrowThroughSelfTailArg(
 ) bool {
     if (info.borrowed_chain_aliases.contains(dest)) return true;
     if (!info.self_tail_borrowed_args.contains(dest)) return false;
-    if (!info.borrowed_param_locals.contains(source)) return false;
+    if (!info.outer_value_locals.contains(source)) return false;
     const dest_counts = summary.get(dest);
     if (dest_counts.total_use_count != 1) return false;
     if (dest_counts.tail_call_arg_use_count != 1) return false;

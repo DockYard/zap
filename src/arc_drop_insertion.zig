@@ -1360,10 +1360,9 @@ pub fn insertScopeExitDrops(
 // `protocol_box_retain` borrow which is what the `protocol_dispatch` call
 // actually consumes. `last_use_map[L]` is therefore the `copy_value`, BEFORE
 // the call — freeing there would use-after-free the borrow. So the last use
-// is computed over L's FORWARD ALIAS CLOSURE (every local derived from L via
-// `copy_value`/`borrow_value`/`local_get`/`move_value`/`share_value`,
-// transitively): the drop lands after the last instruction that reads any
-// alias.
+// is computed over L's FORWARD ALIAS CLOSURE (every other name of L's value and
+// every closure that captured it, transitively): the drop lands after the last
+// instruction that reads any alias.
 //
 // Scope: the relocation is applied only within the top-level block stream
 // (where scope-exit drops live and where the failing straight-line
@@ -1580,10 +1579,11 @@ fn localIsEmbeddedOrShared(region: []const ir.Instruction, local: ir.LocalId) bo
 }
 
 /// Grow `closure` by one forward alias pass over `instr` and every NESTED
-/// sub-stream it hosts: any ownership-neutral copy
-/// (`copy_value`/`borrow_value`/`local_get`/`move_value`/`share_value`) whose
-/// SOURCE is already in the closure adds its DEST. Walks all child streams via
-/// the canonical child-stream enumerator so an alias created
+/// sub-stream it hosts: an instruction that gives a value of the closure
+/// another name (`ir.aliasEdge`) adds that name. So does a `make_closure` that
+/// captures such a value: it lends the value to the new closure's environment,
+/// and the body reads it whenever the closure is called. Walks all child
+/// streams via the canonical child-stream enumerator so an alias created
 /// inside a branch/case arm (e.g. a `copy_value` of the box in an `if`
 /// then-arm) is tracked — closing the gap that made `lastUseInPreDropRegion`
 /// top-level-only (audit arc-drop-verify--02). Sets `changed` true when it
@@ -1600,21 +1600,19 @@ fn growAliasClosureThroughInstruction(
         changed: *bool,
 
         fn visit(ctx: *@This(), current: *const ir.Instruction) error{OutOfMemory}!ExplicitWalkControl {
-            const alias: ?struct { src: ir.LocalId, dest: ir.LocalId } = switch (current.*) {
-                .copy_value => |x| .{ .src = x.source, .dest = x.dest },
-                .borrow_value => |x| .{ .src = x.source, .dest = x.dest },
-                .local_get => |x| .{ .src = x.source, .dest = x.dest },
-                .move_value => |x| .{ .src = x.source, .dest = x.dest },
-                .share_value => |x| .{ .src = x.source, .dest = x.dest },
-                else => null,
-            };
-            if (alias) |a| {
-                if (ctx.closure.contains(a.src) and !ctx.closure.contains(a.dest)) {
-                    try ctx.closure.put(ctx.allocator, a.dest, {});
-                    ctx.changed.* = true;
-                }
+            if (current.* == .make_closure) {
+                const make_closure = current.make_closure;
+                for (make_closure.captures) |capture| try ctx.follow(.{ .dest = make_closure.dest, .source = capture });
+            } else if (ir.aliasEdge(current.*)) |alias| {
+                try ctx.follow(alias);
             }
             return .keep_walking;
+        }
+
+        fn follow(ctx: *@This(), alias: ir.AliasEdge) error{OutOfMemory}!void {
+            if (!ctx.closure.contains(alias.source) or ctx.closure.contains(alias.dest)) return;
+            try ctx.closure.put(ctx.allocator, alias.dest, {});
+            ctx.changed.* = true;
         }
     };
 
@@ -1668,8 +1666,8 @@ fn instructionOrChildrenUseClosure(
 /// `null` when no use exists in this region (the local is unused before the
 /// drop run).
 ///
-/// The forward alias closure follows ownership-neutral copies
-/// (`copy_value`/`borrow_value`/`local_get`/`move_value`/`share_value`): a
+/// The forward alias closure follows every new name of the value and the
+/// closures that captured it (`growAliasClosureThroughInstruction`): a
 /// box parked in `add5` is read only by a `copy_value` whose result feeds the
 /// dispatch call, so the box's effective extent is that of the copy.
 ///
@@ -4546,6 +4544,119 @@ test "arc-drop-verify--02: protocol_box_drop is NOT relocated above an if_expr t
     try std.testing.expect(drop_index != null);
     // The box's drop must NOT be relocated above the branch that uses it.
     try std.testing.expect(drop_index.? > if_index.?);
+}
+
+test "arc_drop_insertion: a closure's body releases no captured value" {
+    // The closure's environment owns `kept` for all its calls. The body uses
+    // it in every way that needs an owner -- it returns it, and hands it to a
+    // function -- and each of those has to take a copy.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn use(h :: Handle) -> Handle { h }
+        \\
+        \\  pub fn run(h :: Handle) -> Handle {
+        \\    kept = h
+        \\    reader = fn(again :: Bool) -> Handle {
+        \\      case again {
+        \\        true -> Test.use(kept)
+        \\        false -> kept
+        \\      }
+        \\    }
+        \\    reader(true)
+        \\  }
+        \\}
+    ;
+    var suite = try DropTestSuite.init(std.testing.allocator, source);
+    defer suite.deinit();
+
+    const closure = for (suite.ir_program.functions, 0..) |_, index| {
+        const function: *ir.Function = @constCast(&suite.ir_program.functions[index]);
+        if (function.captures.len > 0) break function;
+    } else return error.MissingClosure;
+
+    const arc_ownership = @import("arc_ownership.zig");
+    {
+        var ownership = try arc_liveness.computeArcOwnership(std.testing.allocator, closure, suite.typeStore(), arc_liveness.defaultArcManagedTypeId);
+        defer ownership.deinit(std.testing.allocator);
+        try arc_ownership.classifyAndNormalize(suite.irAllocator(), closure, &ownership, suite.typeStore());
+    }
+    {
+        var ownership = try arc_liveness.computeArcOwnership(std.testing.allocator, closure, suite.typeStore(), arc_liveness.defaultArcManagedTypeId);
+        defer ownership.deinit(std.testing.allocator);
+        try insertScopeExitDrops(suite.irAllocator(), closure, &ownership);
+    }
+
+    // The locals that hold the environment's own value: the capture and every
+    // borrow of it.
+    const Captures = struct {
+        locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+        copies: usize = 0,
+        failed: bool = false,
+
+        fn visit(self: *@This(), instr: *const ir.Instruction) void {
+            switch (instr.*) {
+                .capture_get => |capture_get| self.put(capture_get.dest),
+                .borrow_value => |borrow_value| if (self.locals.contains(borrow_value.source)) self.put(borrow_value.dest),
+                .copy_value => |copy_value| if (self.locals.contains(copy_value.source)) {
+                    self.copies += 1;
+                },
+                else => {},
+            }
+        }
+
+        fn put(self: *@This(), local: ir.LocalId) void {
+            self.locals.put(std.testing.allocator, local, {}) catch {
+                self.failed = true;
+            };
+        }
+    };
+    var captures = Captures{};
+    defer captures.locals.deinit(std.testing.allocator);
+    try ir.forEachInstruction(std.testing.allocator, closure, &captures, Captures.visit);
+    try std.testing.expect(!captures.failed);
+    try std.testing.expect(captures.locals.count() > 0);
+    // The returned capture is a copy of the environment's value.
+    try std.testing.expect(captures.copies > 0);
+
+    var released = try collectReleaseLocals(std.testing.allocator, closure);
+    defer released.deinit(std.testing.allocator);
+    var captured = captures.locals.keyIterator();
+    while (captured.next()) |local| try std.testing.expect(!released.contains(local.*));
+}
+
+test "arc_drop_insertion: a captured box is dropped after the last use of the closure that reads it" {
+    // `make_closure` puts the box into the closure's environment without
+    // taking it over. The body reads the box whenever the closure is called,
+    // so under an individual-no-refcount manager the drop belongs after the
+    // last use of the closure, not after the closure is made.
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    // Locals: 0 = the box, 1 = the closure, 2 = the closure under its name,
+    // 3 and 4 = the results of two calls that take the closure.
+    const stream = try arena.alloc(ir.Instruction, 7);
+    stream[0] = .{ .make_closure = .{ .dest = 1, .function = 7, .captures = &.{0} } };
+    stream[1] = .{ .local_set = .{ .dest = 2, .value = 1 } };
+    stream[2] = .{ .call_direct = .{ .dest = 3, .function = 8, .args = &.{2}, .arg_modes = &.{.share} } };
+    stream[3] = .{ .call_direct = .{ .dest = 4, .function = 8, .args = &.{2}, .arg_modes = &.{.share} } };
+    stream[4] = .{ .const_int = .{ .dest = 5, .value = 0 } };
+    stream[5] = .{ .release = .{ .value = 0, .kind = .protocol_box_drop, .protocol_name = "Labelled" } };
+    stream[6] = .{ .ret = .{ .value = 5 } };
+
+    const final_stream = (try relocateDropsInTopLevelStream(arena, stream)) orelse stream;
+    var last_call: usize = 0;
+    var drop_index: ?usize = null;
+    for (final_stream, 0..) |instr, index| {
+        switch (instr) {
+            .call_direct => last_call = index,
+            .release => drop_index = index,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(last_call + 1, drop_index orelse return error.MissingDrop);
 }
 
 test "arc-drop-verify--02: protocol_box_drop IS still relocated to a top-level last use when no branch uses the box" {
