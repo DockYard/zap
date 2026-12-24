@@ -6562,7 +6562,7 @@ const MessageBlobReader = struct {
     /// sender's or receiver's model — the ONE payload whose adoption is the
     /// same for every receiver model — so this single routing serves the whole
     /// stub matrix. String slices carry no ARC header and are a release no-op
-    /// (`releaseElementShape` skips slices), so there is no per-cell free to
+    /// (`releaseElement` skips slices), so there is no per-cell free to
     /// match: the wholesale receiver teardown reclaims them. With the gate OFF
     /// (host tests, non-concurrent binaries) the bytes stay in `runtime_arena`
     /// exactly as before — the comptime branch keeps the zero-cost guarantee.
@@ -12764,13 +12764,17 @@ pub const ArcRuntime = struct {
     /// VALUE that owns an ARC child both arrive at these entry points as
     /// the aggregate value itself; neither is a slab cell.
     ///
+    /// So does a value that may be nil: `?Tree`, or `??*const List(T)` for a
+    /// list or nil.
+    ///
     /// Inline-header ARC types (`Map(K,V)`, `List(T)`) are excluded
-    /// because the ABI always passes them BY POINTER (`?*const Map`),
-    /// which `@typeInfo` reports as `.pointer` / `.optional`, not
-    /// `.@"struct"`. They keep the existing slab/inline-header path.
+    /// because the ABI always passes them BY POINTER (`?*const Map`):
+    /// an optional of a pointer is a cell that may be empty. They keep
+    /// the existing slab/inline-header path.
     fn isByValueAggregate(comptime T: type) bool {
         return switch (@typeInfo(T)) {
             .@"struct", .@"union" => true,
+            .optional => |optional_info| @typeInfo(optional_info.child) != .pointer,
             else => false,
         };
     }
@@ -16440,7 +16444,7 @@ pub fn List(comptime T: type) type {
             var i: u32 = 0;
             while (i < view.len) : (i += 1) {
                 const callback_result = call1WithOwnedElement(callback, view.slotAtConst(i).*);
-                releaseElementShape(@TypeOf(callback_result), callback_result, std.heap.c_allocator);
+                ArcRuntime.releaseChildrenAny(@TypeOf(callback_result), std.heap.c_allocator, callback_result);
             }
             return vec;
         }
@@ -16905,11 +16909,11 @@ pub fn List(comptime T: type) type {
         // -------------------------------------------------------------------
 
         inline fn releaseElement(value: T, allocator: std.mem.Allocator) void {
-            releaseElementShape(T, value, allocator);
+            ArcRuntime.releaseChildrenAny(T, allocator, value);
         }
 
         inline fn retainElement(value: T) void {
-            retainElementShape(T, value);
+            ArcRuntime.retainChildrenAny(T, value);
         }
 
         /// Produce an INDEPENDENTLY-OWNED copy of `value` for a new owner
@@ -16974,53 +16978,6 @@ pub fn List(comptime T: type) type {
 
         inline fn call2WithOwnedElements(callback: anytype, left: T, right: T) CallableReturn(@TypeOf(callback)) {
             return call2(callback, ownElement(left), ownElement(right));
-        }
-
-        fn releaseElementShape(comptime ElemT: type, value: ElemT, allocator: std.mem.Allocator) void {
-            // The heterogeneous `Term` carrier is a `union(enum)` that owns ARC
-            // children via its `.list`/`.map` box vtables; route it through the
-            // generic deep-walk (whose `isTerm` arm dispatches the vtable
-            // release). Scoped to `Term` so non-Term element types keep their
-            // existing shape-walk behaviour.
-            if (comptime ArcRuntime.isTerm(ElemT)) {
-                ArcRuntime.releaseChildrenAny(ElemT, allocator, value);
-                return;
-            }
-            switch (@typeInfo(ElemT)) {
-                .optional => |opt| {
-                    if (value) |inner| releaseElementShape(opt.child, inner, allocator);
-                },
-                .pointer => |p| {
-                    if (comptime ArcRuntime.isArcDispatchPointer(ElemT)) {
-                        ArcRuntime.releaseArcAny(p.child, allocator, @constCast(value));
-                    }
-                },
-                .@"struct" => {
-                    ArcRuntime.releaseChildrenAny(ElemT, allocator, value);
-                },
-                else => {},
-            }
-        }
-
-        fn retainElementShape(comptime ElemT: type, value: ElemT) void {
-            if (comptime ArcRuntime.isTerm(ElemT)) {
-                ArcRuntime.retainChildrenAny(ElemT, value);
-                return;
-            }
-            switch (@typeInfo(ElemT)) {
-                .optional => |opt| {
-                    if (value) |inner| retainElementShape(opt.child, inner);
-                },
-                .pointer => |p| {
-                    if (comptime ArcRuntime.isArcDispatchPointer(ElemT)) {
-                        ArcRuntime.retainAnyPersistent(@as(*const p.child, @constCast(value)));
-                    }
-                },
-                .@"struct" => {
-                    ArcRuntime.retainChildrenAny(ElemT, value);
-                },
-                else => {},
-            }
         }
     };
 }
@@ -26226,19 +26183,19 @@ pub fn Map(comptime K: type, comptime V: type) type {
         // -------------------------------------------------------------------
 
         inline fn releaseEntryKey(key: K, allocator: std.mem.Allocator) void {
-            releaseAnyShape(K, key, allocator);
+            ArcRuntime.releaseChildrenAny(K, allocator, key);
         }
 
         inline fn releaseEntryValue(value: V, allocator: std.mem.Allocator) void {
-            releaseAnyShape(V, value, allocator);
+            ArcRuntime.releaseChildrenAny(V, allocator, value);
         }
 
         inline fn retainEntryKey(key: K) void {
-            retainAnyShape(K, key);
+            ArcRuntime.retainChildrenAny(K, key);
         }
 
         inline fn retainEntryValue(value: V) void {
-            retainAnyShape(V, value);
+            ArcRuntime.retainChildrenAny(V, value);
         }
 
         /// Produce an INDEPENDENTLY-OWNED copy of an extracted map VALUE for a
@@ -26300,52 +26257,6 @@ pub fn Map(comptime K: type, comptime V: type) type {
             }
             retainEntryValue(value);
             return value;
-        }
-
-        fn releaseAnyShape(comptime T: type, value: T, allocator: std.mem.Allocator) void {
-            // Route the `Term` carrier (a `union(enum)` that owns ARC children
-            // via its `.list`/`.map` box vtables) through the generic deep-walk,
-            // whose `isTerm` arm dispatches the box vtable release. Scoped to
-            // `Term` so non-Term value types keep their existing shape walk.
-            if (comptime ArcRuntime.isTerm(T)) {
-                ArcRuntime.releaseChildrenAny(T, allocator, value);
-                return;
-            }
-            switch (@typeInfo(T)) {
-                .optional => |opt| {
-                    if (value) |inner| releaseAnyShape(opt.child, inner, allocator);
-                },
-                .pointer => |p| {
-                    if (comptime ArcRuntime.isArcDispatchPointer(T)) {
-                        ArcRuntime.releaseArcAny(p.child, allocator, @constCast(value));
-                    }
-                },
-                .@"struct" => {
-                    ArcRuntime.releaseChildrenAny(T, allocator, value);
-                },
-                else => {},
-            }
-        }
-
-        fn retainAnyShape(comptime T: type, value: T) void {
-            if (comptime ArcRuntime.isTerm(T)) {
-                ArcRuntime.retainChildrenAny(T, value);
-                return;
-            }
-            switch (@typeInfo(T)) {
-                .optional => |opt| {
-                    if (value) |inner| retainAnyShape(opt.child, inner);
-                },
-                .pointer => |p| {
-                    if (comptime ArcRuntime.isArcDispatchPointer(T)) {
-                        ArcRuntime.retainAnyPersistent(@as(*const p.child, @constCast(value)));
-                    }
-                },
-                .@"struct" => {
-                    ArcRuntime.retainChildrenAny(T, value);
-                },
-                else => {},
-            }
         }
 
         // -------------------------------------------------------------------
