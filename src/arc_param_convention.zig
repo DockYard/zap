@@ -181,7 +181,9 @@ fn collectChildStreams(
 /// `arc_drop_insertion` and `arc_liveness.writeBackConsumeModes`.
 const MutableConventions = []ir.ParamConvention;
 
-/// Run the inference pass across every function in `program`.
+/// Run the inference pass across every function in `program`, which has to be
+/// the whole program: who owns a slot depends on all callers of the function
+/// and on whether anything takes it as a value.
 ///
 /// `ownerships` provides per-function `ArcOwnership` (the output of
 /// `arc_liveness.runProgramArcOwnership`). The inference reads
@@ -204,17 +206,6 @@ pub fn inferConventions(
     ownerships: *arc_liveness.ProgramArcOwnership,
     type_store: *const types_mod.TypeStore,
     declared_caps: u64,
-    /// Whether to run gap-#302 ownership specialization. Only the
-    /// WHOLE-PROGRAM lowering paths (`runIrLowering` and the post-merge
-    /// `finishMergedIr`) may enable it: specialization synthesizes a new
-    /// function whose `FunctionId` must be globally unique, and only a
-    /// whole-program view yields a safe `max(id)+1`. The PER-STRUCT pass
-    /// (`runIrLoweringWithTryIdSeed`) passes `false` — its FunctionIds
-    /// live in a shared global space, so a per-struct `max(id)+1` would
-    /// collide with another struct's function after merge; the merged
-    /// re-run (which also sees every cross-struct call site) performs the
-    /// specialization once, correctly.
-    enable_specialization: bool,
 ) !void {
     const clone_on_share = elision.reclamationModel(declared_caps) == .individual_no_refcount and
         elision.sharingStrategy(declared_caps) == .clone_on_share;
@@ -243,7 +234,7 @@ pub fn inferConventions(
     // the move-entry `chain_sum`. The original `.borrowed` variant is
     // preserved for the genuine borrowers (the top entry, escape
     // arguments). Gated on clone-on-share so ARC stays byte-identical.
-    if (clone_on_share and enable_specialization) {
+    if (clone_on_share) {
         const created = try specializeRecursiveOwnershipVariants(allocator, program, ownerships);
         if (created) {
             // The new variants need their own last-use ownership table
