@@ -19440,7 +19440,7 @@ test "only a function or nil fits where a function may be missing" {
     }
     inline for (.{
         .{ "5", "nil", "nil", "this function returns the wrong type" },
-        .{ "nil", "5", "nil", "field `work` expects `fn(i64) -> i64 | nil`, got `i64`" },
+        .{ "nil", "5", "nil", "field `work` expects `fn(i64) -> i64 | Nil`, got `i64`" },
         .{ "nil", "nil", "5", "i64" },
     }) |case| {
         const text = try std.fmt.allocPrint(arena.allocator(), source, .{ case[0], case[1], case[2] });

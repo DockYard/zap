@@ -137,6 +137,21 @@ pub struct PatternPartsTest {
     }
   }
 
+  # The result of a generic function has a type only once the function has been
+  # made for its arguments.
+  describe("a pattern takes a collection apart that a generic call is part of") {
+    test("a list") {
+      assert(call_in_a_list(1) == 4326)
+      assert(call_first_in_a_list(1) == 4226)
+      assert(calls_alone_in_a_list(1) == 3215)
+      assert(call_in_a_cons(1) == 4226)
+    }
+
+    test("a map") {
+      assert(call_in_a_map(1) == 3221)
+    }
+  }
+
   describe("a map pattern binds") {
     test("a list in an arm") {
       rows = %{inner: [1, 2], outer: [3]}
@@ -340,6 +355,53 @@ pub struct PatternPartsTest {
 
   fn small_number() -> PatternPartsTest.Crate(u8) {
     %PatternPartsTest.Crate{value: 7, size: 1}
+  }
+
+  fn same(value :: anything) -> anything {
+    value
+  }
+
+  # The list of the first pair grows, and stays what it was in the pair.
+  fn first_pair(pairs :: [{[i64], i64}]) -> i64 {
+    case pairs {
+      [{items, count} | rest] -> {
+        longer = List.push(List.push(items, 8), 9)
+        List.length(longer) * 1000 + (List.length(rest) + 1) * 100 + List.length(items) * 10 + count
+      }
+      _ -> 0
+    }
+  }
+
+  fn call_in_a_list(seed :: i64) -> i64 {
+    pairs = [{[seed, 4], 6}, same({[6], 2}), {[7], 1}]
+    first_pair(pairs)
+  }
+
+  fn call_first_in_a_list(seed :: i64) -> i64 {
+    pairs = [same({[seed, 4], 6}), {[6], 2}]
+    first_pair(pairs)
+  }
+
+  fn calls_alone_in_a_list(seed :: i64) -> i64 {
+    pairs = [same({[seed], 5}), same({[6], 2})]
+    first_pair(pairs)
+  }
+
+  fn call_in_a_cons(seed :: i64) -> i64 {
+    rest = [{[6], 2}]
+    pairs = [same({[seed, 4], 6}) | rest]
+    first_pair(pairs)
+  }
+
+  fn call_in_a_map(seed :: i64) -> i64 {
+    rows = %{1 => same([seed, 4]), 2 => [5]}
+    case rows {
+      %{1 => items} -> {
+        longer = List.push(items, 9)
+        List.length(longer) * 1000 + Map.size(rows) * 100 + List.length(items) * 10 + List.get(items, 0)
+      }
+      _ -> 0
+    }
   }
 
   fn pair_in_a_crate(crate :: PatternPartsTest.Crate({[i64], i64})) -> i64 {

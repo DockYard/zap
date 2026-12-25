@@ -4352,7 +4352,7 @@ test "a closure is boxed where it may be nil instead, and one that only helps th
     inline for (.{
         .{ 1, "(fn(i64) -> i64) | nil", closure },
         .{ 1, "Work", "case seed { 0 -> nil\n_ -> " ++ closure ++ " }" },
-        .{ 1, "Work", "{ add = " ++ closure ++ "\nadd }" },
+        .{ 1, "Work", "add = " ++ closure ++ "\nadd" },
         .{ 0, "i64 | nil", "case seed { 0 -> nil\n_ -> { double = " ++ plain ++ "\nseed } }" },
     }) |case| {
         const source = "type Work = (fn(i64) -> i64) | nil\n\npub struct Test {\n  pub fn run(seed :: i64) -> " ++ case[1] ++ " {\n" ++ case[2] ++ "\n}\n}\n";
