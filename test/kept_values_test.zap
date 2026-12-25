@@ -356,6 +356,58 @@ pub struct KeptValuesTest.Local {
   }
 
   @doc = """
+    The local function returns what it captured, a value that the function
+    around it is the only owner of.
+    """
+
+  pub fn unique_returned(base :: unique [i64], first :: i64) -> {i64, i64} {
+    fn with_base(items :: [i64]) -> [i64] {
+      if List.length(items) > 1 { base } else { [7] }
+    }
+
+    held = with_base([first, 5])
+    changed = List.set(base, 0, 9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function changes what it captured, a value that the function
+    around it is the only owner of.
+    """
+
+  pub fn unique_changed(base :: unique [i64], value :: i64) -> {i64, i64} {
+    fn with_first(first :: i64) -> [i64] {
+      List.set(base, 0, first)
+    }
+
+    changed = with_first(value)
+    {List.get(base, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function hands what it captured to a function that takes it over,
+    and is called twice.
+    """
+
+  pub fn unique_passed_on(base :: unique [i64], value :: i64) -> {i64, i64} {
+    fn with_first(first :: i64) -> [i64] {
+      KeptValuesTest.Local.set_first(base, first)
+    }
+
+    held = with_first(value)
+    changed = with_first(9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    Takes a list over and replaces its first element.
+    """
+
+  pub fn set_first(items :: unique [i64], value :: i64) -> [i64] {
+    List.set(items, 0, value)
+  }
+
+  @doc = """
     The local function captured two lists and returns the second one.
     """
 
@@ -569,6 +621,18 @@ pub struct KeptValuesTest {
   describe("a value that a local function captured") {
     test("returned") {
       assert(KeptValuesTest.Local.returned([one(), 2, 3], one()) == {1, 9})
+    }
+
+    test("a unique one, returned") {
+      assert(KeptValuesTest.Local.unique_returned([one(), 2, 3], one()) == {1, 9})
+    }
+
+    test("a unique one, changed") {
+      assert(KeptValuesTest.Local.unique_changed([one(), 2, 3], 9) == {1, 9})
+    }
+
+    test("a unique one, handed on twice") {
+      assert(KeptValuesTest.Local.unique_passed_on([one(), 2, 3], one()) == {1, 9})
     }
 
     test("the second of two") {
