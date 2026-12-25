@@ -17213,7 +17213,10 @@ pub const IrBuilder = struct {
             proto_entry.decl.functions.len,
         );
         for (methods, 0..) |*method, method_index| {
-            method.* = .{ .slot = try self.protocolVTableSlot(proto_entry, method_index, protocol_name, &.{}) };
+            method.* = .{
+                .slot = try self.protocolVTableSlot(proto_entry, method_index, protocol_name, &.{}),
+                .receiver_consuming = protocolMethodConsumesReceiver(proto_entry, method_index),
+            };
         }
 
         try type_defs.append(self.allocator, .{
