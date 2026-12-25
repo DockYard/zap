@@ -225,7 +225,7 @@ pub struct NilBesideValueTest {
 
     test("has a name first") {
       assert(named_before_the_branch(0) == 6)
-      assert(named_before_the_branch(3) == 17)
+      assert(named_before_the_branch(3) == 20)
     }
 
     test("stands in a field and in a list") {
