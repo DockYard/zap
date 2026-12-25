@@ -90,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.cache/zap/zig-lib` and `~/.cache/zap/embedded-zig-lib`, about 290 MB
   each. zap does not delete those, because an older zap may still compile from
   them. Delete them by hand once no such zap is left.
+- zap needs less memory to compile a program with many functions: 1.2 GB instead of
+  1.6 for one with 2,000 small ones.
 - A function that gives nil on one way has to say so in its result. With
   `-> [i64]`, the body `case seed { 0 -> nil  _ -> [seed] }` is an error now.
   Write `-> [i64] | nil`; the function returned an empty list for nil. The same
