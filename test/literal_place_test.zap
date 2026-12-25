@@ -170,8 +170,20 @@ pub struct LiteralPlaceTest {
       assert(Map.size(Map.put(shelves, :c, [])) == 3)
       pair = {List.last([[]]), 1}
       assert(pair.1 == 1)
-      lists = [List.last([[]])]
-      assert(List.length(lists) == 1)
+      lists = [["one"], List.last([[]])]
+      assert(List.length(lists) == 2)
+    }
+
+    test("and which gets the result of another one") {
+      assert(List.length(List.last(List.reverse([[], []]))) == 0)
+      assert(List.contains?([[]], []))
+    }
+
+    test("that adds to an empty list or map with a name") {
+      numbers = []
+      assert(List.length(List.push(numbers, 7)) == 1)
+      counts = %{}
+      assert(Map.size(Map.put(counts, :a, 7)) == 1)
     }
 
     test("from the same program") {
