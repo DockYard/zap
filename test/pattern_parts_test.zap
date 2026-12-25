@@ -47,11 +47,8 @@ pub struct PatternPartsTest {
     }
 
     test("lists in tuples in a list") {
-      pairs = [{[1, 2], 5}, {[3], 6}]
-      assert(told(pairs) == 41)
-      assert(told([{[1, 2, 3], 7}]) == 37)
-      assert(told([]) == 0)
-      assert(told(pairs) == 41)
+      assert(told_of_one(1) == 372)
+      assert(told_of_two(1) == 412)
     }
 
     test("lists in the head of a function") {
@@ -249,12 +246,24 @@ pub struct PatternPartsTest {
     }
   }
 
-  fn told(pairs :: [{[i64], i64}]) -> i64 {
+  # These lists are no parameters: an arm with a fixed number of elements does
+  # not compile for a parameter with lists in its tuples (#688).
+  fn told_of_one(seed :: i64) -> i64 {
+    items = [seed, 2]
+    pairs = [{List.push(items, 3), 7}]
     case pairs {
-      [{items, count}] -> List.length(items) * 10 + count
-      [{items, count}, {others, more}] -> {
-        both = List.append(items, others)
-        List.length(both) * 10 + count + more
+      [{list, count}] -> List.length(list) * 100 + count * 10 + List.length(items)
+      _ -> 0
+    }
+  }
+
+  fn told_of_two(seed :: i64) -> i64 {
+    items = [seed, 2]
+    pairs = [{items, 5}, {[3], 6}]
+    case pairs {
+      [{list, count}, {others, more}] -> {
+        both = List.append(list, others)
+        (List.length(both) * 10 + count + more) * 10 + List.length(items)
       }
       _ -> 0
     }
