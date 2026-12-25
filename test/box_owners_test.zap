@@ -335,8 +335,8 @@ pub struct BoxOwnersTest {
 
   fn advanced_in_an_arm(first :: BoxOwnersTest.Ticker(i64), way :: i64) -> i64 {
     chosen = case way {
-      1 -> BoxOwnersTest.Ticker.advance(List.head([first]))
-      _ -> first
+      2 -> first
+      _ -> BoxOwnersTest.Ticker.advance(List.head([first]))
     }
     BoxOwnersTest.Ticker.reading(chosen) * 100 + BoxOwnersTest.Ticker.reading(first) + others()
   }
