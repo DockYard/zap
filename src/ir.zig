@@ -25529,6 +25529,34 @@ test "ownership metadata: synthetic optional recursive params use borrowed conve
     try std.testing.expectEqual(ParamConvention.borrowed, conventions_without_type_id[0]);
 }
 
+test "the type of a value that may be nil is the one with this very payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var interner = ast.StringInterner.init(alloc);
+    var store = try types_mod.TypeStore.init(alloc, &interner);
+
+    const TypeStore = types_mod.TypeStore;
+    const held = try store.addType(.{ .protocol_constraint = .{
+        .protocol_name = try interner.intern("Held"),
+        .type_params = &.{TypeStore.I64},
+    } });
+    const terms = try store.addType(.{ .list = .{ .element = TypeStore.TERM } });
+    const numbers = try store.addType(.{ .list = .{ .element = TypeStore.I64 } });
+    // `TypeStore.typeEquals` takes the first three for every type or for every
+    // list. They stand in the table before the others.
+    const payloads = [_]types_mod.TypeId{ held, TypeStore.TERM, terms, TypeStore.I64, numbers };
+    try std.testing.expectEqual(@as(?types_mod.TypeId, null), findOptionalUnionTypeId(&store, TypeStore.I64));
+    for (payloads, 0..) |payload, index| {
+        const members = if (index % 2 == 0) [_]types_mod.TypeId{ payload, TypeStore.NIL } else [_]types_mod.TypeId{ TypeStore.NIL, payload };
+        const optional = try store.addType(.{ .union_type = .{ .members = try alloc.dupe(types_mod.TypeId, &members) } });
+        try std.testing.expectEqual(@as(?types_mod.TypeId, optional), findOptionalUnionTypeId(&store, payload));
+        for (payloads[index + 1 ..]) |missing| {
+            try std.testing.expectEqual(@as(?types_mod.TypeId, null), findOptionalUnionTypeId(&store, missing));
+        }
+    }
+}
+
 test "ownership metadata: explicit unique erased any parameter remains owned" {
     var interner = ast.StringInterner.init(std.testing.allocator);
     defer interner.deinit();
