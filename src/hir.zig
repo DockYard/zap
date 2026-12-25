@@ -12239,8 +12239,9 @@ pub const HirBuilder = struct {
                 },
                 .tuple_init => |elements| try origins.appendSlice(self.allocator, elements),
                 .list_cons => |cons| try origins.appendSlice(self.allocator, &.{ cons.head, cons.tail }),
-                // What the function returns has a part of an argument in it only if it takes one of any type.
-                .call => |call| for (call.args) |arg| {
+                .call => |call| if (!try self.toldByArgument(call.args)) for (call.args) |arg| {
+                    // What the function returns has a part of an argument in it only if it
+                    // takes one of any type.
                     if (arg.expected_type == types_mod.TypeStore.UNKNOWN or try self.type_store.containsTypeVars(arg.expected_type)) try origins.append(self.allocator, arg.expr);
                 },
                 .tuple_index_get => |read| try origins.append(self.allocator, read.object),
@@ -12268,6 +12269,16 @@ pub const HirBuilder = struct {
             }
         }
         for (sources.items) |source| if (source.is_open) self.forgetType(source.expr);
+    }
+
+    /// Whether one of `args` tells what a generic call returns: `Map.get(options, :size, 3)`
+    /// is a number, whatever else the map holds.
+    fn toldByArgument(self: *HirBuilder, args: []const CallArg) types_mod.TypeGraphError!bool {
+        for (args) |arg| {
+            if (self.type_store.getType(arg.expected_type) != .type_var) continue;
+            if (arg.expr.type_id != types_mod.TypeStore.UNKNOWN and !try self.type_store.hasOpenPart(arg.expr.type_id)) return true;
+        }
+        return false;
     }
 
     /// Where the value behind the name of the local `local` is kept as long as its type is

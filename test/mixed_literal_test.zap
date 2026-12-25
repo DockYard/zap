@@ -184,6 +184,16 @@ pub struct MixedLiteralTest {
       assert(row_lengths(List.reverse(rows)) == 12)
     }
 
+    test("in a map that is read with a default and goes on") {
+      options = %{color: same(:red), size: :small}
+      color = Map.get(options, :color, :none)
+      assert(option_count(options) == 2)
+      assert(Atom.to_string(color) == "red")
+      lists = %{first: same([1, 2]), second: [3]}
+      assert(row_length(Map.get(lists, :first, [0])) == 2)
+      assert(List.length(Map.get(lists, :second, [0])) == 1)
+    }
+
     test("in a list of lists that goes through something to a list of any values") {
       rows = [same([1, 2]), [3]]
       assert(cells_in(List.reverse(rows)) == 2)
@@ -251,6 +261,14 @@ pub struct MixedLiteralTest {
 
   fn turned(pairs :: [{Atom, Term}]) -> [{Atom, Term}] {
     List.reverse(pairs)
+  }
+
+  fn option_count(options :: %{Atom => Term}) -> i64 {
+    Map.size(options)
+  }
+
+  fn row_length(row :: [i64]) -> i64 {
+    List.length(row)
   }
 
   fn cells_in(cells :: [Term]) -> i64 {
