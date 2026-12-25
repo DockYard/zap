@@ -9570,6 +9570,268 @@ test "a protocol's method may rely on its callers until a value of its type is b
     }
 }
 
+/// Builds a program again and again, each time with what the build before left,
+/// as the build daemon does. The program has one struct or protocol in a file.
+const WarmBuilds = struct {
+    arena: std.heap.ArenaAllocator,
+    state: FrontendIncrementalState,
+    names: []const []const u8,
+    mode: FrontendOptimizeMode,
+    prepared: ?FrontendIncrementalPrepared = null,
+
+    fn init(names: []const []const u8, mode: FrontendOptimizeMode) WarmBuilds {
+        return .{
+            .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+            .state = FrontendIncrementalState.init(std.testing.allocator),
+            .names = names,
+            .mode = mode,
+        };
+    }
+
+    fn deinit(self: *WarmBuilds) void {
+        if (self.prepared) |*prepared| prepared.deinit();
+        self.state.deinit();
+        self.arena.deinit();
+    }
+
+    /// The finished program with these sources, one for each name.
+    fn build(self: *WarmBuilds, sources: []const []const u8) !ir.Program {
+        const alloc = self.arena.allocator();
+        var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+        var nothing = std.StringHashMap([]const []const u8).init(alloc);
+        const units = try alloc.alloc(SourceUnit, self.names.len);
+        for (units, self.names, sources, 0..) |*unit, name, source, index| {
+            const path = try std.fmt.allocPrint(alloc, "lib/{s}.zap", .{name});
+            unit.* = .{ .file_path = path, .source = source, .primary_struct_name = name };
+            try file_to_structs.put(path, self.names[index..][0..1]);
+        }
+        const graph = FrontendDependencyGraph{
+            .file_to_structs = &file_to_structs,
+            .file_imported_by = &nothing,
+            .file_compile_after_globs = &nothing,
+            .file_compile_after_files = &nothing,
+        };
+        if (self.prepared) |*prepared| prepared.deinit();
+        self.prepared = null;
+        self.prepared = try self.state.prepare(alloc, units, graph, .{
+            .show_progress = false,
+            .struct_order = self.names,
+            .frontend_optimize_mode = self.mode,
+        });
+        try self.prepared.?.commit();
+        return self.prepared.?.result.ir_program;
+    }
+
+    /// Whether the last build has finished the function `name` of `program`
+    /// itself, and did not take it from the build before.
+    fn hasFinished(self: *const WarmBuilds, program: ir.Program, name: []const u8) !bool {
+        const id = functionIdByName(program, name) orelse return error.MissingFunction;
+        const result = &self.prepared.?.result;
+        return result.incremental_backend_force_full or
+            std.mem.indexOfScalar(ir.FunctionId, result.incremental_backend_affected_function_ids, id) != null;
+    }
+
+    /// Lets the verifier look at every function of a finished program, with
+    /// what holds in the whole of it. And nobody may release what a function
+    /// has taken over.
+    fn verify(self: *WarmBuilds, program: ir.Program) !void {
+        const HandedOver = struct {
+            alloc: std.mem.Allocator,
+            program: *const ir.Program,
+            locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+            released: ?ir.LocalId = null,
+
+            fn addArguments(call: *@This(), id: ?ir.FunctionId, args: []const ir.LocalId) !void {
+                const callee = functionById(call.program.*, id orelse return) orelse return;
+                for (callee.param_conventions, args) |convention, arg| {
+                    if (convention == .owned) try call.locals.put(call.alloc, arg, {});
+                }
+            }
+
+            fn addCall(handed_over: *@This(), instruction: *const ir.Instruction) void {
+                (switch (instruction.*) {
+                    .call_direct => |call| handed_over.addArguments(call.function, call.args),
+                    .call_named => |call| handed_over.addArguments(functionIdByName(handed_over.program.*, call.name), call.args),
+                    else => {},
+                }) catch @panic("out of memory");
+            }
+
+            fn findRelease(handed_over: *@This(), instruction: *const ir.Instruction) void {
+                if (instruction.* == .release and handed_over.locals.contains(instruction.release.value)) handed_over.released = instruction.release.value;
+            }
+        };
+        const alloc = self.arena.allocator();
+        var facts = try zap.uniqueness_interprocedural.analyzeProgram(alloc, &program, null);
+        defer facts.deinit(alloc);
+        for (program.functions) |*function| {
+            errdefer std.debug.print("{s}\n", .{function.name});
+            try zap.arc_verifier.verifyWithFixpoint(alloc, function, &program, &facts);
+            var handed_over: HandedOver = .{ .alloc = alloc, .program = &program };
+            try ir.forEachInstruction(alloc, function, &handed_over, HandedOver.addCall);
+            try ir.forEachInstruction(alloc, function, &handed_over, HandedOver.findRelease);
+            try std.testing.expectEqual(@as(?ir.LocalId, null), handed_over.released);
+        }
+    }
+};
+
+test "a warm build knows which arguments the functions take over that it does not finish again" {
+    // `Taker.grown` takes its list over, whoever calls it.
+    const taker =
+        \\pub struct Taker {
+        \\  pub fn grown(values :: [i64]) -> [i64] {
+        \\    :zig.List.push(values, 4)
+        \\  }
+        \\
+        \\  pub fn handed_on(values :: [i64]) -> [i64] {
+        \\    Taker.grown(values)
+        \\  }
+        \\}
+        \\
+    ;
+    const Case = struct {
+        /// The body of `Caller.run`, before the edit and after it.
+        before: []const u8,
+        after: []const u8,
+    };
+    for ([_]Case{
+        // Hands its list over in both versions.
+        .{ .before = ":zig.List.length(Taker.grown([first, 2])) + 1", .after = ":zig.List.length(Taker.grown([first, 2])) + 2" },
+        // Uses its list again, in one version and in the other.
+        .{
+            .before = "items = [first, 2]\n    grown = Taker.grown(items)\n    :zig.List.length(grown)",
+            .after = "items = [first, 2]\n    grown = Taker.grown(items)\n    :zig.List.length(grown) * 10 + :zig.List.length(items)",
+        },
+        .{
+            .before = "items = [first, 2]\n    grown = Taker.grown(items)\n    :zig.List.length(grown) * 10 + :zig.List.length(items)",
+            .after = "items = [first, 2]\n    grown = Taker.grown(items)\n    :zig.List.length(grown)",
+        },
+        // Calls it for the first time.
+        .{ .before = "first", .after = ":zig.List.length(Taker.grown([first, 2]))" },
+        // Through a function that hands its own parameter on.
+        .{ .before = "first", .after = ":zig.List.length(Taker.handed_on([first, 2]))" },
+    }, 0..) |case, index| for ([_]FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        errdefer std.debug.print("case {d}, {t}\n", .{ index, mode });
+        var builds = WarmBuilds.init(&.{ "Taker", "Caller" }, mode);
+        defer builds.deinit();
+        for ([_][]const u8{ case.before, case.after, case.before }, 0..) |body, build_number| {
+            const caller = try std.fmt.allocPrint(builds.arena.allocator(),
+                \\pub struct Caller {{
+                \\  pub fn run(first :: i64) -> i64 {{
+                \\    {s}
+                \\  }}
+                \\}}
+                \\
+            , .{body});
+            const program = try builds.build(&.{ taker, caller });
+            try builds.verify(program);
+            // Or the test would be about nothing. The release modes finish it again (#543).
+            if (build_number > 0 and mode == .debug) try std.testing.expect(!try builds.hasFinished(program, "Taker__grown__1"));
+        }
+    };
+}
+
+test "a warm build lets a function take over what it hands on to one that it does not finish again" {
+    // `grown` takes its list over, and `handed_on` passes its own list to it, by
+    // a call with the name of the struct (`call_named`) or without
+    // (`call_direct`). Only `handed_on` is edited.
+    const by_name = [_][]const u8{ "Taker.grown(values)", "Taker.grown(Taker.grown(values))" };
+    const direct = [_][]const u8{ "grown(values)", "grown(grown(values))" };
+    for ([_][2][]const u8{ by_name, direct }) |bodies| for ([_]FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        errdefer std.debug.print("{s}, {t}\n", .{ bodies[0], mode });
+        var builds = WarmBuilds.init(&.{ "Taker", "Caller" }, mode);
+        defer builds.deinit();
+        for (bodies) |body| {
+            const taker = try std.fmt.allocPrint(builds.arena.allocator(),
+                \\pub struct Taker {{
+                \\  pub fn grown(values :: [i64]) -> [i64] {{
+                \\    :zig.List.push(values, 4)
+                \\  }}
+                \\
+                \\  pub fn handed_on(values :: [i64]) -> [i64] {{
+                \\    {s}
+                \\  }}
+                \\}}
+                \\
+            , .{body});
+            const program = try builds.build(&.{
+                taker,
+                \\pub struct Caller {
+                \\  pub fn run(first :: i64) -> i64 {
+                \\    :zig.List.length(Taker.handed_on([first, 2]))
+                \\  }
+                \\}
+                \\
+            });
+            try builds.verify(program);
+            const handed_on = functionById(program, functionIdByName(program, "Taker__handed__on__1").?).?;
+            try std.testing.expectEqual(ir.ParamConvention.owned, handed_on.param_conventions[0]);
+        }
+    };
+}
+
+test "a warm build lends to a function that something takes as a value" {
+    // Who calls a value can only lend, so such a function owns no parameter.
+    // `Taker.grown` owns its list as long as every call is a direct one, and
+    // what a local function captured are parameters just as long.
+    const Case = struct {
+        taker: [2][]const u8,
+        /// Where the name of the function begins that the test looks at, with
+        /// its captures and the conventions of its parameters after each of the
+        /// two builds.
+        function: []const u8,
+        captures: [2]usize = .{ 0, 0 },
+        conventions: [2][]const ir.ParamConvention,
+    };
+    const taken_directly = "    Taker.grown(values)\n";
+    const taken_as_value = "    change = grown\n    change(values)\n";
+    const local_function = "    fn local(more :: [i64]) -> [i64] { :zig.List.push(more, :zig.List.length(values)) }\n";
+    for ([_]Case{
+        // Only `grown` is edited. The function that takes it as a value is not finished again.
+        .{
+            .taker = .{ "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ taken_as_value, "5)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ taken_as_value },
+            .function = "Taker__grown__1",
+            .conventions = .{ &.{.borrowed}, &.{.borrowed} },
+        },
+        // The edit takes it as a value for the first time.
+        .{
+            .taker = .{ "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ taken_directly, "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ taken_as_value },
+            .function = "Taker__grown__1",
+            .conventions = .{ &.{.owned}, &.{.borrowed} },
+        },
+        // The same with a local function, which keeps what it captured then.
+        .{
+            .taker = .{ "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ local_function ++ "    local([1, 2])\n", "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ local_function ++ "    change = local\n    change([1, 2])\n" },
+            .function = "Taker__local__",
+            .captures = .{ 0, 1 },
+            .conventions = .{ &.{ .borrowed, .owned }, &.{.borrowed} },
+        },
+    }, 0..) |case, index| for ([_]FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        errdefer std.debug.print("case {d}, {t}\n", .{ index, mode });
+        var builds = WarmBuilds.init(&.{ "Taker", "Caller" }, mode);
+        defer builds.deinit();
+        const alloc = builds.arena.allocator();
+        const caller =
+            \\pub struct Caller {
+            \\  pub fn run(first :: i64) -> i64 {
+            \\    :zig.List.length(Taker.grown([first])) + :zig.List.length(Taker.through([first, 2]))
+            \\  }
+            \\}
+            \\
+        ;
+        for ([_]usize{ 0, 1, 0 }, 0..) |version, build_number| {
+            const taker = try std.fmt.allocPrint(alloc, "pub struct Taker {{\n  pub fn grown(values :: [i64]) -> [i64] {{\n    :zig.List.push(values, {s}  }}\n}}\n", .{case.taker[version]});
+            const program = try builds.build(&.{ taker, caller });
+            try builds.verify(program);
+            const function = for (program.functions) |*function| {
+                if (std.mem.startsWith(u8, function.name, case.function)) break function;
+            } else return error.MissingFunction;
+            try std.testing.expectEqual(case.captures[version], function.captures.len);
+            // Back at the first version, code that borrows is right as well.
+            if (build_number < 2) try std.testing.expectEqualSlices(ir.ParamConvention, case.conventions[version], function.param_conventions);
+        }
+    };
+}
+
 test "incremental frontend commit stores durable source and struct graph nodes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
