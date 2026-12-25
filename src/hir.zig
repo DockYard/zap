@@ -949,12 +949,11 @@ pub fn typeFromParts(
             return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = element_types } }, element_types);
         },
         .struct_init => |literal| {
-            const struct_type = store.getType(literal.type_id);
-            if (struct_type != .applied) return null;
+            const declaration = if (store.getType(literal.type_id) == .applied) store.getType(literal.type_id).applied.base else literal.type_id;
             const values = try store.allocator.alloc(types_mod.TypeStore.FieldValueType, literal.fields.len);
             defer store.allocator.free(values);
             for (literal.fields, values) |field, *value| value.* = .{ .name = field.name, .type_id = try context.typeOfPart(field.value) };
-            const instance = (try store.instanceToldBy(struct_type.applied.base, values)) orelse return null;
+            const instance = (try store.instanceToldBy(declaration, values)) orelse return null;
             return if (try context.isResolvedType(instance)) instance else null;
         },
         .list_init => |elements| for (elements) |element| {
@@ -976,6 +975,17 @@ pub fn typeFromParts(
         else => {},
     }
     return null;
+}
+
+/// The type that `expr` is lowered with if it is an empty list or map which nothing
+/// tells a type: a list of numbers, or a map from atoms to numbers.
+pub fn typeOfEmptyLiteral(store: *types_mod.TypeStore, expr: *const Expr) std.mem.Allocator.Error!?types_mod.TypeId {
+    const I64 = types_mod.TypeStore.I64;
+    return switch (expr.kind) {
+        .list_init => |elements| if (elements.len == 0) try store.addType(.{ .list = .{ .element = I64 } }) else null,
+        .map_init => |entries| if (entries.len == 0) try store.addType(.{ .map = .{ .key = types_mod.TypeStore.ATOM, .value = I64 } }) else null,
+        else => null,
+    };
 }
 
 /// Finds the type that all ways through a branch have.
@@ -4541,7 +4551,7 @@ pub const HirBuilder = struct {
         // copy populated below.
         const graph_binding = self.graph.bindings.items[binding_id];
         if (graph_binding.type_id) |provenance| {
-            return provenance.type_id;
+            return self.type_store.typeForPlace(provenance.type_id);
         }
         // Fall back to in-memory parameter types. The scope graph binding
         // for a parameter doesn't carry an inferred type for synthetic

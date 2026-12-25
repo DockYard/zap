@@ -533,6 +533,10 @@ const MonomorphContext = struct {
     /// its own (`HirBuilder.next_local`), so what an arm of a `case` or a
     /// `rescue` records needs no undoing when the arm ends.
     local_types: std.AutoHashMap(u32, TypeId),
+    /// The types of those locals whose value leaves something open, like that of
+    /// `[[]]`, with what it is lowered with in place of that (`settledExprType`).
+    /// They are no type that a local has told: `local_types` has the open one.
+    settled_local_types: std.AutoHashMapUnmanaged(u32, TypeId) = .empty,
     /// Active substitution map during cloning. Set by cloneGroupWithSubs,
     /// used by cloneExpr/cloneDecision to substitute type_ids.
     current_subs: ?*const SubstitutionMap = null,
@@ -2047,24 +2051,25 @@ const MonomorphContext = struct {
         // specialized as `[i64]`). We only do this when the parameter is
         // fully concrete; if it still has type variables (generic context),
         // let the unifier handle it.
+        //
+        // The bare-`[]` / bare-`%{}` `i64` fallback is only a sound
+        // default in a fully CONCRETE scan context. Inside a generic
+        // body (a parameter still carries a free type variable) the
+        // monomorphizer is making a single throwaway pass whose only
+        // job is to find specializations fully pinned by concrete
+        // arguments; the concrete instantiation of this very body is
+        // re-scanned later with substituted params. Guessing `[i64]`
+        // for an empty literal whose element is actually a shared,
+        // not-yet-known type variable (e.g. `collect_next(collection,
+        // [])` where `collection :: Enumerable(element)` and
+        // `accumulator :: [element]`) binds that shared `element` to
+        // `i64` and bakes a bogus `<i64>` specialization that then
+        // poisons every downstream call's element type. Suppress the
+        // fallback here and let the concrete transitive pass infer the
+        // element from the real argument.
+        const allow_empty_default = allow_default_empty_protocol_list and !self.current_scan_is_generic;
         if (!(try self.isConcreteRuntimeType(arg_type))) {
             if (param_type) |pt| {
-                // The bare-`[]` / bare-`%{}` `i64` fallback is only a sound
-                // default in a fully CONCRETE scan context. Inside a generic
-                // body (a parameter still carries a free type variable) the
-                // monomorphizer is making a single throwaway pass whose only
-                // job is to find specializations fully pinned by concrete
-                // arguments; the concrete instantiation of this very body is
-                // re-scanned later with substituted params. Guessing `[i64]`
-                // for an empty literal whose element is actually a shared,
-                // not-yet-known type variable (e.g. `collect_next(collection,
-                // [])` where `collection :: Enumerable(element)` and
-                // `accumulator :: [element]`) binds that shared `element` to
-                // `i64` and bakes a bogus `<i64>` specialization that then
-                // poisons every downstream call's element type. Suppress the
-                // fallback here and let the concrete transitive pass infer the
-                // element from the real argument.
-                const allow_empty_default = allow_default_empty_protocol_list and !self.current_scan_is_generic;
                 const effective_param_type = if (subs) |active_subs| try active_subs.applyToType(self.store, pt) else pt;
                 const param_typ = self.store.getType(effective_param_type);
                 switch (param_typ) {
@@ -2106,6 +2111,12 @@ const MonomorphContext = struct {
                     else => {},
                 }
             }
+        }
+
+        // The same for an empty list or map somewhere in the argument, as in `[[]]`
+        // or `{[], 1}`, and where the parameter may be anything.
+        if (allow_empty_default and try self.store.hasUnknownPart(arg_type)) {
+            arg_type = try self.settledExprType(arg.expr);
         }
 
         return arg_type;
@@ -2183,6 +2194,32 @@ const MonomorphContext = struct {
         return type_id;
     }
 
+    /// The type of `expr` where nothing is left that could tell what an empty list or
+    /// map in it holds.
+    fn settledExprType(self: *const MonomorphContext, expr: *const hir.Expr) TypeWalkError!TypeId {
+        // The body of a generic function is walked before it is made for any type.
+        if (self.current_scan_is_generic) return self.effectiveExprType(expr);
+        return (WithEmptyLiterals{ .context = self }).typeOfPart(expr);
+    }
+
+    /// Asks for the type of an expression as `effectiveExprType` does, with the types
+    /// for its empty lists and maps that they are lowered with (`hir.typeOfEmptyLiteral`).
+    const WithEmptyLiterals = struct {
+        context: *const MonomorphContext,
+
+        pub fn typeOfPart(self: WithEmptyLiterals, expr: *const hir.Expr) TypeWalkError!TypeId {
+            const type_id = try self.context.effectiveExprType(expr);
+            if (!try self.context.store.hasUnknownPart(type_id)) return type_id;
+            if (expr.kind == .local_get) return self.context.settled_local_types.get(expr.kind.local_get) orelse type_id;
+            if (try hir.typeOfEmptyLiteral(self.context.store, expr)) |empty_type| return empty_type;
+            return try hir.typeFromParts(TypeWalkError, self.context.store, expr, self) orelse type_id;
+        }
+
+        pub fn isResolvedType(self: WithEmptyLiterals, type_id: TypeId) TypeWalkError!bool {
+            return self.context.isResolvedType(type_id);
+        }
+    };
+
     /// Makes the literal of a generic struct the instance that its fields tell, now that
     /// the functions that they call are made. If the fields do not tell it, the literal is
     /// one of the struct as it is declared.
@@ -2208,8 +2245,13 @@ const MonomorphContext = struct {
         return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
     }
 
+    /// The two types that are recorded for a name in a pattern: `local_types` and
+    /// `settled_local_types`.
+    const LocalTypeKind = enum { told, settled };
+
     fn recordCaseBindingType(
         self: *MonomorphContext,
+        kind: LocalTypeKind,
         bindings: []const hir.CaseBinding,
         binding_index: *usize,
         type_id: TypeId,
@@ -2225,11 +2267,16 @@ const MonomorphContext = struct {
         // `typeArgIsMonomorphizationReady` accepts it while rejecting genuine
         // free type variables (a generic-context binding stays untracked).
         if (!(try self.typeArgIsMonomorphizationReady(type_id))) return;
-        try self.local_types.put(bindings[binding_index.*].local_index, type_id);
+        const local = bindings[binding_index.*].local_index;
+        switch (kind) {
+            .told => try self.local_types.put(local, type_id),
+            .settled => try self.settled_local_types.put(self.allocator, local, type_id),
+        }
     }
 
     fn recordCasePatternLocalTypesBudgeted(
         self: *MonomorphContext,
+        kind: LocalTypeKind,
         pattern: *const hir.MatchPattern,
         parent_type: TypeId,
         bindings: []const hir.CaseBinding,
@@ -2245,7 +2292,7 @@ const MonomorphContext = struct {
             // before this walk, so no spelling check is needed here.
             .wildcard, .literal, .repeated_bind, .lexical_pin => {},
             .fresh_bind => {
-                try self.recordCaseBindingType(bindings, binding_index, parent_type);
+                try self.recordCaseBindingType(kind, bindings, binding_index, parent_type);
             },
             .tuple => |elements| {
                 const parent_typ = self.store.getType(parent_type);
@@ -2254,23 +2301,23 @@ const MonomorphContext = struct {
                         parent_typ.tuple.elements[element_index]
                     else
                         types_mod.TypeStore.UNKNOWN;
-                    try self.recordCasePatternLocalTypesBudgeted(element, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, element, element_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .list => |elements| {
                 const parent_typ = self.store.getType(parent_type);
                 const element_type = if (parent_typ == .list) parent_typ.list.element else types_mod.TypeStore.UNKNOWN;
                 for (elements) |element| {
-                    try self.recordCasePatternLocalTypesBudgeted(element, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, element, element_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .list_cons => |list_cons| {
                 const parent_typ = self.store.getType(parent_type);
                 const element_type = if (parent_typ == .list) parent_typ.list.element else types_mod.TypeStore.UNKNOWN;
                 for (list_cons.heads) |head| {
-                    try self.recordCasePatternLocalTypesBudgeted(head, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, head, element_type, bindings, binding_index, budget, depth + 1);
                 }
-                try self.recordCasePatternLocalTypesBudgeted(list_cons.tail, parent_type, bindings, binding_index, budget, depth + 1);
+                try self.recordCasePatternLocalTypesBudgeted(kind, list_cons.tail, parent_type, bindings, binding_index, budget, depth + 1);
             },
             .struct_match => |struct_match| {
                 const parent_typ = self.store.getType(parent_type);
@@ -2317,14 +2364,14 @@ const MonomorphContext = struct {
                             field_type = try subs.applyToType(self.store, field_type);
                         }
                     }
-                    try self.recordCasePatternLocalTypesBudgeted(field.pattern, field_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, field.pattern, field_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .map_match => |map_match| {
                 const parent_typ = self.store.getType(parent_type);
                 const value_type = if (parent_typ == .map) parent_typ.map.value else types_mod.TypeStore.UNKNOWN;
                 for (map_match.field_bindings) |field| {
-                    try self.recordCasePatternLocalTypesBudgeted(field.pattern, value_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, field.pattern, value_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .binary_match => |binary_match| {
@@ -2335,7 +2382,7 @@ const MonomorphContext = struct {
                     // before this walk.
                     const segment_pattern = segment.pattern orelse continue;
                     if (segment_pattern.* != .fresh_bind) continue;
-                    try self.recordCaseBindingType(bindings, binding_index, types_mod.TypeStore.UNKNOWN);
+                    try self.recordCaseBindingType(kind, bindings, binding_index, types_mod.TypeStore.UNKNOWN);
                 }
             },
             .tagged_variant_match => |tvm| {
@@ -2387,7 +2434,7 @@ const MonomorphContext = struct {
                         payload_type = try subs.applyToType(self.store, payload_type);
                     }
                 }
-                try self.recordCasePatternLocalTypesBudgeted(payload_pat, payload_type, bindings, binding_index, budget, depth + 1);
+                try self.recordCasePatternLocalTypesBudgeted(kind, payload_pat, payload_type, bindings, binding_index, budget, depth + 1);
             },
         }
     }
@@ -2605,12 +2652,16 @@ const MonomorphContext = struct {
         const params_around = self.current_scan_params;
         const is_generic_around = self.current_scan_is_generic;
         const local_types_around = self.local_types;
+        const settled_local_types_around = self.settled_local_types;
         self.local_types = std.AutoHashMap(u32, TypeId).init(self.allocator);
+        self.settled_local_types = .empty;
         defer {
             self.current_scan_params = params_around;
             self.current_scan_is_generic = is_generic_around;
             self.local_types.deinit();
             self.local_types = local_types_around;
+            self.settled_local_types.deinit(self.allocator);
+            self.settled_local_types = settled_local_types_around;
         }
 
         self.current_scan_params = clause.params;
@@ -2654,6 +2705,8 @@ const MonomorphContext = struct {
                             try self.local_types.put(ls.index, inferred);
                         }
                     }
+                    const settled_type = try self.settledExprType(ls.value);
+                    if (settled_type != val_type) try self.settled_local_types.put(self.allocator, ls.index, settled_type);
                 },
                 .function_group => |group| {
                     for (group.clauses) |clause| try self.scanClauseBudgeted(clause, budget, depth + 1);
@@ -2813,6 +2866,9 @@ const MonomorphContext = struct {
                             allow_default_empty_protocol_list,
                         );
                         if (arg_type == types_mod.TypeStore.UNKNOWN or arg_type == types_mod.TypeStore.ERROR) continue;
+                        // An argument that leaves something open, like `[[]]`, waits for
+                        // what the others tell.
+                        if (pass == 0 and try self.store.hasUnknownPart(arg_type)) continue;
                         if (try self.protocolParamConcreteType(param.type_id, arg_type)) |concrete_protocol_type| {
                             protocol_param_types[param_index] = concrete_protocol_type;
                             try self.bindProtocolTypeArgsFromImpl(param.type_id, concrete_protocol_type, &subs);
@@ -3137,14 +3193,16 @@ const MonomorphContext = struct {
             .case => |cd| {
                 try self.scanExprBudgeted(cd.scrutinee, budget, depth + 1);
                 const scrutinee_type = try self.effectiveExprType(cd.scrutinee);
+                const settled_type = try self.settledExprType(cd.scrutinee);
                 for (cd.arms) |arm| {
-                    if (arm.pattern) |pattern| {
+                    if (arm.pattern) |pattern| for ([_]LocalTypeKind{ .told, .settled }, [_]TypeId{ scrutinee_type, settled_type }) |kind, type_id| {
+                        if (kind == .settled and type_id == scrutinee_type) continue;
                         var binding_index: usize = 0;
-                        self.recordCasePatternLocalTypesBudgeted(pattern, scrutinee_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
+                        self.recordCasePatternLocalTypesBudgeted(kind, pattern, type_id, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
                             try self.appendWalkBudgetError(expr.span, "case pattern local type recording", err);
                             return;
                         };
-                    }
+                    };
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
                 }
@@ -3157,7 +3215,7 @@ const MonomorphContext = struct {
                 for (tr.arms) |arm| {
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
-                        self.recordCasePatternLocalTypesBudgeted(pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
+                        self.recordCasePatternLocalTypesBudgeted(.told, pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
                             try self.appendWalkBudgetError(expr.span, "rescue pattern local type recording", err);
                             return;
                         };

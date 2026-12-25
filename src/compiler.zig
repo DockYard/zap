@@ -11556,9 +11556,11 @@ fn runRequiredArcOwnershipNormalization(
     // `classifyFunction` computes the table itself, for the instructions
     // that it walks.
     progressStage(options, "ARC: classifying ownership", .{});
+    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        zap.arc_ownership.classifyFunction(alloc, function, type_store, program) catch return error.OutOfMemory;
+        zap.arc_ownership.classifyFunction(alloc, function, type_store, program, &conventions) catch return error.OutOfMemory;
     }
 
     // `classifyFunction` can rewrite alias instructions
@@ -11583,7 +11585,7 @@ fn runRequiredArcOwnershipNormalization(
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = post_classify_ownership.get(function.id) orelse continue;
-        zap.arc_ownership.rewriteOwnedConsumeSites(alloc, function, program, fn_ownership) catch return error.OutOfMemory;
+        zap.arc_ownership.rewriteOwnedConsumeSites(alloc, function, &conventions, fn_ownership) catch return error.OutOfMemory;
     }
 }
 
@@ -11616,9 +11618,11 @@ fn runOptionalBorrowedPassThroughElision(
     // `local_ownership` and skips scope-exit releases for the now-
     // borrowed aliases.
     progressStage(options, "ARC: eliding borrowed pass-throughs", .{});
+    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        zap.arc_ownership.elideBorrowedPassThroughShares(alloc, function, program) catch return error.OutOfMemory;
+        zap.arc_ownership.elideBorrowedPassThroughShares(alloc, function, &conventions) catch return error.OutOfMemory;
     }
 }
 
@@ -18146,4 +18150,56 @@ test "GAP-P1-04: dependency graph records edge for callee in union_switch else_i
         if (caller_id == 0) saw_caller = true;
     }
     try std.testing.expect(saw_caller);
+}
+
+test "the ownership passes need memory for each function, not for each two of them" {
+    const Measurement = struct {
+        /// The bytes that the passes keep for a program of `function_count` functions.
+        fn bytesFor(function_count: u32) !usize {
+            var probe = @import("test_allocation_probe.zig").AllocationProbe.init(std.testing.allocator);
+            var arena_state = std.heap.ArenaAllocator.init(probe.allocator());
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const functions = try arena.alloc(ir.Function, function_count);
+            for (functions, 0..) |*function, index| {
+                const instructions = try arena.dupe(ir.Instruction, &.{
+                    .{ .const_int = .{ .dest = 0, .value = 1, .type_hint = .i64 } },
+                    .{ .local_get = .{ .dest = 1, .source = 0 } },
+                    .{ .ret = .{ .value = 1 } },
+                });
+                function.* = .{
+                    .id = @intCast(index),
+                    .name = try std.fmt.allocPrint(arena, "Shelf__number_{d}__0", .{index}),
+                    .scope_id = 0,
+                    .arity = 0,
+                    .params = &.{},
+                    .return_type = .i64,
+                    .body = try arena.dupe(ir.Block, &.{.{ .label = 0, .instructions = instructions }}),
+                    .is_closure = false,
+                    .captures = &.{},
+                    .local_count = 2,
+                    .local_ownership = try arena.dupe(ir.OwnershipClass, &.{ .trivial, .trivial }),
+                };
+            }
+            var program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
+            var interner = ast.StringInterner.init(arena);
+            var type_store = try zap.types.TypeStore.init(arena, &interner);
+            const ownership = try zap.arc_liveness.runProgramArcOwnership(arena, &program, &type_store);
+
+            const before = probe.outstanding_byte_count;
+            try runArcOwnershipAndVerify(arena, &program, &ownership, &type_store, .{
+                .show_progress = false,
+                .frontend_optimize_mode = .release_fast,
+            });
+            return probe.outstanding_byte_count - before;
+        }
+    };
+
+    const few = try Measurement.bytesFor(250);
+    const many = try Measurement.bytesFor(2000);
+    errdefer std.debug.print("{d} bytes for 250 functions, {d} for 2000\n", .{ few, many });
+    // Eight times the functions, and sixty-four times the pairs. The arena takes its
+    // memory in steps that grow.
+    try std.testing.expect(many < few * 20);
 }

@@ -90,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.cache/zap/zig-lib` and `~/.cache/zap/embedded-zig-lib`, about 290 MB
   each. zap does not delete those, because an older zap may still compile from
   them. Delete them by hand once no such zap is left.
+- zap needs less memory to compile a program with many functions: 1.2 GB instead of
+  1.6 for one with 2,000 small ones.
 - A function that gives nil on one way has to say so in its result. With
   `-> [i64]`, the body `case seed { 0 -> nil  _ -> [seed] }` is an error now.
   Write `-> [i64] | nil`; the function returned an empty list for nil. The same
@@ -206,9 +208,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the result of a function, in a field or its default, in a tuple or a list, and
   where there may be nil. So does a name for an empty list or map, `words = %{}`,
   in the first place that wants the value. (#674)
+- An empty list or map that nothing tells a type can be an argument of a generic
+  function: `List.push(empty, 7)` after `empty = []`, or `List.last([[]])`. (#674)
 - A number literal takes the type that is wanted on each way through an `if`, a
   `case` or a `try`, whatever the other ways give, and in `[1 | rest]`, and where a
   `u8 | nil` is wanted. (#608, #115)
+- A number literal that comes out of an `if` or a `case` and gets a name can be
+  compared: `size = if wide { 7 } else { 8 }`, then `size == 7`. (#608)
 - Nil stays nil beside a value. An `if` or a `case` that gives a list on one way
   and nil on another gave an empty list for nil, and an empty list that was
   passed to a parameter `[i64] | nil` arrived as nil. (#608, #115)
