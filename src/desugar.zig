@@ -2969,6 +2969,8 @@ pub const Desugarer = struct {
                 .struct_expr = .{
                     .meta = original.meta,
                     .struct_name = original.struct_name,
+                    .type_args = original.type_args,
+                    .type_args_parens_present = original.type_args_parens_present,
                     .update_source = source,
                     .fields = override_fields,
                 },
@@ -3021,6 +3023,8 @@ pub const Desugarer = struct {
             .struct_expr = .{
                 .meta = original.meta,
                 .struct_name = original.struct_name,
+                .type_args = original.type_args,
+                .type_args_parens_present = original.type_args_parens_present,
                 .update_source = null,
                 .fields = fields,
             },
