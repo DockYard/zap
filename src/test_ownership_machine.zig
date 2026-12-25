@@ -1157,6 +1157,7 @@ pub const ProgramMaker = struct {
     /// A number that depends on what the value holds. Either a pattern takes
     /// the value apart, or a function gets it.
     fn look(self: *ProgramMaker, name: []const u8, kind: Kind) OutOfMemory!void {
+        if (kind == .holder and self.below(4) == 0) return self.write("S.boxed({s})", .{name});
         switch (kind) {
             .pair, .nest, .maybe, .holder, .cargo, .boxed, .pocket => if (self.random.boolean()) {
                 return self.write("S.{t}({s})", .{ kind, name });
@@ -1336,6 +1337,18 @@ pub const ProgramMaker = struct {
         };
     }
 
+    /// An argument of a function. A struct can stand for a protocol value there,
+    /// and nil for a list that may be nil.
+    fn argument(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        if (self.below(3) == 0) switch (kind) {
+            .boxed => return self.expression(.holder, depth),
+            .source => return self.write("%Items{{list: {s}}}", .{try self.expressionText(.list, depth)}),
+            .maybe => return self.write("nil", .{}),
+            else => {},
+        };
+        return self.expression(kind, depth);
+    }
+
     fn expression(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
         if (self.random.boolean()) if (self.pick(kind)) |name| return self.write("{s}", .{name});
         if (depth == 0) return self.leaf(kind);
@@ -1356,7 +1369,7 @@ pub const ProgramMaker = struct {
                     try self.ownValue(param, depth - 1);
                     continue;
                 }
-                if (param == .closure) try self.write("{s}", .{self.pick(.closure).?}) else try self.expression(param, depth - 1);
+                if (param == .closure) try self.write("{s}", .{self.pick(.closure).?}) else try self.argument(param, depth - 1);
             }
             return if (callee.is_loop) self.write(", 2)", .{}) else self.write(")", .{});
         };
@@ -2175,6 +2188,48 @@ const known_programs = [_]ProgramMaker.Unit{
     \\    second = ClosureFromAField.listed(value, 2)
     \\    named = value.callback
     \\    first * 100 + second * 10 + value.callback(3) + named(4)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxAsArgument", .source =
+    \\pub struct BoxAsArgument {
+    \\  pub fn told(first :: Growing, second :: Source(i64)) -> i64 {
+    \\    Growing.amount(first) * 10 + S.source(second)
+    \\  }
+    \\
+    \\  pub fn handed_on(holder :: Holder, items :: Items) -> i64 {
+    \\    BoxAsArgument.told(holder, items)
+    \\  }
+    \\
+    \\  pub fn lent(value :: borrowed Growing) -> i64 {
+    \\    Growing.amount(value)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    holder = %Holder{items: [seed, 2], count: 1}
+    \\    items = %Items{list: [seed]}
+    \\    first = BoxAsArgument.told(holder, items)
+    \\    second = BoxAsArgument.handed_on(holder, items)
+    \\    third = S.boxed(holder) + S.boxed(holder) + BoxAsArgument.lent(holder)
+    \\    first * 10000 + second * 100 + third * 10 + L.length(holder.items) + L.length(items.list)
+    \\  }
+    \\}
+    },
+    .{ .name = "NilAsArgument", .source =
+    \\pub struct NilAsArgument {
+    \\  pub fn longer(items :: unique [i64] | nil, count :: i64) -> [i64] | nil {
+    \\    case items {
+    \\      nil -> P.kept([count])
+    \\      there -> P.kept(L.push(there, count))
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    nothing = nil
+    \\    first = NilAsArgument.longer(nil, seed)
+    \\    second = NilAsArgument.longer(first, 2)
+    \\    third = NilAsArgument.longer(nothing, 3)
+    \\    S.maybe(first) * 100 + S.maybe(second) * 10 + S.maybe(third)
     \\  }
     \\}
     },
