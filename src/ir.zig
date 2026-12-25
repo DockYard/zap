@@ -16059,37 +16059,6 @@ pub const IrBuilder = struct {
         try self.emitArcRetainOnAggregateExtract(part);
     }
 
-    /// Takes the field `field_name` out of `struct_local`, which holds a
-    /// `struct_name` if that is known, and makes `field_local` an owner of it.
-    ///
-    /// The type is the one that the declaration of the struct gives the field.
-    /// The type checker may have left it open.
-    fn takeOutStructField(
-        self: *IrBuilder,
-        field_local: LocalId,
-        struct_local: LocalId,
-        struct_name: ?[]const u8,
-        field_name: []const u8,
-    ) !void {
-        if (struct_name) |name| {
-            if (self.lookupStructFieldHirType(name, field_name)) |field_type| {
-                try self.local_hir_types.put(field_local, field_type);
-            }
-            if (try self.fieldZigTypeAndStorage(name, field_name)) |info| {
-                try self.known_local_types.put(field_local, info.type_expr);
-            }
-        }
-        try self.current_instrs.append(self.allocator, .{
-            .field_get = .{
-                .dest = field_local,
-                .object = struct_local,
-                .field = field_name,
-                .struct_type = struct_name,
-            },
-        });
-        try self.emitArcRetainOnAggregateExtract(field_local);
-    }
-
     /// Takes the component `element_index` out of `tuple_local`.
     fn takeOutTupleElement(
         self: *IrBuilder,
