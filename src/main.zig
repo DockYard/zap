@@ -16693,6 +16693,58 @@ test "discoverManifestSources owns graph-derived paths and metadata" {
     try testing.expectEqualStrings(expected_app_path, canonical);
 }
 
+test "discoverManifestSources: a file of a dependency may be a link" {
+    // `square.zap` has two structs, which is wrong only for a file of the project.
+    const Layout = struct { file: []const u8, link: []const u8, target: []const u8, is_directory: bool = false };
+    for ([_]Layout{
+        .{ .file = "geometry/core/square.zap", .link = "geometry/lib/shapes/square.zap", .target = "../../core/square.zap" },
+        .{ .file = "elsewhere/square.zap", .link = "geometry/lib/shapes/square.zap", .target = "../../../elsewhere/square.zap" },
+        .{ .file = "elsewhere/square.zap", .link = "geometry/lib/shapes", .target = "../../elsewhere", .is_directory = true },
+    }) |layout| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ layout.link, layout.target });
+        const allocator = testing.allocator;
+        var tmp_dir = std.testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+        for ([_][]const u8{ "lib/app.zap", layout.file, layout.link }) |path| {
+            try tmp_dir.dir.createDirPath(global_io, std.fs.path.dirname(path).?);
+        }
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "lib/app.zap", .data =
+            \\pub struct App {
+            \\  pub fn main() -> i64 { Shapes.Square.area() }
+            \\}
+        });
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = layout.file, .data =
+            \\pub struct Shapes.Square {
+            \\  pub fn area() -> i64 { 9 }
+            \\}
+            \\
+            \\pub struct Shapes.Circle {
+            \\  pub fn area() -> i64 { 28 }
+            \\}
+        });
+        tmp_dir.dir.symLink(global_io, layout.target, layout.link, .{ .is_directory = layout.is_directory }) catch return error.SkipZigTest;
+
+        const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+        defer allocator.free(project_root);
+        const project_lib = try std.fs.path.join(allocator, &.{ project_root, "lib" });
+        defer allocator.free(project_lib);
+        const dependency_lib = try std.fs.path.join(allocator, &.{ project_root, "geometry/lib" });
+        defer allocator.free(dependency_lib);
+        var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+        defer reader.deinit();
+        var manifest_sources = try discoverManifestSources(
+            allocator,
+            &reader,
+            project_root,
+            .{ .name = "app", .version = "0.1.0", .kind = .bin, .root = "App.main/0", .paths = &.{"lib/**/*.zap"} },
+            &.{ .{ .name = "project", .path = project_lib }, .{ .name = "dep:geometry", .path = dependency_lib } },
+            null,
+        );
+        defer manifest_sources.deinit();
+        try testing.expectEqual(@as(usize, 2), manifest_sources.source_units.len);
+    }
+}
+
 test "canonical path propagation preserves OutOfMemory" {
     var temporary_directory = std.testing.tmpDir(.{});
     defer temporary_directory.cleanup();
@@ -21732,13 +21784,53 @@ test "resolveZapLibDir: the library has its full path, however it was named" {
     // The tests run in the project, which has the library in it.
     const expected = try std.Io.Dir.cwd().realPathFileAlloc(global_io, "lib", testing.allocator);
     defer testing.allocator.free(expected);
-    for ([_][]const u8{ "lib", "./lib", "src/../lib/" }) |name| {
+    for ([_][]const u8{ "lib", "./lib", "src/../lib/", "lib/zap/..", "lib/." }) |name| {
         const resolved = (try resolveZapLibDir(testing.allocator, name, null)).?;
         defer testing.allocator.free(resolved);
         try testing.expectEqualStrings(expected, resolved);
     }
     const resolved = (try resolveZapLibDir(testing.allocator, null, ".")).?;
     defer testing.allocator.free(resolved);
+    try testing.expectEqualStrings(expected, resolved);
+}
+
+test "resolveZapLibDir: a link in the path of the library is not followed" {
+    const allocator = testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(global_io, "first/lib/zap");
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "first/lib/kernel.zap", .data = "" });
+    try tmp_dir.dir.createDirPath(global_io, "tree");
+    tmp_dir.dir.symLink(global_io, "first", "current", .{ .is_directory = true }) catch return error.SkipZigTest;
+    try tmp_dir.dir.symLink(global_io, "../first/lib", "tree/lib", .{ .is_directory = true });
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const Case = struct { name: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .name = "current/lib", .expected = "current/lib" },
+        .{ .name = "tree/lib", .expected = "tree/lib" },
+        .{ .name = "first/../tree/./lib", .expected = "tree/lib" },
+        // `..` goes up from where the link leads.
+        .{ .name = "tree/lib/../lib", .expected = "first/lib" },
+        .{ .name = "tree/lib/zap/..", .expected = "first/lib" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const name = try std.fs.path.join(allocator, &.{ tmp_path, case.name });
+        defer allocator.free(name);
+        const expected = try std.fs.path.join(allocator, &.{ tmp_path, case.expected });
+        defer allocator.free(expected);
+        const resolved = (try resolveZapLibDir(allocator, name, null)).?;
+        defer allocator.free(resolved);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+
+    const project_root = try std.fs.path.join(allocator, &.{ tmp_path, "tree" });
+    defer allocator.free(project_root);
+    const expected = try std.fs.path.join(allocator, &.{ project_root, "lib" });
+    defer allocator.free(expected);
+    const resolved = (try resolveZapLibDir(allocator, null, project_root)).?;
+    defer allocator.free(resolved);
     try testing.expectEqualStrings(expected, resolved);
 }
 

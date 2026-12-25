@@ -47,6 +47,10 @@
 #   16) Files that zap cannot rely on: one with a time in the future, whose
 #      time never says when it was saved, and one that the manager does not
 #      need any more and that nobody can read.
+#   17) Links. A source of a dependency or of the library keeps their rules when
+#      its file lies elsewhere. A library is known by the path that names it,
+#      not by where a link in the path leads: a watch session has to notice when
+#      that is another version, and the kernel lies beside that path.
 #
 # A compiler that is to have an input changed under it is stopped (SIGSTOP)
 # once it has read the input, and goes on after the change. If it has finished
@@ -964,6 +968,96 @@ files_that_nobody_can_read() {
   expect_line "a manager is built without a file that it no longer needs" "label: none"
 }
 
+# ---------------------------------------------------------------------------
+# 17) links
+# ---------------------------------------------------------------------------
+
+grow_garden() {
+  # grow_garden <plants> <file> — the source that a dependency names itself by.
+  # Only a project has to put each of its structs into a file of its own.
+  mkdir -p "$(dirname "$2")"
+  cat >"$2" <<SOURCE
+pub struct Neighbor.Garden {
+  pub fn plants() -> String { "$1" }
+}
+
+pub struct Neighbor.Fence {
+  pub fn height() -> i64 { 1 }
+}
+SOURCE
+}
+
+links_to_sources() {
+  local sources
+  copy_project cached_inputs_project
+  copy_library
+  export ZAP_NO_MANIFEST_DAEMON=1
+  sources="$project/dep/lib"
+  sed 's/"next door"/Neighbor.Garden.plants()/' "$sources/neighbor.zap" >"$section_dir/edited"
+  cat "$section_dir/edited" >"$sources/neighbor.zap"
+  grow_garden roses "$sources/neighbor/garden.zap"
+  run_project
+  expect_line "a dependency may have two structs in a file" "dependency: roses"
+
+  grow_garden tulips "$project/dep/core/garden.zap"
+  ln -sf ../../core/garden.zap "$sources/neighbor/garden.zap"
+  run_project
+  expect_line "the file may be a link to another one of the dependency" "dependency: tulips"
+  grow_garden lilies "$section_dir/elsewhere/garden.zap"
+  ln -sf "$section_dir/elsewhere/garden.zap" "$sources/neighbor/garden.zap"
+  run_project
+  expect_line "and to one that lies elsewhere" "dependency: lilies"
+  grow_garden daisies "$section_dir/elsewhere/garden.zap"
+  rm -r "$sources/neighbor"
+  ln -s "$section_dir/elsewhere" "$sources/neighbor"
+  run_project
+  expect_line "and its directory may be a link" "dependency: daisies"
+
+  mv "$library/lib/io.zap" "$section_dir/io.zap"
+  ln -s "$section_dir/io.zap" "$library/lib/io.zap"
+  save_version 2
+  run_project
+  expect_line "a file of the library may be a link, too" "source: 2"
+}
+
+name_library() {
+  # name_library <name> — the library in $library has a function that says this.
+  printf 'pub struct Edition {\n  pub fn name() -> String { "%s" }\n}\n' "$1" >"$library/lib/edition.zap"
+}
+
+another_library_under_a_watch_session() {
+  local installed="$section_dir/current"
+  copy_project cached_inputs_project
+  sed 's/"1"/Edition.name()/' "$project/lib/cached_inputs/source.zap" >"$section_dir/edited"
+  cat "$section_dir/edited" >"$project/lib/cached_inputs/source.zap"
+  copy_library
+  name_library first
+  cp -R "$library" "$section_dir/other"
+  ln -s "$library" "$installed"
+  library="$section_dir/other"
+  name_library second
+  export ZAP_LIB_DIR="$installed/lib"
+  start_watch_session
+  expect_watch_line "a watch session builds with the library that a link leads to" "source: first"
+  ln -sfn "$library" "$installed"
+  expect_watch_line "and with another one when the link leads there" "source: second"
+}
+
+a_kernel_beside_a_link_to_the_library() {
+  copy_project cached_inputs_project
+  copy_library
+  rm -r "$library/lib"
+  ln -s "$repo_root/lib" "$library/lib"
+  announce_kernel_import
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "the kernel in a tree is used when its library is a link" "kernel: changed"
+  unset ZAP_NO_MANIFEST_DAEMON
+  save_version 2
+  run_project
+  expect_line "and by a daemon" "kernel: changed"
+}
+
 start_section changes_between_builds
 start_section changes_during_a_build
 start_section changes_under_a_daemon
@@ -983,6 +1077,9 @@ start_section copies_of_a_library
 start_section a_project_with_the_library_in_it
 start_section files_with_a_time_in_the_future
 start_section files_that_nobody_can_read
+start_section links_to_sources
+start_section another_library_under_a_watch_session
+start_section a_kernel_beside_a_link_to_the_library
 
 if ! finish_sections; then
   echo "cached program inputs acceptance: FAIL"
