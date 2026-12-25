@@ -12,6 +12,23 @@ pub struct MixedLiteralTest.Row {
 }
 
 @doc = """
+  A struct for a value of any type.
+  """
+
+pub struct MixedLiteralTest.Slot(held) {
+  value :: held
+}
+
+@doc = """
+  A struct for two values of one type.
+  """
+
+pub struct MixedLiteralTest.Twin(member) {
+  first :: member
+  second :: member
+}
+
+@doc = """
   A struct for two values of any types.
   """
 
@@ -90,6 +107,35 @@ pub struct MixedLiteralTest {
 
     test("in a list") {
       assert(List.length([Enum.reverse(numbers()), 3]) == 2)
+    }
+  }
+
+  describe("the result of a generic function is in a generic struct") {
+    test("alone") {
+      slot = %MixedLiteralTest.Slot{value: Enum.reverse(numbers())}
+      assert(List.length(slot.value) == 3)
+      case %MixedLiteralTest.Slot{value: Enum.reverse(numbers())} {
+        %MixedLiteralTest.Slot{value: rows} -> assert(List.length(rows) == 3)
+      }
+    }
+
+    test("beside a value of its type") {
+      twin = %MixedLiteralTest.Twin{first: Enum.reverse(numbers()), second: [7]}
+      assert(List.length(twin.first) == 3)
+      assert(List.length(twin.second) == 1)
+      words = %MixedLiteralTest.Twin{first: Enum.first(words()), second: "xy"}
+      assert(String.length(words.first) == 3)
+    }
+
+    test("in another one") {
+      outer = %MixedLiteralTest.Slot{value: %MixedLiteralTest.Slot{value: Enum.reverse(numbers())}}
+      inner = outer.value
+      assert(List.length(inner.value) == 3)
+    }
+
+    test("in each arm of a branch") {
+      assert(List.length(slot_by_seed(0).value) == 1)
+      assert(List.length(slot_by_seed(2).value) == 3)
     }
   }
 
@@ -179,6 +225,14 @@ pub struct MixedLiteralTest {
     pairs = [{:name, Enum.first(words)}, {:other, "x"}]
     again = pairs
     again
+  }
+
+  fn slot_by_seed(seed :: i64) -> MixedLiteralTest.Slot([i64]) {
+    if seed > 0 {
+      %MixedLiteralTest.Slot{value: Enum.reverse(numbers())}
+    } else {
+      %MixedLiteralTest.Slot{value: [seed]}
+    }
   }
 
   fn turned(pairs :: [{Atom, Term}]) -> [{Atom, Term}] {
