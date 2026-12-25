@@ -27,13 +27,13 @@ pub const CompiledMacroExecutor = struct {
     };
 
     allocator: std.mem.Allocator,
-    program: *const ir.Program,
+    functions: macro_eval_mod.CompiledFunctions,
     family_functions: std.AutoHashMap(MacroFunctionKey, ir.FunctionId),
 
-    pub fn init(allocator: std.mem.Allocator, program: *const ir.Program) CompiledMacroExecutor {
+    pub fn init(allocator: std.mem.Allocator, functions: macro_eval_mod.CompiledFunctions) CompiledMacroExecutor {
         return .{
             .allocator = allocator,
-            .program = program,
+            .functions = functions,
             .family_functions = std.AutoHashMap(MacroFunctionKey, ir.FunctionId).init(allocator),
         };
     }
@@ -222,8 +222,8 @@ pub const MacroEngine = struct {
         });
     }
 
-    fn compiledProgram(self: *const MacroEngine) ?*const ir.Program {
-        return if (self.compiled_executor) |executor| executor.program else null;
+    fn compiledFunctions(self: *const MacroEngine) ?macro_eval_mod.CompiledFunctions {
+        return if (self.compiled_executor) |executor| executor.functions else null;
     }
 
     /// Lazily allocate (or look up) the macro-introduction scope for
@@ -2085,7 +2085,7 @@ pub const MacroEngine = struct {
         env: *macro_eval_mod.Env,
         setup: SelectedMacroEnvSetup,
     ) void {
-        env.compiled_program = self.compiledProgram();
+        env.compiled_functions = self.compiledFunctions();
         env.build_reader = self.build_reader;
         env.struct_ctx = .{
             .graph = self.graph,
@@ -2208,7 +2208,7 @@ pub const MacroEngine = struct {
 
         var env = macro_eval_mod.Env.init(self.allocator, guard_store);
         defer env.deinit();
-        env.compiled_program = self.compiledProgram();
+        env.compiled_functions = self.compiledFunctions();
         env.build_reader = self.build_reader;
         env.struct_ctx = .{
             .graph = self.graph,
@@ -3001,7 +3001,7 @@ pub const MacroEngine = struct {
             compiled_args[index] = marked_arg;
         }
 
-        var interpreter = try ctfe.Interpreter.init(self.allocator, executor.program);
+        var interpreter = try ctfe.Interpreter.init(self.allocator, try executor.functions.program());
         defer interpreter.deinit();
         interpreter.scope_graph = self.graph;
         interpreter.interner = self.interner;
@@ -6181,7 +6181,7 @@ test "macro engine invokes registered compiled macro through CTFE" {
         .entry = null,
     };
 
-    var executor = CompiledMacroExecutor.init(alloc, &compiled_program);
+    var executor = CompiledMacroExecutor.init(alloc, .of(&compiled_program));
     defer executor.deinit();
     try executor.registerMacroFunction(macro_family_id, 0);
 
@@ -6275,7 +6275,7 @@ test "compiled macro CTFE diagnostics preserve rich formatting" {
         .entry = null,
     };
 
-    var executor = CompiledMacroExecutor.init(alloc, &compiled_program);
+    var executor = CompiledMacroExecutor.init(alloc, .of(&compiled_program));
     defer executor.deinit();
     try executor.registerMacroFunction(macro_family_id, 0);
 
@@ -11308,7 +11308,7 @@ fn exerciseCompiledMacroArgsCtValueOwnership(allocator: std.mem.Allocator) !void
         .entry = null,
     };
 
-    var executor = CompiledMacroExecutor.init(allocator, &compiled_program);
+    var executor = CompiledMacroExecutor.init(allocator, .of(&compiled_program));
     defer executor.deinit();
     try executor.registerMacroFunction(family_id, 0);
 

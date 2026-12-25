@@ -8996,13 +8996,7 @@ fn compileProjectFrontend(
     defer names.deinit(alloc);
     try compiler.appendStructCompileOrderNames(alloc, &names, options.struct_order, ctx.struct_programs);
 
-    const result = try compiler.compileStructByStruct(alloc, &ctx, names.items, options);
-    // `compileStructByStruct` renders every struct's errors and keeps going, so
-    // a program can come back with failed structs or functions missing from it.
-    // Those errors are on screen; nothing past the front end may run on such a
-    // program, not the root lookup and not the backend.
-    if (ctx.diag_engine.hasErrors()) return error.FrontendError;
-    return result;
+    return compiler.compileStructByStruct(alloc, &ctx, names.items, options);
 }
 
 /// Translate the per-build accumulated `zap.discovery.SourceRoot` slice
@@ -23243,9 +23237,9 @@ test "root entry: a single-segment manifest root resolves to the IR function the
 }
 
 test "gate-triage: a front end that reported an error fails the build instead of handing on the program" {
-    // `compileStructByStruct` reports a struct's semantic errors and keeps
-    // compiling the other structs, so the whole program's errors surface
-    // together, and leaves the decision to stop to its caller. A caller that
+    // The front end checks the other structs behind one with errors, so the
+    // whole program's errors surface together. It handed on the program without
+    // the failed struct, and left the decision to stop to its caller. One that
     // carried on resolved the root of a program whose failed `main` had been
     // dropped (`root ... names no function`, then a Zig error trace), or
     // handed the program to the backend, whose missing-symbol failure was
@@ -23277,7 +23271,7 @@ test "gate-triage: a front end that reported an error fails the build instead of
     defer _ = zap.diagnostics.installStderrCapture(previous_capture);
     const rendered_before = zap.diagnostics.renderedFlushCount();
     try std.testing.expectError(
-        error.FrontendError,
+        error.TypeCheckFailed,
         compileProjectFrontend(alloc, &source_units, .{ .show_progress = false }),
     );
     // The error is on screen when the front end fails, so the CLI boundary
