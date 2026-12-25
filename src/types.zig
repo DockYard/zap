@@ -19189,6 +19189,66 @@ test "a function that may give nil has to say so" {
     }
 }
 
+test "a way that raises says nothing about the value of a branch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raises = "raise \"none\"";
+    // Wherever the way stands that raises, and wherever the value goes.
+    inline for (.{
+        "case seed { 0 -> " ++ raises ++ "\n1 -> nil\n_ -> [seed] }",
+        "case seed { 0 -> nil\n1 -> " ++ raises ++ "\n_ -> [seed] }",
+        "case seed { 0 -> nil\n1 -> [seed]\n_ -> " ++ raises ++ " }",
+        "case seed { 0 -> [seed]\n1 -> " ++ raises ++ "\n_ -> nil }",
+        "case seed { 0 -> " ++ raises ++ "\n_ -> case seed { 1 -> nil\n_ -> [seed] } }",
+        "if seed == 0 { " ++ raises ++ " } else { if seed == 1 { nil } else { [seed] } }",
+        "try { " ++ raises ++ " } rescue { _ -> case seed { 0 -> nil\n_ -> [seed] } }",
+    }) |branch| {
+        inline for (.{ branch, "made = " ++ branch ++ "\n    made" }) |body| {
+            const declared = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] | nil {\n    " ++ body ++ "\n  }\n}\n";
+            try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
+            const undeclared = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] {\n    " ++ body ++ "\n  }\n}\n";
+            try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
+        }
+    }
+
+    // One that has no other way gives no value at all, which fits everything.
+    const never = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] {\n    case seed { 0 -> " ++ raises ++ "\n_ -> " ++ raises ++ " }\n  }\n}\n";
+    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), never));
+}
+
+test "nil does not fit a type variable" {
+    // Whatever the variable stands for later: for a list, nil arrived as an
+    // empty one.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    inline for (.{
+        .{ "nil", "expected `item`, got `Nil`" },
+        .{ "case wanted { true -> value\nfalse -> nil }", "expected `item`, got `item | nil`" },
+        .{ "case wanted { true -> nil\nfalse -> value }", "expected `item`, got `item | nil`" },
+        .{ "case wanted { true -> raise \"none\"\nfalse -> case wanted { true -> nil\n_ -> value } }", "expected `item`, got `item | nil`" },
+        .{ "found = case wanted { true -> value\nfalse -> nil }\n    found", "expected `item`, got `item | nil`" },
+        .{ "if wanted { value } else { nil }", "expected `item`, got `item | nil`" },
+    }) |case| {
+        const checker = try typeCheckSourceForTest(
+            arena.allocator(),
+            "pub struct Test {\n  pub fn chosen(wanted :: Bool, value :: item) -> item {\n    " ++ case[0] ++ "\n  }\n}\n",
+        );
+        try expectTypeErrorForTest(checker, "this function returns the wrong type");
+        for (checker.errors.items) |diagnostic| {
+            if (!isErrorSeverityForTest(diagnostic)) continue;
+            try std.testing.expectEqualStrings(case[1], diagnostic.label.?);
+        }
+    }
+
+    // The same holds for a type with a variable in it, unless it says that there
+    // may be nil.
+    const listed = "pub struct Test {{\n  pub fn chosen(wanted :: Bool, value :: item) -> {s} {{\n    case wanted {{ true -> [value]\nfalse -> nil }}\n  }}\n}}\n";
+    const undeclared = try std.fmt.allocPrint(arena.allocator(), listed, .{"[item]"});
+    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
+    const declared = try std.fmt.allocPrint(arena.allocator(), listed, .{"[item] | nil"});
+    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
+}
+
 test "the value of a branch with nil in it can be used behind a check for nil" {
     // The type of the first arm says nothing about the others.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
