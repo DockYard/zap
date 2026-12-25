@@ -1286,6 +1286,9 @@ pub const TypeStore = struct {
         // Unknown matches anything (for inference)
         if (ta == .unknown or tb == .unknown) return true;
         if (ta == .error_type or tb == .error_type) return true;
+        if (ta == .map and tb == .map) {
+            for ([_]Type.MapType{ ta.map, tb.map }) |map| if (map.key == UNKNOWN and map.value == UNKNOWN) return true;
+        }
         // `Term` accepts any concrete type — heterogeneous-storage
         // values wrap/unwrap at the codegen boundary, so a position
         // expecting `Term` is satisfied by every concrete type and a
@@ -2980,10 +2983,14 @@ pub const TypeChecker = struct {
     /// cannot consume it (`applyCallOwnershipWithSafeParams`).
     catch_basin_piped_values: std.ArrayList(*const ast.Expr) = .empty,
     /// The branches that may give nil beside a value whose type has a type
-    /// variable in it, and the names of their values. The type of such a branch
-    /// cannot say so: nothing replaces the type variables in a union (#637).
+    /// variable in it. The type of such a branch cannot say so: nothing replaces
+    /// the type variables in a union (#637).
     branches_that_hide_nil: std.AutoHashMapUnmanaged(*const ast.Expr, void) = .empty,
-    names_that_hide_nil: std.AutoHashMapUnmanaged(scope_mod.BindingId, void) = .empty,
+    /// What gives the value of a name that stands alone on the left of `=`.
+    values_of_names: std.AutoHashMapUnmanaged(scope_mod.BindingId, *const ast.Expr) = .empty,
+    /// The type variables of the empty map literals, each bound to UNKNOWN
+    /// (`typeForPlace`).
+    empty_map_parts: SubstitutionMap,
     analysis_context: ?*const escape_lattice.AnalysisContext,
     analysis_program: ?*const ir.Program,
 
@@ -3221,6 +3228,7 @@ pub const TypeChecker = struct {
             .expr_types = std.AutoHashMap(usize, TypeId).init(allocator),
             .current_scope = null,
             .ownership_bindings = std.AutoHashMap(scope_mod.BindingId, BindingOwnershipInfo).init(allocator),
+            .empty_map_parts = SubstitutionMap.init(allocator),
             .analysis_context = null,
             .analysis_program = null,
             .type_var_scope = std.StringHashMap(TypeId).init(allocator),
@@ -3240,6 +3248,7 @@ pub const TypeChecker = struct {
             .expr_types = std.AutoHashMap(usize, TypeId).init(allocator),
             .current_scope = null,
             .ownership_bindings = std.AutoHashMap(scope_mod.BindingId, BindingOwnershipInfo).init(allocator),
+            .empty_map_parts = SubstitutionMap.init(allocator),
             .analysis_context = null,
             .analysis_program = null,
             .type_var_scope = std.StringHashMap(TypeId).init(allocator),
@@ -3261,7 +3270,8 @@ pub const TypeChecker = struct {
         self.ownership_bindings.deinit();
         self.catch_basin_piped_values.deinit(self.allocator);
         self.branches_that_hide_nil.deinit(self.allocator);
-        self.names_that_hide_nil.deinit(self.allocator);
+        self.values_of_names.deinit(self.allocator);
+        self.empty_map_parts.deinit();
         self.type_var_scope.deinit();
         self.eager_helper_in_flight.deinit();
         self.alias_resolution_stack.deinit(self.allocator);
@@ -3716,21 +3726,102 @@ pub const TypeChecker = struct {
     };
 
     /// Adds a way that goes through `body` and gives a value of the type `way`.
-    /// The first way whose type is known speaks for all, but for nil: beside a
-    /// list it says that there may be none.
+    /// The first way whose type is known speaks for all, but for nil, which says
+    /// beside a list that there may be none, and but for what an empty list or map
+    /// leaves open.
     fn addWay(self: *TypeChecker, branch: *BranchType, body: []const ast.Stmt, way: TypeId) TypeGraphError!void {
         if (way == TypeStore.NEVER) return;
         if (self.blockHidesNil(body)) branch.hides_nil = true;
         const type_id = branch.type_id;
-        if (type_id == TypeStore.UNKNOWN) {
-            branch.type_id = way;
-        } else if (try self.store.commonType(type_id, way)) |common_type| {
+        if (try self.store.commonType(type_id, way) orelse try self.typeOfBoth(type_id, way)) |common_type| {
             branch.type_id = common_type;
+            if (branch.hides_nil) if (try self.store.orNil(common_type)) |may_be_nil| {
+                branch.* = .{ .type_id = may_be_nil };
+            };
         } else if (type_id == TypeStore.NIL and try self.store.containsTypeVars(way)) {
             branch.* = .{ .type_id = way, .hides_nil = true };
-        } else if (self.store.mayBeNil(way) and try self.store.containsTypeVars(type_id)) {
-            branch.hides_nil = true;
+        } else {
+            if (self.store.mayBeNil(way) and try self.store.containsTypeVars(type_id)) branch.hides_nil = true;
+            if (way != TypeStore.NIL and way != TypeStore.ERROR) branch.type_id = try self.closedType(type_id);
         }
+    }
+
+    /// The type that `one` and `other` are if they differ only where one of them
+    /// says nothing, like the parts of an empty list or map: a `{[i64], %{Atom =>
+    /// i64}}` for `{[], %{a: 1}}` and `{[2], %{}}`. Null if they are two types.
+    fn typeOfBoth(self: *TypeChecker, one: TypeId, other: TypeId) TypeGraphError!?TypeId {
+        var budget = TypeGraphBudget.init(default_type_graph_limits);
+        return self.typeOfBothBudgeted(one, other, 0, &budget);
+    }
+
+    fn typeOfBothBudgeted(self: *TypeChecker, one: TypeId, other: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!?TypeId {
+        try budget.enter(depth);
+        if (one == other or self.isOpenPart(other)) return one;
+        if (self.isOpenPart(one)) return other;
+        const payload_of_one = self.store.optionalPayload(one);
+        const payload_of_other = self.store.optionalPayload(other);
+        if (payload_of_one != null or payload_of_other != null) {
+            const payload = try self.typeOfBothBudgeted(payload_of_one orelse one, payload_of_other orelse other, try budget.childDepth(depth), budget);
+            return if (payload) |type_id| self.store.orNil(type_id) else null;
+        }
+        const type_of_other = self.store.getType(other);
+        switch (self.store.getType(one)) {
+            .list => |list| {
+                if (type_of_other != .list) return null;
+                const element = try self.typeOfBothBudgeted(list.element, type_of_other.list.element, try budget.childDepth(depth), budget) orelse return null;
+                return try self.store.addType(.{ .list = .{ .element = element } });
+            },
+            .map => |map| {
+                if (type_of_other != .map) return null;
+                const key = try self.typeOfBothBudgeted(map.key, type_of_other.map.key, try budget.childDepth(depth), budget) orelse return null;
+                const value = try self.typeOfBothBudgeted(map.value, type_of_other.map.value, try budget.childDepth(depth), budget) orelse return null;
+                return try self.store.addType(.{ .map = .{ .key = key, .value = value } });
+            },
+            .tuple => |tuple| {
+                if (type_of_other != .tuple or type_of_other.tuple.tag != tuple.tag) return null;
+                const elements = try self.partsOfBothBudgeted(tuple.elements, type_of_other.tuple.elements, depth, budget) orelse return null;
+                return try self.store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = elements, .tag = tuple.tag } }, elements);
+            },
+            .applied => |applied| {
+                if (type_of_other != .applied or type_of_other.applied.base != applied.base) return null;
+                const args = try self.partsOfBothBudgeted(applied.args, type_of_other.applied.args, depth, budget) orelse return null;
+                return try self.store.addTypeWithOwnedTypeIds(.{ .applied = .{ .base = applied.base, .args = args } }, args);
+            },
+            else => return null,
+        }
+    }
+
+    /// `typeOfBoth` for each part. The caller owns the result.
+    fn partsOfBothBudgeted(self: *TypeChecker, ones: []const TypeId, others: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!?[]TypeId {
+        if (ones.len != others.len) return null;
+        const parts = try self.store.allocator.alloc(TypeId, ones.len);
+        errdefer self.store.allocator.free(parts);
+        for (parts, ones, others) |*part, one, other| {
+            part.* = try self.typeOfBothBudgeted(one, other, try budget.childDepth(depth), budget) orelse {
+                self.store.allocator.free(parts);
+                return null;
+            };
+        }
+        return parts;
+    }
+
+    /// Whether `type_id` says nothing yet: it stands for what an empty list or map
+    /// does not have.
+    fn isOpenPart(self: *const TypeChecker, type_id: TypeId) bool {
+        const typ = self.store.getType(type_id);
+        return typ == .unknown or (typ == .type_var and self.empty_map_parts.bindings.contains(typ.type_var));
+    }
+
+    /// The type `type_id` of a branch that gives a value of another type on a later
+    /// way. What an empty map left open in it fits nowhere any more, so that the
+    /// ways are judged one by one.
+    fn closedType(self: *TypeChecker, type_id: TypeId) TypeGraphError!TypeId {
+        if (try self.typeForPlace(type_id) == type_id) return type_id;
+        var closed_parts = SubstitutionMap.init(self.allocator);
+        defer closed_parts.deinit();
+        var open_parts = self.empty_map_parts.bindings.keyIterator();
+        while (open_parts.next()) |part| try closed_parts.bind(part.*, try self.store.freshVar());
+        return closed_parts.applyToType(self.store, type_id);
     }
 
     /// The type of the branch `expr`, once all of its ways are in `branch`.
@@ -3744,10 +3835,7 @@ pub const TypeChecker = struct {
         return switch (expr.*) {
             .block => |block| self.blockHidesNil(block.stmts),
             .type_annotated => |annotated| self.hidesNil(annotated.expr),
-            .var_ref => if (self.graph.referenceOccurrence(expr)) |binding_id|
-                self.names_that_hide_nil.contains(binding_id)
-            else
-                false,
+            .var_ref => if (self.valueOfName(expr)) |value| self.hidesNil(value) else false,
             else => self.branches_that_hide_nil.contains(expr),
         };
     }
@@ -3759,6 +3847,31 @@ pub const TypeChecker = struct {
             .assignment => |assignment| self.hidesNil(assignment.value),
             else => false,
         };
+    }
+
+    /// What gives the value of the name `expr`, if it is one from an assignment.
+    fn valueOfName(self: *const TypeChecker, expr: *const ast.Expr) ?*const ast.Expr {
+        if (expr.* != .var_ref) return null;
+        return self.values_of_names.get(self.graph.referenceOccurrence(expr) orelse return null);
+    }
+
+    /// What to write if the name `expr` does not have the type `wanted`, but its
+    /// value would: a number takes the type of its place, and has one once it has
+    /// a name.
+    fn wantedTypeHelp(self: *TypeChecker, expr: *const ast.Expr, wanted: TypeId) !?[]const u8 {
+        const value = self.valueOfName(expr) orelse return null;
+        if (!try self.acceptsIntegerLiteralForExpectedType(value, wanted)) return null;
+        return try std.fmt.allocPrint(
+            self.allocator,
+            "write the type where `{0s}` gets its value: `{0s} = (... :: {1s})`",
+            .{ self.interner.get(expr.var_ref.name), try self.typeToString(wanted) },
+        );
+    }
+
+    /// Whether the value of `body`, which has the type `value_type`, may be nil
+    /// where `wanted` knows no nil.
+    fn losesNil(self: *const TypeChecker, body: []const ast.Stmt, value_type: TypeId, wanted: TypeId) bool {
+        return (self.blockHidesNil(body) or self.store.mayBeNil(value_type)) and !self.store.takesNil(wanted);
     }
 
     fn casePatternIsTopLevelBind(pattern: *const ast.Pattern) bool {
@@ -4138,7 +4251,8 @@ pub const TypeChecker = struct {
     ///   * a `list` literal whose every element classifies as `adopts`/`not`
     ///     against the expected list's element type — adopts when at least one
     ///     element adopts and none overflow (so `[5, 9, 200]` into `[u8]`
-    ///     adopts, `[5, 9999]` into `[u8]` overflows);
+    ///     adopts, `[5, 9999]` into `[u8]` overflows), and `[5 | rest]` whose
+    ///     head and tail do;
     ///   * a `tuple` literal of equal arity, classified position-wise against
     ///     the expected tuple's element types (`{5, 200}` into `{u8, u8}`);
     ///   * a `map` literal whose every key AND value classifies likewise
@@ -4149,12 +4263,14 @@ pub const TypeChecker = struct {
     /// value — is `not_a_literal`, so typed values never adopt.
     fn classifyArgLiteralAdoption(self: *TypeChecker, arg: *const ast.Expr, expected: TypeId) anyerror!LiteralAdoption {
         if (expected == TypeStore.UNKNOWN or expected >= self.store.types.items.len) return .not_a_literal;
-        const expected_type = self.store.getType(expected);
+        // A literal is never nil.
+        const literal_type = self.store.optionalPayload(expected) orelse expected;
+        const expected_type = self.store.getType(literal_type);
         switch (arg.*) {
             .int_literal => |lit| {
                 if (expected_type != .int) return .not_a_literal;
-                if (self.store.intLiteralFitsInType(lit.value, expected)) return .adopts;
-                return .{ .overflow = .{ .value = lit.value, .expected = expected } };
+                if (self.store.intLiteralFitsInType(lit.value, literal_type)) return .adopts;
+                return .{ .overflow = .{ .value = lit.value, .expected = literal_type } };
             },
             .unary_op => |unary| {
                 // A negated untyped integer literal (`-5`, parsed as
@@ -4174,8 +4290,8 @@ pub const TypeChecker = struct {
                 // type, so an overflowing negation is correctly not an adoption.
                 const negated = @subWithOverflow(@as(i64, 0), unary.operand.int_literal.value);
                 if (negated[1] != 0) return .not_a_literal;
-                if (self.store.intLiteralFitsInType(negated[0], expected)) return .adopts;
-                return .{ .overflow = .{ .value = negated[0], .expected = expected } };
+                if (self.store.intLiteralFitsInType(negated[0], literal_type)) return .adopts;
+                return .{ .overflow = .{ .value = negated[0], .expected = literal_type } };
             },
             .float_literal => {
                 if (expected_type != .float) return .not_a_literal;
@@ -4185,6 +4301,20 @@ pub const TypeChecker = struct {
                 if (expected_type != .list) return .not_a_literal;
                 const element_expected = expected_type.list.element;
                 return try self.classifyElementLiteralAdoption(list_expr.elements, element_expected);
+            },
+            .list_cons_expr => |cons| {
+                if (expected_type != .list) return .not_a_literal;
+                const parts = [_]struct { *const ast.Expr, TypeId }{ .{ cons.head, expected_type.list.element }, .{ cons.tail, literal_type } };
+                var any_adopts = false;
+                for (parts) |part| {
+                    const part_expr, const part_expected = part;
+                    switch (try self.classifyArgLiteralAdoption(part_expr, part_expected)) {
+                        .adopts => any_adopts = true,
+                        .overflow => |o| return .{ .overflow = o },
+                        .not_a_literal => if (!(try self.nonLiteralSiblingSatisfies(part_expr, part_expected))) return .not_a_literal,
+                    }
+                }
+                return if (any_adopts) .adopts else .not_a_literal;
             },
             .tuple => |tuple_expr| {
                 if (expected_type != .tuple) return .not_a_literal;
@@ -4236,37 +4366,30 @@ pub const TypeChecker = struct {
                 }
                 return if (any_adopts) .adopts else .not_a_literal;
             },
+            // A branch adopts the expected type if every way through it does.
             .if_expr => |if_expr| {
-                // An `if`/`else` whose BOTH arms are adopting untyped literals
-                // adopts the expected type in argument/element position, the
-                // same way a tail `if` adopts a declared return type
-                // (`exprTailIntegerLiteralCanSatisfyExpectedType`). A one-armed
-                // `if` (no `else`) cannot adopt — it is not total. Any arm that
-                // is not itself an adopting literal makes the whole expression
-                // `not_a_literal` (we cannot retype a non-literal arm).
-                const else_stmts = if_expr.else_block orelse return .not_a_literal;
-                switch (try self.classifyBlockTailAdoption(if_expr.then_block, expected)) {
-                    .not_a_literal => return .not_a_literal,
-                    .overflow => |o| return .{ .overflow = o },
-                    .adopts => {},
-                }
-                switch (try self.classifyBlockTailAdoption(else_stmts, expected)) {
-                    .not_a_literal => return .not_a_literal,
-                    .overflow => |o| return .{ .overflow = o },
-                    .adopts => {},
+                // Without an `else` the other way gives nil.
+                const else_block = if_expr.else_block orelse return .not_a_literal;
+                for ([_][]const ast.Stmt{ if_expr.then_block, else_block }) |way| {
+                    const adoption = try self.classifyBlockTailAdoption(way, expected);
+                    if (adoption != .adopts) return adoption;
                 }
                 return .adopts;
             },
             .case_expr => |case_expr| {
-                // A `case` whose EVERY arm tail is an adopting untyped literal
-                // adopts the expected type (mirrors the return-position rule).
                 if (case_expr.clauses.len == 0) return .not_a_literal;
-                for (case_expr.clauses) |case_clause| {
-                    switch (try self.classifyBlockTailAdoption(case_clause.body, expected)) {
-                        .not_a_literal => return .not_a_literal,
-                        .overflow => |o| return .{ .overflow = o },
-                        .adopts => {},
-                    }
+                for (case_expr.clauses) |clause| {
+                    const adoption = try self.classifyBlockTailAdoption(clause.body, expected);
+                    if (adoption != .adopts) return adoption;
+                }
+                return .adopts;
+            },
+            .try_rescue => |try_rescue| {
+                const body_adoption = try self.classifyBlockTailAdoption(try_rescue.body, expected);
+                if (body_adoption != .adopts) return body_adoption;
+                for (try_rescue.rescue_clauses) |clause| {
+                    const adoption = try self.classifyBlockTailAdoption(clause.body, expected);
+                    if (adoption != .adopts) return adoption;
                 }
                 return .adopts;
             },
@@ -4281,7 +4404,7 @@ pub const TypeChecker = struct {
                 if (self.store.name_to_type.get(type_name) != expected_type.applied.base) return .not_a_literal;
                 var any_adopts = false;
                 for (struct_expr.fields) |field| {
-                    const field_expected = try self.store.structFieldType(expected, field.name) orelse return .not_a_literal;
+                    const field_expected = try self.store.structFieldType(literal_type, field.name) orelse return .not_a_literal;
                     switch (try self.classifyArgLiteralAdoption(field.value, field_expected)) {
                         .adopts => any_adopts = true,
                         .overflow => |o| return .{ .overflow = o },
@@ -4290,8 +4413,6 @@ pub const TypeChecker = struct {
                 }
                 return if (any_adopts) .adopts else .not_a_literal;
             },
-            // No value comes from here, so none is left that does not fit.
-            .raise_expr, .panic_expr => return .adopts,
             else => return .not_a_literal,
         }
     }
@@ -4321,13 +4442,20 @@ pub const TypeChecker = struct {
     }
 
     /// Classify the tail expression of a block (the value the block produces)
-    /// for untyped-literal adoption against `expected`. An empty block, or a
-    /// block whose last statement is not an expression, cannot adopt.
+    /// for untyped-literal adoption against `expected`: a block by itself, or one
+    /// way through a branch. A value that fits as it is needs no adoption, and a
+    /// way that never gives one has nothing that could not fit. An empty block,
+    /// or a block whose last statement is not an expression, cannot adopt.
     fn classifyBlockTailAdoption(self: *TypeChecker, stmts: []const ast.Stmt, expected: TypeId) anyerror!LiteralAdoption {
         if (stmts.len == 0) return .not_a_literal;
         const last = stmts[stmts.len - 1];
         if (last != .expr) return .not_a_literal;
-        return try self.classifyArgLiteralAdoption(last.expr, expected);
+        const adoption = try self.classifyArgLiteralAdoption(last.expr, expected);
+        if (adoption != .not_a_literal) return adoption;
+        const value_type = try self.inferExpr(last.expr);
+        if (value_type == TypeStore.NEVER) return .adopts;
+        if (self.losesNil(stmts, value_type, expected)) return .not_a_literal;
+        return if (try self.fitsWhereWanted(value_type, expected)) .adopts else .not_a_literal;
     }
 
     /// Shared element-sequence classifier for list literals (and reused for
@@ -5406,7 +5534,20 @@ pub const TypeChecker = struct {
             return null;
         }
 
-        return self.store.callMatchCostWithSubs(actual, expected, subs);
+        if (try self.store.callMatchCostWithSubs(actual, expected, subs)) |cost| return cost;
+        // A type variable of the callee stands for what the argument says, and an
+        // empty map says nothing.
+        if (try self.store.containsTypeVars(expected)) return null;
+        return if (self.store.typeEquals(try self.typeForPlace(actual), expected)) 0 else null;
+    }
+
+    /// The type `type_id` for a comparison with the type that is wanted where the
+    /// value goes. An empty map has a key and a value type of its own, so that it
+    /// is a map wherever nothing else is known of it. Where a type is wanted they
+    /// are unknown, like the type of an empty list, and fit every map.
+    fn typeForPlace(self: *const TypeChecker, type_id: TypeId) TypeGraphError!TypeId {
+        if (self.empty_map_parts.bindings.count() == 0) return type_id;
+        return self.empty_map_parts.applyToType(self.store, type_id);
     }
 
     /// Whether `type_id` is a union with a protocol in it, like `Held | nil`. The
@@ -5424,7 +5565,7 @@ pub const TypeChecker = struct {
     /// Whether a value of type `actual` fits where `wanted` stands, for a field or
     /// the result of a function. Nothing is widened there.
     fn fitsWhereWanted(self: *const TypeChecker, actual: TypeId, wanted: TypeId) TypeGraphError!bool {
-        if (!self.store.typeEqualsModuloCallable(actual, wanted)) return false;
+        if (!self.store.typeEqualsModuloCallable(try self.typeForPlace(actual), wanted)) return false;
         return !self.isUnionWithProtocol(wanted) or try self.callMatchCost(actual, wanted) != null;
     }
 
@@ -7863,7 +8004,7 @@ pub const TypeChecker = struct {
 
                 const inferred = try self.inferExpr(default_expr);
                 if (inferred == TypeStore.UNKNOWN) continue;
-                if (self.store.typeEquals(inferred, field_type_id)) continue;
+                if (self.store.typeEquals(try self.typeForPlace(inferred), field_type_id)) continue;
                 if (try self.acceptsIntegerLiteralForExpectedType(default_expr, field_type_id)) continue;
                 if (self.store.canWidenTo(inferred, field_type_id)) continue;
 
@@ -7998,7 +8139,7 @@ pub const TypeChecker = struct {
 
             const inferred = try self.inferExpr(default_expr);
             if (inferred == TypeStore.UNKNOWN) continue;
-            if (self.store.typeEquals(inferred, expected_type)) continue;
+            if (self.store.typeEquals(try self.typeForPlace(inferred), expected_type)) continue;
             if (try self.acceptsIntegerLiteralForExpectedType(default_expr, expected_type)) continue;
             if (self.store.canWidenTo(inferred, expected_type)) continue;
 
@@ -10194,9 +10335,18 @@ pub const TypeChecker = struct {
         // Check body (skip for bodyless declarations: protocol sigs, forward decls)
         var body_type: TypeId = TypeStore.NIL;
         var last_expr: ?*const ast.Expr = null;
+        // The value is compared with the declared result below, part by part. The
+        // types of its parts stay known until then: whoever infers an expression
+        // twice moves the unique values in it twice.
+        var keeps_types = false;
+        defer if (keeps_types) self.releaseExprTypes();
         if (clause.body) |body| {
-            for (body) |stmt| {
+            for (body, 1..) |stmt, statement_count| {
                 if (stmt == .expr) last_expr = stmt.expr;
+                if (stmt == .expr and statement_count == body.len) {
+                    self.keepExprTypes();
+                    keeps_types = true;
+                }
                 body_type = try self.checkStmt(stmt);
             }
         }
@@ -10259,7 +10409,7 @@ pub const TypeChecker = struct {
             declared_return != TypeStore.ERROR;
         if (declared_is_checkable and body_type != TypeStore.UNKNOWN and body_type != TypeStore.ERROR) {
             const hides_nil = self.blockHidesNil(clause.body.?);
-            const loses_nil = (hides_nil or self.store.mayBeNil(body_type)) and !self.store.takesNil(declared_return);
+            const loses_nil = self.losesNil(clause.body.?, body_type, declared_return);
             // task #361: a bare untyped numeric literal (int, float, negated, or
             // an if/case/block whose every arm tail is one) in return position
             // adopts the declared non-default return type, range-checked. The
@@ -10305,7 +10455,8 @@ pub const TypeChecker = struct {
                     .message = try std.fmt.allocPrint(self.allocator, "this function returns the wrong type", .{}),
                     .span = clause.meta.span,
                     .label = try std.fmt.allocPrint(self.allocator, "expected `{s}`, got `{s}`", .{ expected, got }),
-                    .help = try std.fmt.allocPrint(self.allocator, "the function is declared to return `{s}` but the body produces `{s}`", .{ expected, got }),
+                    .help = (if (last_expr) |expr| try self.wantedTypeHelp(expr, declared_return) else null) orelse
+                        try std.fmt.allocPrint(self.allocator, "the function is declared to return `{s}` but the body produces `{s}`", .{ expected, got }),
                     .secondary_spans = secondary,
                     .related_spans = two_sided.related_spans,
                     .machine_data = two_sided.machine_data,
@@ -10332,12 +10483,10 @@ pub const TypeChecker = struct {
                     value_ownership,
                     assign.value.getMeta().span,
                 );
-                if (self.hidesNil(assign.value)) {
-                    if (self.graph.patternOccurrence(assign.pattern)) |occurrence| switch (occurrence) {
-                        .fresh_bind => |binding_id| try self.names_that_hide_nil.put(self.allocator, binding_id, {}),
-                        else => {},
-                    };
-                }
+                if (self.graph.patternOccurrence(assign.pattern)) |occurrence| switch (occurrence) {
+                    .fresh_bind => |binding_id| try self.values_of_names.put(self.allocator, binding_id, assign.value),
+                    else => {},
+                };
                 return value_type;
             },
             .function_decl => |func| {
@@ -10394,14 +10543,21 @@ pub const TypeChecker = struct {
         // ownership state between `inferExpr` calls) always start with
         // a fresh cache.
         if (self.expr_types.get(@intFromPtr(expr))) |cached| return cached;
-        self.infer_depth += 1;
-        defer {
-            self.infer_depth -= 1;
-            if (self.infer_depth == 0) self.expr_types.clearRetainingCapacity();
-        }
+        self.keepExprTypes();
+        defer self.releaseExprTypes();
         const result = try self.inferExprUncached(expr);
         try self.expr_types.put(@intFromPtr(expr), result);
         return result;
+    }
+
+    /// `inferExpr` remembers what it finds until the matching `releaseExprTypes`.
+    fn keepExprTypes(self: *TypeChecker) void {
+        self.infer_depth += 1;
+    }
+
+    fn releaseExprTypes(self: *TypeChecker) void {
+        self.infer_depth -= 1;
+        if (self.infer_depth == 0) self.expr_types.clearRetainingCapacity();
     }
 
     fn inferExprUncached(self: *TypeChecker, expr: *const ast.Expr) anyerror!TypeId {
@@ -10545,7 +10701,7 @@ pub const TypeChecker = struct {
                 var collection_budget = CollectionTypeBudget{};
                 for (l.elements[1..]) |e| {
                     const t = try self.inferExpr(e);
-                    elem_type = self.unifyForCollection(elem_type, t, &collection_budget) catch |err| {
+                    elem_type = self.unifyForCollection(try self.typeForPlace(elem_type), try self.typeForPlace(t), &collection_budget) catch |err| {
                         try self.reportCollectionTypeError(err, l.meta.span);
                         return err;
                     };
@@ -11036,11 +11192,11 @@ pub const TypeChecker = struct {
                     for (m.fields[1..]) |field| {
                         const k = try self.inferExpr(field.key);
                         const v = try self.inferExpr(field.value);
-                        key_t = self.unifyForCollection(key_t, k, &collection_budget) catch |err| {
+                        key_t = self.unifyForCollection(try self.typeForPlace(key_t), try self.typeForPlace(k), &collection_budget) catch |err| {
                             try self.reportCollectionTypeError(err, m.meta.span);
                             return err;
                         };
-                        value_t = self.unifyForCollection(value_t, v, &collection_budget) catch |err| {
+                        value_t = self.unifyForCollection(try self.typeForPlace(value_t), try self.typeForPlace(v), &collection_budget) catch |err| {
                             try self.reportCollectionTypeError(err, m.meta.span);
                             return err;
                         };
@@ -11053,6 +11209,9 @@ pub const TypeChecker = struct {
                 // `Enumerable.next` as a dangling literal call at codegen.
                 const key_var = try self.store.freshVar();
                 const value_var = try self.store.freshVar();
+                for ([_]TypeId{ key_var, value_var }) |part| {
+                    try self.empty_map_parts.bind(self.store.getType(part).type_var, TypeStore.UNKNOWN);
+                }
                 return try self.store.addType(.{ .map = .{ .key = key_var, .value = value_var } });
             },
             .struct_expr => |se| {
@@ -11137,7 +11296,7 @@ pub const TypeChecker = struct {
                                                 }),
                                                 provided.value.getMeta().span,
                                                 "type mismatch",
-                                                null,
+                                                try self.wantedTypeHelp(provided.value, expected_type),
                                             );
                                         }
                                         break;
@@ -11595,6 +11754,7 @@ pub const TypeChecker = struct {
             .message = try std.fmt.allocPrint(self.allocator, "argument {d} expects `{s}`, got `{s}`", .{ arg_index + 1, expected_str, got_str }),
             .span = arg.getMeta().span,
             .label = "argument type mismatch",
+            .help = try self.wantedTypeHelp(arg, expected),
             .related_spans = two_sided.related_spans,
             .machine_data = two_sided.machine_data,
             .expansion = arg.getMeta().expansion,
@@ -17782,6 +17942,56 @@ test "a branch that yields nil on one way has a type that may be nil" {
     try std.testing.expectEqual(@as(?TypeId, null), try store.commonType(list, TypeStore.I64));
 }
 
+test "two types that say nothing in different places have a type with all of their parts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var interner = ast.StringInterner.init(arena.allocator());
+    var store = try TypeStore.init(arena.allocator(), &interner);
+    var graph = try scope_mod.ScopeGraph.init(arena.allocator());
+    var checker = TypeChecker.initWithSharedStore(arena.allocator(), &store, &interner, &graph);
+    const pair = struct {
+        fn of(type_store: *TypeStore, first: TypeId, second: TypeId) !TypeId {
+            return type_store.addType(.{ .tuple = .{ .elements = try type_store.allocator.dupe(TypeId, &.{ first, second }) } });
+        }
+    }.of;
+    const unknown = TypeStore.UNKNOWN;
+    const no_words = try checker.inferExpr(&.{ .map = .{ .meta = testNodeMeta(), .update_source = null, .fields = &.{} } });
+    const words = try store.addType(.{ .map = .{ .key = TypeStore.ATOM, .value = TypeStore.STRING } });
+    const words_or_nil = (try store.commonType(words, TypeStore.NIL)).?;
+    const numbers = try store.addType(.{ .list = .{ .element = TypeStore.I64 } });
+    const both = try pair(&store, numbers, words);
+    const words_list = try store.addType(.{ .list = .{ .element = words } });
+    const no_words_list = try store.addType(.{ .list = .{ .element = no_words } });
+    for ([_][3]TypeId{
+        .{ unknown, words, words },
+        .{ no_words, words, words },
+        .{ no_words, no_words, no_words },
+        .{ no_words, words_or_nil, words_or_nil },
+        .{ words, words_or_nil, words_or_nil },
+        .{ no_words_list, words_list, words_list },
+        .{ try pair(&store, unknown, words), try pair(&store, numbers, no_words), both },
+        .{ try pair(&store, unknown, no_words), both, both },
+    }) |types| {
+        try std.testing.expectEqual(types[2], (try checker.typeOfBoth(types[0], types[1])).?);
+        try std.testing.expectEqual(types[2], (try checker.typeOfBoth(types[1], types[0])).?);
+    }
+    for ([_][2]TypeId{
+        .{ no_words, numbers },
+        .{ words, numbers },
+        .{ no_words, TypeStore.I64 },
+        .{ no_words, TypeStore.NIL },
+        .{ try pair(&store, TypeStore.I64, no_words), try pair(&store, TypeStore.STRING, words) },
+    }) |types| {
+        try std.testing.expectEqual(@as(?TypeId, null), try checker.typeOfBoth(types[0], types[1]));
+        try std.testing.expectEqual(@as(?TypeId, null), try checker.typeOfBoth(types[1], types[0]));
+    }
+
+    // A map that is open fits every map, and none once it is closed.
+    try std.testing.expect(try checker.fitsWhereWanted(no_words, words));
+    try std.testing.expect(!try checker.fitsWhereWanted(try checker.closedType(no_words), words));
+    try std.testing.expectEqual(both, try checker.closedType(both));
+}
+
 test "typeIdMangledName includes anonymous union member identities" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -19919,6 +20129,132 @@ test "a way that raises says nothing about the value of a branch" {
     inline for (.{ "0 -> " ++ raises ++ "\n_ -> 5", "0 -> 5\n_ -> " ++ raises }) |ways| {
         const small = "pub struct Test {\n  pub fn small(seed :: i64) -> u8 {\n    case seed { " ++ ways ++ " }\n  }\n}\n";
         try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), small));
+    }
+}
+
+test "a literal takes the type of its place, wherever it stands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raises = "raise \"none\"";
+    const at = "pub struct Test {\n  pub fn at(seed :: i64) -> ";
+    const stop = "  fn stop() -> Never { raise \"stop\" }\n  fn byte() -> u8 { 3 }\n}\n";
+    const empty_maps = .{
+        .{ "%{Atom => i64}", "%{}" },
+        .{ "%{Atom => i64} | nil", "%{}" },
+        .{ "%{Atom => %{Atom => i64}}", "%{a: %{}}" },
+        .{ "{[i64], %{Atom => i64}}", "{[], %{}}" },
+        .{ "[%{Atom => i64}]", "[%{}]" },
+    };
+    const numbers = .{ .{ "u8", "7" }, .{ "u8 | nil", "7" }, .{ "i8", "-7" }, .{ "f32", "2.5" }, .{ "{u8, [i8]}", "{7, [1]}" }, .{ "[u8]", "[1 | [2]]" }, .{ "[u8]", "[1 | [byte()]]" } };
+    // What no way gives a value for says nothing about the others.
+    const ways = .{
+        .{ "", "" },
+        .{ "case seed { 0 -> " ++ raises ++ "\n_ -> ", " }" },
+        .{ "case seed { 0 -> ", "\n_ -> " ++ raises ++ " }" },
+        .{ "case seed { 0 -> stop()\n_ -> ", " }" },
+        .{ "case seed { 0 -> case seed { 1 -> " ++ raises ++ "\n_ -> stop() }\n_ -> ", " }" },
+        .{ "if seed == 0 { " ++ raises ++ " } else { ", " }" },
+        .{ "try { " ++ raises ++ " } rescue { _ -> ", " }" },
+        .{ "case seed { 0 -> " ++ raises ++ "\n_ -> try { stop() } rescue { _ -> ", " } }" },
+    };
+    @setEvalBranchQuota(100_000);
+    inline for (empty_maps ++ numbers, 0..) |literal, number| {
+        inline for (ways) |way| {
+            const value = way[0] ++ literal[1] ++ way[1];
+            inline for (.{
+                at ++ literal[0] ++ " {\n    " ++ value ++ "\n  }\n" ++ stop,
+                at ++ "i64 {\n    taken(" ++ value ++ ")\n  }\n  fn taken(_value :: " ++ literal[0] ++ ") -> i64 { 1 }\n" ++ stop,
+                at ++ "Row {\n    %Row{cell: " ++ value ++ "}\n  }\n" ++ stop ++ "pub struct Row {\n  cell :: " ++ literal[0] ++ "\n}\n",
+            }) |source| {
+                errdefer std.debug.print("{s}", .{source});
+                try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), source));
+            }
+            // With a name in between, an empty map still has no other type, but a
+            // number has got one.
+            const named = at ++ literal[0] ++ " {\n    found = " ++ value ++ "\n    found\n  }\n" ++ stop;
+            errdefer std.debug.print("{s}", .{named});
+            const checker = try typeCheckSourceForTest(arena.allocator(), named);
+            if (number < empty_maps.len) try expectNoTypeErrorsForTest(checker) else try expectTypeErrorForTest(checker, "this function returns the wrong type");
+        }
+    }
+    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), "pub struct Test {\n  cells :: %{Atom => i64} = %{}\n}\n"));
+
+    // The message about a name says where to write the type.
+    inline for (.{ "7", "if seed == 0 { " ++ raises ++ " } else { 7 }", "case seed { 0 -> 5\n_ -> byte() }" }) |value| {
+        inline for (.{
+            at ++ "u8 {\n    found = " ++ value ++ "\n    found\n  }\n" ++ stop,
+            at ++ "i64 {\n    found = " ++ value ++ "\n    taken(found)\n  }\n  fn taken(_value :: u8) -> i64 { 1 }\n" ++ stop,
+            at ++ "Row {\n    found = " ++ value ++ "\n    %Row{cell: found}\n  }\n" ++ stop ++ "pub struct Row {\n  cell :: u8\n}\n",
+        }) |source| {
+            errdefer std.debug.print("{s}", .{source});
+            const checker = try typeCheckSourceForTest(arena.allocator(), source);
+            for (checker.errors.items) |diagnostic| {
+                if (!isErrorSeverityForTest(diagnostic)) continue;
+                try std.testing.expectEqualStrings("write the type where `found` gets its value: `found = (... :: u8)`", diagnostic.help orelse "nothing");
+                break;
+            } else return error.TestExpectedDiagnostic;
+            const typed = try std.mem.replaceOwned(u8, arena.allocator(), source, "found = " ++ value, "found = (" ++ value ++ " :: u8)");
+            try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), typed));
+        }
+    }
+
+    // Each way is judged by itself: a literal beside a value that has the type.
+    inline for (.{ "case seed { 0 -> 5\n_ -> byte() }", "case seed { 0 -> byte()\n_ -> 5 }", "try { byte() } rescue { _ -> 5 }" }) |value| {
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), at ++ "u8 {\n    " ++ value ++ "\n  }\n" ++ stop));
+    }
+
+    // An empty literal says nothing about the way beside it, and hides nothing
+    // there: not in a branch, and not behind a name for its value.
+    const calls = "  fn words() -> %{Atom => String} { %{a: \"a\"} }\n  fn both() -> {[String], %{Atom => String}} { {[\"a\"], %{a: \"a\"}} }\n}\n";
+    inline for (.{
+        .{ "%{Atom => String}", "%{Atom => i64}", "%{}", "words()" },
+        .{ "%{Atom => String} | nil", "%{Atom => i64} | nil", "%{}", "words()" },
+        .{ "{[String], %{Atom => String}}", "{[i64], %{Atom => String}}", "{[], %{}}", "both()" },
+        .{ "{[String], %{Atom => String}}", "{[String], %{Atom => i64}}", "{[], %{}}", "both()" },
+        .{ "[%{Atom => String}]", "[%{Atom => i64}]", "[%{}]", "[words()]" },
+        .{ "{[i64], %{Atom => i64}}", "{[i64], %{Atom => String}}", "{[], %{a: 1}}", "{[2], %{}}" },
+    }) |ways_and_types| {
+        inline for (.{ .{ 2, 3 }, .{ 3, 2 } }) |order| {
+            const one = ways_and_types[order[0]];
+            const other = ways_and_types[order[1]];
+            inline for (.{ "case seed { 0 -> " ++ one ++ "\n_ -> " ++ other ++ " }", "try { " ++ one ++ " } rescue { _ -> " ++ other ++ " }" }) |value| {
+                inline for (.{ "    " ++ value ++ "\n  }\n", "    found = " ++ value ++ "\n    found\n  }\n" }) |body| {
+                    const right = at ++ ways_and_types[0] ++ " {\n" ++ body ++ calls;
+                    errdefer std.debug.print("{s}", .{right});
+                    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), right));
+                    const wrong = at ++ ways_and_types[1] ++ " {\n" ++ body ++ calls;
+                    errdefer std.debug.print("{s}", .{wrong});
+                    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), wrong), "this function returns the wrong type");
+                }
+                const argument = at ++ "i64 {\n    taken(" ++ value ++ ")\n  }\n  fn taken(_value :: " ++ ways_and_types[1] ++ ") -> i64 { 1 }\n" ++ calls;
+                errdefer std.debug.print("{s}", .{argument});
+                try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), argument), "argument 1 expects");
+            }
+        }
+    }
+    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), at ++ "i64 {\n    taken([%{}, words()])\n  }\n  fn taken(_value :: [%{Atom => String}]) -> i64 { 1 }\n" ++ calls));
+    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), at ++ "[%{Atom => i64}] {\n    case seed { 0 -> [%{}, words()]\n_ -> [] }\n  }\n" ++ calls), "this function returns the wrong type");
+
+    // What does not fit is refused on every way.
+    inline for (.{
+        .{ "String", "5" },
+        .{ "i64", "\"five\"" },
+        .{ "u8", "300" },
+        .{ "u8", "seed" },
+        .{ "u8", "nil" },
+        .{ "[i64]", "%{}" },
+        .{ "[i64]", "[\"five\"]" },
+        .{ "[u8]", "[seed | [2]]" },
+        .{ "[u8]", "[1 | [\"five\"]]" },
+        .{ "%{Atom => i64}", "nil" },
+        .{ "%{Atom => i64}", "%{a: \"five\"}" },
+        .{ "{%{Atom => i64}, i64}", "{%{}, \"five\"}" },
+    }) |literal| {
+        inline for (ways) |way| {
+            const source = at ++ literal[0] ++ " {\n    " ++ way[0] ++ literal[1] ++ way[1] ++ "\n  }\n" ++ stop;
+            errdefer std.debug.print("{s}", .{source});
+            try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), source), "this function returns the wrong type");
+        }
     }
 }
 

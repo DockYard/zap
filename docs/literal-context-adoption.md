@@ -173,6 +173,13 @@ positive + 3 negative checks) and runtime probes:
 | `if`/`case` return (int + float) | `-> f32 { if c {1.5} else {2.5} }` | type-check + HIR tail + IR/ZIR float |
 | Negated literal → signed | `takes_i8(-5)`, `[-5,100,-128]` | type-check + HIR (outer-only restamp) |
 | Struct field default / init | `port :: u16 = 8080`, `%Box{v:5}` | type-check + HIR (range-checked) |
+| Beside nil | `-> u8 \| nil { 5 }` | type-check + HIR (the literal adopts `u8`) |
+| `try` in any of these | `-> u8 { try { risky() } rescue { _ -> 5 } }` | type-check + HIR (each way adopts) |
+
+Each way through a branch is judged by itself: a literal that adopts the type, or
+a value that has it (`case n { 0 -> 5  _ -> given }` with `given :: u8`). A way
+that never gives a value, such as `raise "none"` or a call of a function that
+returns `Never`, says nothing about the others (`classifyBlockTailAdoption`).
 
 Negative anchors (still error, verified): out-of-range literal (overflow
 diagnostic), typed binding into narrower param (`n = 5; takes_u8(n)`),
@@ -199,3 +206,23 @@ suppress-and-restamp layer, so overload SELECTION for existing code cannot
 change. Verification anchor after each position-class: native `zap test`
 942/0 + 1366 assertions, golden 14/14, host `zig build test` exit 0, V8 +
 runtime-os + target-cap gates. Args-position alone is a shippable increment.
+
+## Empty lists and maps
+
+`[]` and `%{}` have no element, key or value type of their own. They take the one
+that is wanted, in every position above and as a part of a tuple, a list or a map.
+The type checker says what fits: the type of `[]` is unknown, and that of `%{}` is a
+map whose key and value are unknown where it is compared with a wanted type
+(`typeForPlace`). HIR gives the literal its type (`patchEmptyContainerTypesExpr`).
+Without a wanted type the backend falls back to `[i64]` and `%{Atom => i64}`.
+
+A name keeps an empty literal open until the first place that wants the value; that
+gives the literal, and the name from there on, its type:
+
+```zap
+words = %{}
+row = %Row{words: words}
+```
+
+A number is different: it has a type once it has a name. `found = 7` is an `i64`, and
+the message for a place that wants a `u8` says to write `found = (... :: u8)`.
