@@ -809,6 +809,10 @@ pub const AssignmentBinding = struct {
     /// Null for every binding whose RHS is not a bare untyped integer
     /// literal.
     int_lit_source: ?*const Expr = null,
+    /// The list or the map literal that the name stands for, if its type is
+    /// still open (`Expr.mixed_type`). The place where the name goes may settle
+    /// it (`HirBuilder.settleNamedLiteral`).
+    open_literal: ?*const Expr = null,
 };
 
 /// Compiler-generated local whose name is never a source lexical identity.
@@ -5745,7 +5749,9 @@ pub const HirBuilder = struct {
             assignment_idx -= 1;
             const binding = self.current_assignment_bindings.items[assignment_idx];
             if (binding.binding_id == binding_id) {
-                return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
+                const reference = try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
+                if (self.expected_type_stack.getLastOrNull()) |expected_type| try self.settleNamedLiteral(reference, expected_type);
+                return reference;
             }
         }
         for (self.current_param_binding_ids, 0..) |maybe_binding_id, idx| {
@@ -7450,6 +7456,7 @@ pub const HirBuilder = struct {
                                     .local_index = value_local,
                                     .type_id = value.type_id,
                                     .int_lit_source = int_lit_source,
+                                    .open_literal = self.openLiteral(value),
                                 });
                             },
                             .repeated_bind, .lexical_pin, .discard => {},
@@ -8353,6 +8360,7 @@ pub const HirBuilder = struct {
                     const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
                     if (try store_ptr.containsTypeVars(arg.expected_type)) continue;
                     _ = try self.adoptNumericLiteralType(@constCast(arg.expr), arg.expected_type);
+                    try self.settleNamedLiteral(arg.expr, arg.expected_type);
                 }
 
                 if (target == .direct) {
@@ -12125,6 +12133,31 @@ pub const HirBuilder = struct {
             };
         }
         return .{ .type_id = joined };
+    }
+
+    /// The literal that `value` is or is a name for, if its type is still open.
+    fn openLiteral(self: *const HirBuilder, value: *const Expr) ?*const Expr {
+        if (value.mixed_type != types_mod.TypeStore.UNKNOWN) return value;
+        if (value.kind != .local_get) return null;
+        for (self.current_assignment_bindings.items) |binding| {
+            if (binding.local_index == value.kind.local_get) return binding.open_literal;
+        }
+        return null;
+    }
+
+    /// `reference` goes where a value of the type `place_type` is declared. If it is a
+    /// name for a literal whose type is still open, and the place takes what the
+    /// literal is for parts of different types, the literal is that: a list with a name
+    /// goes where a list of `Term` is declared, whatever its parts turn out to be.
+    fn settleNamedLiteral(self: *HirBuilder, reference: *const Expr, place_type: types_mod.TypeId) HirCollectionTypeError!void {
+        if (reference.kind != .local_get) return;
+        const literal = self.openLiteral(reference) orelse return;
+        if (literal.mixed_type != self.type_store.optionalPayload(place_type) orelse place_type) return;
+        settleLiteral(self.type_store, literal, literal.mixed_type) catch |err| {
+            try self.reportCollectionTypeError(err, literal.span);
+            return err;
+        };
+        @constCast(reference).type_id = literal.mixed_type;
     }
 
     /// The type of `expr` as far as it is known when a function is built. The
