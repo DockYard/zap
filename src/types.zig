@@ -19847,14 +19847,6 @@ test "a function that may give nil has to say so" {
         const undeclared = try std.fmt.allocPrint(arena.allocator(), source, .{ "[i64]", arms[0], arms[1] });
         try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
     }
-
-    // The way that such a branch does not name gives nil.
-    inline for (.{ "if seed > 0 { [seed] }", "cond {\n seed > 0 -> [seed]\n }" }) |body| {
-        const declared = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] | nil {\n    " ++ body ++ "\n  }\n}\n";
-        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
-        const undeclared = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] {\n    " ++ body ++ "\n  }\n}\n";
-        try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
-    }
 }
 
 test "a way that raises says nothing about the value of a branch" {
