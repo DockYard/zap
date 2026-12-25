@@ -8304,9 +8304,12 @@ pub const HirBuilder = struct {
                                     capture.type_id,
                                     call.meta.span,
                                 )) orelse return error.OutOfMemory,
+                                // The parameter decides how an argument is passed, and what
+                                // a function captured is an ordinary parameter of it
+                                // (`ir.passCapturesAsParameters`). So the function around it
+                                // stays the owner of a unique value too, and may call again.
                                 .mode = switch (capture.ownership) {
-                                    .shared => .share,
-                                    .unique => .move,
+                                    .shared, .unique => .share,
                                     .borrowed => .borrow,
                                 },
                             });
@@ -18444,6 +18447,30 @@ test "a local function's later clause calls a sibling declared between its claus
     const target = tail.expr.kind.call.target;
     try std.testing.expect(target == .direct);
     try std.testing.expectEqual(step.?.id, target.direct.function_group_id);
+}
+
+test "a call passes what a local function captured like any other argument" {
+    const source =
+        \\pub struct Demo {
+        \\  pub fn run(kept :: i64, owned :: unique i64, lent :: borrowed i64) -> i64 {
+        \\    fn sum(number :: i64) -> i64 {
+        \\      kept + owned + lent + number
+        \\    }
+        \\
+        \\    sum(4)
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const built = try hirBuildForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), built.builder.errors.items.len);
+    const body = built.program.structs[0].functions[0].clauses[0].body;
+    const call = body.stmts[body.stmts.len - 1].expr.kind.call;
+    try std.testing.expect(call.target == .direct);
+    var modes: [4]ValueMode = undefined;
+    for (call.args, &modes) |arg, *mode| mode.* = arg.mode;
+    try std.testing.expectEqualSlices(ValueMode, &.{ .share, .share, .borrow, .share }, &modes);
 }
 
 test "a local function that captures is not used where its captures are unknown" {

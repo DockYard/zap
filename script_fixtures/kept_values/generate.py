@@ -141,8 +141,8 @@ class Expression:
 
 
 class Variable:
-    def __init__(self, name, kind, least=0):
-        self.name, self.kind, self.least = name, kind, least
+    def __init__(self, name, kind, least=0, unique=False):
+        self.name, self.kind, self.least, self.unique = name, kind, least, unique
 
 
 class Function:
@@ -156,7 +156,8 @@ class Function:
         return self.body(dict(zip((variable.name for variable in self.parameters), arguments)))
 
     def text(self):
-        parameters = ["seed :: i64"] + [f"{p.name} :: {SPELLED[p.kind]}" for p in self.parameters if p.kind != "number"]
+        parameters = ["seed :: i64"] + [f"{p.name} :: {'unique ' if p.unique else ''}{SPELLED[p.kind]}"
+                                        for p in self.parameters if p.kind != "number"]
         if self.counts_down:
             parameters.append("remaining :: i64")
         spelled = [SPELLED[kind] for kind in self.results] + (["i64"] if self.looks else [])
@@ -339,7 +340,7 @@ class Body:
 
     def capture_by_name(self, variable):
         """Keeps a parameter in a local function and gives what that returns a name: the
-        parameter, or what it was given, a new value or another parameter."""
+        parameter, a change of it, or what it was given, a new value or another parameter."""
         self.mentioned.add(variable.name)
         kind, name = variable.kind, self.fresh("local").name
         others = [v for v in self.scope if v.kind == kind and v is not variable and v in self.function.parameters]
@@ -355,6 +356,8 @@ class Body:
         # Mostly it returns what it captured.
         (text, value), limit, loops = number(), rng.randint(0, 5), rng.random() < 0.3
         captured = Expression(variable.name, lambda env: env[variable.name], variable.least)
+        if rng.random() < 0.2:
+            captured = last_change(variable)
         if loops:
             first = other if given and rng.random() < 0.3 else captured
             condition, second = "wanted < 1", f"{name}({'given, ' if given else ''}wanted - 1)"
@@ -370,7 +373,7 @@ class Body:
         parameters = f"{f'given :: {SPELLED[kind]}, ' if given else ''}wanted :: i64"
         self.add(f"fn {name}({parameters}) -> {SPELLED[kind]} {{\n  if {condition} {{ {first.text} }} else {{ {second} }}\n}}", lambda env: None)
         call = f"{name}({given.text + ', ' if given else ''}{text})"
-        self.bind(kind, Expression(call, result, min(variable.least, other.least)), new_name=True)
+        self.bind(kind, Expression(call, result, min(captured.least, other.least)), new_name=True)
 
     def look_at_the_end(self, others=()):
         """Looks at what was kept and changed, and at `others`."""
@@ -870,13 +873,14 @@ def straight_function(name):
 
 def lone_function(name):
     """Keeps a parameter in a local function and changes it. It is called once, with new
-    values, so nothing else refers to its parameters."""
+    values, so nothing else refers to its parameters, and they may be `unique`."""
     kinds = rng.choice([["list"], ["list"], ["counts"], ["list", "counts"], ["list", "list"]])
-    return function_with(name, kinds, [], True, True, rng.randint(0, 2))
+    return function_with(name, kinds, [], True, True, rng.randint(0, 2), [rng.random() < 0.5 for _ in kinds])
 
 
-def function_with(name, kinds, results, looks, has_local_function, statement_count):
-    parameters = [Variable(f"{kind}_{position}", kind, LEAST.get(kind, 0)) for position, kind in enumerate(kinds)]
+def function_with(name, kinds, results, looks, has_local_function, statement_count, unique=()):
+    parameters = [Variable(f"{kind}_{position}", kind, LEAST.get(kind, 0), position < len(unique) and unique[position])
+                  for position, kind in enumerate(kinds)]
     function = Function(name, parameters, results, looks)
     body = Body(function, looks)
     body.scope = list(parameters)

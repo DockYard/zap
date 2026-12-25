@@ -107,10 +107,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   struct boundaries.
 - A function inside a function that uses a list from around it takes its own
   arguments like any other function. A list that was passed to it could be
-  released twice, a `unique` parameter did not compile, and neither did a call of
-  the function to itself. Where such a function cannot be used yet, in a function
-  that is written before it, in one inside of it or as a step before `~>`, the
-  compiler says so and names the place. That was an internal error. (#619, #127)
+  released twice. A `unique` parameter, a call of the function to itself, and a
+  list as an argument beside a `unique` one from around it did not compile. When
+  such a function changes a list from around it and nothing uses that list
+  afterwards, the list may now change in place; it was copied. (#619, #127)
+- A function inside a function that uses a value from around it cannot be used yet
+  in a function that is written before it, in one inside of it or as a step before
+  `~>`. The compiler says so and names the place. That was an internal error,
+  except in two cases that are refused now as well: in a function that nothing
+  calls, and as a step before `~>` with a default for the argument that the pipe
+  passes. That step took the piped value and the value from around it for each
+  other, which is right only where it makes no difference, as in
+  `number + limit`. (#619, #127)
 - In the release modes a list or map stays as it is when a copy of it changes.
   When a function had returned, stored or captured a list, a later `List.set` on
   the original could change that one too, and the same with maps. (#543)

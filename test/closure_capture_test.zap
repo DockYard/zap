@@ -512,6 +512,55 @@ pub struct ClosureCaptureTest {
     }
   }
 
+  describe("a function inside a function borrows a unique parameter of the one around it") {
+    test("when it reads it, and is called twice") {
+      assert_no_leaks {
+        assert(unique_read([1, 2, 3], 4) == 5)
+        assert(unique_read_twice([1, 2, 3], 4) == 11)
+      }
+    }
+
+    test("when the function around it reads or changes it afterwards") {
+      assert_no_leaks {
+        assert(unique_read_around([1, 2, 3], 4) == 7)
+        assert(unique_read_then_changed([1, 2, 3], 4) == 59)
+        assert(unique_changed_around([1, 2, 3]) == 19)
+      }
+    }
+
+    test("when it gives it back, and is called twice") {
+      assert_no_leaks {
+        assert(unique_returned([1, 2, 3], 4) == 1)
+        assert(unique_returned_twice([1, 2, 3]) == 9333)
+      }
+    }
+
+    test("when it changes it") {
+      assert_no_leaks {
+        assert(unique_changed([1, 2, 3]) == 18)
+        assert(unique_changed_twice([1, 2, 3]) == 1789)
+      }
+    }
+
+    test("when it passes it on to a function that takes it over") {
+      assert_no_leaks {
+        assert(unique_passed_on([1, 2, 3]) == 454)
+      }
+    }
+
+    test("when it calls itself") {
+      assert_no_leaks {
+        assert(unique_in_loop([1, 2, 3], 4) == 11)
+      }
+    }
+
+    test("when it is a map") {
+      assert_no_leaks {
+        assert(unique_map(%{1 => 5, 2 => 6}) == 5922)
+      }
+    }
+  }
+
   fn reads_list(first :: i64) -> i64 {
     captured = ClosureCaptureTest.Values.list(first)
     ClosureCaptureTest.Caller.many(fn(number :: i64) -> i64 { number + List.get(captured, 1) }, 5)
@@ -957,5 +1006,99 @@ pub struct ClosureCaptureTest {
 
     own = [first]
     take(own, 1) * 10 + List.length(own) + 2
+  }
+
+  fn unique_read(base :: unique [i64], seed :: i64) -> i64 {
+    fn read(number :: i64) -> i64 { List.get(base, 0) + number }
+
+    read(seed)
+  }
+
+  fn unique_read_twice(base :: unique [i64], seed :: i64) -> i64 {
+    fn read(number :: i64) -> i64 { List.get(base, 0) + number }
+
+    read(seed) + read(seed + 1)
+  }
+
+  fn unique_read_around(base :: unique [i64], seed :: i64) -> i64 {
+    fn read(number :: i64) -> i64 { List.get(base, 0) + number }
+
+    got = read(seed)
+    got + List.get(base, 1)
+  }
+
+  fn unique_read_then_changed(base :: unique [i64], seed :: i64) -> i64 {
+    fn read(number :: i64) -> i64 { List.get(base, 0) + number }
+
+    got = read(seed)
+    got * 10 + List.get(List.set(base, 0, 9), 0)
+  }
+
+  fn unique_returned(base :: unique [i64], seed :: i64) -> i64 {
+    fn whole(_number :: i64) -> [i64] { base }
+
+    List.get(whole(seed + 4), 0)
+  }
+
+  fn unique_returned_twice(base :: unique [i64]) -> i64 {
+    fn whole(_number :: i64) -> [i64] { base }
+
+    first = whole(1)
+    second = whole(2)
+    changed = List.set(first, 0, 9)
+    List.get(changed, 0) * 1000 + List.length(second) * 100 + List.length(first) * 10 + List.length(base)
+  }
+
+  fn unique_changed(base :: unique [i64]) -> i64 {
+    fn with_first(value :: i64) -> [i64] { List.set(base, 0, value) }
+
+    changed = with_first(8)
+    List.get(base, 0) * 10 + List.get(changed, 0)
+  }
+
+  fn unique_changed_twice(base :: unique [i64]) -> i64 {
+    fn with_first(value :: i64) -> [i64] { List.set(base, 0, value) }
+
+    one = with_first(7)
+    two = with_first(8)
+    three = List.set(base, 0, 9)
+    1000 + List.get(one, 0) * 100 + List.get(two, 0) * 10 + List.get(three, 0)
+  }
+
+  fn unique_passed_on(base :: unique [i64]) -> i64 {
+    fn longer(value :: i64) -> [i64] { with_one_more(base, value) }
+
+    one = longer(4)
+    two = longer(5)
+    List.get(one, 3) * 100 + List.get(two, 3) * 10 + List.length(two)
+  }
+
+  fn with_one_more(values :: unique [i64], value :: i64) -> [i64] {
+    List.push(values, value)
+  }
+
+  fn unique_changed_around(base :: unique [i64]) -> i64 {
+    fn whole(_number :: i64) -> [i64] { base }
+
+    kept = whole(1)
+    changed = List.set(base, 0, 9)
+    List.get(kept, 0) * 10 + List.get(changed, 0)
+  }
+
+  fn unique_in_loop(base :: unique [i64], times :: i64) -> i64 {
+    fn sum(round :: i64) -> i64 {
+      if round == 0 { 0 } else { List.get(base, 1) + sum(round - 1) }
+    }
+
+    sum(times) + List.length(base)
+  }
+
+  fn unique_map(base :: unique %{i64 => i64}) -> i64 {
+    fn with_first(value :: i64) -> %{i64 => i64} { Map.put(base, 1, value) }
+    fn with_third(value :: i64) -> %{i64 => i64} { Map.put(base, 3, value) }
+
+    changed = with_first(9)
+    longer = with_third(9)
+    Map.get(base, 1, 0) * 1000 + Map.get(changed, 1, 0) * 100 + (Map.size(longer) - 1) * 10 + Map.size(base)
   }
 }
