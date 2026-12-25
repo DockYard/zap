@@ -248,6 +248,7 @@ pub struct NilBesideValueTest {
     test("is a parameter that goes to a function") {
       assert(parameter_goes_on(0) == 11112)
       assert(parameter_goes_on(3) == 2)
+      assert(parameter_goes_on(8) == 7)
     }
 
     test("is never nil behind the check for it") {
@@ -470,7 +471,7 @@ pub struct NilBesideValueTest {
   fn judged(judge :: (fn(String, i64) -> Bool) | nil) -> i64 {
     case judge {
       nil -> 1
-      there -> if there("a", 2) { 2 } else { 3 }
+      there -> if there("a", 2) { String.length("ab") } else { 3 }
     }
   }
 
@@ -487,12 +488,16 @@ pub struct NilBesideValueTest {
     work = if seed > 0 { change } else { nil }
     pair = {work, seed}
     {again, _} = pair
-    by_name = if is_missing(work) { 1000 } else { 0 }
-    at_once = if is_missing(if seed > 0 { change } else { nil }) { 100 } else { 0 }
-    behind_a_loop = if missing_in_a_loop(again, 3) { 10 } else { 0 }
-    by_head = if missing_by_head(work) { 10000 } else { 0 }
-    by_arm = if is_there(work) { 0 } else { seed }
+    by_name = counts_if(is_missing(work), 1000)
+    at_once = counts_if(is_missing(if seed > 0 { change } else { nil }), 100)
+    behind_a_loop = counts_if(missing_in_a_loop(again, 3), 10)
+    by_head = counts_if(missing_by_head(work), 10000)
+    by_arm = counts_if(is_there(work), seed - 3)
     by_name + at_once + behind_a_loop + by_head + by_arm
+  }
+
+  fn counts_if(counts :: Bool, number :: i64) -> i64 {
+    if counts { number } else { 0 }
   }
 
   # The closure captured a list, which nobody gives back twice.
