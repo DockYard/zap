@@ -1766,122 +1766,10 @@ test "ZIR: Phase 4 Map workload byte-exact with dense-map ownership stats" {
     const retains = parseArcStatCounter(result.stderr, "retains_total") orelse return error.RunFailed;
     const releases = parseArcStatCounter(result.stderr, "releases_total") orelse return error.RunFailed;
     try std.testing.expect(releases >= retains);
-    // Current arc_liveness invariant, pinned by
-    // "arc_liveness: Phase 5 — k-nucleotide-shaped tail loop populates
-    // both categories": after Phase E.7 pushes the base-arm `ret m`
-    // into the arm and Phase E.5 Gap 4 rejects borrowed-param-returned
-    // locals, this shape does NOT populate `return_source_locals`.
-    // Ownership is observed through dense Map's unchecked mutation
-    // counters instead.
-    const return_elisions_total = parseArcStatCounter(result.stderr, "return_elisions_total") orelse return error.RunFailed;
-    try std.testing.expectEqual(@as(u64, 0), return_elisions_total);
-
     const dense_map_mut_calls_total = parseArcStatCounter(result.stderr, "dense_map_mut_calls_total") orelse return error.RunFailed;
     const dense_map_unchecked_total = parseArcStatCounter(result.stderr, "dense_map_unchecked_total") orelse return error.RunFailed;
     try std.testing.expect(dense_map_mut_calls_total > 0);
     try std.testing.expectEqual(dense_map_mut_calls_total, dense_map_unchecked_total);
-}
-
-// ----------------------------------------------------------------
-// Phase 5: return-source drop elision counter regression baseline.
-// ----------------------------------------------------------------
-
-// Phase E.7/E.5 current invariant for the k-nucleotide-shaped Map
-// tail loop: tail-call rewriting pushes the base-arm `ret m` into the
-// arm, and borrowed-param returns do not enter `return_source_locals`.
-// The return-elision counter therefore stays zero. The load-bearing
-// ownership signal for this workload is now dense Map's unchecked
-// mutation counters.
-test "ZIR: Phase 5 Map tail loop keeps return-elision counter zero and uses unchecked Map mutations" {
-    var result = try compileAndRunWithArcStatsEnv(
-        \\pub struct TestProg {
-        \\  pub fn loop(m :: %{i64 => i64}, i :: i64, n :: i64) -> %{i64 => i64} {
-        \\    if i >= n {
-        \\      m
-        \\    } else {
-        \\      next = Map.put(m, i, i)
-        \\      TestProg.loop(next, i + (1 :: i64), n)
-        \\    }
-        \\  }
-        \\
-        \\  pub fn main() -> u8 {
-        \\    seed = %{-1 :: i64 => 0 :: i64}
-        \\    cleared = Map.delete(seed, -1 :: i64)
-        \\    result = TestProg.loop(cleared, 0 :: i64, 100 :: i64)
-        \\    Kernel.inspect(Map.get(result, 50 :: i64, -1 :: i64))
-        \\    "done"
-        \\    0
-        \\  }
-        \\}
-    ,
-        &.{.{ .name = "ZAP_ARC_STATS", .value = "1" }},
-    );
-    defer result.deinit();
-    try std.testing.expectEqualStrings("50\n", result.stdout);
-    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
-    // Mirrors arc_liveness' k-nucleotide-shaped tail-loop invariant:
-    // the base-arm borrowed-param return does not populate
-    // `return_source_locals`, so there are no runtime return-elision
-    // bumps for this shape.
-    const return_elisions_total = parseArcStatCounter(result.stderr, "return_elisions_total") orelse
-        return error.RunFailed;
-    try std.testing.expectEqual(@as(u64, 0), return_elisions_total);
-    const consumes_total = parseArcStatCounter(result.stderr, "consumes_total") orelse
-        return error.RunFailed;
-    try std.testing.expectEqual(@as(u64, 0), consumes_total);
-    const retains = parseArcStatCounter(result.stderr, "retains_total") orelse
-        return error.RunFailed;
-    const releases = parseArcStatCounter(result.stderr, "releases_total") orelse
-        return error.RunFailed;
-    try std.testing.expect(releases >= retains);
-
-    const dense_map_mut_calls_total = parseArcStatCounter(result.stderr, "dense_map_mut_calls_total") orelse
-        return error.RunFailed;
-    const dense_map_unchecked_total = parseArcStatCounter(result.stderr, "dense_map_unchecked_total") orelse
-        return error.RunFailed;
-    try std.testing.expect(dense_map_mut_calls_total > 0);
-    try std.testing.expectEqual(dense_map_mut_calls_total, dense_map_unchecked_total);
-}
-
-// Phase 5 byte-exact regression: a non-ARC integer-arithmetic
-// workload must produce zero return-elision counter activity. The
-// Phase 5 emission lives entirely inside the `release`-instruction
-// lowering, so a program with no `release` instructions in its IR
-// must never bump the counter. Pins that the lowering's
-// `arc_returned_locals.contains(...)` guard does not accidentally
-// fire on unrelated programs.
-//
-// Note: a program with zero ARC traffic also never registers the
-// `ZAP_ARC_STATS=1` atexit hook — `ensureArcStatsAtexit` is gated
-// on the first ARC counter bump, so a stats-line absence in stderr
-// is itself the proof that no ARC operation (including return-source
-// elisions) fired. We accept either an absent dump line or an
-// explicit `return_elisions_total=0` reading; both are equivalent
-// observations of the load-bearing invariant.
-test "ZIR: Phase 5 return-elision counter stays zero for non-ARC workload" {
-    var result = try compileAndRunWithArcStatsEnv(
-        \\pub struct TestProg {
-        \\  pub fn add(a :: i64, b :: i64) -> i64 {
-        \\    a + b
-        \\  }
-        \\
-        \\  pub fn main() -> u8 {
-        \\    Kernel.inspect(TestProg.add(20 :: i64, 22 :: i64))
-        \\    "done"
-        \\    0
-        \\  }
-        \\}
-    ,
-        &.{.{ .name = "ZAP_ARC_STATS", .value = "1" }},
-    );
-    defer result.deinit();
-    try std.testing.expectEqualStrings("42\n", result.stdout);
-    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
-    if (parseArcStatCounter(result.stderr, "return_elisions_total")) |return_elisions_total| {
-        try std.testing.expectEqual(@as(u64, 0), return_elisions_total);
-    }
-    // Else: no stats dumped because no ARC traffic fired — also a
-    // valid observation that the counter stayed at zero.
 }
 
 // ============================================================
@@ -2659,7 +2547,7 @@ test "CLI script: main/1 uses a local protocol + impl in the same file" {
 
     var r = try runScriptInTmp(allocator, &tmp_dir, "proto.zap",
         \\pub protocol Describable {
-        \\  fn describe(value :: Self) -> String
+        \\  fn describe(value) -> String
         \\}
         \\
         \\pub struct Widget {
@@ -5371,18 +5259,14 @@ test "boxed consuming dispatch: container inner disposed exactly once under Memo
     try std.testing.expect(std.mem.indexOf(u8, r.stderr, "memory leak:") == null);
 }
 
-test "boxed dispatch tuple: excluded box component not swept into aggregate release under Memory.Tracking" {
+test "boxed dispatch tuple: a box taken out of a tuple beside a list is released once under Memory.Tracking" {
     // Regression (Job 4-R1 gap analysis): a MULTI-FORMAL parametric protocol
     // whose dispatch returns a tuple carrying BOTH an ARC container ([b])
-    // AND the boxed next state (Pairing(a, b)) used to double-claim the box.
-    // The tuple-component-release DISCOVERY pass correctly excluded the box
-    // component (it is a fresh owner in `deep_release_owned_locals`), but the
-    // SCHEDULE pass re-derived membership from ARC-managedness alone — the
-    // list component registered the aggregate, and the box was swept into the
-    // balancing `aggregate_component` release while still moving into the
-    // callee: the next dispatch read a freed cell (SIGSEGV in the adapter
-    // under `Memory.Tracking`; masked by slab reuse under `Memory.ARC`).
-    // `activateExtraction` now honors the discovery pass's exclusion set.
+    // AND the boxed next state (Pairing(a, b)) used to double-claim the box:
+    // the release of the tuple's parts took the box along while it still
+    // moved into the callee, and the next dispatch read a freed cell (SIGSEGV
+    // in the adapter under `Memory.Tracking`; masked by slab reuse under
+    // `Memory.ARC`).
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -6964,7 +6848,9 @@ test "closure: captured values are there for every call, whatever the memory man
     // holds the body to that with the default manager; here every manager that
     // frees single values has to agree with those that never do. Under
     // Memory.Tracking a captured box used to be dropped before the first call,
-    // and a captured list was changed in place by `List.push`.
+    // and a captured list was changed in place by `List.push`. The same goes for
+    // what an arm of a branch makes, and for the closure that leaves one
+    // (`test/branch_values_test.zap`).
     const source =
         \\pub protocol Labelled {
         \\  fn label(labelled) -> String
@@ -7056,12 +6942,51 @@ test "closure: captured values are there for every call, whatever the memory man
         \\
         \\    walk([1], 5) * 10 + List.length(captured)
         \\  }
+        \\
+        \\  pub fn left(first :: i64) -> i64 {
+        \\    reader = if first == 1 {
+        \\      captured = [first, 5, 9]
+        \\      fn(number :: i64) -> i64 { number + List.get(captured, 1) }
+        \\    } else {
+        \\      raise "no reader"
+        \\    }
+        \\    many(reader, 5)
+        \\  }
+        \\
+        \\  pub fn left_box(name :: String) -> i64 {
+        \\    reader = case String.length(name) {
+        \\      3 -> {
+        \\        captured = labelled(name)
+        \\        fn(number :: i64) -> i64 { number + String.length(Labelled.label(captured)) }
+        \\      }
+        \\      _ -> raise "no reader"
+        \\    }
+        \\    many(reader, 5)
+        \\  }
+        \\
+        \\  pub fn in_arms(times :: i64) -> i64 {
+        \\    if times == 0 {
+        \\      0
+        \\    } else {
+        \\      held = [times, 2]
+        \\      one = case times {
+        \\        3 -> List.push(held, 7)
+        \\        _ -> {
+        \\          made = [times]
+        \\          List.append(made, held)
+        \\        }
+        \\      }
+        \\      name = if times == 2 { "two " <> Integer.to_string(times) } else { "none" }
+        \\      List.length(one) + List.length(held) + String.length(name) + in_arms(times - 1)
+        \\    }
+        \\  }
         \\}
         \\
         \\fn main(_args :: [String]) -> u8 {
         \\  IO.puts("list #{Probe.list(1)} map #{Probe.map(1)} tree #{Probe.tree(1)} box #{Probe.box("ann")}")
         \\  IO.puts("pushed #{Probe.pushed(1)} held #{Probe.held(1)} replaced #{Probe.replaced(fn(number :: i64) -> i64 { number }, 3)}")
         \\  IO.puts("named #{Probe.named([1, 2, 3])} passed on #{Probe.passed_on([1, 2, 3])}")
+        \\  IO.puts("left #{Probe.left(1)} left box #{Probe.left_box("ann")} in arms #{Probe.in_arms(5)}")
         \\  0
         \\}
     ;
@@ -7069,8 +6994,314 @@ test "closure: captured values are there for every call, whatever the memory man
         \\list 20 map 25 tree 20 box 30
         \\pushed 2003 held 30 replaced 2
         \\named 443 passed on 33
+        \\left 40 left box 30 in arms 46
         \\
     ;
+    try expectOutputWithEveryManager("closure_captures.zap", source, expected);
+}
+
+test "closure: a closure that a closure returns is given back, whatever the memory manager" {
+    // The result of calling a closure had no owner, so each of these left one
+    // behind (`memory leak:` under Memory.Tracking).
+    const source =
+        \\pub protocol Labelled {
+        \\  fn label(labelled) -> String
+        \\}
+        \\
+        \\pub struct Person {
+        \\  name :: String
+        \\}
+        \\
+        \\pub impl Labelled for Person {
+        \\  pub fn label(person :: Person) -> String {
+        \\    person.name
+        \\  }
+        \\}
+        \\
+        \\pub struct Action {
+        \\  run :: fn(i64) -> i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn many(callback :: fn(i64) -> i64, times :: i64) -> i64 {
+        \\    if times == 0 { 0 } else { callback(times) + many(callback, times - 1) }
+        \\  }
+        \\
+        \\  pub fn called(seed :: i64) -> i64 {
+        \\    items = [seed, 2]
+        \\    make = fn(a :: i64) -> fn(i64) -> i64 {
+        \\      fn(b :: i64) -> i64 { a + b + List.at(items, 0) }
+        \\    }
+        \\    add = make(1)
+        \\    add(1) + add(2) + make(3)(4)
+        \\  }
+        \\
+        \\  pub fn passed_on(seed :: i64) -> i64 {
+        \\    make = fn(a :: i64) -> fn(i64) -> i64 {
+        \\      fn(b :: i64) -> i64 { a + b + seed }
+        \\    }
+        \\    many(make(2), 3) + many(make(0), 1)
+        \\  }
+        \\
+        \\  pub fn kept(seed :: i64) -> i64 {
+        \\    make = fn(a :: i64) -> fn(i64) -> i64 {
+        \\      fn(b :: i64) -> i64 { a + b + seed }
+        \\    }
+        \\    all = [make(1), make(2)]
+        \\    action = %Action{run: make(3)}
+        \\    List.at(all, 0)(1) + List.at(all, 1)(1) + action.run(1)
+        \\  }
+        \\
+        \\  pub fn unused(seed :: i64) -> i64 {
+        \\    make = fn(a :: i64) -> fn(i64) -> i64 {
+        \\      fn(b :: i64) -> i64 { a + b + seed }
+        \\    }
+        \\    _add = make(1)
+        \\    seed
+        \\  }
+        \\
+        \\  pub fn labelled(seed :: i64) -> String {
+        \\    name = "name #{seed}"
+        \\    make = fn(_a :: i64) -> Labelled {
+        \\      %Person{name: name}
+        \\    }
+        \\    Labelled.label(make(1))
+        \\  }
+        \\}
+        \\
+        \\fn main(_args :: [String]) -> u8 {
+        \\  IO.puts("called #{Probe.called(1)} passed on #{Probe.passed_on(1)} kept #{Probe.kept(1)} unused #{Probe.unused(1)}")
+        \\  IO.puts("labelled #{Probe.labelled(1)}")
+        \\  0
+        \\}
+    ;
+    try expectOutputWithEveryManager(
+        "closure_from_closure.zap",
+        source,
+        "called 15 passed on 17 kept 12 unused 1\nlabelled name 1\n",
+    );
+}
+
+test "values: a second owner of a value has its own list in it, whatever the memory manager" {
+    // `List.push` changes a list in place that has one owner. A list in a tuple,
+    // a union or a struct has as many as that, and Memory.Tracking, which counts
+    // no owners, gives each of them a copy. The suites `tuple_values_test`,
+    // `union_values_test` and `optional_values_test` ask more of the default
+    // manager. The sum goes through a box, whose steps leave nothing behind.
+    const source =
+        \\pub union Cargo {
+        \\  Nothing,
+        \\  Load :: [i64]
+        \\}
+        \\
+        \\pub struct Basket {
+        \\  items :: [i64]
+        \\  count :: i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  fn same_pair(pair :: {[i64], i64}) -> {[i64], i64} {
+        \\    pair
+        \\  }
+        \\
+        \\  pub fn tuple(seed :: i64) -> i64 {
+        \\    pair = {[seed, 2, 3], seed}
+        \\    {items, _} = same_pair(pair)
+        \\    longer = List.push(items, 9)
+        \\    {again, _} = pair
+        \\    List.length(longer) * 10 + List.length(again)
+        \\  }
+        \\
+        \\  pub fn in_list(seed :: i64) -> i64 {
+        \\    pairs = [{[seed, 2, 3], seed}]
+        \\    {items, _} = List.get(pairs, 0)
+        \\    longer = List.push(items, 9)
+        \\    {again, _} = List.get(pairs, 0)
+        \\    List.length(longer) * 10 + List.length(again)
+        \\  }
+        \\
+        \\  pub fn in_map(seed :: i64) -> i64 {
+        \\    pairs = %{seed => {[seed, 2, 3], seed}}
+        \\    {items, _} = Map.get(pairs, seed, {[0], 0})
+        \\    longer = List.push(items, 9)
+        \\    {again, _} = Map.get(pairs, seed, {[0], 0})
+        \\    List.length(longer) * 10 + List.length(again)
+        \\  }
+        \\
+        \\  fn same_cargo(cargo :: Cargo) -> Cargo {
+        \\    cargo
+        \\  }
+        \\
+        \\  pub fn cargo(seed :: i64) -> i64 {
+        \\    cargo = Cargo.Load([seed, 2, 3])
+        \\    longer = case same_cargo(cargo) {
+        \\      Cargo.Load(items) -> List.length(List.push(items, 9))
+        \\      Cargo.Nothing -> 0
+        \\    }
+        \\    again = case cargo {
+        \\      Cargo.Load(items) -> List.length(items)
+        \\      Cargo.Nothing -> 0
+        \\    }
+        \\    longer * 10 + again
+        \\  }
+        \\
+        \\  fn found(seed :: i64) -> Basket | nil {
+        \\    if seed > 0 { %Basket{items: [seed, 2, 3], count: seed} } else { nil }
+        \\  }
+        \\
+        \\  fn same_basket(basket :: Basket | nil) -> Basket | nil {
+        \\    basket
+        \\  }
+        \\
+        \\  pub fn basket(seed :: i64) -> i64 {
+        \\    basket = found(seed)
+        \\    longer = case same_basket(basket) {
+        \\      nil -> 0
+        \\      there -> List.length(List.push(there.items, 9))
+        \\    }
+        \\    again = case basket {
+        \\      nil -> 0
+        \\      there -> List.length(there.items)
+        \\    }
+        \\    longer * 10 + again
+        \\  }
+        \\
+        \\  pub fn sum(seed :: i64) -> i64 {
+        \\    lengths = for row <- [[seed], [2, 3], [4, 5, 6]] { List.length(row) }
+        \\    Enum.sum(lengths)
+        \\  }
+        \\}
+        \\
+        \\fn main(_args :: [String]) -> u8 {
+        \\  IO.puts("tuple #{Probe.tuple(1)} in list #{Probe.in_list(1)} in map #{Probe.in_map(1)}")
+        \\  IO.puts("union #{Probe.cargo(1)} or nil #{Probe.basket(1)} sum #{Probe.sum(1)}")
+        \\  0
+        \\}
+    ;
+    const expected =
+        \\tuple 43 in list 43 in map 43
+        \\union 43 or nil 43 sum 6
+        \\
+    ;
+    try expectOutputWithEveryManager("shared_values.zap", source, expected);
+}
+
+test "values: a protocol value stays what it was for each of its owners, whatever the memory manager" {
+    // A method with a `unique` receiver writes the next state into the box, and
+    // a box that comes out of a struct or a branch has one owner more. The suite
+    // `box_owners_test` asks more of the default manager.
+    const source =
+        \\pub protocol Ticker(value) {
+        \\  fn advance(ticker :: unique Ticker(value)) -> Ticker(value)
+        \\  fn reading(ticker :: Ticker(value)) -> value
+        \\}
+        \\
+        \\pub struct Countdown {
+        \\  remaining :: i64
+        \\  seen :: [i64]
+        \\}
+        \\
+        \\pub impl Ticker(i64) for Countdown {
+        \\  pub fn advance(countdown :: unique Countdown) -> Countdown {
+        \\    %Countdown{remaining: countdown.remaining - 1, seen: List.push(countdown.seen, countdown.remaining)}
+        \\  }
+        \\
+        \\  pub fn reading(countdown :: Countdown) -> i64 {
+        \\    countdown.remaining * 10 + List.length(countdown.seen)
+        \\  }
+        \\}
+        \\
+        \\pub struct Pocket {
+        \\  ticker :: Ticker(i64)
+        \\  count :: i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  fn ticker(remaining :: i64) -> Ticker(i64) {
+        \\    %Countdown{remaining: remaining, seen: [remaining]}
+        \\  }
+        \\
+        \\  fn same(ticker :: Ticker(i64)) -> Ticker(i64) {
+        \\    ticker
+        \\  }
+        \\
+        \\  fn looked_at(ticker :: Ticker(i64)) -> i64 {
+        \\    Ticker.reading(ticker)
+        \\  }
+        \\
+        \\  fn stepped(ticker :: unique Ticker(i64)) -> i64 {
+        \\    Ticker.reading(Ticker.advance(ticker))
+        \\  }
+        \\
+        \\  pub fn names(first :: unique Ticker(i64)) -> i64 {
+        \\    second = first
+        \\    left = stepped(first)
+        \\    left * 100 + stepped(second)
+        \\  }
+        \\
+        \\  pub fn returned(first :: Ticker(i64)) -> i64 {
+        \\    second = same(first)
+        \\    left = stepped(second)
+        \\    left * 100 + Ticker.reading(first)
+        \\  }
+        \\
+        \\  pub fn passed(first :: unique Ticker(i64)) -> i64 {
+        \\    before = looked_at(first)
+        \\    before * 100 + stepped(first)
+        \\  }
+        \\
+        \\  pub fn in_a_list(first :: Ticker(i64)) -> i64 {
+        \\    tickers = [first, first]
+        \\    left = stepped(List.head(tickers))
+        \\    left * 100 + stepped(List.head(tickers))
+        \\  }
+        \\
+        \\  pub fn in_a_struct(first :: Ticker(i64)) -> i64 {
+        \\    pocket = %Pocket{ticker: first, count: 1}
+        \\    copy = pocket
+        \\    left = stepped(pocket.ticker)
+        \\    left * 100 + stepped(copy.ticker)
+        \\  }
+        \\
+        \\  fn inner(pocket :: Pocket) -> Ticker(i64) {
+        \\    pocket.ticker
+        \\  }
+        \\
+        \\  pub fn out_of_a_struct(first :: Ticker(i64)) -> i64 {
+        \\    pocket = %Pocket{ticker: first, count: 1}
+        \\    left = looked_at(inner(pocket))
+        \\    left * 100 + Ticker.reading(pocket.ticker)
+        \\  }
+        \\
+        \\  pub fn out_of_a_branch(first :: Ticker(i64), remaining :: i64) -> i64 {
+        \\    second = if remaining > 3 { first } else { ticker(remaining + 1) }
+        \\    Ticker.reading(second) * 100 + Ticker.reading(first)
+        \\  }
+        \\
+        \\  pub fn run(remaining :: i64) -> String {
+        \\    left = "names #{names(ticker(remaining))} returned #{returned(ticker(remaining))}"
+        \\    middle = "passed #{passed(ticker(remaining))} list #{in_a_list(ticker(remaining))}"
+        \\    right = "struct #{in_a_struct(ticker(remaining))} field #{out_of_a_struct(ticker(remaining))}"
+        \\    "#{left} #{middle} #{right} branch #{out_of_a_branch(ticker(remaining), remaining)}"
+        \\  }
+        \\}
+        \\
+        \\fn main(_args :: [String]) -> u8 {
+        \\  IO.puts(Probe.run(3))
+        \\  IO.puts(Probe.run(5))
+        \\  0
+        \\}
+    ;
+    try expectOutputWithEveryManager("box_owners.zap", source,
+        \\names 2222 returned 2231 passed 3122 list 2222 struct 2222 field 3131 branch 4131
+        \\names 4242 returned 4251 passed 5142 list 4242 struct 4242 field 5151 branch 5151
+        \\
+    );
+}
+
+/// Runs a program with managers that free values in different ways, or never,
+/// in Debug and in ReleaseFast.
+fn expectOutputWithEveryManager(file_name: []const u8, source: []const u8, expected: []const u8) !void {
     const allocator = std.testing.allocator;
     const managers = [_][]const u8{ "Memory.ARC", "Memory.ORC", "Memory.Tracking", "Memory.Arena", "Memory.Leak" };
     const modes = [_][]const u8{ "Debug", "ReleaseFast" };
@@ -7086,7 +7317,7 @@ test "closure: captured values are there for every call, whatever the memory man
             var result = try runScriptInTmpWithFlags(
                 allocator,
                 &tmp_dir,
-                "closure_captures.zap",
+                file_name,
                 source,
                 &.{ memory_flag, mode_flag, "-Druntime-concurrency=off" },
                 &.{},
@@ -7100,6 +7331,270 @@ test "closure: captured values are there for every call, whatever the memory man
             try std.testing.expect(std.mem.indexOf(u8, result.stderr, "USE-AFTER-FREE") == null);
             try std.testing.expect(std.mem.indexOf(u8, result.stderr, "memory leak:") == null);
         }
+    }
+}
+
+/// The most memory that `binary` has at one time with these arguments, in bytes.
+fn peakMemory(binary: []const u8, arguments: [2][]const u8) !usize {
+    var child = try std.process.spawn(getTestIo(), .{
+        .argv = &.{ binary, arguments[0], arguments[1] },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .request_resource_usage_statistics = true,
+    });
+    const term = try child.wait(getTestIo());
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    return child.resource_usage_statistics.getMaxRss() orelse error.SkipZigTest;
+}
+
+test "memory: a program gives back what each of its rounds makes" {
+    // `assert_no_leaks` sees nothing under a manager that counts references,
+    // and Memory.Tracking does not count the lists that a program loses. So
+    // every form here runs a few and many rounds, and must not need more memory
+    // for more of them.
+    const source =
+        \\pub protocol TestProg.Ticker(value) {
+        \\  fn reading(ticker :: TestProg.Ticker(value)) -> value
+        \\}
+        \\
+        \\pub struct TestProg.Countdown {
+        \\  remaining :: i64
+        \\  label :: i64
+        \\}
+        \\
+        \\pub impl TestProg.Ticker(i64) for TestProg.Countdown {
+        \\  pub fn reading(countdown :: TestProg.Countdown) -> i64 {
+        \\    countdown.remaining
+        \\  }
+        \\}
+        \\
+        \\pub struct TestProg.Pocket {
+        \\  ticker :: TestProg.Ticker(i64)
+        \\  count :: i64
+        \\}
+        \\
+        \\pub struct TestProg.Basket {
+        \\  items :: [i64]
+        \\  count :: i64
+        \\}
+        \\
+        \\pub struct TestProg {
+        \\  fn grow(held :: [i64], times :: i64) -> [i64] {
+        \\    case times {
+        \\      0 -> held
+        \\      _ -> grow(List.push(held, times), times - 1)
+        \\    }
+        \\  }
+        \\
+        \\  fn started_with_a_name(seed :: i64) -> i64 {
+        \\    first = [seed]
+        \\    List.length(grow(first, 3)) + List.length(first)
+        \\  }
+        \\
+        \\  fn turn(left :: [i64], right :: [i64], times :: i64) -> i64 {
+        \\    case times {
+        \\      0 -> List.length(left) + List.length(right)
+        \\      _ -> turn(right, List.push(left, times), times - 1)
+        \\    }
+        \\  }
+        \\
+        \\  fn traded_places(seed :: i64) -> i64 {
+        \\    first = [seed]
+        \\    second = [seed, 2]
+        \\    turn(first, second, 3) + List.length(first) + List.length(second)
+        \\  }
+        \\
+        \\  fn local_function(seed :: i64) -> i64 {
+        \\    fn collect(more :: [i64], times :: i64) -> [i64] {
+        \\      if times == 0 { more } else { collect(List.push(more, seed), times - 1) }
+        \\    }
+        \\
+        \\    List.length(collect([seed], 3))
+        \\  }
+        \\
+        \\  fn walk_over(captured :: [i64]) -> i64 {
+        \\    fn walk(items :: [i64], times :: i64) -> i64 {
+        \\      if times == 0 { List.length(items) } else { walk(captured, times - 1) }
+        \\    }
+        \\
+        \\    walk([1], 3)
+        \\  }
+        \\
+        \\  fn local_function_passes_on(seed :: i64) -> i64 {
+        \\    walk_over([seed, 2, 3])
+        \\  }
+        \\
+        \\  fn twice(callback :: fn([i64]) -> i64) -> i64 {
+        \\    callback([1]) + callback([1, 2])
+        \\  }
+        \\
+        \\  fn measure_over(captured :: [i64]) -> i64 {
+        \\    fn measure(items :: [i64]) -> i64 {
+        \\      if List.length(items) > 2 { List.length(items) } else { measure(captured) }
+        \\    }
+        \\
+        \\    twice(measure)
+        \\  }
+        \\
+        \\  fn local_function_as_a_value(seed :: i64) -> i64 {
+        \\    measure_over([seed, 2, 3])
+        \\  }
+        \\
+        \\  fn made_in_an_arm(seed :: i64) -> i64 {
+        \\    if seed == 0 {
+        \\      0
+        \\    } else {
+        \\      items = [seed, 2, 3]
+        \\      List.length(items)
+        \\    }
+        \\  }
+        \\
+        \\  fn in_a_tuple(seed :: i64) -> i64 {
+        \\    pair = {[seed, 2], seed}
+        \\    {items, _} = pair
+        \\    List.length(items) + List.length(pair.0)
+        \\  }
+        \\
+        \\  fn in_an_option(seed :: i64) -> i64 {
+        \\    case Option([i64]).Some([seed, 2]) {
+        \\      Option.Some(items) -> List.length(items)
+        \\      Option.None -> 0
+        \\    }
+        \\  }
+        \\
+        \\  fn amount(%TestProg.Basket{items: items, count: 3} :: TestProg.Basket) -> i64 {
+        \\    List.length(items)
+        \\  }
+        \\
+        \\  fn amount(%TestProg.Basket{items: _, count: count} :: TestProg.Basket) -> i64 {
+        \\    count
+        \\  }
+        \\
+        \\  fn in_a_struct(seed :: i64) -> i64 {
+        \\    amount(%TestProg.Basket{items: [seed, 2], count: 3})
+        \\  }
+        \\
+        \\  fn or_nil(seed :: i64) -> [i64] | nil {
+        \\    if seed == 0 { nil } else { [seed, 2] }
+        \\  }
+        \\
+        \\  fn beside_nil(seed :: i64) -> i64 {
+        \\    maybe = or_nil(seed)
+        \\    first = case maybe {
+        \\      nil -> 0
+        \\      items -> List.length(items)
+        \\    }
+        \\    case maybe {
+        \\      nil -> first
+        \\      items -> first + List.length(items)
+        \\    }
+        \\  }
+        \\
+        \\  fn from_a_closure(seed :: i64) -> i64 {
+        \\    make = fn(first :: i64) -> fn(i64) -> i64 {
+        \\      fn(second :: i64) -> i64 { first + second + seed }
+        \\    }
+        \\    add = make(1)
+        \\    add(2)
+        \\  }
+        \\
+        \\  fn ticker(remaining :: i64) -> TestProg.Ticker(i64) {
+        \\    %TestProg.Countdown{remaining: remaining, label: 7}
+        \\  }
+        \\
+        \\  fn protocol_value_out_of_an_arm(seed :: i64) -> i64 {
+        \\    first = if seed > 1 { ticker(seed) } else { ticker(1) }
+        \\    TestProg.Ticker.reading(first)
+        \\  }
+        \\
+        \\  fn inner(pocket :: TestProg.Pocket) -> TestProg.Ticker(i64) {
+        \\    pocket.ticker
+        \\  }
+        \\
+        \\  fn protocol_value_out_of_a_struct(seed :: i64) -> i64 {
+        \\    pocket = %TestProg.Pocket{ticker: ticker(seed), count: 1}
+        \\    TestProg.Ticker.reading(inner(pocket)) + TestProg.Ticker.reading(pocket.ticker)
+        \\  }
+        \\
+        \\  fn adder(items :: [i64]) -> fn(i64) -> i64 {
+        \\    fn(number :: i64) -> i64 { number + List.length(items) }
+        \\  }
+        \\
+        \\  fn closure_out_of_an_arm(seed :: i64) -> i64 {
+        \\    add = if seed > 1 { adder([seed]) } else { adder([1, 2]) }
+        \\    add(1)
+        \\  }
+        \\
+        \\  fn round(form :: String, seed :: i64) -> i64 {
+        \\    case form {
+        \\      "started_with_a_name" -> started_with_a_name(seed)
+        \\      "traded_places" -> traded_places(seed)
+        \\      "local_function" -> local_function(seed)
+        \\      "local_function_passes_on" -> local_function_passes_on(seed)
+        \\      "local_function_as_a_value" -> local_function_as_a_value(seed)
+        \\      "made_in_an_arm" -> made_in_an_arm(seed)
+        \\      "in_a_tuple" -> in_a_tuple(seed)
+        \\      "in_a_struct" -> in_a_struct(seed)
+        \\      "in_an_option" -> in_an_option(seed)
+        \\      "beside_nil" -> beside_nil(seed)
+        \\      "from_a_closure" -> from_a_closure(seed)
+        \\      "protocol_value_out_of_an_arm" -> protocol_value_out_of_an_arm(seed)
+        \\      "protocol_value_out_of_a_struct" -> protocol_value_out_of_a_struct(seed)
+        \\      "closure_out_of_an_arm" -> closure_out_of_an_arm(seed)
+        \\      _ -> panic("no such form")
+        \\    }
+        \\  }
+        \\
+        \\  fn rounds(form :: String, times :: i64, seen :: i64) -> i64 {
+        \\    case times {
+        \\      0 -> seen
+        \\      _ -> rounds(form, times - 1, seen + round(form, times))
+        \\    }
+        \\  }
+        \\
+        \\  pub fn main() -> u8 {
+        \\    times = case System.arg_at(1) {
+        \\      "many" -> 500000
+        \\      _ -> 5000
+        \\    }
+        \\    IO.puts(Integer.to_string(rounds(System.arg_at(0), times, 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    const forms = [_][]const u8{
+        "started_with_a_name",            "traded_places",             "local_function",
+        "local_function_passes_on",       "local_function_as_a_value", "made_in_an_arm",
+        "in_a_tuple",                     "in_a_struct",               "in_an_option",
+        "beside_nil",                     "from_a_closure",            "protocol_value_out_of_an_arm",
+        "protocol_value_out_of_a_struct", "closure_out_of_an_arm",
+    };
+    const Memory = struct {
+        fn expectConstant(_: std.mem.Allocator, binary: []const u8, manager: []const u8) anyerror!void {
+            var growing: usize = 0;
+            for (forms) |form| {
+                const few = try peakMemory(binary, .{ form, "few" });
+                const many = try peakMemory(binary, .{ form, "many" });
+                // A lost list of two numbers is 16 bytes and a header each round.
+                if (many < few + 4 * 1024 * 1024) continue;
+                std.debug.print("{s}, {s}: {d} KB for a few rounds, {d} KB for many\n", .{ manager, form, few / 1024, many / 1024 });
+                growing += 1;
+            }
+            try std.testing.expectEqual(0, growing);
+        }
+    };
+    for ([_][]const u8{ "Memory.ARC", "Memory.ORC" }) |manager| {
+        const memory_flag = try std.fmt.allocPrint(std.testing.allocator, "-Dmemory={s}", .{manager});
+        defer std.testing.allocator.free(memory_flag);
+        var result = try compileWithBuildFlagsInspectingBinary(
+            source,
+            &.{ memory_flag, "-Doptimize=ReleaseSafe", "-Druntime-concurrency=off" },
+            []const u8,
+            Memory.expectConstant,
+            manager,
+        );
+        result.deinit();
     }
 }
 

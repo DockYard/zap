@@ -789,7 +789,7 @@ pub const InterproceduralAnalyzer = struct {
                 .const_string => |cs| try fresh_locals.put(cs.dest, {}),
                 .const_bool => |cb| try fresh_locals.put(cb.dest, {}),
                 .const_atom => |ca| try fresh_locals.put(ca.dest, {}),
-                .const_nil => |dest| try fresh_locals.put(dest, {}),
+                .const_nil => |nil| try fresh_locals.put(nil.dest, {}),
 
                 // Arithmetic produces fresh values
                 .binary_op => |bo| try fresh_locals.put(bo.dest, {}),
@@ -1986,7 +1986,7 @@ test "hasRetInstruction: detects return in nested child stream" {
 }
 
 test "hasRetInstruction: initial stack append OOM propagates" {
-    const instr = ir.Instruction{ .const_nil = 0 };
+    const instr = ir.Instruction{ .const_nil = .{ .dest = 0 } };
     const instructions = [_]ir.Instruction{instr};
 
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });

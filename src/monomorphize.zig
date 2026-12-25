@@ -533,6 +533,10 @@ const MonomorphContext = struct {
     /// its own (`HirBuilder.next_local`), so what an arm of a `case` or a
     /// `rescue` records needs no undoing when the arm ends.
     local_types: std.AutoHashMap(u32, TypeId),
+    /// The types of those locals whose value leaves something open, like that of
+    /// `[[]]`, with what it is lowered with in place of that (`settledExprType`).
+    /// They are no type that a local has told: `local_types` has the open one.
+    settled_local_types: std.AutoHashMapUnmanaged(u32, TypeId) = .empty,
     /// Active substitution map during cloning. Set by cloneGroupWithSubs,
     /// used by cloneExpr/cloneDecision to substitute type_ids.
     current_subs: ?*const SubstitutionMap = null,
@@ -1981,8 +1985,13 @@ const MonomorphContext = struct {
         // object was bound from a then-unresolved generic call), recover
         // through the same effective-type machinery the local/param
         // recoveries use — `effectiveExprType`'s `.field_get` arm resolves
-        // the object and reads the field's declared type off the struct.
-        if (!(try self.isConcreteRuntimeType(arg_type)) and arg.expr.kind == .field_get) {
+        // the object and reads the field's declared type off the struct. The
+        // same holds for a part of a tuple that such a call returned, and for
+        // a tuple, a list or a `case` made with it.
+        if (!(try self.isConcreteRuntimeType(arg_type)) and switch (arg.expr.kind) {
+            .field_get, .tuple_index_get, .tuple_init, .list_init, .case, .branch, .block => true,
+            else => false,
+        }) {
             const recovered = try self.effectiveExprType(arg.expr);
             if (recovered != types_mod.TypeStore.UNKNOWN) {
                 arg_type = recovered;
@@ -2042,24 +2051,25 @@ const MonomorphContext = struct {
         // specialized as `[i64]`). We only do this when the parameter is
         // fully concrete; if it still has type variables (generic context),
         // let the unifier handle it.
+        //
+        // The bare-`[]` / bare-`%{}` `i64` fallback is only a sound
+        // default in a fully CONCRETE scan context. Inside a generic
+        // body (a parameter still carries a free type variable) the
+        // monomorphizer is making a single throwaway pass whose only
+        // job is to find specializations fully pinned by concrete
+        // arguments; the concrete instantiation of this very body is
+        // re-scanned later with substituted params. Guessing `[i64]`
+        // for an empty literal whose element is actually a shared,
+        // not-yet-known type variable (e.g. `collect_next(collection,
+        // [])` where `collection :: Enumerable(element)` and
+        // `accumulator :: [element]`) binds that shared `element` to
+        // `i64` and bakes a bogus `<i64>` specialization that then
+        // poisons every downstream call's element type. Suppress the
+        // fallback here and let the concrete transitive pass infer the
+        // element from the real argument.
+        const allow_empty_default = allow_default_empty_protocol_list and !self.current_scan_is_generic;
         if (!(try self.isConcreteRuntimeType(arg_type))) {
             if (param_type) |pt| {
-                // The bare-`[]` / bare-`%{}` `i64` fallback is only a sound
-                // default in a fully CONCRETE scan context. Inside a generic
-                // body (a parameter still carries a free type variable) the
-                // monomorphizer is making a single throwaway pass whose only
-                // job is to find specializations fully pinned by concrete
-                // arguments; the concrete instantiation of this very body is
-                // re-scanned later with substituted params. Guessing `[i64]`
-                // for an empty literal whose element is actually a shared,
-                // not-yet-known type variable (e.g. `collect_next(collection,
-                // [])` where `collection :: Enumerable(element)` and
-                // `accumulator :: [element]`) binds that shared `element` to
-                // `i64` and bakes a bogus `<i64>` specialization that then
-                // poisons every downstream call's element type. Suppress the
-                // fallback here and let the concrete transitive pass infer the
-                // element from the real argument.
-                const allow_empty_default = allow_default_empty_protocol_list and !self.current_scan_is_generic;
                 const effective_param_type = if (subs) |active_subs| try active_subs.applyToType(self.store, pt) else pt;
                 const param_typ = self.store.getType(effective_param_type);
                 switch (param_typ) {
@@ -2101,6 +2111,12 @@ const MonomorphContext = struct {
                     else => {},
                 }
             }
+        }
+
+        // The same for an empty list or map somewhere in the argument, as in `[[]]`
+        // or `{[], 1}`, and where the parameter may be anything.
+        if (allow_empty_default and try self.store.hasUnknownPart(arg_type)) {
+            arg_type = try self.settledExprType(arg.expr);
         }
 
         return arg_type;
@@ -2150,30 +2166,6 @@ const MonomorphContext = struct {
                     }
                 }
             },
-            .field_get => |fg| {
-                // A field read whose own stamp never resolved: its OBJECT
-                // was bound from a then-unresolved generic call (`tracked =
-                // List.at(handlers, index)` — return type still a type var
-                // when HIR stamped the nodes), so the checker stamped the
-                // read UNKNOWN. Recover through the object's EFFECTIVE type
-                // (which consults the local/param/call tracking above,
-                // recursively), then read the field's declared type off the
-                // resolved struct. Without this arm a generic call whose
-                // argument is a DIRECT field access —
-                // `Process.kill(tracked.pid)` — binds no type arguments:
-                // the call site is left unrewritten, the un-instantiated
-                // generic is dropped, and the dangling `call_named`
-                // misroutes through the ZIR builtin fallback as
-                // `zap_runtime.<Struct>.<fn>` (a Sema "no member" failure).
-                if (!(try self.isConcreteRuntimeType(type_id))) {
-                    const object_type = try self.effectiveExprType(fg.object);
-                    if (object_type != types_mod.TypeStore.UNKNOWN) {
-                        if (try self.structFieldDeclaredType(object_type, fg.field)) |field_type| {
-                            type_id = field_type;
-                        }
-                    }
-                }
-            },
             .block => |block_value| {
                 // A macro expansion in binding position — e.g.
                 // `task = Task.async(...)` (P5-J4), whose expansion is a
@@ -2187,65 +2179,79 @@ const MonomorphContext = struct {
                 // untracked, the call keeps its unspecialized generic
                 // target, and the ZIR backend binds every instantiation to
                 // one arbitrary concrete parameter type.
-                if (block_value.stmts.len > 0) {
-                    const last_stmt = block_value.stmts[block_value.stmts.len - 1];
-                    if (last_stmt == .expr) {
-                        const inner_type = try self.effectiveExprType(last_stmt.expr);
-                        if (inner_type != types_mod.TypeStore.UNKNOWN) {
-                            type_id = inner_type;
-                        }
+                if (block_value.tail()) |tail| {
+                    const inner_type = try self.effectiveExprType(tail);
+                    if (inner_type != types_mod.TypeStore.UNKNOWN) {
+                        type_id = inner_type;
                     }
                 }
             },
-            else => {},
+            else => if (!try self.isResolvedType(type_id)) {
+                if (try hir.typeFromParts(TypeWalkError, self.store, expr, self)) |resolved| type_id = resolved;
+            },
         }
 
         return type_id;
     }
 
-    /// The declared type of field `field_name` on `object_type`, resolved
-    /// through the store: a plain `struct_type` reads the field directly;
-    /// an `applied` instantiation substitutes the struct's formal type
-    /// parameters with the application's arguments before answering.
-    /// Returns null when the object is not a struct or carries no such
-    /// field — callers then keep their conservative UNKNOWN.
-    fn structFieldDeclaredType(
-        self: *const MonomorphContext,
-        object_type: TypeId,
-        field_name: ast.StringId,
-    ) TypeWalkError!?TypeId {
-        switch (self.store.getType(object_type)) {
-            .struct_type => |struct_type| {
-                for (struct_type.fields) |field| {
-                    if (field.name == field_name) return field.type_id;
-                }
-                return null;
-            },
-            .applied => |applied| {
-                const base = self.store.getType(applied.base);
-                if (base != .struct_type) return null;
-                const struct_type = base.struct_type;
-                var subs = SubstitutionMap.init(self.allocator);
-                defer subs.deinit();
-                for (struct_type.type_params, 0..) |param_type, index| {
-                    if (index >= applied.args.len) break;
-                    const param = self.store.getType(param_type);
-                    if (param != .type_var) continue;
-                    try subs.bind(param.type_var, applied.args[index]);
-                }
-                for (struct_type.fields) |field| {
-                    if (field.name == field_name) {
-                        return try subs.applyToType(self.store, field.type_id);
-                    }
-                }
-                return null;
-            },
-            else => return null,
-        }
+    /// The type of `expr` where nothing is left that could tell what an empty list or
+    /// map in it holds.
+    fn settledExprType(self: *const MonomorphContext, expr: *const hir.Expr) TypeWalkError!TypeId {
+        // The body of a generic function is walked before it is made for any type.
+        if (self.current_scan_is_generic) return self.effectiveExprType(expr);
+        return (WithEmptyLiterals{ .context = self }).typeOfPart(expr);
     }
+
+    /// Asks for the type of an expression as `effectiveExprType` does, with the types
+    /// for its empty lists and maps that they are lowered with (`hir.typeOfEmptyLiteral`).
+    const WithEmptyLiterals = struct {
+        context: *const MonomorphContext,
+
+        pub fn typeOfPart(self: WithEmptyLiterals, expr: *const hir.Expr) TypeWalkError!TypeId {
+            const type_id = try self.context.effectiveExprType(expr);
+            if (!try self.context.store.hasUnknownPart(type_id)) return type_id;
+            if (expr.kind == .local_get) return self.context.settled_local_types.get(expr.kind.local_get) orelse type_id;
+            if (try hir.typeOfEmptyLiteral(self.context.store, expr)) |empty_type| return empty_type;
+            return try hir.typeFromParts(TypeWalkError, self.context.store, expr, self) orelse type_id;
+        }
+
+        pub fn isResolvedType(self: WithEmptyLiterals, type_id: TypeId) TypeWalkError!bool {
+            return self.context.isResolvedType(type_id);
+        }
+    };
+
+    /// Makes the literal of a generic struct the instance that its fields tell, now that
+    /// the functions that they call are made. If the fields do not tell it, the literal is
+    /// one of the struct as it is declared.
+    fn settleInstance(self: *const MonomorphContext, literal: *const hir.Expr) TypeWalkError!void {
+        // The body of a generic function is walked before it is made for any type.
+        if (self.current_scan_is_generic) return;
+        const open_type = literal.kind.struct_init.type_id;
+        const struct_type = self.store.getType(open_type);
+        if (struct_type != .applied or try self.isResolvedType(open_type)) return;
+        const instance = try hir.typeFromParts(TypeWalkError, self.store, literal, self) orelse struct_type.applied.base;
+        const settled = @constCast(literal);
+        settled.kind.struct_init.type_id = instance;
+        // An annotation gives the expression a type of its own.
+        if (settled.type_id == open_type) settled.type_id = instance;
+    }
+
+    /// What `hir.typeFromParts` asks about a part of an expression.
+    pub fn typeOfPart(self: *const MonomorphContext, expr: *const hir.Expr) TypeWalkError!TypeId {
+        return self.effectiveExprType(expr);
+    }
+
+    pub fn isResolvedType(self: *const MonomorphContext, type_id: TypeId) TypeWalkError!bool {
+        return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
+    }
+
+    /// The two types that are recorded for a name in a pattern: `local_types` and
+    /// `settled_local_types`.
+    const LocalTypeKind = enum { told, settled };
 
     fn recordCaseBindingType(
         self: *MonomorphContext,
+        kind: LocalTypeKind,
         bindings: []const hir.CaseBinding,
         binding_index: *usize,
         type_id: TypeId,
@@ -2261,11 +2267,16 @@ const MonomorphContext = struct {
         // `typeArgIsMonomorphizationReady` accepts it while rejecting genuine
         // free type variables (a generic-context binding stays untracked).
         if (!(try self.typeArgIsMonomorphizationReady(type_id))) return;
-        try self.local_types.put(bindings[binding_index.*].local_index, type_id);
+        const local = bindings[binding_index.*].local_index;
+        switch (kind) {
+            .told => try self.local_types.put(local, type_id),
+            .settled => try self.settled_local_types.put(self.allocator, local, type_id),
+        }
     }
 
     fn recordCasePatternLocalTypesBudgeted(
         self: *MonomorphContext,
+        kind: LocalTypeKind,
         pattern: *const hir.MatchPattern,
         parent_type: TypeId,
         bindings: []const hir.CaseBinding,
@@ -2281,7 +2292,7 @@ const MonomorphContext = struct {
             // before this walk, so no spelling check is needed here.
             .wildcard, .literal, .repeated_bind, .lexical_pin => {},
             .fresh_bind => {
-                try self.recordCaseBindingType(bindings, binding_index, parent_type);
+                try self.recordCaseBindingType(kind, bindings, binding_index, parent_type);
             },
             .tuple => |elements| {
                 const parent_typ = self.store.getType(parent_type);
@@ -2290,23 +2301,23 @@ const MonomorphContext = struct {
                         parent_typ.tuple.elements[element_index]
                     else
                         types_mod.TypeStore.UNKNOWN;
-                    try self.recordCasePatternLocalTypesBudgeted(element, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, element, element_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .list => |elements| {
                 const parent_typ = self.store.getType(parent_type);
                 const element_type = if (parent_typ == .list) parent_typ.list.element else types_mod.TypeStore.UNKNOWN;
                 for (elements) |element| {
-                    try self.recordCasePatternLocalTypesBudgeted(element, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, element, element_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .list_cons => |list_cons| {
                 const parent_typ = self.store.getType(parent_type);
                 const element_type = if (parent_typ == .list) parent_typ.list.element else types_mod.TypeStore.UNKNOWN;
                 for (list_cons.heads) |head| {
-                    try self.recordCasePatternLocalTypesBudgeted(head, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, head, element_type, bindings, binding_index, budget, depth + 1);
                 }
-                try self.recordCasePatternLocalTypesBudgeted(list_cons.tail, parent_type, bindings, binding_index, budget, depth + 1);
+                try self.recordCasePatternLocalTypesBudgeted(kind, list_cons.tail, parent_type, bindings, binding_index, budget, depth + 1);
             },
             .struct_match => |struct_match| {
                 const parent_typ = self.store.getType(parent_type);
@@ -2353,14 +2364,14 @@ const MonomorphContext = struct {
                             field_type = try subs.applyToType(self.store, field_type);
                         }
                     }
-                    try self.recordCasePatternLocalTypesBudgeted(field.pattern, field_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, field.pattern, field_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .map_match => |map_match| {
                 const parent_typ = self.store.getType(parent_type);
                 const value_type = if (parent_typ == .map) parent_typ.map.value else types_mod.TypeStore.UNKNOWN;
                 for (map_match.field_bindings) |field| {
-                    try self.recordCasePatternLocalTypesBudgeted(field.pattern, value_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, field.pattern, value_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .binary_match => |binary_match| {
@@ -2371,7 +2382,7 @@ const MonomorphContext = struct {
                     // before this walk.
                     const segment_pattern = segment.pattern orelse continue;
                     if (segment_pattern.* != .fresh_bind) continue;
-                    try self.recordCaseBindingType(bindings, binding_index, types_mod.TypeStore.UNKNOWN);
+                    try self.recordCaseBindingType(kind, bindings, binding_index, types_mod.TypeStore.UNKNOWN);
                 }
             },
             .tagged_variant_match => |tvm| {
@@ -2423,7 +2434,7 @@ const MonomorphContext = struct {
                         payload_type = try subs.applyToType(self.store, payload_type);
                     }
                 }
-                try self.recordCasePatternLocalTypesBudgeted(payload_pat, payload_type, bindings, binding_index, budget, depth + 1);
+                try self.recordCasePatternLocalTypesBudgeted(kind, payload_pat, payload_type, bindings, binding_index, budget, depth + 1);
             },
         }
     }
@@ -2641,21 +2652,24 @@ const MonomorphContext = struct {
         const params_around = self.current_scan_params;
         const is_generic_around = self.current_scan_is_generic;
         const local_types_around = self.local_types;
+        const settled_local_types_around = self.settled_local_types;
         self.local_types = std.AutoHashMap(u32, TypeId).init(self.allocator);
+        self.settled_local_types = .empty;
         defer {
             self.current_scan_params = params_around;
             self.current_scan_is_generic = is_generic_around;
             self.local_types.deinit();
             self.local_types = local_types_around;
+            self.settled_local_types.deinit(self.allocator);
+            self.settled_local_types = settled_local_types_around;
         }
 
         self.current_scan_params = clause.params;
         // Only the outermost function is scanned again, for each of its
-        // specializations. A nested one can have a type variable as well, that
-        // of a parameter for a function, but it waits for nothing.
-        if (params_around == null) for (clause.params) |param| {
-            if (try containsTypeVar(self.store, param.type_id, self.allocator)) self.current_scan_is_generic = true;
-        };
+        // specializations, also if just its result has a type variable. A nested
+        // one can have a type variable as well, that of a parameter for a
+        // function, but it waits for nothing.
+        if (params_around == null and try clauseContainsTypeVar(self.store, &clause, self.allocator)) self.current_scan_is_generic = true;
         if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth);
         try self.scanBlockBudgeted(clause.body, budget, depth);
     }
@@ -2691,6 +2705,8 @@ const MonomorphContext = struct {
                             try self.local_types.put(ls.index, inferred);
                         }
                     }
+                    const settled_type = try self.settledExprType(ls.value);
+                    if (settled_type != val_type) try self.settled_local_types.put(self.allocator, ls.index, settled_type);
                 },
                 .function_group => |group| {
                     for (group.clauses) |clause| try self.scanClauseBudgeted(clause, budget, depth + 1);
@@ -2850,6 +2866,9 @@ const MonomorphContext = struct {
                             allow_default_empty_protocol_list,
                         );
                         if (arg_type == types_mod.TypeStore.UNKNOWN or arg_type == types_mod.TypeStore.ERROR) continue;
+                        // An argument that leaves something open, like `[[]]`, waits for
+                        // what the others tell.
+                        if (pass == 0 and try self.store.hasUnknownPart(arg_type)) continue;
                         if (try self.protocolParamConcreteType(param.type_id, arg_type)) |concrete_protocol_type| {
                             protocol_param_types[param_index] = concrete_protocol_type;
                             try self.bindProtocolTypeArgsFromImpl(param.type_id, concrete_protocol_type, &subs);
@@ -3136,6 +3155,7 @@ const MonomorphContext = struct {
                 for (si.fields) |field| {
                     try self.scanExprBudgeted(field.value, budget, depth + 1);
                 }
+                try self.settleInstance(expr);
             },
             .field_get => |fg| try self.scanExprBudgeted(fg.object, budget, depth + 1),
             .tuple_index_get => |tig| try self.scanExprBudgeted(tig.object, budget, depth + 1),
@@ -3173,14 +3193,16 @@ const MonomorphContext = struct {
             .case => |cd| {
                 try self.scanExprBudgeted(cd.scrutinee, budget, depth + 1);
                 const scrutinee_type = try self.effectiveExprType(cd.scrutinee);
+                const settled_type = try self.settledExprType(cd.scrutinee);
                 for (cd.arms) |arm| {
-                    if (arm.pattern) |pattern| {
+                    if (arm.pattern) |pattern| for ([_]LocalTypeKind{ .told, .settled }, [_]TypeId{ scrutinee_type, settled_type }) |kind, type_id| {
+                        if (kind == .settled and type_id == scrutinee_type) continue;
                         var binding_index: usize = 0;
-                        self.recordCasePatternLocalTypesBudgeted(pattern, scrutinee_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
+                        self.recordCasePatternLocalTypesBudgeted(kind, pattern, type_id, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
                             try self.appendWalkBudgetError(expr.span, "case pattern local type recording", err);
                             return;
                         };
-                    }
+                    };
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
                 }
@@ -3193,7 +3215,7 @@ const MonomorphContext = struct {
                 for (tr.arms) |arm| {
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
-                        self.recordCasePatternLocalTypesBudgeted(pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
+                        self.recordCasePatternLocalTypesBudgeted(.told, pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
                             try self.appendWalkBudgetError(expr.span, "rescue pattern local type recording", err);
                             return;
                         };
@@ -6138,6 +6160,42 @@ test "a call runs the generic function of the struct its qualifier names in full
         const declaring_struct = try specialization.source_struct.?.toDottedString(arena.allocator(), built.interner);
         try std.testing.expectEqualStrings(name, declaring_struct);
     }
+}
+
+test "a struct literal keeps the type that its place gives it" {
+    // Nothing in `%Handle{raw: raw}` tells its type argument. Only the result of `of`
+    // has a type variable, so `of` is generic, and each copy of it makes a handle of
+    // its own type.
+    const source =
+        \\pub struct Handle(message) {
+        \\  raw :: i64
+        \\}
+        \\
+        \\pub struct Desk {
+        \\  pub fn of(raw :: i64) -> Handle(message) {
+        \\    %Handle{raw: raw}
+        \\  }
+        \\
+        \\  pub fn numbered() -> Handle(i64) {
+        \\    (Desk.of(7) :: Handle(i64))
+        \\  }
+        \\}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var built = try buildHirForTest(arena.allocator(), source);
+    const result = try monomorphizeForTest(arena.allocator(), &built);
+    try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    const numbered = try lastCallOfGroupForTest(built.program, built.interner, "numbered");
+    const copy = for (result.program.structs[1].functions) |*group| {
+        if (group.id == numbered.kind.call.target.direct.function_group_id) break group;
+    } else return error.TestGroupNotFound;
+    const returned = copy.clauses[0].body.tail() orelse return error.TestLiteralNotFound;
+    const returned_type = built.store.getType(returned.kind.struct_init.type_id);
+    try std.testing.expect(returned_type == .applied);
+    try std.testing.expectEqualSlices(TypeId, &.{TypeStore.I64}, returned_type.applied.args);
 }
 
 test "specializations of two structs' generic functions never share a name" {

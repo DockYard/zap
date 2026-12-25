@@ -1,6 +1,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const arc_liveness = @import("arc_liveness.zig");
+const arc_ownership = @import("arc_ownership.zig");
 const types_mod = @import("types.zig");
 const uniqueness_signature = @import("uniqueness_signature.zig");
 const uniqueness_fixpoint = @import("uniqueness_fixpoint.zig");
@@ -171,6 +172,12 @@ fn collectChildStreams(
 // `.owned` is a soundness bug; a missed promotion costs an extra
 // retain/release pair. Conservatism is correct.
 //
+// One case does not depend on the callers at all: a slot that one of
+// F's own tail calls fills with a value that F owns. The frame that made
+// the value is gone when the next round begins, so F has to own the slot
+// (`ownSlotsFilledForTheNextRound`). A caller that still needs its value
+// then hands over a reference of its own.
+//
 // ============================================================
 
 /// Mutable view over a function's `param_conventions` so the
@@ -198,8 +205,9 @@ const MutableConventions = []ir.ParamConvention;
 /// The pass mutates `function.param_conventions` in place via
 /// `@constCast`. After it runs, every function whose parameter
 /// inference passed all three conditions has its convention
-/// upgraded to `.owned`. The pass never demotes; it only ever turns
-/// `.borrowed` slots into `.owned` slots (or leaves them alone).
+/// upgraded to `.owned`, and so has every slot that a function fills for
+/// its own next round with a value of its own
+/// (`ownSlotsFilledForTheNextRound`). The pass never demotes.
 pub fn inferConventions(
     allocator: std.mem.Allocator,
     program: *ir.Program,
@@ -335,7 +343,8 @@ fn specializeRecursiveOwnershipVariants(
 
     // Compute a fresh FunctionId base = max existing id + 1.
     var next_id: ir.FunctionId = 0;
-    for (program.functions) |function| {
+    var existing_functions = program.callees();
+    while (existing_functions.next()) |function| {
         if (function.id >= next_id) next_id = function.id + 1;
     }
 
@@ -775,7 +784,8 @@ fn runConventionInferenceFixpoint(
     // resolve back to the function's parameter conventions slot.
     var name_to_id: std.StringHashMapUnmanaged(ir.FunctionId) = .empty;
     defer name_to_id.deinit(allocator);
-    for (program.functions) |func| {
+    var callees = program.callees();
+    while (callees.next()) |func| {
         // Both `function.name` and `function.local_name` may appear in
         // call sites depending on whether the call resolves the named
         // function or its struct-qualified form. Index both shapes so
@@ -953,6 +963,7 @@ fn runConventionInferenceFixpoint(
         changed = false;
         for (program.functions, 0..) |_, func_index| {
             const function: *ir.Function = @constCast(&program.functions[func_index]);
+            if (try ownSlotsFilledForTheNextRound(allocator, function, &escaping)) changed = true;
             // Indirectly-invocable functions are never promoted: an
             // unseen indirect caller may pass a value it still owns or
             // shares, so an `.owned` callee ABI would over-release it
@@ -1019,6 +1030,37 @@ fn runConventionInferenceFixpoint(
             conventions[slot_index] = .owned;
         }
     }
+}
+
+/// Makes `function` the owner of each slot that one of its own tail calls
+/// fills with a value of the function's own, and says whether there was one.
+///
+/// The next round is the only one that can give such a value back: the frame
+/// that made it is gone. So this does not depend on the callers. One that
+/// still needs its value hands over a reference of its own
+/// (`arc_ownership.rewriteOwnedConsumeSites`). A call through a value can do
+/// nothing but lend, though, and neither can one of a function that says
+/// itself that it only borrows the parameter. There the function adopts what
+/// it gets in such a slot, before its loop starts.
+fn ownSlotsFilledForTheNextRound(
+    allocator: std.mem.Allocator,
+    function: *ir.Function,
+    escaping: *const ir.ValueEscapingFunctions,
+) error{OutOfMemory}!bool {
+    const conventions: MutableConventions = @constCast(function.param_conventions);
+    var changed = false;
+    while (try arc_ownership.lentSlotFilledWithAnOwnValue(allocator, function)) |slot| {
+        const declared_borrowed = slot < function.params.len and function.params[slot].ownership_explicit and
+            function.params[slot].ownership == .borrowed;
+        if (declared_borrowed or escaping.contains(function.id)) {
+            conventions[slot] = .adopted;
+            function.loopify = true;
+        } else {
+            conventions[slot] = .owned;
+        }
+        changed = true;
+    }
+    return changed;
 }
 
 /// Set of `(FunctionId, slot)` pairs that have passed the chain-
@@ -4206,7 +4248,8 @@ fn streamHasOwnedZapCalleeConsumingAlias(
     const targetSlotIsOwned = struct {
         fn check(prog: ?*const ir.Program, target_id: ir.FunctionId, slot_idx: usize) bool {
             const p = prog orelse return false;
-            for (p.functions) |*f| {
+            var callees = p.callees();
+            while (callees.next()) |f| {
                 if (f.id == target_id) {
                     if (slot_idx >= f.param_conventions.len) return false;
                     return f.param_conventions[slot_idx] == .owned;
@@ -4754,7 +4797,7 @@ const ReturnedLocalProbe = struct {
 ///     `consumeHonoringOwnedMutatingBuiltinSlot`), so the moved-in
 ///     owner is consumed exactly once.
 ///   * Caller side: `arc_ownership`'s owned-consume rewriter
-///     (`rewriteOwnedConsumeSites` / `shouldMoveIntoOwnedConsume`)
+///     (`rewriteOwnedConsumeSites`)
 ///     moves the argument at last use, or manufactures an
 ///     independently retained owner when the caller keeps its
 ///     source, and drops the post-call release either way — the

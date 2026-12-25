@@ -858,12 +858,9 @@ fn traceIncrementalGraphStep(
 pub const CompileResult = struct {
     ir_program: ir.Program,
     analysis_context: ?zap.escape_lattice.AnalysisContext = null,
-    /// Per-function ARC ownership tables computed during IR lowering
-    /// (Phase 4 of the k-nucleotide RSS gap implementation plan). The
-    /// table is consumed by the ZIR backend so per-function lowering
-    /// can populate `arc_returned_locals` from each function's
-    /// `return_source_locals` set without re-running the analysis.
-    /// Empty when the IR program contains no ARC-managed locals.
+    /// The ARC ownership table of each function, whose
+    /// `arc_managed_locals` tells the ZIR backend which locals hold
+    /// counted values.
     arc_ownership: ?zap.arc_liveness.ProgramArcOwnership = null,
     /// Function ids whose current emitted ZIR should be considered dirty by
     /// the persistent Zig backend. The frontend still uses its broader
@@ -1772,6 +1769,14 @@ pub const FrontendIncrementalState = struct {
                         fallback_source_files.items,
                         invalidated_structs,
                     );
+                    // Nobody knows which declarations of these files have changed,
+                    // so the files have. Without a node for one, every struct is
+                    // invalidated, and the functions are selected from the structs
+                    // when there are no roots.
+                    for (fallback_source_files.items) |file_path| {
+                        const source_id = (try dependency_graph.getNode(frontendSourceFileNodeKey(file_path))) orelse return;
+                        try appendUniqueNodeId(alloc, &precise_roots, source_id);
+                    }
                 }
 
                 for (precise_roots.items) |root_id| {
@@ -2503,7 +2508,7 @@ fn fingerprintStructSurface(
     hasher.appendBool(struct_decl.is_private);
     appendStructName(&hasher, struct_decl.name, interner);
     hasher.appendBool(struct_decl.parent != null);
-    if (struct_decl.parent) |parent| hasher.appendBytes(interner.get(parent));
+    if (struct_decl.parent) |parent| appendStructName(&hasher, parent, interner);
 
     hasher.appendInt(u64, struct_decl.fields.len);
     for (struct_decl.fields) |field| {
@@ -5353,8 +5358,8 @@ const Pipeline = struct {
         // pairs into move/(no-release) for owned-convention call
         // sites, which mutates the per-stream liveness shape that
         // `arc_drop_insertion` consumes. Recompute the ownership
-        // analysis on the post-rewrite IR so `live_before_ret`,
-        // `last_use_map`, and `owned_at_ret` reflect the actual
+        // analysis on the post-rewrite IR so `last_use_map` and
+        // `owned_at_ret` reflect the actual
         // shape drop insertion sees. Without the recompute the drop
         // pass would emit destroys for sources that are now moved
         // through a call (double-free).
@@ -5363,14 +5368,9 @@ const Pipeline = struct {
         ownership = zap.arc_liveness.runProgramArcOwnership(self.alloc, &program, type_store) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
-        // Phase 6 of the ARC ownership initiative: insert scope-exit
-        // `release` IR instructions before every ret-equivalent
-        // terminator, using the per-terminator live-before-ret sets
-        // recorded by the ownership analyzer. The existing
-        // `isReleaseSuppressed` filter in `ZirDriver` (consulting
-        // `arc_returned_locals` and `arc_share_skipped`) handles
-        // elision automatically at ZIR
-        // emission time.
+        // Insert the `release` IR instructions that give back what each
+        // function still owns where it is left and where the ways through
+        // a branch meet.
         //
         // This path processes the entire program in one pass. Where the
         // structs are lowered one by one (`runIrLoweringWithTryIdSeed`),
@@ -5397,6 +5397,7 @@ const Pipeline = struct {
         known_name_program: ?*const zap.hir.Program,
         requested_try_variants: ?*const std.StringHashMap(void),
         program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
+        program_protocol_vtables: ?*const zap.ir.IrBuilder.ProtocolVTableRegistry,
     ) CompileError!ir.Program {
         self.progress("IR");
         var ir_builder = zap.ir.IrBuilder.init(self.alloc, self.ctx.interner);
@@ -5406,6 +5407,7 @@ const Pipeline = struct {
         ir_builder.known_name_program = known_name_program;
         ir_builder.requested_try_variants = requested_try_variants;
         ir_builder.program_union_dispatches = program_union_dispatches;
+        ir_builder.program_protocol_vtables = program_protocol_vtables;
         ir_builder.boxed_impl_specs = self.boxed_impl_specs;
         defer ir_builder.deinit();
         const program = ir_builder.buildProgram(hir_program) catch |err| {
@@ -5664,12 +5666,13 @@ fn compileHirToIr(
     known_name_program: ?*const zap.hir.Program,
     requested_try_variants: ?*const std.StringHashMap(void),
     program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
+    program_protocol_vtables: ?*const zap.ir.IrBuilder.ProtocolVTableRegistry,
     boxed_impl_specs: []const zap.hir.BoxedImplSpec,
 ) CompileError!ir.Program {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
     pipeline.boxed_impl_specs = boxed_impl_specs;
-    var program = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches);
+    var program = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches, program_protocol_vtables);
     try pipeline.runCtfeAttributesForStruct(mod_name, &program);
     return program;
 }
@@ -7304,13 +7307,22 @@ fn compileStructsToPreFinalIr(
     // each build emits the variants its functions owe. Likewise classify
     // every union-dispatched function once, over the whole program, so each
     // build wraps the argument of every call into one -- whatever struct
-    // emits it -- without classifying the program's groups again.
+    // emits it -- without classifying the program's groups again, and
+    // resolve the types that the program's vtables name, which each build
+    // emits.
     var try_variant_scan = zap.ir.IrBuilder.init(alloc, ctx.interner);
     defer try_variant_scan.deinit();
     try_variant_scan.type_store = shared_store;
     try_variant_scan.scope_graph = &ctx.collector.graph;
+    try_variant_scan.boxed_impl_specs = pipeline.boxed_impl_specs;
     _ = try_variant_scan.registerProgramFunctionNames(&combined_hir) catch return error.OutOfMemory;
     try_variant_scan.registerProgramUnionDispatches() catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        pipeline.routeIrBuilderErrors(&try_variant_scan) catch return error.OutOfMemory;
+        if (pipeline.hasNewErrors()) return pipeline.failWithExisting(error.IrFailed);
+        return pipeline.failWith("Error during IR lowering", error.IrFailed);
+    };
+    try_variant_scan.registerProtocolVTables() catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         pipeline.routeIrBuilderErrors(&try_variant_scan) catch return error.OutOfMemory;
         if (pipeline.hasNewErrors()) return pipeline.failWithExisting(error.IrFailed);
@@ -7331,7 +7343,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = &.{},
         };
         per_struct_timer.reset();
-        const mod_ir = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.IrFailed => {
                 any_struct_failed_lowering = true;
                 continue;
@@ -7359,7 +7371,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = combined_hir.top_functions,
             .impls = combined_hir.impls,
         };
-        const mod_ir = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.IrFailed => return error.IrFailed,
             else => return err,
@@ -7544,6 +7556,21 @@ fn compileStructByStructIncrementalFinal(
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, changed_declaration_structs, &affected_functions);
         try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
     }
+    // Everything below takes a function of the last build for the one that has its
+    // number now, and the last program for this one if nothing is affected.
+    if (!hasSameFunctions(pre_final.program, cached_program, &affected_functions)) {
+        incrementalTrace("frontend-final scope=all reason=function-layout-or-identity-change", .{});
+        incrementalTrace(
+            "frontend-final-summary scope=all reason=function-layout-or-identity-change affected_functions={d} total_functions={d} force_full=true",
+            .{ affected_functions.count(), pre_final.program.functions.len },
+        );
+        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
+        result.incremental_backend_force_full = true;
+        return result;
+    }
+    if (try addFunctionsUsedInAnotherWay(alloc, pre_final.program, cached_program, policy, &affected_functions)) {
+        try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
+    }
     incrementalTrace(
         "function-selection mode={s} invalidated_structs={d} changed_declaration_structs={d} changed_roots={d} affected_functions={d}",
         .{
@@ -7603,18 +7630,6 @@ fn compileStructByStructIncrementalFinal(
         return result;
     }
 
-    if (!finalFunctionLayoutStable(pre_final.program, cached_program) or
-        !unaffectedFunctionIdentitiesStable(pre_final.program, cached_program, &affected_functions))
-    {
-        incrementalTrace("frontend-final scope=all reason=function-layout-or-identity-change", .{});
-        incrementalTrace(
-            "frontend-final-summary scope=all reason=function-layout-or-identity-change affected_functions={d} total_functions={d} force_full=true",
-            .{ affected_functions.count(), pre_final.program.functions.len },
-        );
-        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
-        result.incremental_backend_force_full = true;
-        return result;
-    }
     if (!typeDefinitionsStable(pre_final.program.type_defs, cached_program.type_defs)) {
         incrementalTrace("frontend-final scope=all reason=type-definitions-changed", .{});
         incrementalTrace(
@@ -7626,7 +7641,7 @@ fn compileStructByStructIncrementalFinal(
         return result;
     }
 
-    const component_program = try buildAffectedPreFinalProgram(alloc, pre_final.program, &affected_functions);
+    const component_program = try buildAffectedPreFinalProgram(alloc, pre_final.program, cached_program, &affected_functions);
     const component_result = try finishMergedIr(
         alloc,
         ctx,
@@ -7655,23 +7670,22 @@ fn compileStructByStructIncrementalFinal(
     };
 }
 
-fn finalFunctionLayoutStable(current: ir.Program, cached: ir.Program) bool {
-    if (current.functions.len != cached.functions.len) return false;
-    for (current.functions, cached.functions) |current_function, cached_function| {
-        if (current_function.id != cached_function.id) return false;
-    }
-    return true;
-}
-
-fn unaffectedFunctionIdentitiesStable(
+/// Whether `current` has the functions of `cached`, each under its number. One
+/// that has gone or has another name can change what a call means that nobody has
+/// edited. Only the helpers that the compiler makes for a struct get a new number
+/// in their names each time the struct is expanded: such a one may have another
+/// name if it is finished again.
+fn hasSameFunctions(
     current: ir.Program,
     cached: ir.Program,
     affected_functions: *const std.AutoHashMap(ir.FunctionId, void),
 ) bool {
     if (current.functions.len != cached.functions.len) return false;
     for (current.functions, cached.functions) |current_function, cached_function| {
-        if (affected_functions.contains(current_function.id)) continue;
         if (current_function.id != cached_function.id) return false;
+        if (affected_functions.contains(current_function.id) and
+            zap.Collector.isGeneratedNamespaceName(current_function.source_name) and
+            zap.Collector.isGeneratedNamespaceName(cached_function.source_name)) continue;
         if (!std.mem.eql(u8, current_function.name, cached_function.name)) return false;
         if (!optionalStringEql(current_function.struct_name, cached_function.struct_name)) return false;
         if (!std.mem.eql(u8, current_function.local_name, cached_function.local_name)) return false;
@@ -7730,13 +7744,7 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             if (!std.mem.eql(u8, left_vt.protocol_name, right_vt.protocol_name)) break :blk false;
             if (left_vt.methods.len != right_vt.methods.len) break :blk false;
             for (left_vt.methods, right_vt.methods) |left_method, right_method| {
-                if (!std.mem.eql(u8, left_method.name, right_method.name)) break :blk false;
-                if (left_method.arity != right_method.arity) break :blk false;
-                if (left_method.extra_param_types.len != right_method.extra_param_types.len) break :blk false;
-                for (left_method.extra_param_types, right_method.extra_param_types) |left_param, right_param| {
-                    if (!zigTypeEqual(left_param, right_param)) break :blk false;
-                }
-                if (!zigTypeEqual(left_method.return_type, right_method.return_type)) break :blk false;
+                if (!protocolVTableSlotEqual(left_method, right_method)) break :blk false;
             }
             break :blk true;
         },
@@ -7756,18 +7764,22 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             if (left_inst.boxed != right_inst.boxed) break :blk false;
             if (left_inst.methods.len != right_inst.methods.len) break :blk false;
             for (left_inst.methods, right_inst.methods) |left_method, right_method| {
-                if (!std.mem.eql(u8, left_method.method_name, right_method.method_name)) break :blk false;
                 if (!optionalStringEql(left_method.impl_local_symbol, right_method.impl_local_symbol)) break :blk false;
-                if (left_method.arity != right_method.arity) break :blk false;
-                if (left_method.extra_param_types.len != right_method.extra_param_types.len) break :blk false;
-                for (left_method.extra_param_types, right_method.extra_param_types) |left_param, right_param| {
-                    if (!zigTypeEqual(left_param, right_param)) break :blk false;
-                }
-                if (!zigTypeEqual(left_method.return_type, right_method.return_type)) break :blk false;
+                if (!protocolVTableSlotEqual(left_method.slot, right_method.slot)) break :blk false;
             }
             break :blk true;
         },
     };
+}
+
+fn protocolVTableSlotEqual(left: ir.ProtocolVTableMethod, right: ir.ProtocolVTableMethod) bool {
+    if (!std.mem.eql(u8, left.name, right.name)) return false;
+    if (left.arity != right.arity) return false;
+    if (left.extra_param_types.len != right.extra_param_types.len) return false;
+    for (left.extra_param_types, right.extra_param_types) |left_param, right_param| {
+        if (!zigTypeEqual(left_param, right_param)) return false;
+    }
+    return zigTypeEqual(left.return_type, right.return_type);
 }
 
 fn zigTypeEqual(left: ir.ZigType, right: ir.ZigType) bool {
@@ -8154,15 +8166,59 @@ fn expandAffectedFunctions(
     }
 }
 
+/// Adds the functions whose code in `cached_final` does not fit any more how
+/// `program` uses them, although nobody has edited them. Tells whether there
+/// are any.
+fn addFunctionsUsedInAnotherWay(
+    alloc: std.mem.Allocator,
+    program: ir.Program,
+    cached_final: ir.Program,
+    policy: FrontendPassPolicy,
+    affected_functions: *std.AutoHashMap(ir.FunctionId, void),
+) CompileError!bool {
+    var taken_as_values = try ir.collectValueEscapingFunctions(alloc, &program);
+    defer taken_as_values.deinit(alloc);
+    var found = false;
+    for (program.functions) |function| {
+        if (affected_functions.contains(function.id)) continue;
+        const cached = functionById(cached_final, function.id) orelse continue;
+        const fits = fits: {
+            // What a local function captured are parameters only as long as
+            // nothing takes it as a value (`ir.passCapturesAsParameters`).
+            if (cached.captures.len != function.captures.len or cached.param_conventions.len != function.param_conventions.len) break :fits false;
+            // It took a parameter over because all callers gave their value
+            // away, but who calls a value can only lend. The release modes have
+            // an edge for this (`cachedCodeReliesOnCallers`), and there a
+            // function can lose its last closure after `program`.
+            if (policy.run_contification or !taken_as_values.contains(function.id)) break :fits true;
+            for (function.param_conventions, cached.param_conventions) |convention, finished_convention| {
+                if (finished_convention == .owned and convention != .owned) break :fits false;
+            }
+            break :fits true;
+        };
+        if (fits) continue;
+        try affected_functions.put(function.id, {});
+        found = true;
+    }
+    return found;
+}
+
+/// The part of `program` that has to be finished again, and the rest as it is
+/// in `cached_final`, which has the same functions in the same order.
 fn buildAffectedPreFinalProgram(
     alloc: std.mem.Allocator,
     program: ir.Program,
+    cached_final: ir.Program,
     affected_functions: *const std.AutoHashMap(ir.FunctionId, void),
 ) CompileError!ir.Program {
     var functions: std.ArrayListUnmanaged(ir.Function) = .empty;
-    for (program.functions) |function| {
+    var finished: std.ArrayListUnmanaged(ir.Function) = .empty;
+    for (program.functions, cached_final.functions) |function, cached| {
         if (affected_functions.contains(function.id)) {
             try functions.append(alloc, function);
+        } else {
+            std.debug.assert(cached.id == function.id);
+            try finished.append(alloc, cached);
         }
     }
     const entry = if (program.entry) |entry_id|
@@ -8173,6 +8229,7 @@ fn buildAffectedPreFinalProgram(
         .functions = try functions.toOwnedSlice(alloc),
         .type_defs = program.type_defs,
         .entry = entry,
+        .finished = try finished.toOwnedSlice(alloc),
     };
 }
 
@@ -8990,7 +9047,7 @@ test "an edited function's callees are finished again if their code relies on th
         .{.{ .call_named = .{ .dest = 0, .name = "Third__run__1", .args = &.{}, .arg_modes = &.{} } }},
         .{.{ .call_dispatch = .{ .dest = 0, .group_id = 3, .args = &.{}, .arg_modes = &.{} } }},
         .{.{ .make_closure = .{ .dest = 0, .function = 4, .captures = &.{} } }},
-        .{.{ .const_nil = 0 }},
+        .{.{ .const_nil = .{ .dest = 0 } }},
     };
     const Case = struct { mode: FrontendOptimizeMode, owned: [names.len]bool, affected: []const ir.FunctionId };
     for ([_]Case{
@@ -9548,6 +9605,356 @@ test "a protocol's method may rely on its callers until a value of its type is b
         try std.testing.expectEqual(unchecked, try uncheckedChangesIn(alloc, prepared.result.ir_program, "Counter__change__2"));
         try prepared.commit();
     }
+}
+
+/// Builds a program again and again, each time with what the build before left,
+/// as the build daemon does. The program has one struct or protocol in a file.
+const WarmBuilds = struct {
+    arena: std.heap.ArenaAllocator,
+    state: FrontendIncrementalState,
+    names: []const []const u8,
+    mode: FrontendOptimizeMode,
+    prepared: ?FrontendIncrementalPrepared = null,
+
+    fn init(names: []const []const u8, mode: FrontendOptimizeMode) WarmBuilds {
+        return .{
+            .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+            .state = FrontendIncrementalState.init(std.testing.allocator),
+            .names = names,
+            .mode = mode,
+        };
+    }
+
+    fn deinit(self: *WarmBuilds) void {
+        if (self.prepared) |*prepared| prepared.deinit();
+        self.state.deinit();
+        self.arena.deinit();
+    }
+
+    /// The finished program with these sources, one for each name.
+    fn build(self: *WarmBuilds, sources: []const []const u8) !ir.Program {
+        const alloc = self.arena.allocator();
+        var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+        var nothing = std.StringHashMap([]const []const u8).init(alloc);
+        const units = try alloc.alloc(SourceUnit, self.names.len);
+        for (units, self.names, sources, 0..) |*unit, name, source, index| {
+            const path = try std.fmt.allocPrint(alloc, "lib/{s}.zap", .{name});
+            unit.* = .{ .file_path = path, .source = source, .primary_struct_name = name };
+            try file_to_structs.put(path, self.names[index..][0..1]);
+        }
+        const graph = FrontendDependencyGraph{
+            .file_to_structs = &file_to_structs,
+            .file_imported_by = &nothing,
+            .file_compile_after_globs = &nothing,
+            .file_compile_after_files = &nothing,
+        };
+        if (self.prepared) |*prepared| prepared.deinit();
+        self.prepared = null;
+        self.prepared = try self.state.prepare(alloc, units, graph, .{
+            .show_progress = false,
+            .struct_order = self.names,
+            .frontend_optimize_mode = self.mode,
+        });
+        try self.prepared.?.commit();
+        // What `commit` keeps. The result of the build has functions of the one
+        // before, which are gone now.
+        return self.state.final_program.?;
+    }
+
+    /// Whether the last build has finished the function `name` of `program`
+    /// itself, and did not take it from the build before.
+    fn hasFinished(self: *const WarmBuilds, program: ir.Program, name: []const u8) !bool {
+        const id = functionIdByName(program, name) orelse return error.MissingFunction;
+        const result = &self.prepared.?.result;
+        return result.incremental_backend_force_full or
+            std.mem.indexOfScalar(ir.FunctionId, result.incremental_backend_affected_function_ids, id) != null;
+    }
+
+    /// Lets the verifier look at every function of a finished program, with
+    /// what holds in the whole of it. And nobody may release what a function
+    /// has taken over.
+    fn verify(self: *WarmBuilds, program: ir.Program) !void {
+        const HandedOver = struct {
+            alloc: std.mem.Allocator,
+            program: *const ir.Program,
+            locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+            released: ?ir.LocalId = null,
+
+            fn addArguments(call: *@This(), id: ?ir.FunctionId, args: []const ir.LocalId) !void {
+                const callee = functionById(call.program.*, id orelse return) orelse return;
+                for (callee.param_conventions, args) |convention, arg| {
+                    if (convention == .owned) try call.locals.put(call.alloc, arg, {});
+                }
+            }
+
+            fn addCall(handed_over: *@This(), instruction: *const ir.Instruction) void {
+                (switch (instruction.*) {
+                    .call_direct => |call| handed_over.addArguments(call.function, call.args),
+                    .call_named => |call| handed_over.addArguments(functionIdByName(handed_over.program.*, call.name), call.args),
+                    else => {},
+                }) catch @panic("out of memory");
+            }
+
+            fn findRelease(handed_over: *@This(), instruction: *const ir.Instruction) void {
+                if (instruction.* == .release and handed_over.locals.contains(instruction.release.value)) handed_over.released = instruction.release.value;
+            }
+        };
+        const alloc = self.arena.allocator();
+        var facts = try zap.uniqueness_interprocedural.analyzeProgram(alloc, &program, null);
+        defer facts.deinit(alloc);
+        for (program.functions) |*function| {
+            errdefer std.debug.print("{s}\n", .{function.name});
+            try zap.arc_verifier.verifyWithFixpoint(alloc, function, &program, &facts);
+            var handed_over: HandedOver = .{ .alloc = alloc, .program = &program };
+            try ir.forEachInstruction(alloc, function, &handed_over, HandedOver.addCall);
+            try ir.forEachInstruction(alloc, function, &handed_over, HandedOver.findRelease);
+            try std.testing.expectEqual(@as(?ir.LocalId, null), handed_over.released);
+        }
+    }
+};
+
+test "a warm build knows which arguments the functions take over that it does not finish again" {
+    // `Taker.grown` takes its list over, whoever calls it, and so does
+    // `Taker.replaced`, which makes another one for its next round.
+    const taker =
+        \\pub struct Taker {
+        \\  pub fn grown(values :: [i64]) -> [i64] {
+        \\    :zig.List.push(values, 4)
+        \\  }
+        \\
+        \\  pub fn handed_on(values :: [i64]) -> [i64] {
+        \\    Taker.grown(values)
+        \\  }
+        \\
+        \\  pub fn replaced(values :: [i64], rounds :: i64) -> [i64] {
+        \\    case rounds {
+        \\      0 -> values
+        \\      _ -> Taker.replaced([rounds], rounds - 1)
+        \\    }
+        \\  }
+        \\}
+        \\
+    ;
+    const Case = struct {
+        /// The body of `Caller.run`, before the edit and after it.
+        before: []const u8,
+        after: []const u8,
+    };
+    for ([_]Case{
+        // Hands its list over in both versions.
+        .{ .before = ":zig.List.length(Taker.grown([first, 2])) + 1", .after = ":zig.List.length(Taker.grown([first, 2])) + 2" },
+        // Uses its list again, in one version and in the other.
+        .{
+            .before = "items = [first, 2]\n    grown = Taker.grown(items)\n    :zig.List.length(grown)",
+            .after = "items = [first, 2]\n    grown = Taker.grown(items)\n    :zig.List.length(grown) * 10 + :zig.List.length(items)",
+        },
+        .{
+            .before = "items = [first, 2]\n    grown = Taker.grown(items)\n    :zig.List.length(grown) * 10 + :zig.List.length(items)",
+            .after = "items = [first, 2]\n    grown = Taker.grown(items)\n    :zig.List.length(grown)",
+        },
+        // Calls it for the first time.
+        .{ .before = "first", .after = ":zig.List.length(Taker.grown([first, 2]))" },
+        // Through a function that hands its own parameter on.
+        .{ .before = "first", .after = ":zig.List.length(Taker.handed_on([first, 2]))" },
+        .{ .before = "first", .after = ":zig.List.length(Taker.replaced([first, 2], 2))" },
+        .{
+            .before = "items = [first, 2]\n    replaced = Taker.replaced(items, 2)\n    :zig.List.length(replaced)",
+            .after = "items = [first, 2]\n    replaced = Taker.replaced(items, 2)\n    :zig.List.length(replaced) * 10 + :zig.List.length(items)",
+        },
+    }, 0..) |case, index| for ([_]FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        errdefer std.debug.print("case {d}, {t}\n", .{ index, mode });
+        var builds = WarmBuilds.init(&.{ "Taker", "Caller" }, mode);
+        defer builds.deinit();
+        for ([_][]const u8{ case.before, case.after, case.before }, 0..) |body, build_number| {
+            const caller = try std.fmt.allocPrint(builds.arena.allocator(),
+                \\pub struct Caller {{
+                \\  pub fn run(first :: i64) -> i64 {{
+                \\    {s}
+                \\  }}
+                \\}}
+                \\
+            , .{body});
+            const program = try builds.build(&.{ taker, caller });
+            try builds.verify(program);
+            // Or the test would be about nothing. The release modes finish it again (#543).
+            if (build_number > 0 and mode == .debug) try std.testing.expect(!try builds.hasFinished(program, "Taker__grown__1"));
+        }
+    };
+}
+
+test "a warm build lets a function take over what it hands on to one that it does not finish again" {
+    // `grown` takes its list over, and `handed_on` passes its own list to it, by
+    // a call with the name of the struct (`call_named`) or without
+    // (`call_direct`). Only `handed_on` is edited.
+    const by_name = [_][]const u8{ "Taker.grown(values)", "Taker.grown(Taker.grown(values))" };
+    const direct = [_][]const u8{ "grown(values)", "grown(grown(values))" };
+    for ([_][2][]const u8{ by_name, direct }) |bodies| for ([_]FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        errdefer std.debug.print("{s}, {t}\n", .{ bodies[0], mode });
+        var builds = WarmBuilds.init(&.{ "Taker", "Caller" }, mode);
+        defer builds.deinit();
+        for (bodies) |body| {
+            const taker = try std.fmt.allocPrint(builds.arena.allocator(),
+                \\pub struct Taker {{
+                \\  pub fn grown(values :: [i64]) -> [i64] {{
+                \\    :zig.List.push(values, 4)
+                \\  }}
+                \\
+                \\  pub fn handed_on(values :: [i64]) -> [i64] {{
+                \\    {s}
+                \\  }}
+                \\}}
+                \\
+            , .{body});
+            const program = try builds.build(&.{
+                taker,
+                \\pub struct Caller {
+                \\  pub fn run(first :: i64) -> i64 {
+                \\    :zig.List.length(Taker.handed_on([first, 2]))
+                \\  }
+                \\}
+                \\
+            });
+            try builds.verify(program);
+            const handed_on = functionById(program, functionIdByName(program, "Taker__handed__on__1").?).?;
+            try std.testing.expectEqual(ir.ParamConvention.owned, handed_on.param_conventions[0]);
+        }
+    };
+}
+
+test "a warm build lends to a function that something takes as a value" {
+    // Who calls a value can only lend, so such a function owns no parameter.
+    // `Taker.grown` owns its list as long as every call is a direct one, and
+    // what a local function captured are parameters just as long.
+    const Case = struct {
+        taker: [2][]const u8,
+        /// Where the name of the function begins that the test looks at, with
+        /// its captures and the conventions of its parameters after each of the
+        /// two builds.
+        function: []const u8,
+        captures: [2]usize = .{ 0, 0 },
+        conventions: [2][]const ir.ParamConvention,
+    };
+    const taken_directly = "    Taker.grown(values)\n";
+    const taken_as_value = "    change = grown\n    change(values)\n";
+    const local_function = "    fn local(more :: [i64]) -> [i64] { :zig.List.push(more, :zig.List.length(values)) }\n";
+    const replaced = "  pub fn replaced(values :: [i64], rounds :: i64) -> [i64] {\n    case rounds {\n      0 -> values\n      _ -> Taker.replaced([rounds], rounds - 1)\n    }\n  }\n\n";
+    for ([_]Case{
+        // Only `grown` is edited. The function that takes it as a value is not finished again.
+        .{
+            .taker = .{ "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ taken_as_value, "5)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ taken_as_value },
+            .function = "Taker__grown__1",
+            .conventions = .{ &.{.borrowed}, &.{.borrowed} },
+        },
+        // The edit takes it as a value for the first time.
+        .{
+            .taker = .{ "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ taken_directly, "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ taken_as_value },
+            .function = "Taker__grown__1",
+            .conventions = .{ &.{.owned}, &.{.borrowed} },
+        },
+        // The same with a local function, which keeps what it captured then.
+        .{
+            .taker = .{ "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ local_function ++ "    local([1, 2])\n", "4)\n  }\n\n  pub fn through(values :: [i64]) -> [i64] {\n" ++ local_function ++ "    change = local\n    change([1, 2])\n" },
+            .function = "Taker__local__",
+            .captures = .{ 0, 1 },
+            .conventions = .{ &.{ .borrowed, .owned }, &.{.borrowed} },
+        },
+        // One that makes the list for its next round itself has to give back what
+        // it got. It takes that over, or adopts it if it is only lent.
+        .{
+            .taker = .{ "4)\n  }\n\n" ++ replaced ++ "  pub fn through(values :: [i64]) -> [i64] {\n    Taker.replaced(values, 2)\n", "4)\n  }\n\n" ++ replaced ++ "  pub fn through(values :: [i64]) -> [i64] {\n    change = replaced\n    change(values, 2)\n" },
+            .function = "Taker__replaced__2",
+            .conventions = .{ &.{ .owned, .trivial }, &.{ .adopted, .trivial } },
+        },
+    }, 0..) |case, index| for ([_]FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        errdefer std.debug.print("case {d}, {t}\n", .{ index, mode });
+        var builds = WarmBuilds.init(&.{ "Taker", "Caller" }, mode);
+        defer builds.deinit();
+        const alloc = builds.arena.allocator();
+        const caller =
+            \\pub struct Caller {
+            \\  pub fn run(first :: i64) -> i64 {
+            \\    :zig.List.length(Taker.grown([first])) + :zig.List.length(Taker.through([first, 2]))
+            \\  }
+            \\}
+            \\
+        ;
+        for ([_]usize{ 0, 1, 0 }, 0..) |version, build_number| {
+            const taker = try std.fmt.allocPrint(alloc, "pub struct Taker {{\n  pub fn grown(values :: [i64]) -> [i64] {{\n    :zig.List.push(values, {s}  }}\n}}\n", .{case.taker[version]});
+            const program = try builds.build(&.{ taker, caller });
+            try builds.verify(program);
+            const function = for (program.functions) |*function| {
+                if (std.mem.startsWith(u8, function.name, case.function)) break function;
+            } else return error.MissingFunction;
+            try std.testing.expectEqual(case.captures[version], function.captures.len);
+            // Back at the first version, code that borrows is right as well.
+            if (build_number < 2) try std.testing.expectEqualSlices(ir.ParamConvention, case.conventions[version], function.param_conventions);
+        }
+    };
+}
+
+test "a warm build has every change of an edit, whatever functions it takes away or gives another name" {
+    const calc =
+        \\  pub fn sum(number :: i64) -> i64 { number + 1 }
+        \\  pub fn times(number :: i64) -> i64 { number * 2 }
+    ;
+    const run = "  pub fn run() -> i64 { Work.helper() * 1000 + Calc.sum(5) * 10 + Calc.times(5) }\n";
+    const helper = "  pub fn helper() -> i64 { 1 }\n";
+    const spare = "  pub fn spare() -> i64 { 7 }\n";
+    const macro = "  pub macro same(value :: Expr) -> Expr { value }\n";
+    const Sources = struct { calc: []const u8 = calc, work: []const u8 };
+    const Edit = struct {
+        before: Sources = .{ .work = run ++ helper ++ spare },
+        after: Sources,
+        /// What `Work.run()` gives after the edit. Before it is 1070. Null if the
+        /// edit takes away a function that `run` still calls.
+        result: ?i64,
+    };
+    for ([_]Edit{
+        // A function goes: one that was called, and one that nobody calls.
+        .{ .after = .{ .work = "  pub fn run() -> i64 { 2000 + Calc.sum(5) * 10 + Calc.times(5) }\n" ++ spare }, .result = 2070 },
+        .{ .after = .{ .work = run ++ "  pub fn helper() -> i64 { 3 }\n" }, .result = 3070 },
+        .{ .after = .{ .work = "  pub fn run() -> i64 { Work.helper() * 4000 + Calc.sum(5) * 10 + Calc.times(5) }\n" ++ helper }, .result = 4070 },
+        // It gets another name, with its call and without.
+        .{ .after = .{ .work = "  pub fn run() -> i64 { Work.other() * 1000 + Calc.sum(5) * 10 + Calc.times(5) }\n  pub fn other() -> i64 { 5 }\n" ++ spare }, .result = 5070 },
+        .{ .after = .{ .work = run ++ "  pub fn helper() -> i64 { 6 }\n  pub fn rest() -> i64 { 7 }\n" }, .result = 6070 },
+        .{ .after = .{ .work = run ++ "  pub fn other() -> i64 { 1 }\n" ++ spare }, .result = null },
+        // It gets a parameter, and so its number stands for another function. Its
+        // caller is in the same file or in another one.
+        .{ .after = .{ .work = run ++ "  pub fn helper() -> i64 { 8 }\n  pub fn spare(number :: i64) -> i64 { number }\n" }, .result = 8070 },
+        .{
+            .after = .{
+                .calc = "  pub fn sum(number :: i64, more :: i64) -> i64 { number + more }\n  pub fn times(number :: i64) -> i64 { number * 3 }\n",
+                .work = "  pub fn run() -> i64 { Work.helper() * 1000 + Calc.sum(5, 10) * 10 + Calc.times(5) }\n" ++ helper ++ spare,
+            },
+            .result = 1165,
+        },
+        // A macro goes. The functions are the same as before.
+        .{
+            .before = .{ .work = run ++ helper ++ macro },
+            .after = .{ .work = run ++ "  pub fn helper() -> i64 { 9 }\n" },
+            .result = 9070,
+        },
+        // The same, and a change in another file.
+        .{
+            .before = .{ .calc = calc ++ "\n" ++ macro, .work = run ++ helper },
+            .after = .{ .calc = "  pub fn sum(number :: i64) -> i64 { number + 1 }\n  pub fn times(number :: i64) -> i64 { number * 4 }\n", .work = run ++ "  pub fn helper() -> i64 { 10 }\n" },
+            .result = 10080,
+        },
+    }, 0..) |edit, index| for ([_]FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        errdefer std.debug.print("edit {d}, {t}\n", .{ index, mode });
+        var builds = WarmBuilds.init(&.{ "Calc", "Work" }, mode);
+        defer builds.deinit();
+        const alloc = builds.arena.allocator();
+        for ([_]Sources{ edit.before, edit.after, edit.before }, [_]?i64{ 1070, edit.result, 1070 }) |sources, wanted| {
+            const program = try builds.build(&.{
+                try std.fmt.allocPrint(alloc, "pub struct Calc {{\n{s}\n}}\n", .{sources.calc}),
+                try std.fmt.allocPrint(alloc, "pub struct Work {{\n{s}}}\n", .{sources.work}),
+            });
+            if (wanted) |result| {
+                try expectCtfeInt(alloc, program, "Work__run__0", result);
+            } else try std.testing.expectEqual(null, functionIdByName(program, "Work__helper__0"));
+        }
+    };
 }
 
 test "incremental frontend commit stores durable source and struct graph nodes" {
@@ -11140,32 +11547,23 @@ fn runRequiredArcOwnershipNormalization(
     // expand a `borrow_value` into `copy_value`+`retain`. The incoming
     // `ownership` table was built against the PRE-rewrite IR, so its
     // InstructionId-keyed `last_use_map`/`last_use_sites` no longer line
-    // up with the post-rewrite instruction positions. `classifyAndNormalize`
+    // up with the post-rewrite instruction positions. The classification
     // reconstructs ids purely positionally and gates `move_value` vs
     // `copy_value` on `isLastUseAt(source, local_get_id)`; consulting the
     // stale table would mis-key every gate after the first count change
     // (conservative copy-instead-of-move at best, an unsound move at a
-    // non-last-use read — over-release/use-after-free — at worst). Recompute
-    // ownership against the post-rewrite IR before classify so the gates key
-    // into a table whose `record_count`/last-use ids match the IR classify
-    // walks. This mirrors the recompute already done after classify in
-    // `computeArcUniquenessArtifacts` and after the whole rewrite at the
-    // pipeline level; the boundary between the builtin rewrite and classify
-    // had been missing it.
-    progressStage(options, "ARC: recomputing ownership after owned builtins", .{});
-    var post_builtin_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_builtin_ownership.deinit();
-
+    // non-last-use read — over-release/use-after-free — at worst). So
+    // `classifyFunction` computes the table itself, for the instructions
+    // that it walks.
     progressStage(options, "ARC: classifying ownership", .{});
+    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        const fn_ownership = post_builtin_ownership.get(function.id) orelse continue;
-        zap.arc_ownership.classifyAndNormalizeWithProgram(alloc, function, fn_ownership, type_store, program) catch return error.OutOfMemory;
+        zap.arc_ownership.classifyFunction(alloc, function, type_store, program, &conventions) catch return error.OutOfMemory;
     }
 
-    // `classifyAndNormalizeWithProgram` can rewrite alias instructions
+    // `classifyFunction` can rewrite alias instructions
     // into move/copy forms and insert retain instructions, so the
     // InstructionId space seen by the named-call consume rewriter must
     // be recomputed against the classified IR before it uses last-use
@@ -11187,7 +11585,7 @@ fn runRequiredArcOwnershipNormalization(
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = post_classify_ownership.get(function.id) orelse continue;
-        zap.arc_ownership.rewriteOwnedConsumeSites(alloc, function, program, fn_ownership) catch return error.OutOfMemory;
+        zap.arc_ownership.rewriteOwnedConsumeSites(alloc, function, &conventions, fn_ownership) catch return error.OutOfMemory;
     }
 }
 
@@ -11220,9 +11618,11 @@ fn runOptionalBorrowedPassThroughElision(
     // `local_ownership` and skips scope-exit releases for the now-
     // borrowed aliases.
     progressStage(options, "ARC: eliding borrowed pass-throughs", .{});
+    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        zap.arc_ownership.elideBorrowedPassThroughShares(alloc, function, program) catch return error.OutOfMemory;
+        zap.arc_ownership.elideBorrowedPassThroughShares(alloc, function, &conventions) catch return error.OutOfMemory;
     }
 }
 
@@ -11543,14 +11943,6 @@ fn runArcScopeExitDropInsertion(
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = ownership.get(function.id) orelse continue;
         zap.arc_drop_insertion.insertScopeExitDrops(alloc, function, fn_ownership) catch return error.OutOfMemory;
-        // Phase 2.7: component-release insertion is wired after
-        // scope-exit drops so `insertScopeExitDrops` can consume the
-        // pre-rewrite InstructionIds in `fn_ownership`. The component
-        // pass recomputes aggregate last-use over the current stream
-        // and uses `fn_ownership.arc_managed_locals` only for ARC
-        // classification, which remains stable after the scope-exit
-        // rewrite.
-        zap.arc_drop_insertion.insertTupleComponentReleases(alloc, function, fn_ownership) catch return error.OutOfMemory;
         // Phase 1.2.5.d: re-tag every release whose target local is a
         // known protocol existential so the ZIR backend lowers it
         // through the synthetic `<Protocol>VTable.drop(box)` helper
@@ -11687,6 +12079,7 @@ fn dumpStream(stream: []const ir.Instruction, indent: usize) void {
                 }
                 std.debug.print("]", .{});
             },
+            .call_closure => |cc| std.debug.print(" dest={d} callee={d} args={any} returns={s}", .{ cc.dest, cc.callee, cc.args, @tagName(cc.return_type) }),
             .call_direct => |cd| {
                 std.debug.print(" dest={d} fn={d} args=[", .{ cd.dest, cd.function });
                 for (cd.args, 0..) |a, ai| {
@@ -11811,44 +12204,6 @@ fn dumpStream(stream: []const ir.Instruction, indent: usize) void {
     }
 }
 
-/// Extract a single-struct ast.Program from the merged program.
-fn extractStructProgram(
-    alloc: std.mem.Allocator,
-    merged: *const ast.Program,
-    mod_name: []const u8,
-    interner: *const ast.StringInterner,
-) ?ast.Program {
-    for (merged.structs) |mod| {
-        // Build struct name string from parts
-        if (mod.name.parts.len == 1) {
-            if (std.mem.eql(u8, interner.get(mod.name.parts[0]), mod_name)) {
-                const mods = alloc.alloc(ast.StructDecl, 1) catch return null;
-                mods[0] = mod;
-                return .{ .structs = mods, .top_items = &.{} };
-            }
-        } else {
-            var buf: [256]u8 = undefined;
-            var pos: usize = 0;
-            for (mod.name.parts, 0..) |part, i| {
-                if (i > 0 and pos < buf.len) {
-                    buf[pos] = '.';
-                    pos += 1;
-                }
-                const s = interner.get(part);
-                const end = @min(pos + s.len, buf.len);
-                @memcpy(buf[pos..end], s[0 .. end - pos]);
-                pos = end;
-            }
-            if (std.mem.eql(u8, buf[0..pos], mod_name)) {
-                const mods = alloc.alloc(ast.StructDecl, 1) catch return null;
-                mods[0] = mod;
-                return .{ .structs = mods, .top_items = &.{} };
-            }
-        }
-    }
-    return null;
-}
-
 fn buildStructPrograms(
     alloc: std.mem.Allocator,
     program: *const ast.Program,
@@ -11872,7 +12227,7 @@ fn buildStructPrograms(
                 .priv_impl_decl => |id| id,
                 else => continue,
             };
-            if (structNameMatchesString(impl.target_type, name, interner)) {
+            if (impl.target_type.dottedEquals(interner, name)) {
                 try struct_top_items.append(alloc, item);
             }
         }
@@ -11923,7 +12278,7 @@ fn residualTopItems(
         };
         var claimed = false;
         for (struct_names.items) |name| {
-            if (structNameMatchesString(impl.target_type, name, interner)) {
+            if (impl.target_type.dottedEquals(interner, name)) {
                 claimed = true;
                 break;
             }
@@ -11931,22 +12286,6 @@ fn residualTopItems(
         if (!claimed) try residual.append(alloc, item);
     }
     return try residual.toOwnedSlice(alloc);
-}
-
-/// Compare an AST StructName against a dotted string like "Integer" or "Foo.Bar".
-fn structNameMatchesString(name: ast.StructName, target: []const u8, interner: *const ast.StringInterner) bool {
-    var idx: usize = 0;
-    for (name.parts, 0..) |part, part_idx| {
-        const part_str = interner.get(part);
-        if (idx + part_str.len > target.len) return false;
-        if (!std.mem.eql(u8, target[idx .. idx + part_str.len], part_str)) return false;
-        idx += part_str.len;
-        if (part_idx + 1 < name.parts.len) {
-            if (idx >= target.len or target[idx] != '.') return false;
-            idx += 1;
-        }
-    }
-    return idx == target.len;
 }
 
 fn buildCompilationUnits(
@@ -13303,7 +13642,7 @@ fn remapStructName(alloc: std.mem.Allocator, name: *ast.StructName, remap: []con
 
 fn remapStructDecl(alloc: std.mem.Allocator, mod: *ast.StructDecl, remap: []const ast.StringId) RemapError!void {
     try remapStructName(alloc, &mod.name, remap);
-    if (mod.parent) |p| mod.parent = remap[p];
+    if (mod.parent) |*parent| try remapStructName(alloc, parent, remap);
     // Parametric type parameters on `pub struct Foo(T)` carry the
     // formal type-var names. Their interner IDs come from the unit's
     // LOCAL interner — remap to the global interner alongside the
@@ -14924,7 +15263,7 @@ test "residualTopItems excludes impls claimed by struct programs" {
             else => continue,
         };
         residual_impls += 1;
-        try std.testing.expect(structNameMatchesString(impl.target_type, "Gadget", parser.interner));
+        try std.testing.expect(impl.target_type.dottedEquals(parser.interner, "Gadget"));
     }
     try std.testing.expectEqual(@as(usize, 1), residual_impls);
 }
@@ -15805,7 +16144,7 @@ test "P4J2: IR lowering wrapper propagates OutOfMemory" {
     failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(
         error.OutOfMemory,
-        pipeline.runIrLoweringWithTryIdSeed(&hir_result.hir_program, &shared_store, &next_try_id, null, null, null),
+        pipeline.runIrLoweringWithTryIdSeed(&hir_result.hir_program, &shared_store, &next_try_id, null, null, null, null),
     );
     try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
 }
@@ -16572,6 +16911,44 @@ test "compileStructByStruct isolates per-struct diagnostics" {
     }
     try std.testing.expect(found_clean_a);
     try std.testing.expect(found_clean_b);
+}
+
+test "compileStructByStruct refuses an unknown type in the signature of a protocol" {
+    // Each struct is checked by itself, and a protocol belongs to none of them.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/counted.zap",
+            .source = "pub protocol Counted(item) {\n" ++
+                "  fn first(value, among :: Missing) -> item\n" ++
+                "  fn every(value) -> [Absent]\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/first.zap",
+            .source = "pub struct First {\n" ++
+                "  pub fn one() -> i64 { 1 }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/second.zap",
+            .source = "pub struct Second {\n" ++
+                "  pub fn two() -> i64 { 2 }\n" ++
+                "}\n",
+        },
+    };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, .{ .show_progress = false });
+    _ = compileStructByStruct(alloc, &ctx, &.{ "First", "Second" }, .{ .show_progress = false }) catch {};
+
+    // Once each, however many structs there are.
+    const diagnostics = ctx.diag_engine.diagnostics.items;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.len);
+    try std.testing.expectEqualStrings("I cannot find a type named `Missing`", diagnostics[0].message);
+    try std.testing.expectEqualStrings("I cannot find a type named `Absent`", diagnostics[1].message);
 }
 
 test "compileStructByStruct dedupes a struct that appears twice in struct_order" {
@@ -17773,4 +18150,56 @@ test "GAP-P1-04: dependency graph records edge for callee in union_switch else_i
         if (caller_id == 0) saw_caller = true;
     }
     try std.testing.expect(saw_caller);
+}
+
+test "the ownership passes need memory for each function, not for each two of them" {
+    const Measurement = struct {
+        /// The bytes that the passes keep for a program of `function_count` functions.
+        fn bytesFor(function_count: u32) !usize {
+            var probe = @import("test_allocation_probe.zig").AllocationProbe.init(std.testing.allocator);
+            var arena_state = std.heap.ArenaAllocator.init(probe.allocator());
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const functions = try arena.alloc(ir.Function, function_count);
+            for (functions, 0..) |*function, index| {
+                const instructions = try arena.dupe(ir.Instruction, &.{
+                    .{ .const_int = .{ .dest = 0, .value = 1, .type_hint = .i64 } },
+                    .{ .local_get = .{ .dest = 1, .source = 0 } },
+                    .{ .ret = .{ .value = 1 } },
+                });
+                function.* = .{
+                    .id = @intCast(index),
+                    .name = try std.fmt.allocPrint(arena, "Shelf__number_{d}__0", .{index}),
+                    .scope_id = 0,
+                    .arity = 0,
+                    .params = &.{},
+                    .return_type = .i64,
+                    .body = try arena.dupe(ir.Block, &.{.{ .label = 0, .instructions = instructions }}),
+                    .is_closure = false,
+                    .captures = &.{},
+                    .local_count = 2,
+                    .local_ownership = try arena.dupe(ir.OwnershipClass, &.{ .trivial, .trivial }),
+                };
+            }
+            var program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
+            var interner = ast.StringInterner.init(arena);
+            var type_store = try zap.types.TypeStore.init(arena, &interner);
+            const ownership = try zap.arc_liveness.runProgramArcOwnership(arena, &program, &type_store);
+
+            const before = probe.outstanding_byte_count;
+            try runArcOwnershipAndVerify(arena, &program, &ownership, &type_store, .{
+                .show_progress = false,
+                .frontend_optimize_mode = .release_fast,
+            });
+            return probe.outstanding_byte_count - before;
+        }
+    };
+
+    const few = try Measurement.bytesFor(250);
+    const many = try Measurement.bytesFor(2000);
+    errdefer std.debug.print("{d} bytes for 250 functions, {d} for 2000\n", .{ few, many });
+    // Eight times the functions, and sixty-four times the pairs. The arena takes its
+    // memory in steps that grow.
+    try std.testing.expect(many < few * 20);
 }

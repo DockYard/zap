@@ -143,11 +143,10 @@ pub fn makeMeta(span: SourceSpan) NodeMeta {
 
 /// Whether a binding name follows the user-discard convention (Elixir-
 /// style `_name` for "intentionally unused"). Compiler-synthesised names
-/// use a double-underscore prefix (e.g. `__next_state`, `__loop_raw`,
-/// `__err`, `__state`, `__loop_raw`) and must NOT be treated as discards
-/// — they back generated bindings that downstream lowering passes
-/// reference. The bare wildcard `_` is parsed as a wildcard pattern, not
-/// a bind, so it never reaches this helper.
+/// use a double-underscore prefix (e.g. `__err`, `__for state`) and must
+/// NOT be treated as discards — they back generated bindings that
+/// downstream lowering passes reference. The bare wildcard `_` is parsed
+/// as a wildcard pattern, not a bind, so it never reaches this helper.
 pub fn isDiscardBindName(name: []const u8) bool {
     return name.len >= 2 and name[0] == '_' and name[1] != '_';
 }
@@ -428,6 +427,22 @@ pub const StructName = struct {
         return self.parts.len > 0 and position == text.len;
     }
 
+    /// True when `text` is this name in its dotted form (`toDottedString`),
+    /// compared without allocating.
+    pub fn dottedEquals(self: StructName, interner: *const StringInterner, text: []const u8) bool {
+        var position: usize = 0;
+        for (self.parts, 0..) |part, index| {
+            if (index > 0) {
+                if (position >= text.len or text[position] != '.') return false;
+                position += 1;
+            }
+            const part_text = interner.get(part);
+            if (!std.mem.startsWith(u8, text[position..], part_text)) return false;
+            position += part_text.len;
+        }
+        return self.parts.len > 0 and position == text.len;
+    }
+
     /// Intern the dotted spelling of this name (`Foo.Bar`). A one-part name is
     /// its part's own id, so only a dotted name allocates.
     pub fn internDotted(self: StructName, alloc: std.mem.Allocator, interner: *StringInterner) !StringId {
@@ -535,7 +550,7 @@ pub const TypeParam = struct {
 pub const StructDecl = struct {
     meta: NodeMeta,
     name: StructName,
-    parent: ?StringId = null,
+    parent: ?StructName = null,
     /// Optional type parameters declared on the struct header, e.g. `T` in
     /// `pub struct Box(T) { value :: T }`. Each entry is a bare type-variable
     /// name visible inside the struct's field type expressions, function
@@ -645,6 +660,10 @@ pub const ErrorDecl = struct {
 /// macro-data decoder's `__anon_fn_quoted_{N}`. The one spelling of the
 /// compiler's anonymous-function namespace.
 pub const anonymous_function_name_prefix = "__anon_fn_";
+
+/// The name that a function has while its real one is still the expression in
+/// `FunctionDecl.name_expr`, so that a diagnostic has something to show.
+pub const unquoted_name_placeholder = "__unquoted_name__";
 
 pub const FunctionDecl = struct {
     meta: NodeMeta,
@@ -777,9 +796,9 @@ pub const MacroSpliceKind = enum {
         return null;
     }
 
-    /// Only syntax categories are macro-only type names. Literal
-    /// annotations (`Atom`, `Integer`, `String`, `List`) are ordinary Zap
-    /// type names whose literal-value validation happens in the macro
+    /// Only syntax categories mean something in the signature of a macro
+    /// alone. Literal annotations (`Atom`, `Integer`, `String`, `List`) are
+    /// ordinary Zap names whose literal-value validation happens in the macro
     /// engine.
     pub fn fromSyntaxName(name: []const u8) ?MacroSpliceKind {
         if (std.mem.eql(u8, name, "Expr")) return .expr;
@@ -1620,6 +1639,25 @@ pub fn parseCanonicalIntegerWidth(digits: []const u8) ?u16 {
     return std.fmt.parseInt(u16, digits, 10) catch null;
 }
 
+/// Whether a type that is written as the word `name`, without type arguments, is
+/// a type variable: every lowercase word that names no fixed-width number type.
+/// The type store still resolves the words that name another builtin, `u13` or
+/// `i128`. Shared by the parser and the macro data decoder, so that a type means
+/// the same before and after a macro.
+pub fn isTypeVariableSpelling(name: []const u8) bool {
+    if (name.len == 0 or name[0] < 'a' or name[0] > 'z') return false;
+    const named_types = [_][]const u8{
+        "i8",    "i16", "i32", "i64",
+        "u8",    "u16", "u32", "u64",
+        "f16",   "f32", "f64", "usize",
+        "isize",
+    };
+    for (named_types) |named_type| {
+        if (std.mem.eql(u8, name, named_type)) return false;
+    }
+    return true;
+}
+
 /// Whether a name is a `u`/`i`-prefixed integer-width attempt -- the tail is
 /// nonempty and drawn only from the integer-literal character set (digits and
 /// `_` separators). True for `u13`, `u65536` and `u1_2` alike; false for words
@@ -2241,6 +2279,29 @@ test "module-naming: nativeModuleName is one injective encoding for every module
     try std.testing.expect(underscored_name.symbolPrefixEquals(&interner, "Foo__Bar"));
     try std.testing.expect(!underscored_name.symbolPrefixEquals(&interner, "Foo_Bar"));
     try std.testing.expect(!underscored_name.symbolPrefixEquals(&interner, "Foo.Bar"));
+}
+
+test "a struct name equals the text that it is written as" {
+    var interner = StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const span: SourceSpan = .{ .start = 0, .end = 0 };
+    const dotted_name = StructName{ .parts = &.{ try interner.intern("Foo"), try interner.intern("Bar_Baz") }, .span = span };
+    try std.testing.expect(dotted_name.dottedEquals(&interner, "Foo.Bar_Baz"));
+    for ([_][]const u8{ "", "Foo", "Foo.", "Foo.Bar", "Foo_Bar_Baz", "Bar_Baz", "Foo.Bar_Baz.", "Foo.Bar_Baz.Qux", "FooXBar_Baz" }) |other| {
+        errdefer std.debug.print("compared with `{s}`\n", .{other});
+        try std.testing.expect(!dotted_name.dottedEquals(&interner, other));
+    }
+    const plain_name = StructName{ .parts = &.{try interner.intern("Foo")}, .span = span };
+    try std.testing.expect(plain_name.dottedEquals(&interner, "Foo"));
+    try std.testing.expect(!plain_name.dottedEquals(&interner, "Fo"));
+    try std.testing.expect(!plain_name.dottedEquals(&interner, "Foo.Bar_Baz"));
+    try std.testing.expect(!(StructName{ .parts = &.{}, .span = span }).dottedEquals(&interner, ""));
+
+    // However long it is, each word counts.
+    const long_word = "A" ** 200;
+    const long_name = StructName{ .parts = &.{ try interner.intern(long_word), try interner.intern(long_word) }, .span = span };
+    try std.testing.expect(long_name.dottedEquals(&interner, long_word ++ "." ++ long_word));
+    try std.testing.expect(!long_name.dottedEquals(&interner, long_word ++ "." ++ "A" ** 199 ++ "B"));
 }
 
 test "P1-02-A: structSymbolPrefix escapes every segment's underscores and joins the segments with dots" {

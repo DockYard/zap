@@ -2146,8 +2146,8 @@ pub const Interpreter = struct {
                 frame.setLocal(ca.dest, .{ .atom = ca.value });
                 return .continued;
             },
-            .const_nil => |dest| {
-                frame.setLocal(dest, .nil);
+            .const_nil => |nil| {
+                frame.setLocal(nil.dest, .nil);
                 return .continued;
             },
 
@@ -2428,8 +2428,11 @@ pub const Interpreter = struct {
                         }
                         if (result) |val| {
                             frame.setLocal(mg.dest, val);
+                        } else if (mg.default) |default| {
+                            frame.setLocal(mg.dest, try self.readLocal(frame, default));
                         } else {
-                            frame.setLocal(mg.dest, try self.readLocal(frame, mg.default));
+                            try self.emitError(.type_error, "the map does not have the key of the pattern");
+                            return error.CtfeFailure;
                         }
                     },
                     else => {
@@ -4502,27 +4505,7 @@ pub const Interpreter = struct {
     }
 
     fn structNameMatches(self: *Interpreter, name: ast.StructName, target: []const u8) bool {
-        const int = self.interner orelse return false;
-        // Build the full name from parts and compare
-        if (name.parts.len == 1) {
-            return std.mem.eql(u8, int.get(name.parts[0]), target);
-        }
-        // Multi-part: join with "."
-        var buf: [256]u8 = undefined;
-        var pos: usize = 0;
-        for (name.parts, 0..) |part, i| {
-            if (i > 0) {
-                if (pos < buf.len) {
-                    buf[pos] = '.';
-                    pos += 1;
-                }
-            }
-            const s = int.get(part);
-            const end = @min(pos + s.len, buf.len);
-            @memcpy(buf[pos..end], s[0 .. end - pos]);
-            pos = end;
-        }
-        return std.mem.eql(u8, buf[0..pos], target);
+        return name.dottedEquals(self.interner orelse return false, target);
     }
 
     fn structNameMatchesByScope(self: *Interpreter, graph: *const scope.ScopeGraph, type_scope_id: scope.ScopeId, mod_name_str: []const u8) bool {
@@ -5293,7 +5276,7 @@ fn scanMaxLocal(instrs: []const ir.Instruction) u32 {
             .const_string => |cs| max = @max(max, cs.dest),
             .const_bool => |cb| max = @max(max, cb.dest),
             .const_atom => |ca| max = @max(max, ca.dest),
-            .const_nil => |dest| max = @max(max, dest),
+            .const_nil => |nil| max = @max(max, nil.dest),
             .local_get => |lg| max = @max(max, @max(lg.dest, lg.source)),
             .local_set => |ls| max = @max(max, @max(ls.dest, ls.value)),
             .param_get => |pg| max = @max(max, pg.dest),
@@ -6060,7 +6043,7 @@ pub fn evaluateStructAttributesInOrder(
     for (struct_order) |mod_name| {
         // Find the struct entry matching this name
         for (graph.structs.items) |*mod_entry| {
-            if (structNameMatchesStr(mod_entry.name, mod_name, interner)) {
+            if (mod_entry.name.dottedEquals(interner, mod_name)) {
                 // Evaluate struct-level attributes
                 for (mod_entry.attributes.items) |*attr| {
                     if (attr.computed_value != null) continue;
@@ -6126,7 +6109,7 @@ pub fn evaluateComputedAttributesForStruct(
     var failed: u32 = 0;
 
     for (graph.structs.items) |*mod_entry| {
-        if (!structNameMatchesStr(mod_entry.name, struct_name, interner)) continue;
+        if (!mod_entry.name.dottedEquals(interner, struct_name)) continue;
 
         for (mod_entry.attributes.items) |*attr| {
             if (attr.computed_value != null) continue;
@@ -6153,26 +6136,6 @@ pub fn evaluateComputedAttributesForStruct(
     }
 
     return finishEvalAttrResult(alloc, &interp, evaluated, failed);
-}
-
-fn structNameMatchesStr(name: ast.StructName, target: []const u8, interner: *const ast.StringInterner) bool {
-    if (name.parts.len == 1) {
-        return std.mem.eql(u8, interner.get(name.parts[0]), target);
-    }
-    // Multi-part: join with "."
-    var buf: [256]u8 = undefined;
-    var pos: usize = 0;
-    for (name.parts, 0..) |part, i| {
-        if (i > 0 and pos < buf.len) {
-            buf[pos] = '.';
-            pos += 1;
-        }
-        const s = interner.get(part);
-        const end = @min(pos + s.len, buf.len);
-        @memcpy(buf[pos..end], s[0 .. end - pos]);
-        pos = end;
-    }
-    return std.mem.eql(u8, buf[0..pos], target);
 }
 
 fn evaluateAttributeForResult(

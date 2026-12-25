@@ -35,6 +35,7 @@ pub const analysis_pipeline = @import("analysis_pipeline.zig");
 pub const contification_rewrite = @import("contification_rewrite.zig");
 pub const arc_optimizer = @import("arc_optimizer.zig");
 pub const arc_liveness = @import("arc_liveness.zig");
+pub const local_liveness = @import("local_liveness.zig");
 pub const arc_ownership = @import("arc_ownership.zig");
 pub const arc_param_convention = @import("arc_param_convention.zig");
 pub const arc_verifier = @import("arc_verifier.zig");
@@ -167,6 +168,8 @@ test {
     _ = @import("contification_rewrite.zig");
     _ = @import("arc_optimizer.zig");
     _ = @import("arc_liveness.zig");
+    _ = @import("local_liveness.zig");
+    _ = @import("test_ownership_machine.zig");
     _ = @import("arc_ownership.zig");
     _ = @import("arc_param_convention.zig");
     _ = @import("arc_verifier.zig");

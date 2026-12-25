@@ -58,6 +58,51 @@ pub struct GenericCounter(t) {
   step :: i64 = 1
 }
 
+## `Parcel` is also how the name `StructTest.Parcel` ends. Each of the two has a
+## field that the other one lacks.
+pub struct StructTest.Parcel {
+  width :: i64 = 1
+  height :: i64 = 2
+  label :: String = "none"
+}
+
+pub struct Parcel {
+  height :: i64 = 7
+  weight :: i64 = 8
+}
+
+pub struct StructTest.Carton extends StructTest.Parcel {
+  lid :: i64 = 4
+}
+
+pub struct StructTest.Counter(t) {
+  value :: t
+  step :: i64 = 1
+}
+
+## The parent's name is also how the child's name starts.
+pub struct Shape.Prism extends Shape {
+  depth :: i64 = 3
+}
+
+pub struct StructTestShelf {
+  struct ShelfSlot {
+    left :: i64 = 1
+    right :: i64 = 2
+  }
+
+  pub fn update_by_own_name() -> i64 {
+    slot = %ShelfSlot{left: 10, right: 20}
+    moved = %ShelfSlot{slot | right: 30}
+    moved.left * 100 + moved.right
+  }
+
+  pub fn update_by_qualified_name() -> i64 {
+    slot = %StructTestShelf.ShelfSlot{left: 11, right: 21}
+    moved = %StructTestShelf.ShelfSlot{slot | right: 31}
+    moved.left * 100 + moved.right
+  }
+}
 
 pub struct StructTest {
   use Zest.Case
@@ -278,7 +323,128 @@ pub struct StructTest {
       _updated = update_x(original, 99)
       assert(original.x == 5)
     }
+
+    test("an update of a struct with a dotted name keeps the fields it does not set") {
+      parcel = %StructTest.Parcel{width: 10, height: 20, label: "lamp"}
+
+      taller = %StructTest.Parcel{parcel | height: 30}
+      assert(taller.width == 10)
+      assert(taller.height == 30)
+      assert(taller.label == "lamp")
+
+      wider = (%{parcel | width: 11} :: StructTest.Parcel)
+      assert(wider.width == 11)
+      assert(wider.height == 20)
+      assert(wider.label == "lamp")
+    }
+
+    test("an update of a struct whose name another struct's name ends in keeps its own fields") {
+      parcel = %Parcel{height: 20, weight: 5}
+
+      taller = %Parcel{parcel | height: 30}
+      assert(taller.height == 30)
+      assert(taller.weight == 5)
+
+      heavier = (%{parcel | weight: 6} :: Parcel)
+      assert(heavier.height == 20)
+      assert(heavier.weight == 6)
+    }
+
+    test("an update of a generic struct with a dotted name keeps the fields it does not set") {
+      counter = %StructTest.Counter(i64){value: 5, step: 9}
+
+      typed = %StructTest.Counter(i64){counter | value: 6}
+      assert(typed.value == 6)
+      assert(typed.step == 9)
+
+      untyped = %StructTest.Counter{counter | value: 7}
+      assert(untyped.value == 7)
+      assert(untyped.step == 9)
+    }
+
+    test("an update of a struct with a dotted name keeps the fields of its parent") {
+      prism = %Shape.Prism{sides: 5, depth: 6}
+      deeper = %Shape.Prism{prism | depth: 7}
+      assert(deeper.sides == 5)
+      assert(deeper.depth == 7)
+    }
+
+    test("the new values of an update run in the order they are written") {
+      dotted = try { dotted_update_that_raises().label } rescue { error :: Error -> Error.message(error) }
+      assert(dotted == "height")
+      plain = try { Integer.to_string(plain_update_that_raises().height) } rescue { error :: Error -> Error.message(error) }
+      assert(plain == "weight")
+      annotated = try { annotated_update_that_raises().label } rescue { error :: Error -> Error.message(error) }
+      assert(annotated == "height")
+      written = try { literal_that_raises().label } rescue { error :: Error -> Error.message(error) }
+      assert(written == "height")
+    }
+
+    test("the fields that an update copies are read after its new values") {
+      parcel = %StructTest.Parcel{width: 10, height: 20, label: "lamp"}
+      larger = %StructTest.Parcel{parcel | height: parcel.width * 3, width: parcel.height * 2}
+      assert(larger.width == 40)
+      assert(larger.height == 30)
+      assert(larger.label == "lamp")
+    }
+
+    test("a struct extends a struct with a dotted name") {
+      carton = %StructTest.Carton{width: 10, lid: 5}
+      assert(carton.width == 10)
+      assert(carton.height == 2)
+      assert(carton.lid == 5)
+      narrow = %StructTest.Carton{carton | width: 3}
+      assert(narrow.width == 3)
+      assert(narrow.height == 2)
+      assert(narrow.lid == 5)
+    }
+
+    test("a nested struct is a parameter's type by its own name and by its qualified name") {
+      slot = %StructTestShelf.ShelfSlot{left: 3, right: 4}
+      assert(slot_left(slot) == 3)
+      assert(slot_right(slot) == 4)
+      assert(slot_or_text(slot) == "slot 3")
+      assert(slot_or_text("word") == "text word")
+    }
+
+    test("a nested struct is updated by its own name and by its qualified name") {
+      assert(StructTestShelf.update_by_own_name() == 1030)
+      assert(StructTestShelf.update_by_qualified_name() == 1131)
+    }
   }
+
+  fn slot_left(slot :: ShelfSlot) -> i64 { slot.left }
+
+  fn slot_right(slot :: StructTestShelf.ShelfSlot) -> i64 { slot.right }
+
+  fn slot_or_text(slot :: StructTestShelf.ShelfSlot) -> String { "slot " <> Integer.to_string(slot.left) }
+
+  fn slot_or_text(text :: String) -> String { "text " <> text }
+
+  # Every value in these four raises its own name, so the one that is rescued
+  # is the one that ran first. The structs declare their fields the other way
+  # around.
+
+  fn dotted_update_that_raises() -> StructTest.Parcel {
+    parcel = %StructTest.Parcel{}
+    %StructTest.Parcel{parcel | height: stopped("height"), width: stopped("width")}
+  }
+
+  fn plain_update_that_raises() -> Parcel {
+    parcel = %Parcel{}
+    %Parcel{parcel | weight: stopped("weight"), height: stopped("height")}
+  }
+
+  fn annotated_update_that_raises() -> StructTest.Parcel {
+    parcel = %StructTest.Parcel{}
+    (%{parcel | height: stopped("height"), width: stopped("width")} :: StructTest.Parcel)
+  }
+
+  fn literal_that_raises() -> StructTest.Parcel {
+    %StructTest.Parcel{height: stopped("height"), width: stopped("width")}
+  }
+
+  fn stopped(at :: String) -> i64 { raise(at) }
 
   fn update_x(point :: Point, new_x :: i64) -> Point {
     %Point{point | x: new_x}

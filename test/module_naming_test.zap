@@ -206,6 +206,52 @@ pub impl ModuleNamingTest.Holder(value) for ModuleNamingTest.Box.Cell(value) {
   }
 }
 
+@doc = """
+  A union without payloads whose name is how the name `ModuleNamingTest.Shade`
+  ends.
+  """
+
+pub union Shade {
+  Light,
+  Dark
+}
+
+@doc = """
+  A data struct whose name ends in `Shade`, the full name of a union.
+  """
+
+pub struct ModuleNamingTest.Shade {
+  depth :: i64
+}
+
+@doc = """
+  The next types have the names of the kinds of syntax that a macro can take.
+  Only in the signature of a macro do these names mean that.
+  """
+
+pub struct Block {
+  width :: i64 = 1
+}
+
+pub struct Pat {
+  text :: String = "pat"
+}
+
+pub union Ident {
+  Plain :: String,
+  Quoted :: String
+}
+
+pub protocol Decl {
+  fn weight(value) -> i64
+}
+
+pub impl Decl for Block {
+  pub fn weight(block :: Block) -> i64 {
+    block.width * 10
+  }
+}
+
 pub struct ModuleNamingTest {
   use Zest.Case
 
@@ -245,6 +291,100 @@ pub struct ModuleNamingTest {
       shifted = ModuleNamingTest.Shifter.all_shifted(%ModuleNamingTest.Shift.Amount{amount: 3}, [2, 4])
       assert(List.head(shifted) == 5)
       assert(List.last(shifted) == 7)
+    }
+  }
+
+  describe("a type that has the name of a kind of syntax") {
+    test("picks the clause for its own values") {
+      assert(syntax_word("hello") == "text")
+      assert(syntax_word(%Block{}) == "block")
+      assert(syntax_word(%Pat{}) == "pat")
+    }
+
+    test("is what a function returns and what a list holds") {
+      assert(block_of(3).width == 3)
+      assert(ident_text(ident_of("name")) == "name")
+      assert(List.last([block_of(4), block_of(5)]).width == 5)
+    }
+
+    test("can be a protocol") {
+      assert(weight_of(block_of(6)) == 60)
+    }
+
+    test("is still a kind of syntax for a macro") {
+      assert(syntax_kept(1 + 2) == 3)
+    }
+  }
+
+  pub macro syntax_kept(expression :: Expr) -> Expr {
+    quote {
+      unquote(expression)
+    }
+  }
+
+  fn syntax_word(_block :: Block) -> String {
+    "block"
+  }
+
+  fn syntax_word(_pat :: Pat) -> String {
+    "pat"
+  }
+
+  fn syntax_word(_text :: String) -> String {
+    "text"
+  }
+
+  fn block_of(width :: i64) -> Block {
+    %Block{width: width}
+  }
+
+  fn ident_of(text :: String) -> Ident {
+    Ident.Quoted(text)
+  }
+
+  fn ident_text(ident :: Ident) -> String {
+    case ident {
+      Ident.Plain(text) -> text
+      Ident.Quoted(text) -> text
+    }
+  }
+
+  fn weight_of(value :: Decl) -> i64 {
+    Decl.weight(value)
+  }
+
+  describe("a struct whose name ends in the full name of a union") {
+    test("is what a function returns, by itself and in an Option") {
+      assert(shade_of(3).depth == 3)
+      assert(depth_of(shade_from(4)) == 4)
+      assert(depth_of(shade_from(0)) == 0)
+    }
+
+    test("is what a list and a map hold") {
+      assert(List.head([shade_of(5)]).depth == 5)
+      assert(Map.get(%{wall: shade_of(6)}, :wall, shade_of(0)).depth == 6)
+      shades = for depth <- [7, 8] { shade_of(depth) }
+      assert(List.last(shades).depth == 8)
+    }
+
+    test("leaves the union to its own values") {
+      shades = [Shade.Dark, Shade.Light]
+      assert(List.head(shades) == Shade.Dark)
+    }
+  }
+
+  fn shade_of(depth :: i64) -> ModuleNamingTest.Shade {
+    %ModuleNamingTest.Shade{depth: depth}
+  }
+
+  fn shade_from(depth :: i64) -> Option(ModuleNamingTest.Shade) {
+    if depth == 0 { Option.None } else { Option.Some(shade_of(depth)) }
+  }
+
+  fn depth_of(shade :: Option(ModuleNamingTest.Shade)) -> i64 {
+    case shade {
+      Option.Some(found) -> found.depth
+      Option.None -> 0
     }
   }
 

@@ -230,6 +230,29 @@ pub const Collector = struct {
         });
     }
 
+    /// Report that no `kind` is called `name`, where the name is written: in the
+    /// declaration at `declaration_span`, which stands in for a name that a macro
+    /// wrote.
+    fn reportUnknownName(self: *Collector, kind: scope.ScopeGraph.NamedKind, name: ast.StructName, declaration_span: ast.SourceSpan) !void {
+        const written_name = try self.formatStructName(name);
+        defer self.allocator.free(written_name);
+        const message = try std.fmt.allocPrint(self.allocator, "I cannot find a {s} named `{s}`", .{
+            if (kind == .protocol) "protocol" else "type",
+            written_name,
+        });
+        errdefer self.allocator.free(message);
+        const help = try self.graph.unknownNameHelp(self.allocator, @constCast(self.interner), kind, written_name);
+        errdefer if (help) |text| self.allocator.free(text);
+        try self.errors.append(self.allocator, .{
+            .severity = .@"error",
+            .domain = .name,
+            .message = message,
+            .span = if (name.span.end > name.span.start) name.span else declaration_span,
+            .label = "not found",
+            .help = help,
+        });
+    }
+
     fn enterAstWalkBudget(self: *Collector, budget: *CollectorAstWalkBudget, span: ast.SourceSpan) !void {
         budget.enter() catch |err| switch (err) {
             error.CollectorAstWalkBudgetExceeded => {
@@ -278,7 +301,7 @@ pub const Collector = struct {
     /// function-reference eta wrapper (`__fnref_eta_{N}_{fn}`); desugar
     /// marks both declarations `.compiler_generated`, which is what admits
     /// them.
-    fn isGeneratedNamespaceName(text: []const u8) bool {
+    pub fn isGeneratedNamespaceName(text: []const u8) bool {
         if (std.mem.indexOf(u8, text, "__clause_") != null) return true;
         const generated_prefixes = [_][]const u8{ ast.anonymous_function_name_prefix, "__fnref_eta_", "__closure_", "__for_" };
         for (generated_prefixes) |prefix| {
@@ -1083,12 +1106,16 @@ pub const Collector = struct {
         for (self.graph.impls.items) |impl_entry| {
             const impl_d = impl_entry.decl;
             const proto_entry = self.graph.findProtocol(impl_d.protocol_name) orelse {
-                const proto_name = try self.formatStructName(impl_d.protocol_name);
-                defer self.allocator.free(proto_name);
-                const msg = try std.fmt.allocPrint(self.allocator, "protocol '{s}' is not defined", .{proto_name});
-                try self.addError(msg, impl_d.meta.span);
+                try self.reportUnknownName(.protocol, impl_d.protocol_name, impl_d.meta.span);
                 continue;
             };
+            // The struct of a builtin type, `Integer`, holds only functions.
+            if (self.graph.findStructScope(impl_d.target_type) == null and
+                (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), impl_d.target_type)) == null)
+            {
+                try self.reportUnknownName(.type, impl_d.target_type, impl_d.meta.span);
+                continue;
+            }
 
             // Check each required protocol function is provided by the impl
             for (proto_entry.decl.functions) |sig| {
@@ -1572,11 +1599,8 @@ pub const Collector = struct {
             const parent_name = sd.parent orelse continue;
 
             // Find parent type
-            const parent_type_id = self.graph.resolveTypeByName(parent_name) orelse {
-                try self.addError(
-                    "unknown parent struct in extends",
-                    sd.meta.span,
-                );
+            const parent_type_id = (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), parent_name)) orelse {
+                try self.reportUnknownName(.struct_with_fields, parent_name, sd.meta.span);
                 continue;
             };
 
@@ -1590,31 +1614,19 @@ pub const Collector = struct {
             }
 
             // Detect cycles: walk the parent chain and check for self-reference
-            if (sd.name.parts.len == 0) continue;
-            const child_name = sd.name.parts[0];
-            var visited_parents = std.AutoHashMap(ast.StringId, void).init(self.allocator);
+            var visited_parents = std.AutoHashMap(*const ast.StructDecl, void).init(self.allocator);
             defer visited_parents.deinit();
-            var current_parent: ?ast.StringId = parent_name;
-            while (current_parent) |cp| {
-                if (cp == child_name or visited_parents.contains(cp)) {
+            var ancestor: ?*const ast.StructDecl = parent_entry.kind.struct_type;
+            while (ancestor) |struct_decl| {
+                if (struct_decl == sd or visited_parents.contains(struct_decl)) {
                     try self.addError(
                         "circular struct inheritance detected",
                         sd.meta.span,
                     );
                     break;
                 }
-                try visited_parents.put(cp, {});
-                // Walk up to grandparent
-                if (self.graph.resolveTypeByName(cp)) |cp_tid| {
-                    const cp_entry = self.graph.types.items[cp_tid];
-                    if (cp_entry.kind == .struct_type) {
-                        current_parent = cp_entry.kind.struct_type.parent;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
+                try visited_parents.put(struct_decl, {});
+                ancestor = try self.graph.parentStruct(self.allocator, @constCast(self.interner), struct_decl);
             }
         }
     }
@@ -1623,23 +1635,14 @@ pub const Collector = struct {
         // For each struct with a parent, copy parent's public function families
         for (program.structs) |*mod| {
             const parent_name = mod.parent orelse continue;
-
-            // Find parent struct by name
-            var parent_scope_id: ?scope.ScopeId = null;
-            for (self.graph.structs.items) |mod_entry| {
-                if (mod_entry.name.parts.len == 1 and mod_entry.name.parts[0] == parent_name) {
-                    parent_scope_id = mod_entry.scope_id;
-                    break;
+            const parent_sid = self.graph.findStructScope(parent_name) orelse {
+                // A nested struct has no functions to copy, and that a type which
+                // is no struct has none either, `resolveNestedStructExtends` says.
+                if ((try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), parent_name)) == null) {
+                    try self.reportUnknownName(.struct_with_fields, parent_name, mod.meta.span);
                 }
-            }
-
-            if (parent_scope_id == null) {
-                try self.addError(
-                    "unknown parent struct in extends",
-                    mod.meta.span,
-                );
                 continue;
-            }
+            };
 
             // Find child struct scope
             var child_scope_id: ?scope.ScopeId = null;
@@ -1651,7 +1654,6 @@ pub const Collector = struct {
             }
 
             const child_sid = child_scope_id orelse continue;
-            const parent_sid = parent_scope_id.?;
 
             // Copy public function families from parent to child
             // First collect family keys to avoid iterator invalidation
@@ -2303,16 +2305,6 @@ pub const Collector = struct {
                 }
             },
             .block => |blk| {
-                // Hoist function declarations from block expressions to the parent
-                // scope so they're visible to the enclosing function. This enables
-                // macros that produce {function_decl, call} blocks at expression level.
-                for (blk.stmts) |stmt| {
-                    switch (stmt) {
-                        .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget, func.origin),
-                        .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget, mac.origin),
-                        else => {},
-                    }
-                }
                 const blk_scope = try self.graph.createScope(parent_scope, .block);
                 // Register block scope in node_scope_map so the TypeChecker's
                 // body traversal can enter it for binding type propagation.
@@ -2746,6 +2738,7 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
     const parent_name = try interner.intern("Parent");
     const child_name = try interner.intern("Child");
     const inherited_name = try interner.intern("inherited");
+    const own_name = try interner.intern("own");
 
     const parent_parts = [_]ast.StringId{parent_name};
     const child_parts = [_]ast.StringId{child_name};
@@ -2768,6 +2761,17 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
     const parent_items = [_]ast.StructItem{
         .{ .function = &inherited_function },
     };
+    // A struct that only holds functions is extended by one that does too.
+    var own_clauses = inherited_clauses;
+    var own_function = ast.FunctionDecl{
+        .meta = .{ .span = .{ .start = 40, .end = 50 } },
+        .name = own_name,
+        .clauses = &own_clauses,
+        .visibility = .public,
+    };
+    const child_items = [_]ast.StructItem{
+        .{ .function = &own_function },
+    };
     var structs = [_]ast.StructDecl{
         .{
             .meta = .{ .span = .{ .start = 0, .end = 30 } },
@@ -2777,7 +2781,8 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
         .{
             .meta = .{ .span = .{ .start = 31, .end = 60 } },
             .name = .{ .parts = &child_parts, .span = .{ .start = 31, .end = 36 } },
-            .parent = parent_name,
+            .parent = .{ .parts = &parent_parts, .span = .{ .start = 0, .end = 0 } },
+            .items = &child_items,
         },
     };
     const program = ast.Program{
@@ -2789,6 +2794,7 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
     defer collector.deinit();
 
     try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
 
     const parent_scope_id = collector.graph.findStructScope(structs[0].name) orelse return error.ExpectedParentStructScope;
     const child_scope_id = collector.graph.findStructScope(structs[1].name) orelse return error.ExpectedChildStructScope;
@@ -4688,6 +4694,171 @@ fn collectProtocolsFirstForTest(alloc: std.mem.Allocator, source: []const u8) !C
     try collector.collectProgramSurface(protocol_program);
     try collector.collectProgramSurface(other_program);
     return collector;
+}
+
+/// Collect `code`, with `name` for its `NAME`, beside a `Shapes.Box`, and
+/// expect one error: that no `kind` has this name, at the name, with `help`. The
+/// collector may report it twice, which a reader does not see.
+fn expectUnknownNameForTest(code: []const u8, kind: []const u8, name: []const u8, help: ?[]const u8) !void {
+    errdefer std.debug.print("in this program, with {s} for NAME:\n{s}\n", .{ name, code });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const program = try std.mem.replaceOwned(u8, alloc, code, "NAME", name);
+    const source = try std.mem.concat(alloc, u8, &.{
+        \\pub struct Shapes.Box {
+        \\  width :: i64 = 1
+        \\}
+        \\
+        \\pub protocol Shapes.Sized {
+        \\  fn size(value) -> i64
+        \\}
+        \\
+        \\
+        ,
+        program,
+    });
+
+    var collector = try collectForDuplicateDeclarationTest(alloc, source);
+    try collector.validateImplConformance();
+    if (collector.errors.items.len == 0) return error.TestExpectedDiagnostic;
+    for (collector.errors.items) |diagnostic| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "I cannot find a {s} named `{s}`", .{ kind, name }), diagnostic.message);
+        try std.testing.expectEqualStrings(name, source[diagnostic.span.start..diagnostic.span.end]);
+        try std.testing.expectEqualStrings(help orelse "", diagnostic.help orelse "");
+    }
+}
+
+test "extends and impl need the full name of a struct and of a protocol" {
+    const programs = [_]struct { code: []const u8, kind: []const u8, short_name: []const u8, help: []const u8 }{
+        .{ .code =
+        \\pub struct Crate extends NAME {
+        \\  height :: i64 = 2
+        \\}
+        , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
+        .{ .code =
+        \\pub struct Crate extends NAME {
+        \\  pub fn size() -> i64 { 2 }
+        \\}
+        , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
+        .{ .code =
+        \\pub impl Shapes.Sized for NAME {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "type", .short_name = "Box", .help = "did you mean `Shapes.Box`?" },
+        .{ .code =
+        \\pub impl NAME for Shapes.Box {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "protocol", .short_name = "Sized", .help = "did you mean `Shapes.Sized`?" },
+    };
+    var wrong: usize = 0;
+    for (programs) |program| {
+        expectUnknownNameForTest(program.code, program.kind, program.short_name, program.help) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+        expectUnknownNameForTest(program.code, program.kind, "Nope", null) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "the help for a parent, an impl's target and its protocol says what the name is" {
+    const programs = [_]struct { code: []const u8, kind: []const u8, name: []const u8, help: []const u8 }{
+        .{ .code =
+        \\pub struct Crate extends NAME {
+        \\  height :: i64 = 2
+        \\}
+        , .kind = "type", .name = "Shapes.Sized", .help = "`Shapes.Sized` is a protocol" },
+        // A list is a type, but there is nothing in it to extend.
+        .{ .code =
+        \\@native_type = "list"
+        \\pub struct List(t) {
+        \\  pub fn size(_list :: List(t)) -> i64 { 1 }
+        \\}
+        \\
+        \\pub struct Crate extends NAME {
+        \\  height :: i64 = 2
+        \\}
+        , .kind = "type", .name = "List", .help = "`List` has no fields" },
+        .{ .code =
+        \\pub impl Shapes.Sized for NAME {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "type", .name = "Shapes.Sized", .help = "`Shapes.Sized` is a protocol" },
+        .{ .code =
+        \\pub impl NAME for Shapes.Box {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "protocol", .name = "Shapes.Box", .help = "`Shapes.Box` is a struct" },
+        .{ .code =
+        \\pub union Color {
+        \\  Red,
+        \\  Green
+        \\}
+        \\
+        \\pub impl NAME for Shapes.Box {
+        \\  pub fn size(_value :: Shapes.Box) -> i64 { 1 }
+        \\}
+        , .kind = "protocol", .name = "Color", .help = "`Color` is a union" },
+    };
+    var wrong: usize = 0;
+    for (programs) |program| {
+        expectUnknownNameForTest(program.code, program.kind, program.name, program.help) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "a struct cannot extend a union, which is a type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(),
+        \\pub union Color {
+        \\  Red,
+        \\  Green
+        \\}
+        \\
+        \\pub struct Crate extends Color {
+        \\  height :: i64 = 2
+        \\
+        \\  pub fn sides() -> i64 { 4 }
+        \\}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    try std.testing.expectEqualStrings("extends target must be a struct", collector.errors.items[0].message);
+}
+
+test "a struct extends the struct of its full name" {
+    const source =
+        \\pub struct Shapes.Box {
+        \\  width :: i64 = 1
+        \\
+        \\  pub fn sides() -> i64 { 4 }
+        \\}
+        \\
+        \\pub struct Shapes.Crate extends Shapes.Box {
+        \\  height :: i64 = 2
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+    const crate_scope = collector.graph.findStructScope(program.structs[1].name).?;
+    const sides = scope.FamilyKey{ .name = parser.interner.lookupExisting("sides").?, .arity = 0 };
+    try std.testing.expect(collector.graph.getScope(crate_scope).function_families.contains(sides));
 }
 
 test "P1-02-A N8: a protocol cannot claim a union's type-level name" {

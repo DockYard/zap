@@ -392,6 +392,47 @@ pub struct ClosureCaptureTest {
     }
   }
 
+  describe("a closure that leaves the branch it was made in keeps its captured") {
+    test("list, out of a case") {
+      assert_no_leaks {
+        assert(leaves_case(1) == 13)
+      }
+    }
+
+    test("list, out of an if") {
+      assert_no_leaks {
+        assert(leaves_if(1) == 13)
+      }
+    }
+
+    test("list, out of two branches") {
+      assert_no_leaks {
+        assert(leaves_two_branches(1) == 13)
+      }
+    }
+
+    test("map, string and protocol value") {
+      assert_no_leaks {
+        assert(leaves_with_map(1) == 9)
+        assert(leaves_with_text(1) == 22)
+        assert(leaves_with_labelled(1) == 22)
+      }
+    }
+
+    test("list from outside, which is changed afterwards") {
+      assert_no_leaks {
+        assert(leaves_and_list_changes(1) == 17)
+      }
+    }
+
+    test("list, when it is called on the spot or passed on") {
+      assert_no_leaks {
+        assert(leaves_and_is_called(1) == 3)
+        assert(leaves_and_is_passed_on(1) == 25)
+      }
+    }
+  }
+
   describe("a named function inside a function") {
     test("reads a list around it") {
       assert_no_leaks {
@@ -716,6 +757,104 @@ pub struct ClosureCaptureTest {
 
   fn take_over(items :: unique [i64]) -> i64 {
     List.length(List.push(items, 1))
+  }
+
+  fn leaves_case(first :: i64) -> i64 {
+    reader = case {first, 5} {
+      {1, second} -> {
+        captured = [first, second, 9]
+        fn(number :: i64) -> i64 { number + List.get(captured, 1) }
+      }
+      _ -> raise "no reader"
+    }
+    filler = ClosureCaptureTest.Values.list(7000)
+    reader(1) + reader(2) + List.length(filler) - 3
+  }
+
+  fn leaves_if(first :: i64) -> i64 {
+    reader = if first == 1 {
+      captured = [first, 5, 9]
+      fn(number :: i64) -> i64 { number + List.get(captured, 1) }
+    } else {
+      raise "no reader"
+    }
+    filler = ClosureCaptureTest.Values.list(7000)
+    reader(1) + reader(2) + List.length(filler) - 3
+  }
+
+  fn leaves_two_branches(first :: i64) -> i64 {
+    reader = if first == 1 {
+      base = [5]
+      case {first, base} {
+        {1, [five]} -> {
+          captured = [first, five, 9]
+          fn(number :: i64) -> i64 { number + List.get(captured, 1) }
+        }
+        _ -> raise "no reader"
+      }
+    } else {
+      raise "no reader"
+    }
+    filler = ClosureCaptureTest.Values.list(7000)
+    reader(1) + reader(2) + List.length(filler) - 3
+  }
+
+  fn leaves_with_map(first :: i64) -> i64 {
+    reader = if first == 1 {
+      captured = ClosureCaptureTest.Values.map(first)
+      fn(number :: i64) -> i64 { number + Map.get(captured, :two, 0) }
+    } else {
+      raise "no reader"
+    }
+    filler = ClosureCaptureTest.Values.map(7000)
+    reader(1) + reader(2) + Map.size(filler)
+  }
+
+  fn leaves_with_text(first :: i64) -> i64 {
+    reader = if first == 1 {
+      captured = ClosureCaptureTest.Values.text(first)
+      fn(number :: i64) -> i64 { number + String.length(captured) }
+    } else {
+      raise "no reader"
+    }
+    reader(1) + reader(5)
+  }
+
+  fn leaves_with_labelled(first :: i64) -> i64 {
+    reader = if first == 1 {
+      captured = ClosureCaptureTest.Values.labelled(first)
+      fn(number :: i64) -> i64 { number + String.length(ClosureCaptureTest.Labelled.label(captured)) }
+    } else {
+      raise "no reader"
+    }
+    reader(1) + reader(5)
+  }
+
+  fn leaves_and_list_changes(first :: i64) -> i64 {
+    captured = ClosureCaptureTest.Values.list(first)
+    reader = if first == 1 {
+      fn(number :: i64) -> i64 { number + List.length(captured) }
+    } else {
+      raise "no reader"
+    }
+    longer = List.push(captured, 9)
+    longest = List.push(longer, 9)
+    reader(1) + reader(2) + List.length(longest) + 3
+  }
+
+  fn leaves_and_is_called(first :: i64) -> i64 {
+    captured = ClosureCaptureTest.Values.list(first)
+    (if first == 1 { fn(number :: i64) -> i64 { number + List.get(captured, 1) } } else { raise "no reader" })(1)
+  }
+
+  fn leaves_and_is_passed_on(first :: i64) -> i64 {
+    captured = ClosureCaptureTest.Values.list(first)
+    reader = if first == 1 {
+      fn(number :: i64) -> i64 { number + List.get(captured, 1) }
+    } else {
+      raise "no reader"
+    }
+    ClosureCaptureTest.Caller.many(reader, 5)
   }
 
   fn named_reads(captured :: [i64]) -> i64 {

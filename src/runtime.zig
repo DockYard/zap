@@ -1190,7 +1190,7 @@ pub const instrument_map: bool = blk: {
 // Every `retainAny` / `releaseAny` / `headerRetain` / `headerRelease`
 // dispatcher historically unconditionally bumped a global `u64`
 // counter (`arc_retains_total`, `arc_releases_total`,
-// `arc_consumes_total`, `arc_return_elisions_total`). The store costs
+// `arc_consumes_total`). The store costs
 // one memory write per ARC op — at ~600 M ops in the binarytrees
 // benchmark this adds ~0.5-1.0s of measured overhead under no observer.
 //
@@ -1367,9 +1367,8 @@ pub const sharing_strategy: SharingStrategy = decodeSharingStrategy(runtime_decl
 /// Comptime-true when a persistent second owner must receive an independent
 /// deep CLONE rather than an aliasing refcount bump: ONLY under
 /// `.individual_no_refcount` (Tracking) with the `clone_on_share` sharing
-/// strategy. This is the gate the value-level clone-on-share helper
-/// (`shareAnyPersistent`) and the synthetic `<Protocol>VTable.share` clone
-/// branch key off — never a manager name. Under `.refcounted` a share is a
+/// strategy. This is the gate the clone-on-share helper (`shareAnyPersistent`)
+/// keys off — never a manager name. Under `.refcounted` a share is a
 /// refcount bump; under `.bulk_or_never` / `.traced` a share is a no-op alias
 /// (the manager reclaims in bulk / never / via tracing, so two aliases never
 /// double-free); under `.individual_no_refcount` + `move_only` sharing is a
@@ -6597,7 +6596,7 @@ const MessageBlobReader = struct {
     /// sender's or receiver's model — the ONE payload whose adoption is the
     /// same for every receiver model — so this single routing serves the whole
     /// stub matrix. String slices carry no ARC header and are a release no-op
-    /// (`releaseElementShape` skips slices), so there is no per-cell free to
+    /// (`releaseElement` skips slices), so there is no per-cell free to
     /// match: the wholesale receiver teardown reclaims them. With the gate OFF
     /// (host tests, non-concurrent binaries) the bytes stay in `runtime_arena`
     /// exactly as before — the comptime branch keeps the zero-cost guarantee.
@@ -10841,10 +10840,7 @@ pub inline fn ensureMemoryStartup() void {
 // Pure measurement infrastructure: every ARC retain / release path
 // in the runtime increments one of these counters, and every pool
 // tracks its own per-thread high-water-mark of simultaneously-live
-// cells. The Phase 4-5 ownership pass will later populate
-// `arc_consumes_total` and `arc_return_elisions_total`; for now they
-// stay zero so callers (tests, stat dumps, future passes) have stable
-// hooks to drop into.
+// cells.
 //
 // Setting `ZAP_ARC_STATS=1` in the environment causes the program to
 // dump these counters on exit through an `atexit` hook. The dump
@@ -10861,7 +10857,6 @@ pub inline fn ensureMemoryStartup() void {
 pub var arc_retains_total: u64 = 0;
 pub var arc_releases_total: u64 = 0;
 pub var arc_consumes_total: u64 = 0;
-pub var arc_return_elisions_total: u64 = 0;
 /// Same-model O(1) region-move sends DELIVERED (plan items 6.1/6.1a): the
 /// sender detached the cell's backing and the kernel enqueued it by pointer —
 /// zero payload bytes copied. Together with `region_move_adopts_total` this is
@@ -10991,11 +10986,10 @@ pub var list_cons_shared_total: u64 = 0;
 /// build doesn't link.
 pub fn dumpArcStats(write_line: *const fn ([]const u8) void) void {
     var line_buf: [256]u8 = undefined;
-    if (std.fmt.bufPrint(&line_buf, "[zap-arc-stats] retains_total={d} releases_total={d} consumes_total={d} return_elisions_total={d}\n", .{
+    if (std.fmt.bufPrint(&line_buf, "[zap-arc-stats] retains_total={d} releases_total={d} consumes_total={d}\n", .{
         arc_retains_total,
         arc_releases_total,
         arc_consumes_total,
-        arc_return_elisions_total,
     })) |line| {
         write_line(line);
     } else |_| {}
@@ -12063,8 +12057,13 @@ pub const ArcRuntime = struct {
     ///     there, which is the manifest's model. Elsewhere a share aliases.
     ///   * `.bulk_or_never` and `.traced`: nothing proves it at run time.
     pub inline fn mayChangeInPlace(header_ptr: *const ArcHeader) bool {
+        return countShowsOneOwner(header_ptr.count());
+    }
+
+    /// `mayChangeInPlace` for a cell of any kind that has `count` references.
+    inline fn countShowsOneOwner(count: u32) bool {
         return switch (currentReclamationModel()) {
-            .refcounted => refcountProvesUnique(header_ptr),
+            .refcounted => count == 1,
             .individual_no_refcount => reclamation_model == .individual_no_refcount,
             .bulk_or_never, .traced => false,
         };
@@ -12202,25 +12201,6 @@ pub const ArcRuntime = struct {
     /// is one boolean compare-branch on every consume after the first.
     pub fn noteConsume() void {
         incrementRuntimeStatCounter(&arc_consumes_total);
-    }
-
-    /// Increment the runtime `arc_return_elisions_total` counter.
-    /// Emitted from the function-epilogue drop emission when a local's
-    /// release is suppressed because it is the source of the function's
-    /// `ret` instruction (Phase 5 wires the emission). Defined here in
-    /// Phase 3 alongside `noteConsume` so phase 5 only has to emit the
-    /// call site, not introduce the runtime symbol.
-    ///
-    /// Also ensures the `ZAP_ARC_STATS=1` atexit hook is registered so
-    /// programs whose ARC-managed types use bump allocation — and
-    /// therefore never run the per-pool atexit-registration path — still
-    /// emit the counter dump on exit when the env var is set. The
-    /// `ensureArcStatsAtexit` guard is idempotent so the cost is one
-    /// boolean compare-branch on every elision after the first; mirrors
-    /// the `noteConsume` symmetry so a return-elision-only workload
-    /// (one that never fires a consume site) still dumps stats.
-    pub fn noteReturnElision() void {
-        incrementRuntimeStatCounter(&arc_return_elisions_total);
     }
 
     /// Phase 4.c — record the Zap type + allocation-site backtrace for a
@@ -12823,13 +12803,20 @@ pub const ArcRuntime = struct {
     /// VALUE that owns an ARC child both arrive at these entry points as
     /// the aggregate value itself; neither is a slab cell.
     ///
+    /// So does a value that may be nil: `?Tree`, or `??*const List(T)` for a
+    /// list or nil.
+    ///
     /// Inline-header ARC types (`Map(K,V)`, `List(T)`) are excluded
-    /// because the ABI always passes them BY POINTER (`?*const Map`),
-    /// which `@typeInfo` reports as `.pointer` / `.optional`, not
-    /// `.@"struct"`. They keep the existing slab/inline-header path.
+    /// because the ABI always passes them BY POINTER (`?*const Map`):
+    /// an optional of a pointer is a cell that may be empty. They keep
+    /// the existing slab/inline-header path.
     fn isByValueAggregate(comptime T: type) bool {
         return switch (@typeInfo(T)) {
             .@"struct", .@"union" => true,
+            .optional => |optional_info| switch (@typeInfo(optional_info.child)) {
+                .pointer, .@"fn" => false,
+                else => true,
+            },
             else => false,
         };
     }
@@ -12840,8 +12827,9 @@ pub const ArcRuntime = struct {
     /// union must become a no-op when that invocation carries a scalar member.
     /// Keeping this check inside the generic runtime boundary makes retain and
     /// release total over every canonical union member without pretending that
-    /// a scalar is an ARC cell.
-    fn isArcDispatchPointer(comptime T: type) bool {
+    /// a scalar is an ARC cell. Neither is a pointer to a function, nor one to
+    /// an array: a string literal in a tuple keeps that type.
+    pub fn isArcDispatchPointer(comptime T: type) bool {
         if (comptime pointerChildIsErasedOpaque(T)) return false;
         const pointer_info = switch (@typeInfo(T)) {
             .optional => |optional_info| switch (@typeInfo(optional_info.child)) {
@@ -12852,20 +12840,37 @@ pub const ArcRuntime = struct {
             else => return false,
         };
         if (pointer_info.size != .one) return false;
-        return @typeInfo(pointer_info.child) != .@"fn";
+        return switch (@typeInfo(pointer_info.child)) {
+            .@"fn", .array => false,
+            else => true,
+        };
     }
 
     fn typeHasArcChildren(comptime T: type) bool {
+        return typeHasCountedChildren(T, .in_terms_too);
+    }
+
+    /// Whether the compiler has to count the references in a value of type `T`.
+    /// It does not count what a `Term` holds yet (#9).
+    fn compilerCountsType(comptime T: type) bool {
+        return typeHasCountedChildren(T, .outside_of_terms);
+    }
+
+    const CountedChildren = enum { in_terms_too, outside_of_terms };
+
+    fn typeHasCountedChildren(comptime T: type, comptime which: CountedChildren) bool {
         if (comptime isProtocolBox(T)) return true;
         // `Term` owns ARC children through its `.list`/`.map` box vtables and
         // its `.tuple` elements, but they are erased — the generic field walk
         // would (wrongly) see only opaque pointers. Force the deep-walk on so
         // the `isTerm` arm in each walker dispatches through the vtable.
-        if (comptime isTerm(T)) return true;
+        if (comptime isTerm(T)) return which == .in_terms_too;
+        // A closure in no box only refers to what the function that made it owns.
+        if (comptime isZapClosure(T)) return false;
         return switch (@typeInfo(T)) {
             .@"struct" => |s| blk: {
                 inline for (s.fields) |field| {
-                    if (fieldTypeHasArcChild(field.type)) break :blk true;
+                    if (fieldTypeHasCountedChild(field.type, which)) break :blk true;
                 }
                 break :blk false;
             },
@@ -12876,7 +12881,7 @@ pub const ArcRuntime = struct {
             // a nested aggregate) makes the union itself need a deep-walk.
             .@"union" => |u| blk: {
                 inline for (u.fields) |field| {
-                    if (fieldTypeHasArcChild(field.type)) break :blk true;
+                    if (fieldTypeHasCountedChild(field.type, which)) break :blk true;
                 }
                 break :blk false;
             },
@@ -12887,23 +12892,23 @@ pub const ArcRuntime = struct {
             // the subject's single ARC child; without this arm the
             // deep-walkers skip it entirely (leaking the container on box
             // drop and aliasing it on box clone).
-            .optional, .pointer => fieldTypeHasArcChild(T),
+            .optional, .pointer => fieldTypeHasCountedChild(T, which),
             else => false,
         };
     }
 
-    fn fieldTypeHasArcChild(comptime FieldType: type) bool {
+    fn fieldTypeHasCountedChild(comptime FieldType: type, comptime which: CountedChildren) bool {
         if (comptime isProtocolBox(FieldType)) return true;
         // An erased-opaque pointer (`?*const anyopaque`) is not an
         // Arc-managed child — the generic walk cannot release/clone it.
         if (comptime pointerChildIsErasedOpaque(FieldType)) return false;
         return switch (@typeInfo(FieldType)) {
-            .optional => |opt| fieldTypeHasArcChild(opt.child),
-            .pointer => |p| p.size == .one,
+            .optional => |opt| fieldTypeHasCountedChild(opt.child, which),
+            .pointer => isArcDispatchPointer(FieldType),
             // A by-value aggregate field (a nested struct, or a
             // `union(enum)` like `Option(<protocol>)`) needs walking when
             // any of its own fields/variants carry an Arc child.
-            .@"struct", .@"union" => typeHasArcChildren(FieldType),
+            .@"struct", .@"union" => typeHasCountedChildren(FieldType, which),
             else => false,
         };
     }
@@ -12994,8 +12999,7 @@ pub const ArcRuntime = struct {
     /// True iff `V` is a (possibly-optional) single-item pointer to an
     /// inline-header collection cell (`List(E)` / `Map(K, V)`) that exposes a
     /// `cloneForShare` clone-on-share entry. Drives the inline-header arm of
-    /// the clone-on-share dispatch (`shareAnyPersistent`, `cloneEagerChildValue`,
-    /// `cloneFieldChildInPlace`, container `ownElement` / `ownEntryValue`):
+    /// the clone-on-share dispatch (`cloneForSecondOwner`, `cloneFieldChildInPlace`):
     /// under `clone_on_share_active` a persistent second owner of such a cell
     /// must receive an INDEPENDENT deep clone of the backing buffer, because the
     /// cell has no refcount to express a shared owner and an aliased buffer is
@@ -13006,9 +13010,7 @@ pub const ArcRuntime = struct {
     /// a value owns an *eagerly-freed descendant* (and is deliberately FALSE for
     /// an inline-header cell whose own buffer is reclaimed at teardown). This
     /// predicate asks whether the value IS such a cell — the buffer itself is
-    /// the newly-owned allocation a share must duplicate. The two are unioned in
-    /// the clone-on-share gate so both a `[fn..]` (eager child) and a
-    /// `[String]` (no eager child, but a buffer to clone) are handled.
+    /// the newly-owned allocation a share must duplicate.
     ///
     /// Always `false` (so the dispatch comptime-elides) for non-pointer values
     /// and pointers to non-inline-header pointees.
@@ -13554,6 +13556,21 @@ pub const ArcRuntime = struct {
         };
     }
 
+    /// The cell of a box for a method that takes the box over. It writes the
+    /// next state into the cell or takes the value in it apart, so no other
+    /// owner of the box may have the same cell. One that is not known to be this
+    /// box's alone stays as it is (`mayChangeInPlace` is the rule for a list):
+    /// the box gives its reference to it back and gets a cell of its own, with a
+    /// reference of its own to everything in it.
+    pub fn boxCellToTakeOver(allocator: std.mem.Allocator, cell: anytype) @TypeOf(cell) {
+        if (countShowsOneOwner(refCountAny(cell))) return cell;
+        const Value = arcPtrChild(@TypeOf(cell));
+        const own = allocAny(Value, allocator, cell.*);
+        retainChildrenAny(Value, own.*);
+        releaseAny(allocator, cell);
+        return own;
+    }
+
     /// Deep-clone the ARC-managed children of an aggregate value IN PLACE,
     /// rewriting each owned child reference so the aggregate shares no
     /// heap-owned descendant with whatever it was bit-copied from. The exact
@@ -13589,6 +13606,8 @@ pub const ArcRuntime = struct {
         switch (@typeInfo(T)) {
             .@"struct" => |s| {
                 inline for (s.fields) |field| {
+                    // A number in a tuple can belong to the tuple's type.
+                    if (field.is_comptime) continue;
                     cloneFieldChildInPlace(field.type, allocator, &@field(value, field.name));
                 }
             },
@@ -13634,7 +13653,7 @@ pub const ArcRuntime = struct {
                 }
             },
             .pointer => |p| {
-                if (p.size == .one) {
+                if (comptime isArcDispatchPointer(FieldType)) {
                     if (comptime hasInlineArcHeader(p.child)) {
                         // An inline-header List/Map-class cell (a captured
                         // `List(t)` / `Map(k, v)`, or a cell stored into a struct
@@ -14066,7 +14085,7 @@ pub const ArcRuntime = struct {
                 if (value) |inner| releaseFieldChildAny(opt.child, allocator, inner);
             },
             .pointer => |p| {
-                if (p.size == .one) {
+                if (comptime isArcDispatchPointer(FieldType)) {
                     releaseArcAny(p.child, allocator, @constCast(value));
                 }
             },
@@ -14151,7 +14170,7 @@ pub const ArcRuntime = struct {
                 // already excludes it, so this is reached only via a
                 // direct recursive call); skip it rather than instantiate
                 // the uninstantiable `releaseArcAny(anyopaque)`.
-                if (comptime p.size == .one and p.child != anyopaque) {
+                if (comptime isArcDispatchPointer(T)) {
                     releaseArcAny(p.child, allocator, @constCast(slot.*));
                     if (comptime !hasInlineArcHeader(p.child)) {
                         // An indirect-storage (side-table) cell is eagerly freed
@@ -14169,6 +14188,7 @@ pub const ArcRuntime = struct {
             },
             .@"struct" => |s| {
                 inline for (s.fields) |field| {
+                    if (field.is_comptime) continue;
                     releaseAndPoisonEagerChildren(field.type, allocator, &@field(slot, field.name));
                 }
             },
@@ -14182,6 +14202,57 @@ pub const ArcRuntime = struct {
             },
             else => {},
         }
+    }
+
+    /// The value of type `T` that holds nothing: 0, false, no text, no list, and
+    /// a tuple, struct or union made of such values. A release of it does nothing.
+    ///
+    /// It stands for the result of a call that raised inside a `try`. The names
+    /// it is bound to are released at the end of their scope like all others,
+    /// and the rest of the body may work with it before the landing pad takes
+    /// over.
+    pub fn emptyValue(comptime T: type) T {
+        if (comptime isProtocolBox(T)) return ProtocolBox.none;
+        switch (@typeInfo(T)) {
+            .void => return {},
+            .bool => return false,
+            .int, .float => return 0,
+            .optional => return null,
+            .@"enum" => |info| return @field(T, info.fields[0].name),
+            .pointer => |info| if (info.size == .slice and info.sentinel_ptr == null) return &.{},
+            .@"struct" => |info| {
+                var value: T = undefined;
+                inline for (info.fields) |field| {
+                    if (!field.is_comptime) @field(value, field.name) = emptyValue(field.type);
+                }
+                return value;
+            },
+            .@"union" => |info| {
+                const variant = comptime for (info.fields) |field| {
+                    if (hasEmptyValue(field.type)) break field;
+                } else info.fields[0];
+                return @unionInit(T, variant.name, emptyValue(variant.type));
+            },
+            else => {},
+        }
+        // A pointer that is never null, for example to a function, has none.
+        return undefined;
+    }
+
+    /// Whether `emptyValue` has one for `T`.
+    fn hasEmptyValue(comptime T: type) bool {
+        if (isProtocolBox(T)) return true;
+        return switch (@typeInfo(T)) {
+            .void, .bool, .int, .float, .optional, .@"enum" => true,
+            .pointer => |info| info.size == .slice and info.sentinel_ptr == null,
+            .@"struct" => |info| for (info.fields) |field| {
+                if (!field.is_comptime and !hasEmptyValue(field.type)) break false;
+            } else true,
+            .@"union" => |info| for (info.fields) |field| {
+                if (hasEmptyValue(field.type)) break true;
+            } else false,
+            else => false,
+        };
     }
 
     /// Walk every field of an aggregate value at comptime and deep-retain
@@ -14256,7 +14327,7 @@ pub const ArcRuntime = struct {
                 if (value) |inner| retainFieldChildAny(opt.child, inner);
             },
             .pointer => |p| {
-                if (p.size == .one) {
+                if (comptime isArcDispatchPointer(FieldType)) {
                     // Struct/aggregate field deep-retain represents a
                     // genuine new persistent owner of the inner ARC
                     // value (the parent aggregate). Route through the
@@ -14404,39 +14475,41 @@ pub const ArcRuntime = struct {
     /// the symmetric transient case.
     ///
     /// Validation pattern mirrors `retainAny`.
-    /// Value-returning deep-clone of an eagerly-freed ARC child, the
-    /// structural mirror of `releaseFieldChildAny` / `cloneFieldChildInPlace`
-    /// but operating on (and returning) a VALUE rather than walking a field
-    /// pointer. Used by `shareAnyPersistent` to give a second owner its own
-    /// independent copy of an indirect-storage cell under an
-    /// `individual_no_refcount` + `clone_on_share` manager. `V` is the static
-    /// type of the shared value (`?*const T`, `*const T`, a `ProtocolBox`, or a
-    /// by-value aggregate that buries one).
+    /// Whether a second owner of a `V` gets copies of its own of the cells that
+    /// the value holds, because nothing counts how many owners a cell has. An
+    /// owner may change its cells in place, wherever in the value they are: a
+    /// list inside a tuple as well as a list.
+    pub fn isClonedOnShare(comptime V: type) bool {
+        return clone_on_share_active and typeHasArcChildren(V);
+    }
+
+    /// The value for a second owner of `value` where `isClonedOnShare(V)`: with
+    /// a copy of every cell that it holds. The structural mirror of
+    /// `releaseFieldChildAny` / `cloneFieldChildInPlace`, but operating on (and
+    /// returning) a VALUE rather than walking a field pointer. `V` is the
+    /// static type of the shared value (`?*const T`, `*const T`, a
+    /// `ProtocolBox`, or a by-value aggregate that buries one).
     ///
     /// Mirrors the shape dispatch exactly:
     ///   * `ProtocolBox` value           → `cloneProtocolBoxValue` (vtable clone)
-    ///   * `?*const T` / `*const T`       → `allocAny` a fresh cell + recurse
-    ///     into ITS owned children, UNLESS `T` is an inline-header List/Map
-    ///     cell (never eagerly freed under no-REFCOUNT_V1 — alias is sound,
-    ///     same rule as `cloneFieldChildInPlace`) or an erased-opaque pointee
+    ///   * `?*const T` / `*const T`       → the cell's own `cloneForShare` for an
+    ///     inline-header List/Map cell, else `allocAny` a fresh cell + recurse
+    ///     into ITS owned children. An erased-opaque pointee is left alone
     ///     (uninstantiable; its concrete owner manages sharing).
     ///   * by-value aggregate             → `cloneChildrenAnyInPlace` in place
     /// Every other shape (scalars, slices including `String`) is returned as
-    /// the bit-copy — it owns no eagerly-freed descendant. Only reached when
-    /// `elementHasEagerlyFreedChild(V)` is comptime-true, so the whole body is
-    /// elided for flat values.
-    fn cloneEagerChildValue(comptime V: type, allocator: std.mem.Allocator, value: V) V {
+    /// the bit-copy — it holds no cell.
+    pub fn cloneForSecondOwner(comptime V: type, allocator: std.mem.Allocator, value: V) V {
         if (comptime isProtocolBox(V)) {
             return cloneProtocolBoxValue(value);
         }
-        if (comptime pointerChildIsErasedOpaque(V)) return value;
         switch (@typeInfo(V)) {
             .optional => |opt| {
                 const inner = value orelse return value;
-                return cloneEagerChildValue(opt.child, allocator, inner);
+                return cloneForSecondOwner(opt.child, allocator, inner);
             },
             .pointer => |p| {
-                if (comptime p.size != .one) return value;
+                if (comptime !isArcDispatchPointer(V)) return value;
                 if (comptime hasInlineArcHeader(p.child)) {
                     // Inline-header List/Map cell. Under clone-on-share a second
                     // owner must get an INDEPENDENT deep clone of the buffer —
@@ -14471,8 +14544,6 @@ pub const ArcRuntime = struct {
     /// Create a genuine SECOND owner of an ARC value being stashed into
     /// long-lived storage (a struct field, list-element slot, or closure
     /// capture), returning the value the new owner must hold. The
-    /// value-level analog of the `<Protocol>VTable.share` clone-on-share
-    /// helper (`ReleaseKind`/`RetainKind.protocol_box_share`), and the
     /// non-container sibling of the container `ownElement` path
     /// (`List`/`Map`).
     ///
@@ -14480,14 +14551,10 @@ pub const ArcRuntime = struct {
     /// a strict superset of `retainAnyPersistent`:
     ///   * `clone_on_share_active` (Tracking, `individual_no_refcount` +
     ///     `clone_on_share`) — there is no refcount, so a second owner of one
-    ///     cell cannot be expressed as a `+1`. For a value that owns an
-    ///     eagerly-freed child (an indirect-storage recursive struct such as
-    ///     `LinkedNode.next`, a boxed existential, or an aggregate burying one)
-    ///     return an independent CLONE so each owner's scope-exit release frees
-    ///     exactly one cell — no double-free. For a value with no eagerly-freed
-    ///     child (inline-header `List`/`Map`, flat scalars) the clone is
-    ///     unnecessary and `shareAnyPersistent` returns the value unchanged
-    ///     after the (elided) retain.
+    ///     cell cannot be expressed as a `+1`. For a value that holds a cell
+    ///     (`isClonedOnShare`) return an independent CLONE, so that each
+    ///     owner's scope-exit release frees exactly one cell and no owner sees
+    ///     what the other changes in place.
     ///   * every other model — bump the shared cell's refcount via
     ///     `retainAnyPersistent` and return the SAME value (identity). Under
     ///     `refcounted` (ARC) the last drop reclaims the cell — byte-for-byte
@@ -14500,22 +14567,11 @@ pub const ArcRuntime = struct {
     /// then reaches a single, unambiguous free under EVERY model — the
     /// invariant the no-refcount free path depends on. The ZIR
     /// `.retain { kind = .persistent }` lowering REBINDS the new-owner local
-    /// to this result (under `clone_on_share_active`), exactly as the
-    /// `.protocol_box_share` lowering rebinds to `<Protocol>VTable.share`.
+    /// to this result, and so does the lowering of a box's
+    /// (`.protocol_box_share`).
     pub inline fn shareAnyPersistent(value: anytype) @TypeOf(value) {
         const V = @TypeOf(value);
-        // A persistent share of an inline-header `List`/`Map` cell must deep-
-        // clone its backing buffer under clone-on-share (the cell has no
-        // refcount, so a second owner aliasing the SAME buffer is a mutate/
-        // free-out-from-under hazard — `generic_list_test`). This is unioned
-        // with the eagerly-freed-child case so a `[String]` (buffer to clone,
-        // no eager child) is handled alongside a `[fn..]` (eager child).
-        if (comptime clone_on_share_active and valuePointsToInlineHeaderCell(V)) {
-            return cloneInlineHeaderCellForShare(V, value);
-        }
-        if (comptime clone_on_share_active and elementHasEagerlyFreedChild(V)) {
-            return cloneEagerChildValue(V, std.heap.c_allocator, value);
-        }
+        if (comptime isClonedOnShare(V)) return cloneForSecondOwner(V, std.heap.c_allocator, value);
         retainAnyPersistent(value);
         return value;
     }
@@ -15605,8 +15661,8 @@ pub fn List(comptime T: type) type {
         /// scalar, nested inline-header cell) is bit-copied (the buffer is the
         /// only newly-owned allocation). The whole helper is only ever reached
         /// under `clone_on_share_active` — see `ArcRuntime.shareAnyPersistent`
-        /// and the inline-header arms of `cloneEagerChildValue` /
-        /// `cloneFieldChildInPlace` / `ownElement` that dispatch here.
+        /// and the inline-header arms of `cloneForSecondOwner` /
+        /// `cloneFieldChildInPlace` that dispatch here.
         pub fn cloneForShare(vec: ?*const Self) ?*const Self {
             const v = vec orelse return null;
             if (v.isIterCell()) return ListIter(T).cloneForShareFromListPtr(v);
@@ -16462,7 +16518,7 @@ pub fn List(comptime T: type) type {
             var i: u32 = 0;
             while (i < view.len) : (i += 1) {
                 const callback_result = call1WithOwnedElement(callback, view.slotAtConst(i).*);
-                releaseElementShape(@TypeOf(callback_result), callback_result, std.heap.c_allocator);
+                ArcRuntime.releaseChildrenAny(@TypeOf(callback_result), std.heap.c_allocator, callback_result);
             }
             return vec;
         }
@@ -16933,11 +16989,11 @@ pub fn List(comptime T: type) type {
         // -------------------------------------------------------------------
 
         inline fn releaseElement(value: T, allocator: std.mem.Allocator) void {
-            releaseElementShape(T, value, allocator);
+            ArcRuntime.releaseChildrenAny(T, allocator, value);
         }
 
         inline fn retainElement(value: T) void {
-            retainElementShape(T, value);
+            ArcRuntime.retainChildrenAny(T, value);
         }
 
         /// Produce an INDEPENDENTLY-OWNED copy of `value` for a new owner
@@ -16952,16 +17008,12 @@ pub fn List(comptime T: type) type {
         ///     reference the last drop reclaims; the container and the new
         ///     owner each decrement once.
         ///   * no-REFCOUNT_V1 — there is no refcount, so a second owner
-        ///     cannot be a `+1` on a shared cell. A boxed-existential inner
-        ///     (a `ProtocolBox`'s `data_ptr`) IS eagerly freed by each
-        ///     owner's drop, so the new owner must own an INDEPENDENT inner
-        ///     or the container-drop and the owner-drop double-free it.
-        ///     `cloneChildrenAnyInPlace` deep-clones exactly the eagerly-
-        ///     freed children (`ProtocolBox` inners, indirect-storage cells)
-        ///     and leaves everything reclaimed-at-teardown (inline-header
-        ///     `List`/`Map` cells, `String` arena slices, scalars) aliased —
-        ///     the same rule the boxed-closure clone-on-share already uses.
-        ///     Elided at comptime for element types with no ARC children.
+        ///     cannot be a `+1` on a shared cell. It gets copies of all
+        ///     cells in the element (`ArcRuntime.isClonedOnShare`): or the
+        ///     container-drop and the owner-drop would both free a box's
+        ///     inner, and a list in the element that one of them changes in
+        ///     place would change for the other. Elided at comptime for
+        ///     element types with no ARC children.
         inline fn ownElement(value: T) T {
             // Clone-on-share is the CLONE_ON_SHARE axis of the
             // INDIVIDUAL_NO_REFCOUNT (Tracking) model only. Under
@@ -16970,23 +17022,8 @@ pub fn List(comptime T: type) type {
             // tracing reclaims via collection), so no clone is needed and the
             // walk is elided — zero overhead. Under REFCOUNTED the refcount
             // bump (`retainElement`) handles the second owner.
-            //
-            // A nested inline-header element (`[[String]]`, `[Map(_, _)]`) is
-            // itself a buffer-owning cell with no refcount: a second owner of
-            // the element must get its own buffer or the two owners' releases /
-            // in-place mutations collide. `cloneForShare` deep-clones it. This
-            // is the element-level mirror of the `shareAnyPersistent` /
-            // `cloneFieldChildInPlace` inline-header arms; checked first so a
-            // cell element (which may ALSO have an eagerly-freed grandchild) is
-            // cloned by its own `cloneForShare` (which recurses) rather than the
-            // generic child-walk.
-            if (comptime clone_on_share_active and ArcRuntime.valuePointsToInlineHeaderCell(T)) {
-                return ArcRuntime.cloneInlineHeaderCellForShare(T, value);
-            }
-            if (comptime eager_individual_free and ArcRuntime.elementHasEagerlyFreedChild(T)) {
-                var owned: T = value;
-                ArcRuntime.cloneChildrenAnyInPlace(T, std.heap.c_allocator, &owned);
-                return owned;
+            if (comptime ArcRuntime.isClonedOnShare(T)) {
+                return ArcRuntime.cloneForSecondOwner(T, std.heap.c_allocator, value);
             }
             retainElement(value);
             return value;
@@ -17002,53 +17039,6 @@ pub fn List(comptime T: type) type {
 
         inline fn call2WithOwnedElements(callback: anytype, left: T, right: T) CallableReturn(@TypeOf(callback)) {
             return call2(callback, ownElement(left), ownElement(right));
-        }
-
-        fn releaseElementShape(comptime ElemT: type, value: ElemT, allocator: std.mem.Allocator) void {
-            // The heterogeneous `Term` carrier is a `union(enum)` that owns ARC
-            // children via its `.list`/`.map` box vtables; route it through the
-            // generic deep-walk (whose `isTerm` arm dispatches the vtable
-            // release). Scoped to `Term` so non-Term element types keep their
-            // existing shape-walk behaviour.
-            if (comptime ArcRuntime.isTerm(ElemT)) {
-                ArcRuntime.releaseChildrenAny(ElemT, allocator, value);
-                return;
-            }
-            switch (@typeInfo(ElemT)) {
-                .optional => |opt| {
-                    if (value) |inner| releaseElementShape(opt.child, inner, allocator);
-                },
-                .pointer => |p| {
-                    if (p.size == .one) {
-                        ArcRuntime.releaseArcAny(p.child, allocator, @constCast(value));
-                    }
-                },
-                .@"struct" => {
-                    ArcRuntime.releaseChildrenAny(ElemT, allocator, value);
-                },
-                else => {},
-            }
-        }
-
-        fn retainElementShape(comptime ElemT: type, value: ElemT) void {
-            if (comptime ArcRuntime.isTerm(ElemT)) {
-                ArcRuntime.retainChildrenAny(ElemT, value);
-                return;
-            }
-            switch (@typeInfo(ElemT)) {
-                .optional => |opt| {
-                    if (value) |inner| retainElementShape(opt.child, inner);
-                },
-                .pointer => |p| {
-                    if (p.size == .one) {
-                        ArcRuntime.retainAnyPersistent(@as(*const p.child, @constCast(value)));
-                    }
-                },
-                .@"struct" => {
-                    ArcRuntime.retainChildrenAny(ElemT, value);
-                },
-                else => {},
-            }
         }
     };
 }
@@ -20866,6 +20856,33 @@ test "Simd runtime shuffle delegates to Zig @shuffle" {
 }
 
 pub const Kernel = struct {
+    /// What a parameter that is a function or nil gets, as a value that may be nil.
+    /// The function is in a box or in none, and a closure in no box has a type of
+    /// its own, so such a parameter takes any type.
+    pub inline fn functionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
+        return argument;
+    }
+
+    /// `argument`, a function in a box or in none, for a place that counts its functions:
+    /// a box gets a reference more, and what a function in no box refers to belongs to
+    /// the frame that made it.
+    pub inline fn ownFunction(argument: anytype) @TypeOf(argument) {
+        return ArcRuntime.shareAnyPersistent(argument);
+    }
+
+    /// `functionOrNil` for a place that counts its functions.
+    pub inline fn ownFunctionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
+        return ownFunction(functionOrNil(argument));
+    }
+
+    fn FunctionOrNil(comptime Argument: type) type {
+        return switch (@typeInfo(Argument)) {
+            .optional => Argument,
+            .null => ?ProtocolBox,
+            else => ?Argument,
+        };
+    }
+
     // ---------------------------------------------------------------------
     // P2-J6 — three-layer cooperative safepoints (plan item 2.5)
     //
@@ -23394,9 +23411,12 @@ test "BinaryHelpers.rangeInBounds accepts only complete frame-local ranges" {
 // Handle both bare function pointers and Zap closure structs transparently.
 // Used by List and Map higher-order helpers.
 
+/// Whether `Callback` is the type of a closure in no box. A field of a struct of
+/// the program that is a function holds a box, whatever its name is.
 fn isZapClosure(comptime Callback: type) bool {
     return switch (@typeInfo(Callback)) {
-        .@"struct" => @hasField(Callback, "call_fn") and @hasField(Callback, "env"),
+        .@"struct" => @hasField(Callback, "call_fn") and @hasField(Callback, "env") and
+            isBareFunction(@FieldType(Callback, "call_fn")),
         else => false,
     };
 }
@@ -24141,6 +24161,11 @@ pub const Term = union(enum) {
     /// Accepts `[]const u8` slices and `*const [N:0]u8` string-literal
     /// pointers transparently — both fan in to the `.str` variant.
     pub fn to(comptime T: type, t: Term, default: T) T {
+        return as(T, t) orelse default;
+    }
+
+    /// The value in `t` if it is a `T`, or null.
+    fn as(comptime T: type, t: Term) ?T {
         if (T == Term) return t;
         // An inline-header collection cell target (`?*const List(_)` /
         // `*const List(_)` / `?*const Map(_,_)` / `*const Map(_,_)`) recovers
@@ -24150,61 +24175,57 @@ pub const Term = union(enum) {
         // reinterpret — ownership of the extracted cell is established by the
         // container's extract path (`ownEntryValue`/`ownElement`), not here.
         if (comptime termPointsToInlineHeaderCell(T)) {
-            return termCellFromBox(T, t, default);
+            return termCellFromBox(T, t);
         }
         const ti = @typeInfo(T);
         return switch (ti) {
-            .bool => if (t == .bool_val) t.bool_val else default,
+            .bool => if (t == .bool_val) t.bool_val else null,
             .int => |int_info| blk: {
                 if (int_info.signedness == .unsigned and T == u32) {
-                    break :blk if (t == .atom) t.atom else default;
+                    break :blk if (t == .atom) t.atom else null;
                 }
                 if (t == .int) {
                     break :blk @intCast(t.int);
                 }
-                break :blk default;
+                break :blk null;
             },
-            .float => if (t == .float) @floatCast(t.float) else default,
+            .float => if (t == .float) @floatCast(t.float) else null,
             .pointer => |ptr_info| blk: {
                 if (ptr_info.size == .slice and ptr_info.child == u8) {
-                    break :blk if (t == .str) t.str else default;
+                    break :blk if (t == .str) t.str else null;
                 }
                 if (ptr_info.size == .slice and ptr_info.child == Term) {
-                    break :blk if (t == .tuple) t.tuple else default;
+                    break :blk if (t == .tuple) t.tuple else null;
                 }
-                break :blk default;
+                break :blk null;
             },
             .optional => blk: {
-                if (t == .nil) break :blk null;
-                break :blk default;
+                if (t == .nil) break :blk @as(T, null);
+                break :blk null;
             },
             .void => {},
-            else => default,
+            else => null,
         };
     }
 
     /// Recover an inline-header collection cell pointer of static type `T`
     /// (satisfying `termPointsToInlineHeaderCell`) from a boxed `.list`/`.map`
-    /// `Term`. Returns `default` unless both the variant and the canonical
+    /// `Term`. Returns null unless both the variant and the canonical
     /// concrete-cell vtable witness match the requested type. Only then is the
     /// boxed `data_ptr` reinterpreted back to `*const Cell`; a `null` data
-    /// pointer (empty-collection sentinel) yields a null optional or `default`
-    /// for a non-optional target.
-    fn termCellFromBox(comptime T: type, t: Term, default: T) T {
+    /// pointer (empty-collection sentinel) is a value of an optional target and
+    /// none of any other.
+    fn termCellFromBox(comptime T: type, t: Term) ?T {
         const Cell = inlineHeaderCellType(T);
         const want_map = comptime termCellIsMap(Cell);
         const box: TermBox = blk: {
             if (want_map) {
-                break :blk if (t == .map) t.map else return default;
+                break :blk if (t == .map) t.map else return null;
             }
-            break :blk if (t == .list) t.list else return default;
+            break :blk if (t == .list) t.list else return null;
         };
-        if (box.vtable != termVTableFor(Cell)) return default;
-        if (@typeInfo(T) == .optional) {
-            const raw = box.data_ptr orelse return null;
-            return @as(*const Cell, @ptrCast(@alignCast(raw)));
-        }
-        const raw = box.data_ptr orelse return default;
+        if (box.vtable != termVTableFor(Cell)) return null;
+        const raw = box.data_ptr orelse return if (@typeInfo(T) == .optional) @as(T, null) else null;
         return @as(*const Cell, @ptrCast(@alignCast(raw)));
     }
 
@@ -24215,6 +24236,10 @@ pub const Term = union(enum) {
     /// declared `anytype` keep their argument's literal pointer-to-
     /// array type instead of coercing to `[]const u8`, which would
     /// otherwise force `Term.to` to compare incompatible target types.
+    ///
+    /// The result has the reference that came with `t`. Where `default` takes the
+    /// place of `t`, it is a second reference to `default`, whose owner keeps the
+    /// first one.
     pub fn toCoerced(t: Term, default: anytype) ToCoercedResult(@TypeOf(default)) {
         const D = @TypeOf(default);
         const dti = @typeInfo(D);
@@ -24225,7 +24250,7 @@ pub const Term = union(enum) {
                 return if (t == .str) t.str else @as([]const u8, default);
             }
         }
-        return Term.to(D, t, default);
+        return as(D, t) orelse ArcRuntime.shareAnyPersistent(default);
     }
 
     pub fn ToCoercedResult(comptime D: type) type {
@@ -24316,6 +24341,19 @@ pub const Term = union(enum) {
         };
     }
 };
+
+/// Stops the compilation if `value` holds something that this runtime counts.
+/// Generated code calls it with the values that the compiler does not count
+/// (`isArcManagedTypeId` in `src/ir.zig`). If the two did not agree on a type,
+/// one of them would keep a reference that the other gives back.
+pub inline fn expectUncounted(value: anytype) void {
+    const Value = @TypeOf(value);
+    // A large function has thousands of these values.
+    @setEvalBranchQuota(100_000_000);
+    if (comptime ArcRuntime.compilerCountsType(Value)) @compileError(
+        "the compiler does not count the references in a value of type " ++ @typeName(Value),
+    );
+}
 
 /// Coerce a value of any type back to the type produced by
 /// `Term.ToCoercedResult(@TypeOf(default))`. When the value is itself a
@@ -25506,6 +25544,19 @@ pub fn Map(comptime K: type, comptime V: type) type {
             return ownEntryValue(entry.value);
         }
 
+        /// The value of a key that a pattern names, for types that have no value
+        /// to stand for a missing one. The new owner gets what `get` gives it.
+        pub fn getPresent(map: ?*const Self, key: K) V {
+            if (map) |m| {
+                if (comptime instrument_map) {
+                    if (!m.isIterCell()) mapInstrumentationOnGet(@intFromPtr(m));
+                }
+            }
+            const entry = View.fromOptional(map).findEntryConst(key) orelse
+                Kernel.match_fail("the map does not have the key of the pattern");
+            return ownEntryValue(entry.value);
+        }
+
         /// Vestigial helper kept for HAMT-era callers that hardcoded a
         /// `[]const u8` default into the result. The legacy implementation
         /// always returned the default; we preserve the behaviour.
@@ -26258,19 +26309,19 @@ pub fn Map(comptime K: type, comptime V: type) type {
         // -------------------------------------------------------------------
 
         inline fn releaseEntryKey(key: K, allocator: std.mem.Allocator) void {
-            releaseAnyShape(K, key, allocator);
+            ArcRuntime.releaseChildrenAny(K, allocator, key);
         }
 
         inline fn releaseEntryValue(value: V, allocator: std.mem.Allocator) void {
-            releaseAnyShape(V, value, allocator);
+            ArcRuntime.releaseChildrenAny(V, allocator, value);
         }
 
         inline fn retainEntryKey(key: K) void {
-            retainAnyShape(K, key);
+            ArcRuntime.retainChildrenAny(K, key);
         }
 
         inline fn retainEntryValue(value: V) void {
-            retainAnyShape(V, value);
+            ArcRuntime.retainChildrenAny(V, value);
         }
 
         /// Produce an INDEPENDENTLY-OWNED copy of an extracted map VALUE for a
@@ -26283,29 +26334,16 @@ pub fn Map(comptime K: type, comptime V: type) type {
         ///     last drop reclaims; the map and the extracted owner each
         ///     decrement once.
         ///   * no-REFCOUNT_V1 — there is no refcount, so a second owner cannot be
-        ///     a `+1` on a shared cell. A boxed-`Callable` value inner (a
-        ///     `ProtocolBox`'s `data_ptr`) IS eagerly freed by each owner's drop,
-        ///     so the extracted owner must own an INDEPENDENT inner or the
-        ///     map-drop and the extracted-owner-drop double-free it.
-        ///     `cloneChildrenAnyInPlace` deep-clones exactly the eagerly-freed
-        ///     children (`ProtocolBox` inners, indirect-storage cells) and leaves
-        ///     everything reclaimed-at-teardown (inline-header cells, arena
-        ///     slices, scalars) aliased — the same rule `List.ownElement` uses.
-        ///     Comptime-elided for value types with no eagerly-freed child.
+        ///     a `+1` on a shared cell. It gets copies of all cells in the value,
+        ///     by the same rule as in `List.ownElement`.
         /// Produce an INDEPENDENTLY-OWNED copy of a map KEY for a new owner —
         /// the key-side mirror of `ownEntryValue`, used by the share clone
         /// (`cloneForShare`). Keys are usually atoms/scalars/`String` slices
-        /// (no eagerly-freed child, no buffer), so this comptime-elides to a
-        /// bare `retainEntryKey` for them; it deep-clones only when a key type
-        /// carries an eagerly-freed child or is itself an inline-header cell.
+        /// (they hold no cell), so this comptime-elides to a bare
+        /// `retainEntryKey` for them.
         inline fn ownEntryKey(key: K) K {
-            if (comptime clone_on_share_active and ArcRuntime.valuePointsToInlineHeaderCell(K)) {
-                return ArcRuntime.cloneInlineHeaderCellForShare(K, key);
-            }
-            if (comptime clone_on_share_active and ArcRuntime.elementHasEagerlyFreedChild(K)) {
-                var owned: K = key;
-                ArcRuntime.cloneChildrenAnyInPlace(K, std.heap.c_allocator, &owned);
-                return owned;
+            if (comptime ArcRuntime.isClonedOnShare(K)) {
+                return ArcRuntime.cloneForSecondOwner(K, std.heap.c_allocator, key);
             }
             retainEntryKey(key);
             return key;
@@ -26317,67 +26355,11 @@ pub fn Map(comptime K: type, comptime V: type) type {
             // `List.ownElement`. Under BULK_OR_NEVER / TRACED the extracted
             // owner aliases the source inner (no clone, zero overhead); under
             // REFCOUNTED the refcount bump (`retainEntryValue`) handles it.
-            //
-            // A nested inline-header value (`Map(_, [String])`, `Map(_, Map(_, _))`)
-            // is itself a buffer-owning cell with no refcount; the extracted
-            // owner gets its own buffer via `cloneForShare` — the value-level
-            // mirror of `List.ownElement`'s inline-header arm.
-            if (comptime clone_on_share_active and ArcRuntime.valuePointsToInlineHeaderCell(V)) {
-                return ArcRuntime.cloneInlineHeaderCellForShare(V, value);
-            }
-            if (comptime eager_individual_free and ArcRuntime.elementHasEagerlyFreedChild(V)) {
-                var owned: V = value;
-                ArcRuntime.cloneChildrenAnyInPlace(V, std.heap.c_allocator, &owned);
-                return owned;
+            if (comptime ArcRuntime.isClonedOnShare(V)) {
+                return ArcRuntime.cloneForSecondOwner(V, std.heap.c_allocator, value);
             }
             retainEntryValue(value);
             return value;
-        }
-
-        fn releaseAnyShape(comptime T: type, value: T, allocator: std.mem.Allocator) void {
-            // Route the `Term` carrier (a `union(enum)` that owns ARC children
-            // via its `.list`/`.map` box vtables) through the generic deep-walk,
-            // whose `isTerm` arm dispatches the box vtable release. Scoped to
-            // `Term` so non-Term value types keep their existing shape walk.
-            if (comptime ArcRuntime.isTerm(T)) {
-                ArcRuntime.releaseChildrenAny(T, allocator, value);
-                return;
-            }
-            switch (@typeInfo(T)) {
-                .optional => |opt| {
-                    if (value) |inner| releaseAnyShape(opt.child, inner, allocator);
-                },
-                .pointer => |p| {
-                    if (p.size == .one) {
-                        ArcRuntime.releaseArcAny(p.child, allocator, @constCast(value));
-                    }
-                },
-                .@"struct" => {
-                    ArcRuntime.releaseChildrenAny(T, allocator, value);
-                },
-                else => {},
-            }
-        }
-
-        fn retainAnyShape(comptime T: type, value: T) void {
-            if (comptime ArcRuntime.isTerm(T)) {
-                ArcRuntime.retainChildrenAny(T, value);
-                return;
-            }
-            switch (@typeInfo(T)) {
-                .optional => |opt| {
-                    if (value) |inner| retainAnyShape(opt.child, inner);
-                },
-                .pointer => |p| {
-                    if (p.size == .one) {
-                        ArcRuntime.retainAnyPersistent(@as(*const p.child, @constCast(value)));
-                    }
-                },
-                .@"struct" => {
-                    ArcRuntime.retainChildrenAny(T, value);
-                },
-                else => {},
-            }
         }
 
         // -------------------------------------------------------------------
@@ -30568,6 +30550,136 @@ test "ArcRuntime.releaseAny invokes per-type deep-walk on the zero-transition" {
     ArcRuntime.releaseAny(alloc, val);
 }
 
+test "the empty value of a type can be used and released" {
+    const Items = List(i64);
+    const Holder = struct { items: ?*const Items, count: i64 };
+    const Tree = union(enum) { node: *const Holder, leaf: ?*const Items, empty };
+    const Values = struct { ?*const Items, std.meta.Tuple(&.{ Holder, []const u8 }), Tree, ProtocolBox, ?*const Holder, f64, bool };
+
+    const value = ArcRuntime.emptyValue(Values);
+    try std.testing.expectEqual(null, value[0]);
+    try std.testing.expectEqual(Holder{ .items = null, .count = 0 }, value[1][0]);
+    try std.testing.expectEqualStrings("", value[1][1]);
+    try std.testing.expectEqual(Tree{ .leaf = null }, value[2]);
+    try std.testing.expect(!value[3].isPresent());
+    try std.testing.expectEqual(null, value[4]);
+    try std.testing.expectEqual(0, value[5]);
+    try std.testing.expect(!value[6]);
+    ArcRuntime.retainAnyPersistent(value);
+    ArcRuntime.releaseAny(std.testing.allocator, value);
+    ArcRuntime.releaseAny(std.testing.allocator, value);
+}
+
+test "a function beside a list in a tuple is no counted part of it" {
+    const Items = List(i64);
+    const Functions = struct {
+        fn double(value: i64) i64 {
+            return 2 * value;
+        }
+    };
+    const items = Items.push(Items.empty(), 7);
+    const pair: struct { ?*const Items, *const fn (i64) i64 } = .{ items, &Functions.double };
+
+    ArcRuntime.retainAnyPersistent(pair);
+    try std.testing.expectEqual(@as(u32, 2), ArcRuntime.refCountAny(items));
+    ArcRuntime.releaseAny(std.testing.allocator, pair);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+    try std.testing.expectEqual(@as(i64, 14), pair[1](Items.get(items, 0)));
+    ArcRuntime.releaseAny(std.testing.allocator, pair);
+}
+
+test "a closure in no box owns nothing, and a struct with fields of its names does" {
+    const Items = List(i64);
+    const Captured = struct { ?*const Items };
+    const Counting = struct { call_fn: *const fn (Captured, i64) i64, env: Captured };
+    const Job = struct { call_fn: ProtocolBox, env: ?*const Items };
+
+    try std.testing.expect(!ArcRuntime.compilerCountsType(Counting));
+    try std.testing.expect(!ArcRuntime.compilerCountsType(?Counting));
+    try std.testing.expect(!ArcRuntime.compilerCountsType(struct { ?Counting, i64 }));
+    try std.testing.expect(ArcRuntime.compilerCountsType(Job));
+
+    const Functions = struct {
+        fn count(captured: Captured, extra: i64) i64 {
+            return Items.length(captured[0]) + extra;
+        }
+    };
+    const items = Items.push(Items.empty(), 7);
+    const closure: ?Counting = .{ .call_fn = &Functions.count, .env = .{items} };
+    ArcRuntime.retainAnyPersistent(closure);
+    ArcRuntime.releaseAny(std.testing.allocator, closure);
+    ArcRuntime.releaseAny(std.testing.allocator, closure);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+    try std.testing.expectEqual(@as(i64, 3), closure.?.call_fn(closure.?.env, 2));
+    ArcRuntime.releaseAny(std.testing.allocator, items);
+}
+
+test "a parameter that is a function or nil can be compared with nil" {
+    try std.testing.expect(Kernel.functionOrNil(null) == null);
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(null)));
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(@as(?ProtocolBox, null))));
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(@as(ProtocolBox, undefined))));
+}
+
+test "a string literal beside a list in a tuple is no counted part of it" {
+    const Items = List(i64);
+    const items = Items.push(Items.empty(), 7);
+    const pair: struct { ?*const Items, *const [5:0]u8 } = .{ items, "seven" };
+
+    try std.testing.expect(!ArcRuntime.compilerCountsType(*const [5:0]u8));
+    ArcRuntime.retainAnyPersistent(pair);
+    try std.testing.expectEqual(@as(u32, 2), ArcRuntime.refCountAny(items));
+    ArcRuntime.releaseAny(std.testing.allocator, pair);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+    try std.testing.expectEqualStrings("seven", pair[1]);
+    ArcRuntime.releaseAny(std.testing.allocator, pair);
+}
+
+test "a union in a list or a map holds a reference, and whoever takes it out gets another" {
+    const Items = List(i64);
+    const Cargo = union(enum) { Nothing, Load: ?*const Items };
+    const items = Items.push(Items.empty(), 7);
+
+    // The containers take the references over that their elements hold.
+    ArcRuntime.retainAnyPersistent(Cargo{ .Load = items });
+    const cargos = List(Cargo).push(List(Cargo).push(List(Cargo).empty(), .{ .Load = items }), .Nothing);
+    const by_number = Map(i64, Cargo).put(Map(i64, Cargo).empty(), 1, .{ .Load = items });
+    const in_containers = ArcRuntime.refCountAny(items);
+
+    const first = List(Cargo).get(cargos, 0);
+    const second = Map(i64, Cargo).get(by_number, 1, .Nothing);
+    try std.testing.expectEqual(in_containers + 2, ArcRuntime.refCountAny(items));
+    ArcRuntime.releaseAny(std.testing.allocator, first);
+    ArcRuntime.releaseAny(std.testing.allocator, second);
+    try std.testing.expectEqual(in_containers, ArcRuntime.refCountAny(items));
+
+    List(Cargo).release(cargos);
+    try std.testing.expectEqual(in_containers - 1, ArcRuntime.refCountAny(items));
+    Map(i64, Cargo).release(by_number);
+    try std.testing.expectEqual(in_containers - 2, ArcRuntime.refCountAny(items));
+    Items.release(items);
+}
+
+test "a list or a struct that may be nil is counted like one that is there" {
+    const Items = List(i64);
+    const Basket = struct { items: ?*const Items, count: i64 };
+    const items = Items.push(Items.empty(), 7);
+    const maybe_items: ??*const Items = items;
+    const maybe_basket: ?Basket = .{ .items = items, .count = 1 };
+
+    ArcRuntime.retainAny(maybe_items);
+    ArcRuntime.retainAnyPersistent(maybe_basket);
+    try std.testing.expectEqual(@as(u32, 3), ArcRuntime.refCountAny(items));
+    ArcRuntime.releaseAny(std.testing.allocator, maybe_items);
+    ArcRuntime.freeAny(std.testing.allocator, maybe_basket);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+
+    ArcRuntime.releaseAny(std.testing.allocator, @as(??*const Items, null));
+    ArcRuntime.releaseAny(std.testing.allocator, @as(?Basket, null));
+    ArcRuntime.releaseAny(std.testing.allocator, @as(?i64, 1));
+    Items.release(items);
+}
+
 test "Phase 4 ABI: ARC manager is bound by default in test builds" {
     // The compile-time default of `active_manager_state.core` points at
     // the test-only ARC fallback in test builds. Production binaries
@@ -31072,6 +31184,28 @@ test "shareAnyPersistent creates an independent second owner of an indirect-stor
     // that `shareAnyPersistent` left the persistent-retain semantics intact.
     ArcRuntime.releaseAny(std.testing.allocator, shared);
     ArcRuntime.releaseAny(std.testing.allocator, @as(?*const Node, tail));
+}
+
+test "boxCellToTakeOver leaves a cell of one owner alone and copies one that somebody else has" {
+    const allocator = std.testing.allocator;
+    const Node = extern struct { value: i64, next: ?*const @This() };
+    const tail: *Node = ArcRuntime.allocAny(Node, allocator, .{ .value = 9, .next = null });
+    const cell: *Node = ArcRuntime.allocAny(Node, allocator, .{ .value = 1, .next = tail });
+    try std.testing.expectEqual(cell, ArcRuntime.boxCellToTakeOver(allocator, cell));
+
+    ArcRuntime.retainAny(cell);
+    const own = ArcRuntime.boxCellToTakeOver(allocator, cell);
+    try std.testing.expect(own != cell);
+    own.value = 2;
+    try std.testing.expectEqual(@as(i64, 1), cell.value);
+    // Each has one owner, and a reference of its own to what is in it.
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(cell));
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(own));
+    try std.testing.expectEqual(@as(u32, 2), ArcRuntime.refCountAny(tail));
+
+    ArcRuntime.releaseAny(allocator, own);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(tail));
+    ArcRuntime.releaseAny(allocator, cell);
 }
 
 test "Atom well-known values" {
@@ -33460,6 +33594,29 @@ test "P0-07 Term aggregate extraction rejects mismatched concrete cell types" {
     try std.testing.expect(
         Term.to(?*const MapU32I64, boxed_map, null) == null,
     );
+}
+
+test "a default that comes back in place of a Term gets a reference of its own" {
+    const ListI64 = List(i64);
+    const Basket = struct { items: ?*const ListI64 };
+    const Cargo = union(enum) { full: ?*const ListI64, empty };
+
+    const items = ListI64.push(null, 5) orelse @panic("push failed");
+    defer ListI64.release(items);
+    // A `Term` holds none of these, and the list is of another type.
+    const number = Term.from(@as(i64, 7));
+    inline for (.{ Basket{ .items = items }, Cargo{ .full = items }, @as(?*const ListI64, items) }) |default| {
+        const found = Term.toCoerced(number, default);
+        try std.testing.expectEqual(@as(u32, 2), items.header.count());
+        try std.testing.expect(std.meta.eql(found, default));
+        ArcRuntime.releaseAny(std.testing.allocator, found);
+        try std.testing.expectEqual(@as(u32, 1), items.header.count());
+    }
+
+    // What the `Term` does hold goes to the caller as it is.
+    const held = Term.toCoerced(Term.from(@as(?*const ListI64, items)), @as(?*const ListI64, null));
+    try std.testing.expectEqual(@as(?*const ListI64, items), held);
+    try std.testing.expectEqual(@as(u32, 1), items.header.count());
 }
 
 test "Term boxing a List into Map(K, Term) keeps the cell alive and frees it once (runtime-3--02 ownership)" {

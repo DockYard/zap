@@ -267,7 +267,8 @@ const Search = struct {
 
     fn findUniqueParameters(self: *Search) Error!void {
         const scratch = self.scratch.allocator();
-        const called_from_elsewhere = try self.calledFromElsewhere();
+        // They can be called in ways that `calls` does not show.
+        const called_from_elsewhere = try ir.collectValueEscapingFunctions(scratch, self.program);
         var pending = Pending{ .allocator = scratch };
         for (self.program.functions) |*function| {
             const unique = try self.allocator.alloc(bool, function.param_conventions.len);
@@ -295,32 +296,6 @@ const Search = struct {
                 }
             }
         }
-    }
-
-    /// The functions that can be called in ways that `calls` does not show.
-    fn calledFromElsewhere(self: *Search) Error!ir.ValueEscapingFunctions {
-        const scratch = self.scratch.allocator();
-        var functions = try ir.collectValueEscapingFunctions(scratch, self.program);
-        for (self.program.type_defs) |type_def| {
-            const vtable = switch (type_def.kind) {
-                .protocol_vtable_instance_def => |instance| instance,
-                else => continue,
-            };
-            if (!vtable.boxed) continue;
-            const module = vtable.impl_module orelse continue;
-            for (vtable.methods) |method| {
-                const symbol = method.impl_local_symbol orelse try ir.qualifiedFunctionSymbol(scratch, .{
-                    .function_name = method.method_name,
-                    .arity = method.arity,
-                });
-                const candidates = self.facts.functions.by_local_name.get(symbol) orelse continue;
-                for (candidates.items) |function| {
-                    const struct_name = function.struct_name orelse continue;
-                    if (std.mem.eql(u8, struct_name, module)) try functions.set.put(scratch, function.id, {});
-                }
-            }
-        }
-        return functions;
     }
 };
 
@@ -675,7 +650,7 @@ test "uniqueness: a parameter of the entry point, or of a function in a vtable" 
     program.entry = null;
 
     const methods = [_]ir.ProtocolVTableInstanceMethod{
-        .{ .method_name = "change_it", .arity = 1, .extra_param_types = &.{}, .return_type = .any },
+        .{ .slot = .{ .name = "change_it", .arity = 1, .extra_param_types = &.{}, .return_type = .any } },
     };
     var vtable: ir.ProtocolVTableInstanceDef = .{ .protocol_name = "Change", .target_type_name = "Changer.Of_Lists", .impl_module = "Changer.Of__Lists", .methods = &methods };
     program.type_defs = &.{.{ .name = "ChangeVTable_for_Changer", .kind = .{ .protocol_vtable_instance_def = vtable } }};

@@ -282,7 +282,7 @@ pub const GeneralizedEscapeAnalyzer = struct {
             .const_string => |cs| try self.setEscapeAndEnqueue(func_id, cs.dest, .no_escape),
             .const_bool => |cb| try self.setEscapeAndEnqueue(func_id, cb.dest, .no_escape),
             .const_atom => |ca| try self.setEscapeAndEnqueue(func_id, ca.dest, .no_escape),
-            .const_nil => |dest| try self.setEscapeAndEnqueue(func_id, dest, .no_escape),
+            .const_nil => |nil| try self.setEscapeAndEnqueue(func_id, nil.dest, .no_escape),
 
             // Parameters: seed with function_local (may be refined by interprocedural).
             // Ownership defaults to shared; refined by capture ownership if applicable.
@@ -440,8 +440,10 @@ pub const GeneralizedEscapeAnalyzer = struct {
                 // Result is a value from the map; track map, key, and default sources.
                 const map_escape = self.ctx.getEscape(.{ .function = func_id, .local = mg.map });
                 const key_escape = self.ctx.getEscape(.{ .function = func_id, .local = mg.key });
-                const default_escape = self.ctx.getEscape(.{ .function = func_id, .local = mg.default });
-                try self.setEscapeAndEnqueue(func_id, mg.dest, EscapeState.join(EscapeState.join(map_escape, key_escape), default_escape));
+                const found_escape = EscapeState.join(map_escape, key_escape);
+                const default = mg.default orelse return self.setEscapeAndEnqueue(func_id, mg.dest, found_escape);
+                const default_escape = self.ctx.getEscape(.{ .function = func_id, .local = default });
+                try self.setEscapeAndEnqueue(func_id, mg.dest, EscapeState.join(found_escape, default_escape));
             },
 
             // Calls: without interprocedural info, arguments conservatively escape.

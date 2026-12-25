@@ -102,7 +102,7 @@ pub fn classifyAndNormalize(
     ownership: *const arc_liveness.ArcOwnership,
     type_store: *const types_mod.TypeStore,
 ) !void {
-    return classifyAndNormalizeWithProgram(allocator, function, ownership, type_store, null);
+    return classifyAndNormalizeWithConventions(allocator, function, ownership, type_store, null);
 }
 
 /// Side tables for the borrow-through-self-tail-arg classification
@@ -233,10 +233,10 @@ const SelfTailBorrowThroughCollector = struct {
 
 fn collectSelfTailBorrowThroughInfo(
     allocator: std.mem.Allocator,
-    function: *ir.Function,
+    function: *const ir.Function,
     summary: *const UseSummary,
     info: *SelfTailBorrowThroughInfo,
-) !void {
+) error{OutOfMemory}!void {
     var collector = SelfTailBorrowThroughCollector{
         .allocator = allocator,
         .function = function,
@@ -245,7 +245,62 @@ fn collectSelfTailBorrowThroughInfo(
     try ir.forEachInstruction(allocator, function, &collector, SelfTailBorrowThroughCollector.visit);
     if (collector.oom) return error.OutOfMemory;
     try resolveSelfTailBorrowedProjections(allocator, summary, info);
-    markSelfTailBorrowedChainsBorrowed(function, info);
+}
+
+/// The first slot whose value the callers of `function` keep (`.borrowed`)
+/// although one of the function's own tail calls fills it with a value that
+/// the function owns: one that it made, took out of a value of its own, or got
+/// in a slot that it owns. The next round would only borrow that value, and
+/// behind a tail call there is no place for a release, so nobody would ever
+/// give it back. Null when there is no such slot.
+pub fn lentSlotFilledWithAnOwnValue(
+    allocator: std.mem.Allocator,
+    function: *const ir.Function,
+) error{OutOfMemory}!?usize {
+    if (std.mem.indexOfScalar(ir.ParamConvention, function.param_conventions, .borrowed) == null) return null;
+    if (!ir.bodyContainsTailCall(function.body)) return null;
+    var summary: UseSummary = .{};
+    defer summary.deinit(allocator);
+    try collectUseSummary(allocator, function, &summary);
+    var info: SelfTailBorrowThroughInfo = .{};
+    defer info.deinit(allocator);
+    try collectSelfTailBorrowThroughInfo(allocator, function, &summary, &info);
+
+    const Search = struct {
+        function: *const ir.Function,
+        summary: *const UseSummary,
+        info: *const SelfTailBorrowThroughInfo,
+        found: ?usize = null,
+
+        fn visit(self: *@This(), instr: *const ir.Instruction) void {
+            if (self.found != null or instr.* != .tail_call) return;
+            const call = instr.tail_call;
+            if (!std.mem.eql(u8, call.name, self.function.name)) return;
+            for (call.args, 0..) |arg, slot| {
+                if (slot >= self.function.param_conventions.len or self.function.param_conventions[slot] != .borrowed) continue;
+                if (lendsThroughSelfTailCall(self.summary, self.info, arg)) continue;
+                self.found = slot;
+                return;
+            }
+        }
+    };
+    var search: Search = .{ .function = function, .summary = &summary, .info = &info };
+    try ir.forEachInstruction(allocator, function, &search, Search.visit);
+    return search.found;
+}
+
+/// Whether the self-tail-call argument `arg` only hands on what a caller or
+/// the closure's environment owns.
+fn lendsThroughSelfTailCall(
+    summary: *const UseSummary,
+    info: *const SelfTailBorrowThroughInfo,
+    arg: ir.LocalId,
+) bool {
+    if (info.outer_value_locals.contains(arg)) return true;
+    if (info.borrowed_projections.contains(arg)) return true;
+    if (info.borrowed_unions.contains(arg)) return true;
+    const source = info.alias_sources.get(arg) orelse return false;
+    return shouldBorrowThroughSelfTailArg(summary, info, arg, source);
 }
 
 /// Classify every local on a resolved self-tail borrow chain -- its
@@ -397,16 +452,125 @@ fn shouldBorrowThroughSelfTailArg(
 /// up-front, so the upstream `local_get` lowers to `copy_value`
 /// plus an explicit retain, giving the eventual `move_value` a
 /// real `+1` to transfer.
-pub fn classifyAndNormalizeWithProgram(
+pub fn classifyAndNormalizeWithConventions(
     allocator: std.mem.Allocator,
     function: *ir.Function,
     ownership: *const arc_liveness.ArcOwnership,
     type_store: *const types_mod.TypeStore,
-    program: ?*const ir.Program,
+    conventions: ?*const ConventionIndex,
 ) !void {
     _ = type_store;
+    var use_summary: UseSummary = .{};
+    defer use_summary.deinit(allocator);
+    var owning_names: arc_liveness.ArcLocalSet = .empty;
+    defer owning_names.deinit(allocator);
+    try findBorrowedNames(allocator, function, conventions, &use_summary, &owning_names);
+    try rewriteNames(allocator, function, ownership, &use_summary, &owning_names);
+}
 
+/// Classifies and normalizes `function` with an ownership table of its own.
+///
+/// A name that only looks at a value keeps the value in use. The table counts
+/// all names of a value as the value, so it is made once these names are known.
+/// An instruction that was there before can give the value away all the same,
+/// while such a name is read later. Then the name gets a reference.
+pub fn classifyFunction(
+    allocator: std.mem.Allocator,
+    function: *ir.Function,
+    type_store: *const types_mod.TypeStore,
+    program: *const ir.Program,
+    conventions: *const ConventionIndex,
+) !void {
+    var use_summary: UseSummary = .{};
+    defer use_summary.deinit(allocator);
+    var owning_names: arc_liveness.ArcLocalSet = .empty;
+    defer owning_names.deinit(allocator);
+    try findBorrowedNames(allocator, function, conventions, &use_summary, &owning_names);
+    while (true) {
+        var ownership = try arc_liveness.computeArcOwnershipWithProgram(
+            allocator,
+            function,
+            type_store,
+            arc_liveness.defaultArcManagedTypeId,
+            program,
+        );
+        defer ownership.deinit(allocator);
+        if (ownership.arc_managed_locals.count() == 0) return;
+        if (ownership.names_of_a_lost_value.count() == 0) {
+            return rewriteNames(allocator, function, &ownership, &use_summary, &owning_names);
+        }
+        var names = ownership.names_of_a_lost_value.keyIterator();
+        while (names.next()) |name| {
+            function.local_ownership[name.*] = .owned;
+            try owning_names.put(allocator, name.*, {});
+        }
+    }
+}
+
+/// Finds out what every local of `function` is used for, and marks the names
+/// that only look at a value (`shouldBorrow`). Puts the names into
+/// `owning_names` that need a reference even if they only look.
+fn findBorrowedNames(
+    allocator: std.mem.Allocator,
+    function: *ir.Function,
+    conventions: ?*const ConventionIndex,
+    use_summary: *UseSummary,
+    owning_names: *arc_liveness.ArcLocalSet,
+) !void {
     try refineParamGetOwnership(allocator, function);
+    try collectUseSummaryWithConventions(allocator, function, use_summary, conventions);
+    try collectNamesOfSeveralValues(allocator, function, owning_names);
+    try preclassifyBorrowedAliases(allocator, function, use_summary, owning_names);
+}
+
+/// Adds the names of `function` to `names` that stand for different values on
+/// different ways. The body of an arm is lowered once for each way that leads to
+/// it, with the same names for what each way has taken out of the value. No one
+/// local has the value of such a name, so it cannot borrow it from there.
+fn collectNamesOfSeveralValues(
+    allocator: std.mem.Allocator,
+    function: *const ir.Function,
+    names: *arc_liveness.ArcLocalSet,
+) error{OutOfMemory}!void {
+    const Visitor = struct {
+        allocator: std.mem.Allocator,
+        names: *arc_liveness.ArcLocalSet,
+        /// The local that each one gets its value from, null for one that is
+        /// made where it is defined.
+        sources: std.AutoHashMapUnmanaged(ir.LocalId, ?ir.LocalId) = .empty,
+        oom: bool = false,
+
+        fn visit(self: *@This(), instr: *const ir.Instruction) void {
+            const source = if (ir.aliasEdge(instr.*)) |alias| alias.source else null;
+            for (arc_liveness.collectDefs(instr.*).slice()) |local| self.define(local, source) catch {
+                self.oom = true;
+            };
+        }
+
+        fn define(self: *@This(), local: ir.LocalId, source: ?ir.LocalId) error{OutOfMemory}!void {
+            const known = try self.sources.getOrPut(self.allocator, local);
+            if (!known.found_existing) {
+                known.value_ptr.* = source;
+            } else if (source == null or known.value_ptr.* != source) {
+                try self.names.put(self.allocator, local, {});
+            }
+        }
+    };
+    var visitor = Visitor{ .allocator = allocator, .names = names };
+    defer visitor.sources.deinit(allocator);
+    try ir.forEachInstruction(allocator, function, &visitor, Visitor.visit);
+    if (visitor.oom) return error.OutOfMemory;
+}
+
+/// Rewrites every name of a value for what `use_summary` says about it. The
+/// names in `owning_names` get a reference even if they only look at the value.
+fn rewriteNames(
+    allocator: std.mem.Allocator,
+    function: *ir.Function,
+    ownership: *const arc_liveness.ArcOwnership,
+    use_summary: *const UseSummary,
+    owning_names: *const arc_liveness.ArcLocalSet,
+) !void {
 
     // Two-pass strategy mirrors `arc_drop_insertion.zig`:
     //   1. Pre-pass: collect, across every instruction stream in
@@ -421,19 +585,13 @@ pub fn classifyAndNormalizeWithProgram(
     // Both passes recurse into the same nested-region set as
     // `ir.forEachInstruction` (if_expr, case_block, switch_*,
     // optional_dispatch handled by reusing the helper).
-    var use_summary: UseSummary = .{};
-    defer use_summary.deinit(allocator);
-    try collectUseSummaryWithProgram(allocator, function, &use_summary, program);
 
-    try preclassifyBorrowedAliases(allocator, function, &use_summary);
-
-    // arc-own-1--02: the move gates below (`shouldMove`,
-    // `shouldMoveIntoAggregate`, `shouldMoveIntoOwnedConsume`) key
+    // arc-own-1--02: `StreamRewriter.ownerThatHandsOver` keys
     // `ownership.isLastUseAt(source, local_get_id)` by InstructionIds
     // reconstructed positionally from the IR this pass walks. That is
     // sound only when `ownership` was computed against THIS instruction
     // count. A count-mutating predecessor (`rewriteOwnedConsumeBuiltin
-    // Sites`) handed a stale table would desync every gate after the
+    // Sites`) handed a stale table would desync every decision after the
     // first count change. Assert the table is in sync before walking so
     // any future regression fails loudly in debug instead of silently
     // mis-keying the move/copy decision (no-op in release; no-op for
@@ -442,12 +600,14 @@ pub fn classifyAndNormalizeWithProgram(
 
     var self_tail_info: SelfTailBorrowThroughInfo = .{};
     defer self_tail_info.deinit(allocator);
-    try collectSelfTailBorrowThroughInfo(allocator, function, &use_summary, &self_tail_info);
+    try collectSelfTailBorrowThroughInfo(allocator, function, use_summary, &self_tail_info);
+    markSelfTailBorrowedChainsBorrowed(function, &self_tail_info);
 
     var rewriter = StreamRewriter{
         .allocator = allocator,
         .function = function,
-        .use_summary = &use_summary,
+        .use_summary = use_summary,
+        .owning_names = owning_names,
         .ownership = ownership,
         .self_tail_info = &self_tail_info,
     };
@@ -473,13 +633,15 @@ fn preclassifyBorrowedAliases(
     allocator: std.mem.Allocator,
     function: *ir.Function,
     summary: *const UseSummary,
+    owning_names: *const arc_liveness.ArcLocalSet,
 ) error{OutOfMemory}!void {
     const Visitor = struct {
         function: *ir.Function,
         summary: *const UseSummary,
+        owning_names: *const arc_liveness.ArcLocalSet,
 
         fn markBorrowed(self: *@This(), local: ir.LocalId) void {
-            if (local >= self.function.local_ownership.len) return;
+            if (local >= self.function.local_ownership.len or self.owning_names.contains(local)) return;
             if (self.function.local_ownership[local] == .owned) {
                 self.function.local_ownership[local] = .borrowed;
             }
@@ -500,7 +662,7 @@ fn preclassifyBorrowedAliases(
         }
     };
 
-    var visitor = Visitor{ .function = function, .summary = summary };
+    var visitor = Visitor{ .function = function, .summary = summary, .owning_names = owning_names };
     try ir.forEachInstruction(allocator, function, &visitor, Visitor.visit);
 }
 
@@ -519,7 +681,7 @@ fn refineParamGetOwnership(
             self.function.local_ownership[param_get.dest] = switch (self.function.param_conventions[param_get.index]) {
                 .trivial => .trivial,
                 .borrowed => .borrowed,
-                .owned => .owned,
+                .owned, .adopted => .owned,
             };
         }
     };
@@ -1226,18 +1388,11 @@ const BorrowedResultPromoter = struct {
 /// reference). A `.local_get` whose dest's `borrow_use_count`
 /// equals `total_use_count` is a borrow candidate; otherwise it
 /// promotes to `.copy_value`.
-///
-/// Phase E.8 adds `tail_call_arg_use_count` so the classifier can
-/// recognise the move-into-tail-call shape: a `.local_get` whose
-/// dest's only use is as a tail_call argument, AND whose source's
-/// only use is this `.local_get`, can be lowered as `.move_value`
-/// (no caller-side retain). Without this discrimination the
-/// classifier conservatively emits `.copy_value` plus a retain,
-/// leaking +1 retain per iteration on deep tail-recursive workloads
-/// (the exact signature observed in Phase F retry-3 — 8.75M Map
-/// cells/run).
 const LocalUseCounts = struct {
     borrow_use_count: u32 = 0,
+    /// Count of uses as an argument of a tail call. A `.borrowed` slot of the
+    /// function's own tail call takes such a name without a reference
+    /// (`shouldBorrowThroughSelfTailArg`).
     tail_call_arg_use_count: u32 = 0,
     /// Count of uses where the local is the source of another `.local_get`.
     /// This identifies pure alias chains. When the destination is carrying a
@@ -1251,43 +1406,6 @@ const LocalUseCounts = struct {
     /// A local_get whose destination is used only as a move source should
     /// itself become a move when its source is also owned at that point.
     move_source_use_count: u32 = 0,
-    /// Count of uses where the local is the value transferred into an
-    /// expression/function result (`ret`, `cond_return`, or `case_break`).
-    /// When an owned alias is used only as a result value, and its source is at
-    /// last-use on that path, the classifier can move the source into the
-    /// result instead of cloning it and leaving the original owner behind.
-    result_transfer_use_count: u32 = 0,
-    /// Phase E.10: count of uses that occur as operands of a non-
-    /// ARC aggregate-init instruction (`list_cons.head` /
-    /// `list_cons.tail`, `list_init.elements[]`,
-    /// `tuple_init.elements[]`, `struct_init.field.value`,
-    /// `union_init.value`). When a `.local_get` whose dest's ONLY
-    /// use is one of these positions is being classified, the
-    /// classifier emits `.move_value` instead of `.copy_value` so
-    /// the source's owns bit is transferred to dest. Combined with
-    /// the parallel liveness rule (aggregate-init operands clear
-    /// the operand's owns bit, mirroring `tail_call`), this makes
-    /// the aggregate the durable owner of the stored cell — the
-    /// scope-exit destroy that today's `.copy_value` + scope-exit
-    /// release combination fires (and which freed the underlying
-    /// cell while the bump-allocated aggregate retained the now-
-    /// dangling pointer) is suppressed.
-    aggregate_store_use_count: u32 = 0,
-    /// Phase 4 (dense Map): count of uses that flow into a
-    /// `share_value` whose enclosing call has owned-consume semantics
-    /// — either the callee's matching param convention is `.owned`,
-    /// OR the callee is a builtin slot that can accept a last-use
-    /// owner directly (see `arc_liveness.builtinArgCanMoveAtLastUse`).
-    /// When a `.local_get`'s dest's ONLY use is one of these
-    /// positions, the classifier emits `.move_value` instead of
-    /// `.copy_value` so the source's owns bit transfers cleanly into
-    /// the consume site (after `rewriteOwnedConsumeSites` /
-    /// `rewriteOwnedConsumeBuiltinSites` rewrite the share_value).
-    /// Without this signal the classifier picks the conservative
-    /// `.copy_value` plus a retain, which raises the cell to refcount
-    /// 2 BEFORE the runtime-side rc-1 fast path can fire — defeating
-    /// the dense-Map optimisation entirely.
-    owned_consume_use_count: u32 = 0,
     total_use_count: u32 = 0,
 };
 
@@ -1303,7 +1421,7 @@ const UseSummary = struct {
         allocator: std.mem.Allocator,
         local: ir.LocalId,
         is_borrow_position: bool,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1315,7 +1433,7 @@ const UseSummary = struct {
         allocator: std.mem.Allocator,
         source: ir.LocalId,
         dest: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, source);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1332,77 +1450,23 @@ const UseSummary = struct {
         self: *UseSummary,
         allocator: std.mem.Allocator,
         local: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
         gop.value_ptr.move_source_use_count += 1;
     }
 
-    fn recordResultTransferUse(
-        self: *UseSummary,
-        allocator: std.mem.Allocator,
-        local: ir.LocalId,
-    ) !void {
-        const gop = try self.counts.getOrPut(allocator, local);
-        if (!gop.found_existing) gop.value_ptr.* = .{};
-        gop.value_ptr.total_use_count += 1;
-        gop.value_ptr.result_transfer_use_count += 1;
-    }
-
-    /// Phase E.8: record a use of `local` that occurs as a
-    /// `tail_call` argument. The tail-call site is a special
-    /// "consume" position: the callee inherits ownership through
-    /// the tail jump and the caller's frame goes away. When a
-    /// local's ONLY use is in this position, classifying its
-    /// producing `.local_get` as `.move_value` (no retain) is
-    /// strictly cheaper than `.copy_value` plus a retain and paired
-    /// release without losing correctness.
+    /// Record a use of `local` that occurs as a `tail_call` argument.
     fn recordTailCallArgUse(
         self: *UseSummary,
         allocator: std.mem.Allocator,
         local: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
         gop.value_ptr.tail_call_arg_use_count += 1;
-    }
-
-    /// Phase E.10: record a use of `local` that occurs as an
-    /// operand of a non-ARC aggregate-init instruction. Aggregate-
-    /// init sites are "consume" positions for ARC values: list,
-    /// tuple, struct, and union cells are bump-allocated and never
-    /// call retain on their stored elements, so the storage acts
-    /// as a durable +1 holder. When a `.local_get`'s dest is used
-    /// only here, the classifier emits `.move_value` so the
-    /// source's owns bit transfers cleanly into the aggregate's
-    /// implicit ownership without an extra retain.
-    fn recordAggregateStoreUse(
-        self: *UseSummary,
-        allocator: std.mem.Allocator,
-        local: ir.LocalId,
-    ) !void {
-        const gop = try self.counts.getOrPut(allocator, local);
-        if (!gop.found_existing) gop.value_ptr.* = .{};
-        gop.value_ptr.total_use_count += 1;
-        gop.value_ptr.aggregate_store_use_count += 1;
-    }
-
-    /// Phase 4 (dense Map): record a use of `local` that occurs as
-    /// the source of a `share_value` whose dest will be rewritten to
-    /// `move_value` because the receiving call has owned-consume
-    /// semantics. The share is effectively a consume site, not a
-    /// borrow + retain.
-    fn recordOwnedConsumeUse(
-        self: *UseSummary,
-        allocator: std.mem.Allocator,
-        local: ir.LocalId,
-    ) !void {
-        const gop = try self.counts.getOrPut(allocator, local);
-        if (!gop.found_existing) gop.value_ptr.* = .{};
-        gop.value_ptr.total_use_count += 1;
-        gop.value_ptr.owned_consume_use_count += 1;
     }
 
     fn get(self: *const UseSummary, local: ir.LocalId) LocalUseCounts {
@@ -1414,16 +1478,17 @@ fn collectUseSummary(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     summary: *UseSummary,
-) !void {
-    return collectUseSummaryWithProgram(allocator, function, summary, null);
+) error{OutOfMemory}!void {
+    return collectUseSummaryWithConventions(allocator, function, summary, null);
 }
 
-fn collectUseSummaryWithProgram(
+/// `conventions` says what the callees do with their arguments.
+fn collectUseSummaryWithConventions(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     summary: *UseSummary,
-    program: ?*const ir.Program,
-) !void {
+    conventions: ?*const ConventionIndex,
+) error{OutOfMemory}!void {
     // Phase H.5: pre-collect the set of share_value dests whose
     // matching call's callee param convention is `.owned`. Those
     // shares will be rewritten to `move_value` by
@@ -1436,49 +1501,48 @@ fn collectUseSummaryWithProgram(
     // has a real `+1` to transfer at the eventual call site.
     var consume_share_dests: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
     defer consume_share_dests.deinit(allocator);
-    if (program) |prog| {
-        try collectConsumeShareDests(allocator, function, prog, &consume_share_dests);
+    if (conventions) |index| {
+        for (function.body) |block| {
+            try collectConsumeShareDestsInStream(allocator, block.instructions, index, &consume_share_dests);
+        }
     }
 
     const Walker = struct {
         allocator: std.mem.Allocator,
+        function: *const ir.Function,
         summary: *UseSummary,
         consume_share_dests: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-        err: ?anyerror = null,
+        conventions: ?*const ConventionIndex,
+        err: ?error{OutOfMemory} = null,
         fn visit(self: *@This(), instr: *const ir.Instruction) void {
             if (self.err != null) return;
-            recordInstructionUses(self.allocator, self.summary, instr, self.consume_share_dests) catch |e| {
+            recordInstructionUses(self.allocator, self.summary, instr, self.consume_share_dests, self.conventions) catch |e| {
+                self.err = e;
+            };
+            recordArmResultUses(self.allocator, self.summary, self.function, instr) catch |e| {
                 self.err = e;
             };
         }
     };
-    var walker = Walker{ .allocator = allocator, .summary = summary, .consume_share_dests = &consume_share_dests };
+    var walker = Walker{
+        .allocator = allocator,
+        .function = function,
+        .summary = summary,
+        .consume_share_dests = &consume_share_dests,
+        .conventions = conventions,
+    };
     try ir.forEachInstruction(allocator, function, &walker, Walker.visit);
     if (walker.err) |e| return e;
 }
 
-/// Pre-pass for `collectUseSummaryWithProgram`. Walks every
-/// instruction stream in `function` and records the LocalId of
+/// Pre-pass for `collectUseSummaryWithConventions`. Walks `stream` and
+/// everything nested in it, and records the LocalId of
 /// each `share_value` whose dest flows into a call whose callee
 /// param convention at the matching slot is `.owned`. Those
 /// `share_value` sites will be rewritten to `move_value` by
 /// `rewriteOwnedConsumeSites`, and the classifier needs to know
 /// in advance so it doesn't emit a `borrow_value` upstream that
 /// the move can't transfer through.
-fn collectConsumeShareDests(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    program: *const ir.Program,
-    consume_share_dests: *std.AutoHashMapUnmanaged(ir.LocalId, void),
-) !void {
-    var index = try ConventionIndex.build(allocator, program);
-    defer index.deinit();
-
-    for (function.body) |block| {
-        try collectConsumeShareDestsInStream(allocator, block.instructions, &index, consume_share_dests);
-    }
-}
-
 fn collectConsumeShareDestsInStream(
     allocator: std.mem.Allocator,
     stream: []const ir.Instruction,
@@ -1707,12 +1771,45 @@ const OWNED_RECEIVER_CONVENTIONS = [_]ir.ParamConvention{
     .trivial,
 };
 
-/// Record every "use" of a local that this instruction performs.
+/// Records what the arms of the branch `instr` give. The branch takes it over if
+/// its own value is an owned one.
+fn recordArmResultUses(
+    allocator: std.mem.Allocator,
+    summary: *UseSummary,
+    function: *const ir.Function,
+    instr: *const ir.Instruction,
+) error{OutOfMemory}!void {
+    const takes_over = if (instr.* == .switch_return)
+        function.result_convention == .owned
+    else if (ir.primaryDefinedLocal(instr)) |dest|
+        dest < function.local_ownership.len and function.local_ownership[dest] == .owned
+    else
+        false;
+    const Recorder = struct {
+        allocator: std.mem.Allocator,
+        summary: *UseSummary,
+        takes_over: bool,
+        oom: bool = false,
+
+        fn visit(self: *@This(), result: ir.LocalId) void {
+            self.summary.recordUse(self.allocator, result, !self.takes_over) catch {
+                self.oom = true;
+            };
+        }
+    };
+    var recorder = Recorder{ .allocator = allocator, .summary = summary, .takes_over = takes_over };
+    arc_liveness.forEachArmResult(instr.*, &recorder, Recorder.visit);
+    if (recorder.oom) return error.OutOfMemory;
+}
+
+/// Record every "use" of a local that this instruction performs, but for
+/// the results of its arms (`recordArmResultUses`).
 /// For Phase C the borrowing-position bit is true when the local
 /// appears as the source of a value-aliasing instruction whose own
 /// dest's classification will (recursively) determine ownership:
-/// `share_value`, `local_get`, `borrow_value`, `copy_value`. Every
-/// other use (aggregate field, call argument list outside a
+/// `share_value`, `local_get`, `borrow_value`, `copy_value`. So it is
+/// for an argument that the callee borrows. Every
+/// other use (aggregate field, any other argument outside a
 /// share, return value, etc.) is treated as ownership-transferring
 /// for purposes of this classifier and counts as a non-borrow use.
 fn recordInstructionUses(
@@ -1720,7 +1817,8 @@ fn recordInstructionUses(
     summary: *UseSummary,
     instr: *const ir.Instruction,
     consume_share_dests: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-) !void {
+    callee_conventions: ?*const ConventionIndex,
+) error{OutOfMemory}!void {
     switch (instr.*) {
         .share_value => |sv| {
             // Caller-side share is the canonical borrow-shape: the
@@ -1733,20 +1831,9 @@ fn recordInstructionUses(
             // (callee param convention `.owned`) or by
             // `rewriteOwnedConsumeBuiltinSites` (call_builtin name
             // matches `ownedMutatingBuiltinSlot`), the share is *not*
-            // a borrow position — it becomes an ownership transfer.
-            // Tag the source's use as `owned_consume`, which lets
-            // `shouldMoveIntoOwnedConsume` (below) lower the upstream
-            // `.local_get` as `.move_value` instead of the
-            // conservative `.copy_value`. Without the move, the
-            // copy's retain bumps refcount to 2 BEFORE the runtime
-            // rc-1 fast path can fire, defeating the dense-Map
-            // optimisation entirely.
-            const is_consume_share = consume_share_dests.contains(sv.dest);
-            if (is_consume_share) {
-                try summary.recordOwnedConsumeUse(allocator, sv.source);
-            } else {
-                try summary.recordUse(allocator, sv.source, true);
-            }
+            // a borrow position — it becomes an ownership transfer,
+            // which the source must have a reference for.
+            try summary.recordUse(allocator, sv.source, !consume_share_dests.contains(sv.dest));
         },
         .local_get => |lg| {
             // Chained alias — propagate the borrow signal.
@@ -1773,29 +1860,21 @@ fn recordInstructionUses(
             try summary.recordUse(allocator, ls.value, false);
         },
         .ret => |r| {
-            if (r.value) |v| try summary.recordResultTransferUse(allocator, v);
+            if (r.value) |v| try summary.recordUse(allocator, v, false);
         },
         .cond_return => |cr| {
             try summary.recordUse(allocator, cr.condition, false);
-            if (cr.value) |v| try summary.recordResultTransferUse(allocator, v);
+            if (cr.value) |v| try summary.recordUse(allocator, v, false);
         },
-        // Phase E.10 — aggregate-store positions are special "consume"
-        // positions, NOT ordinary non-borrow uses. The classifier needs
-        // to recognise these so it can emit `.move_value` (instead of
-        // the conservative `.copy_value`) when a `.local_get`'s dest's
-        // only use lands in one of these slots. Map IS ARC-managed and
-        // its `Map.put` substrate retains stored children correctly,
-        // so `.map_init` is excluded from this consume-position set —
-        // its operands continue to be ordinary non-borrow uses.
         .tuple_init => |ti| {
-            for (ti.elements) |elem| try summary.recordAggregateStoreUse(allocator, elem);
+            for (ti.elements) |elem| try summary.recordUse(allocator, elem, false);
         },
         .list_init => |li| {
-            for (li.elements) |elem| try summary.recordAggregateStoreUse(allocator, elem);
+            for (li.elements) |elem| try summary.recordUse(allocator, elem, false);
         },
         .list_cons => |lc| {
-            try summary.recordAggregateStoreUse(allocator, lc.head);
-            try summary.recordAggregateStoreUse(allocator, lc.tail);
+            try summary.recordUse(allocator, lc.head, false);
+            try summary.recordUse(allocator, lc.tail, false);
         },
         .map_init => |mi| {
             for (mi.entries) |entry| {
@@ -1816,19 +1895,17 @@ fn recordInstructionUses(
             }
         },
         .struct_init => |si| {
-            for (si.fields) |field| try summary.recordAggregateStoreUse(allocator, field.value);
+            for (si.fields) |field| try summary.recordUse(allocator, field.value, false);
         },
         .union_init => |ui| {
-            try summary.recordAggregateStoreUse(allocator, ui.value);
+            try summary.recordUse(allocator, ui.value, false);
         },
         .box_as_protocol => |bx| {
-            // The inner value is stored into the box's heap slot — an
-            // aggregate-store position. The box claims ownership at
-            // construction (the matching release runs through the
-            // vtable's synthetic `__drop__` slot when the box dies),
-            // so the source's `.local_get` can lower as `.move_value`
-            // when the source's only remaining use is this box site.
-            try summary.recordAggregateStoreUse(allocator, bx.value);
+            // The inner value is stored into the box's heap slot. The
+            // box claims ownership at construction (the matching
+            // release runs through the vtable's synthetic `__drop__`
+            // slot when the box dies).
+            try summary.recordUse(allocator, bx.value, false);
         },
         .protocol_dispatch => |pd| {
             // Dispatch reads the receiver and each non-receiver arg.
@@ -1836,16 +1913,8 @@ fn recordInstructionUses(
             // the box stays with the surrounding scope whose scope-exit
             // drop pairs against the construction. A method with a
             // CONSUMING (`unique`) receiver takes the box's ownership
-            // into the dispatch: record the receiver as an
-            // aggregate-store (consuming) use so a last-use read lowers
-            // `.move_value` and a still-live source goes through the
-            // clone-on-share copy path (mirroring `box_as_protocol`'s
-            // source treatment).
-            if (pd.receiver_consuming) {
-                try summary.recordAggregateStoreUse(allocator, pd.receiver);
-            } else {
-                try summary.recordUse(allocator, pd.receiver, false);
-            }
+            // into the dispatch.
+            try summary.recordUse(allocator, pd.receiver, false);
             for (pd.args) |arg| try summary.recordUse(allocator, arg, false);
         },
         .protocol_box_unbox => |bu| {
@@ -1885,11 +1954,14 @@ fn recordInstructionUses(
             try summary.recordUse(allocator, bo.rhs, false);
         },
         .unary_op => |uo| try summary.recordUse(allocator, uo.operand, false),
-        .call_direct => |cd| {
-            for (cd.args) |arg| try summary.recordUse(allocator, arg, false);
-        },
-        .call_named => |cn| {
-            for (cn.args) |arg| try summary.recordUse(allocator, arg, false);
+        .call_direct, .call_named, .try_call_named => {
+            const conventions: []const ir.ParamConvention = if (callee_conventions) |index|
+                lookupCalleeConventionsForCall(index, instr) orelse &.{}
+            else
+                &.{};
+            for (callArgs(instr.*).?, 0..) |arg, slot| {
+                try summary.recordUse(allocator, arg, slot < conventions.len and conventions[slot] == .borrowed);
+            }
         },
         .call_closure => |cc| {
             try summary.recordUse(allocator, cc.callee, false);
@@ -1902,14 +1974,7 @@ fn recordInstructionUses(
             for (cb.args) |arg| try summary.recordUse(allocator, arg, false);
         },
         .tail_call => |tc| {
-            // Phase E.8: tail-call args are recorded specially so
-            // the classifier can detect dests whose ONLY use is
-            // here and emit `.move_value` (no retain) for the
-            // matching `.local_get`.
             for (tc.args) |arg| try summary.recordTailCallArgUse(allocator, arg);
-        },
-        .try_call_named => |tcn| {
-            for (tcn.args) |arg| try summary.recordUse(allocator, arg, false);
         },
         .error_catch => |ec| {
             try summary.recordUse(allocator, ec.source, false);
@@ -1959,7 +2024,7 @@ fn recordInstructionUses(
         .phi => |p| {
             for (p.sources) |src| try summary.recordUse(allocator, src.value, false);
         },
-        .case_break => |cb| if (cb.value) |v| try summary.recordResultTransferUse(allocator, v),
+        .case_break => |cb| if (cb.value) |v| try summary.recordUse(allocator, v, false),
         .bin_len_check => |blc| try summary.recordUse(allocator, blc.scrutinee, false),
         .bin_read_int => |bri| try summary.recordUse(allocator, bri.source, false),
         .bin_read_float => |brf| try summary.recordUse(allocator, brf.source, false),
@@ -2035,239 +2100,6 @@ fn shouldBorrow(
     return counts.borrow_use_count == counts.total_use_count;
 }
 
-/// Phase E.8: decide whether a `.local_get{dest, source}` should
-/// be lowered as `.move_value` instead of `.copy_value`. Returns
-/// `true` when ALL of these hold:
-///
-///   * dest is ARC-managed (`.owned` in `local_ownership`).
-///   * dest's only use is a `tail_call` argument
-///     (`tail_call_arg_use_count == total_use_count == 1`).
-///   * source is at LAST-USE at this `.local_get`
-///     (path-sensitive: `ownership.isLastUseAt(source, local_get_id)`).
-///
-/// Under these preconditions the move is safe:
-///   * Source owns +1; the move transfers that ownership to dest
-///     without bumping the refcount. Source becomes dead at the
-///     move site (arc_liveness's forward dataflow already clears
-///     source's bit on `.move_value`, so no scope-exit drop fires).
-///   * Dest's owned +1 enters the tail_call arg slot. The
-///     tail_call's existing arg-handling already excludes arg
-///     locals from scope-exit drops (the callee inherits
-///     ownership through the tail jump).
-///   * The callee's borrowing parameter convention does not
-///     decrement the cell. Net per-iteration retain delta is 0.
-///
-/// Path-sensitive last-use: a flat `source_counts.total_use_count == 1`
-/// check would over-reject when the source has earlier reads that
-/// are themselves last-uses on their own paths (e.g., a `borrow_value`
-/// used as a share-source for an intermediate call). Those earlier
-/// reads do not extend the source's live range past this `local_get`
-/// when the live-set dataflow has already cleared the source's bit
-/// before this point. Mirrors the path-sensitive refinement applied
-/// to `shouldMoveIntoOwnedConsume` (Phase 1.4) and
-/// `shouldMoveIntoAggregate`.
-///
-/// Without this discrimination, the conservative `.copy_value`
-/// emits a retain on source's cell that has no matching release
-/// (the post-call release was elided as a tail-call arg cleanup
-/// by the rewriter — see Phase E.6 / E.8 orphan-share fix). The
-/// missing release accumulates +1 per iteration, producing the
-/// exact pool-leak signature observed in Phase F's retry-3.
-///
-/// The spectral-norm cascade: `iterate`'s tail call to itself
-/// passes a destructured `v_after` (slot 1). Without path-sensitive
-/// last-use, the source's earlier read as a `borrow_value` for the
-/// previous `ata_times_u` call's share argument blocks the move,
-/// the classifier emits `copy_value` (refcount bumps to 2), and
-/// the dataflow downgrades the resulting dest to non-unique. The
-/// interprocedural fixpoint then cascades that demotion through
-/// `ata_times_u → at_times_u → List.set`, defeating 50% of the
-/// `List.set` calls' fast-path uniqueness rewrite.
-fn shouldMove(
-    function: *const ir.Function,
-    summary: *const UseSummary,
-    ownership: *const arc_liveness.ArcOwnership,
-    dest: ir.LocalId,
-    source: ir.LocalId,
-    local_get_id: arc_liveness.InstructionId,
-) bool {
-    // Dest must be ARC-managed; trivial dests get no ARC ops at all
-    // and the move/copy distinction is moot.
-    if (dest >= function.local_ownership.len) return false;
-    if (function.local_ownership[dest] != .owned) return false;
-    // Source must be ARC-managed too (a trivial source can't
-    // transfer +1 ownership; nothing to move).
-    if (source >= function.local_ownership.len) return false;
-    if (function.local_ownership[source] != .owned) return false;
-
-    const dest_counts = summary.get(dest);
-    if (dest_counts.total_use_count != 1) return false;
-    if (dest_counts.tail_call_arg_use_count != 1) return false;
-
-    // Path-sensitive last-use: the source must be dead immediately
-    // after this read on the local_get's execution path. Multiple
-    // last-use sites per source (one per branch of an if/case where
-    // the binding is read in every arm) all satisfy this predicate
-    // independently, mirroring the live-set dataflow's per-arm
-    // answer. A flat `source.total_use_count == 1` would over-reject
-    // when the source has earlier reads (e.g., a `borrow_value`)
-    // whose own last-use site lies before this local_get.
-    //
-    // Fallback to the flat `total_use_count == 1` check when the
-    // analyzer has no `last_use_sites` populated (typical of unit
-    // tests with hand-rolled IR). The flat check is sound but
-    // strictly weaker; production code paths always provide a
-    // populated ownership table.
-    if (ownership.last_use_sites.count() == 0) {
-        const source_counts = summary.get(source);
-        return source_counts.total_use_count == 1;
-    }
-    return ownership.isLastUseAt(source, local_get_id);
-}
-
-/// Phase E.10: decide whether a `.local_get{dest, source}` should
-/// be lowered as `.move_value` instead of `.copy_value` because
-/// dest's only use is an aggregate-store operand position. Returns
-/// `true` when ALL of these hold:
-///
-///   * dest is ARC-managed (`.owned` in `local_ownership`).
-///   * dest's only use is an aggregate-init operand
-///     (`aggregate_store_use_count == total_use_count == 1`).
-///   * source is ARC-managed and its only use is this `.local_get`
-///     (`source.total_use_count == 1`). With more than one use, the
-///     source's other use sites still need the cell alive, so the
-///     classifier must fall back to `.copy_value` to keep both
-///     owner aliases viable.
-///
-/// Aggregate-init slots (`list_cons.head/tail`, `list_init.elements`,
-/// `tuple_init.elements`, `struct_init.field.value`, `union_init.value`)
-/// are non-ARC bump-allocated cells. They never retain stored elements
-/// and they are never freed via the ARC runtime, so the only way to
-/// keep the stored cell alive is to suppress the scope-exit destroy on
-/// the alias that fed the operand. `.move_value` (paired with the
-/// matching liveness rule in `arc_liveness.applyOwnsEffect`) achieves
-/// this: source's owns bit clears at the move, dest's owns bit clears
-/// at the aggregate-init, and the cell's existing `+1` from its
-/// producer (the `.map_init` / call-result that originally created the
-/// owner) becomes the durable refcount the aggregate's stored pointer
-/// rides on.
-///
-/// Note on Map: `.map_init` is intentionally NOT in this consume-
-/// position set. Map cells are themselves ARC-managed and `Map.put`
-/// retains its inserted value (Phase 6 substrate). A `.local_get`
-/// flowing into `.map_init.entry.value` therefore continues to
-/// classify as `.copy_value` — the Map runtime's retain handles the
-/// stored cell's lifetime, so the conservative copy is correct.
-/// Phase 4 (dense Map): decide whether a `.local_get{dest, source}`
-/// should be lowered as `.move_value` because dest's only use is
-/// feeding a `share_value` whose receiving call has owned-consume
-/// semantics (callee param convention is `.owned` OR callee is an
-/// owned-mutating call_builtin like `Map.put`). Returns `true` when:
-///
-///   * dest is ARC-managed (`.owned` in `local_ownership`).
-///   * source is ARC-managed (`.owned`) too.
-///   * dest's only use is an owned-consume share
-///     (`owned_consume_use_count == total_use_count == 1`).
-///   * source is at last-use at this `.local_get` along the local_get's
-///     execution path. Path-sensitive — the flat
-///     `total_use_count == 1` check would over-reject when the source
-///     is a binding read in every arm of an `if_expr` / `case_block`
-///     (each arm reads the binding once; total flat count is N, but
-///     along any one execution path it's 1). The path-sensitive
-///     `ArcOwnership.isLastUseAt` predicate answers exactly the
-///     question we need: "is the source dead immediately after this
-///     local_get on this execution path?"
-///
-/// Mirrors `shouldMoveIntoAggregate` but for the owned-consume share-
-/// value position. Without this rule the classifier picks
-/// `.copy_value` plus a retain at every working-dictionary `Map.put`
-/// chain step, the runtime sees refcount >= 2, and the rc-1 fast
-/// path never fires — turning every put into a full buffer copy and
-/// regressing k-nucleotide back into the multi-minute regime.
-///
-/// Phase 1.4 path-sensitive refinement: with the flat use-counter,
-/// an `if_expr` like
-///
-///     if cond { cleared } else { count_kmers_loop(..., cleared) }
-///
-/// records `total_use_count == 2` for the `cleared` binding (one read
-/// per arm), so the conservative `.copy_value` fired in the else
-/// arm even though `cleared` is at last-use along that path. The copy
-/// retains the cell to refcount 2, demoting the receiver's uniqueness
-/// uniqueness on entry to `count_kmers_loop`, which cascades to demote
-/// every owned-consume site reachable through the call. Replacing the
-/// flat source-count check with `ArcOwnership.isLastUseAt` recognises
-/// that `cleared`'s read in the else arm IS its last use on that
-/// path, allowing the move and preserving the chain of unique-on-entry
-/// guarantees through the recursion.
-fn shouldMoveIntoOwnedConsume(
-    function: *const ir.Function,
-    summary: *const UseSummary,
-    ownership: *const arc_liveness.ArcOwnership,
-    dest: ir.LocalId,
-    source: ir.LocalId,
-    local_get_id: arc_liveness.InstructionId,
-) bool {
-    if (dest >= function.local_ownership.len) return false;
-    if (function.local_ownership[dest] != .owned) return false;
-    if (source >= function.local_ownership.len) return false;
-    if (function.local_ownership[source] != .owned) return false;
-
-    const dest_counts = summary.get(dest);
-    if (dest_counts.total_use_count != 1) return false;
-    if (dest_counts.owned_consume_use_count != 1) return false;
-
-    // Path-sensitive: the source must be at last-use here. The
-    // `local_get` instruction's id keys into `last_use_sites`; a hit
-    // means the source is dead immediately after this read on the
-    // local_get's execution path. Multiple last-use sites per source
-    // (one per branch of an if/case where the binding is read in
-    // every arm) all satisfy this predicate independently, mirroring
-    // the live-set dataflow's per-arm answer.
-    if (!ownership.isLastUseAt(source, local_get_id)) return false;
-
-    return true;
-}
-
-fn shouldMoveIntoAggregate(
-    function: *const ir.Function,
-    summary: *const UseSummary,
-    ownership: *const arc_liveness.ArcOwnership,
-    dest: ir.LocalId,
-    source: ir.LocalId,
-    local_get_id: arc_liveness.InstructionId,
-) bool {
-    if (dest >= function.local_ownership.len) return false;
-    if (function.local_ownership[dest] != .owned) return false;
-    if (source >= function.local_ownership.len) return false;
-    if (function.local_ownership[source] != .owned) return false;
-
-    const dest_counts = summary.get(dest);
-    if (dest_counts.total_use_count != 1) return false;
-    if (dest_counts.aggregate_store_use_count != 1) return false;
-
-    // Phase 2.2 — path-sensitive last-use check on the source (same
-    // as `shouldMoveIntoOwnedConsume`'s Phase 1.4 refinement). The
-    // flat `total_use_count == 1` over-rejects when the source is a
-    // binding read in every arm of an `if_expr` / `case_block` (each
-    // arm reads the binding once; total flat count is N, but along
-    // any one execution path it's 1). The path-sensitive predicate
-    // matches the same correctness criterion already used by the
-    // owned-consume path: source is dead immediately after this read
-    // along the local_get's execution path.
-    //
-    // Fallback to the flat `total_use_count == 1` check when the
-    // analyzer has no `last_use_sites` populated (typical of unit
-    // tests with hand-rolled IR). The flat check is sound but
-    // strictly weaker; production code paths always provide a
-    // populated ownership table.
-    if (ownership.last_use_sites.count() == 0) {
-        const source_counts = summary.get(source);
-        return source_counts.total_use_count == 1;
-    }
-    return ownership.isLastUseAt(source, local_get_id);
-}
-
 fn aliasChainFeedsMoveSource(
     summary: *const UseSummary,
     local: ir.LocalId,
@@ -2283,90 +2115,13 @@ fn aliasChainFeedsMoveSource(
     return aliasChainFeedsMoveSource(summary, next, depth + 1);
 }
 
-fn shouldMoveIntoMoveSource(
-    function: *const ir.Function,
-    summary: *const UseSummary,
-    ownership: *const arc_liveness.ArcOwnership,
-    dest: ir.LocalId,
-    source: ir.LocalId,
-    local_get_id: arc_liveness.InstructionId,
-) bool {
-    if (dest >= function.local_ownership.len) return false;
-    if (function.local_ownership[dest] != .owned) return false;
-    if (source >= function.local_ownership.len) return false;
-    if (function.local_ownership[source] != .owned) return false;
-
-    const dest_counts = summary.get(dest);
-    if (dest_counts.total_use_count != 1) return false;
-    if (dest_counts.move_source_use_count != 1) return false;
-
-    if (ownership.last_use_sites.count() == 0) {
-        const source_counts = summary.get(source);
-        return source_counts.total_use_count == 1;
-    }
-    return ownership.isLastUseAt(source, local_get_id);
-}
-
-fn shouldMoveIntoResultTransfer(
-    function: *const ir.Function,
-    summary: *const UseSummary,
-    ownership: *const arc_liveness.ArcOwnership,
-    dest: ir.LocalId,
-    source: ir.LocalId,
-    local_get_id: arc_liveness.InstructionId,
-) bool {
-    if (dest >= function.local_ownership.len) return false;
-    if (function.local_ownership[dest] != .owned) return false;
-    if (source >= function.local_ownership.len) return false;
-    if (function.local_ownership[source] != .owned) return false;
-
-    const dest_counts = summary.get(dest);
-    if (dest_counts.total_use_count != 1) return false;
-    if (dest_counts.result_transfer_use_count != 1) return false;
-
-    if (ownership.last_use_sites.count() == 0) {
-        const source_counts = summary.get(source);
-        return source_counts.total_use_count == 1;
-    }
-    return ownership.isLastUseAt(source, local_get_id);
-}
-
-fn shouldMoveThroughOwnedAlias(
-    function: *const ir.Function,
-    summary: *const UseSummary,
-    ownership: *const arc_liveness.ArcOwnership,
-    dest: ir.LocalId,
-    source: ir.LocalId,
-    local_get_id: arc_liveness.InstructionId,
-) bool {
-    if (dest >= function.local_ownership.len) return false;
-    if (function.local_ownership[dest] != .owned) return false;
-    if (source >= function.local_ownership.len) return false;
-    if (function.local_ownership[source] != .owned) return false;
-
-    const dest_counts = summary.get(dest);
-    if (dest_counts.total_use_count != 1) return false;
-    if (dest_counts.alias_use_count != 1) return false;
-    if (!aliasChainFeedsMoveSource(summary, dest, 0)) return false;
-
-    if (ownership.last_use_sites.count() == 0) {
-        const source_counts = summary.get(source);
-        return source_counts.total_use_count == 1;
-    }
-    return ownership.isLastUseAt(source, local_get_id);
-}
-
 const StreamRewriter = struct {
     allocator: std.mem.Allocator,
     function: *ir.Function,
     use_summary: *const UseSummary,
-    /// Live-set side table. Used by `shouldMoveIntoOwnedConsume` to
-    /// answer the path-sensitive "is the source at last-use here?"
-    /// question via `ArcOwnership.isLastUseAt`. Without this signal,
-    /// the flat `total_use_count == 1` predicate over-counts uses
-    /// across mutually-exclusive arms (e.g., a binding read in every
-    /// arm of an `if_expr`), forcing the conservative `.copy_value`
-    /// path and defeating uniqueness at every owned-consume site downstream.
+    /// Names that get a reference of their own in any case.
+    owning_names: *const arc_liveness.ArcLocalSet,
+    /// Says who owns a value and where it is read for the last time.
     ownership: *const arc_liveness.ArcOwnership,
     /// Side tables for `shouldBorrowThroughSelfTailArg` — locals that
     /// are borrowed parameters, and locals consumed as self-tail-call
@@ -2377,6 +2132,39 @@ const StreamRewriter = struct {
     /// `ownership.last_use_sites` use the same id space the analyzer
     /// recorded.
     next_id: arc_liveness.InstructionId = 0,
+
+    fn onlyLooks(self: *const StreamRewriter, name: ir.LocalId) bool {
+        return !self.owning_names.contains(name) and shouldBorrow(self.function, self.use_summary, name);
+    }
+
+    /// Whether the value of `local` is one that is counted. A nil that goes where
+    /// a list may be is none, though the place is one for lists.
+    fn mayHaveReferences(self: *const StreamRewriter, local: ir.LocalId) bool {
+        const classes = self.function.local_ownership;
+        return local >= classes.len or classes[local] != .trivial;
+    }
+
+    /// Whose reference the new name `dest` for the value of `source` takes over:
+    /// that of the local which has the value, where the function owns the value
+    /// and reads it under no other name behind the instruction `id`. Null if
+    /// `dest` needs a reference of its own.
+    fn ownerThatHandsOver(
+        self: *const StreamRewriter,
+        dest: ir.LocalId,
+        source: ir.LocalId,
+        id: arc_liveness.InstructionId,
+    ) ?ir.LocalId {
+        const classes = self.function.local_ownership;
+        if (dest >= classes.len or classes[dest] != .owned) return null;
+        const owner = self.ownership.owners_of_names.get(source) orelse source;
+        if (owner >= classes.len or classes[owner] != .owned) return null;
+        // A table that a unit test made by hand knows no last uses.
+        const is_read_later = if (self.ownership.last_use_sites.count() == 0)
+            self.use_summary.get(source).total_use_count != 1
+        else
+            !self.ownership.isLastUseAt(source, id);
+        return if (is_read_later) null else owner;
+    }
 
     /// Rewrite one instruction stream. Returns `null` when no
     /// rewriting was needed. Otherwise returns a freshly-allocated
@@ -2427,19 +2215,9 @@ const StreamRewriter = struct {
             switch (effective) {
                 .local_get => |lg| {
                     any_change = true;
-                    if (shouldMoveIntoMoveSource(self.function, self.use_summary, self.ownership, lg.dest, lg.source, local_get_id)) {
-                        try new_instrs.append(self.allocator, .{
-                            .move_value = .{ .dest = lg.dest, .source = lg.source },
-                        });
-                    } else if (shouldMoveIntoResultTransfer(self.function, self.use_summary, self.ownership, lg.dest, lg.source, local_get_id)) {
-                        try new_instrs.append(self.allocator, .{
-                            .move_value = .{ .dest = lg.dest, .source = lg.source },
-                        });
-                    } else if (shouldMoveThroughOwnedAlias(self.function, self.use_summary, self.ownership, lg.dest, lg.source, local_get_id)) {
-                        try new_instrs.append(self.allocator, .{
-                            .move_value = .{ .dest = lg.dest, .source = lg.source },
-                        });
-                    } else if (shouldBorrow(self.function, self.use_summary, lg.dest)) {
+                    if (self.onlyLooks(lg.dest) or !self.mayHaveReferences(lg.source) or
+                        shouldBorrowThroughSelfTailArg(self.use_summary, self.self_tail_info, lg.dest, lg.source))
+                    {
                         try new_instrs.append(self.allocator, .{
                             .borrow_value = .{ .dest = lg.dest, .source = lg.source },
                         });
@@ -2453,76 +2231,10 @@ const StreamRewriter = struct {
                         {
                             self.function.local_ownership[lg.dest] = .borrowed;
                         }
-                    } else if (shouldMove(self.function, self.use_summary, self.ownership, lg.dest, lg.source, local_get_id)) {
-                        // Phase E.8 + Phase 1.4 path-sensitive refinement:
-                        // dest's only use is a tail_call arg AND
-                        // source is at last-use here. Emit
-                        // `.move_value` to transfer ownership without
-                        // a retain. The arc_liveness forward dataflow
-                        // on `.move_value` clears source's owned bit
-                        // and sets dest's, so no scope-exit release
-                        // fires for source; the tail_call arg-set
-                        // handling already suppresses the destroy on
-                        // dest.
+                    } else if (self.ownerThatHandsOver(lg.dest, lg.source, local_get_id)) |owner| {
                         try new_instrs.append(self.allocator, .{
-                            .move_value = .{ .dest = lg.dest, .source = lg.source },
+                            .move_value = .{ .dest = lg.dest, .source = owner },
                         });
-                    } else if (shouldMoveIntoAggregate(self.function, self.use_summary, self.ownership, lg.dest, lg.source, local_get_id)) {
-                        // Phase E.10: dest's only use is an aggregate-
-                        // init operand AND source's only use is this
-                        // read. Aggregate-init operand positions are
-                        // consume sites (mirroring `tail_call`): the
-                        // bump-allocated cell takes implicit ownership
-                        // of the stored value. Emit `.move_value` so
-                        // the source's owns bit transfers cleanly to
-                        // dest, and rely on the matching liveness
-                        // rule in `arc_liveness.applyOwnsEffect` to
-                        // clear dest's owns bit at the aggregate-init
-                        // (so neither owner alias's scope-exit destroy
-                        // fires on the cell whose live pointer the
-                        // aggregate now holds).
-                        try new_instrs.append(self.allocator, .{
-                            .move_value = .{ .dest = lg.dest, .source = lg.source },
-                        });
-                    } else if (shouldMoveIntoOwnedConsume(self.function, self.use_summary, self.ownership, lg.dest, lg.source, local_get_id)) {
-                        // Phase 4 (dense Map): dest's only use feeds an
-                        // owned-mutating call site (call_named/call_direct
-                        // with `.owned`-promoted convention via
-                        // `arc_param_convention.inferConventions`, OR
-                        // call_builtin matching `ownedMutatingBuiltinSlot`).
-                        // The downstream rewrite passes
-                        // (`rewriteOwnedConsumeSites` /
-                        // `rewriteOwnedConsumeBuiltinSites`) turn the
-                        // share_value into a `move_value` and drop the
-                        // post-call release. Lowering the local_get as
-                        // `.move_value` here means the source's `+1`
-                        // flows through unchanged: source -> dest ->
-                        // (rewritten move into call arg) -> callee
-                        // consumes. Without this rule we emit
-                        // `.copy_value` plus a retain and the runtime
-                        // sees refcount >= 2 at the call, missing the
-                        // rc-1 fast path.
-                        try new_instrs.append(self.allocator, .{
-                            .move_value = .{ .dest = lg.dest, .source = lg.source },
-                        });
-                    } else if (shouldBorrowThroughSelfTailArg(self.use_summary, self.self_tail_info, lg.dest, lg.source)) {
-                        // Borrow-through: a `.borrowed` parameter passed
-                        // to the function's own tail call in a
-                        // `.borrowed` slot. The fallback `copy_value` +
-                        // persistent retain has no balancing release
-                        // (terminator; callee never drops borrowed
-                        // params) and leaks one reference per
-                        // tail-recursion back-edge. The borrow is safe:
-                        // the object's owner lives in a non-tail
-                        // ancestor frame that spans the whole chain.
-                        try new_instrs.append(self.allocator, .{
-                            .borrow_value = .{ .dest = lg.dest, .source = lg.source },
-                        });
-                        if (lg.dest < self.function.local_ownership.len and
-                            self.function.local_ownership[lg.dest] == .owned)
-                        {
-                            self.function.local_ownership[lg.dest] = .borrowed;
-                        }
                     } else {
                         try new_instrs.append(self.allocator, .{
                             .copy_value = .{ .dest = lg.dest, .source = lg.source },
@@ -2559,7 +2271,7 @@ const StreamRewriter = struct {
                     }
                 },
                 .borrow_value => |bv| {
-                    if (shouldBorrow(self.function, self.use_summary, bv.dest) or
+                    if (self.onlyLooks(bv.dest) or
                         shouldBorrowThroughSelfTailArg(self.use_summary, self.self_tail_info, bv.dest, bv.source))
                     {
                         try new_instrs.append(self.allocator, effective);
@@ -2576,21 +2288,9 @@ const StreamRewriter = struct {
                         {
                             self.function.local_ownership[bv.dest] = .owned;
                         }
-                        if (shouldMove(self.function, self.use_summary, self.ownership, bv.dest, bv.source, local_get_id)) {
+                        if (self.ownerThatHandsOver(bv.dest, bv.source, local_get_id)) |owner| {
                             try new_instrs.append(self.allocator, .{
-                                .move_value = .{ .dest = bv.dest, .source = bv.source },
-                            });
-                        } else if (shouldMoveIntoResultTransfer(self.function, self.use_summary, self.ownership, bv.dest, bv.source, local_get_id)) {
-                            try new_instrs.append(self.allocator, .{
-                                .move_value = .{ .dest = bv.dest, .source = bv.source },
-                            });
-                        } else if (shouldMoveIntoAggregate(self.function, self.use_summary, self.ownership, bv.dest, bv.source, local_get_id)) {
-                            try new_instrs.append(self.allocator, .{
-                                .move_value = .{ .dest = bv.dest, .source = bv.source },
-                            });
-                        } else if (shouldMoveIntoOwnedConsume(self.function, self.use_summary, self.ownership, bv.dest, bv.source, local_get_id)) {
-                            try new_instrs.append(self.allocator, .{
-                                .move_value = .{ .dest = bv.dest, .source = bv.source },
+                                .move_value = .{ .dest = bv.dest, .source = owner },
                             });
                         } else {
                             try new_instrs.append(self.allocator, .{
@@ -2705,24 +2405,21 @@ const StreamRewriter = struct {
 // fails to participate in the convention.
 
 /// Rewrite consume sites for callees whose parameter convention has
-/// been promoted to `.owned`. Looks up callee conventions via the
-/// program-wide name/id index built from `program.functions`.
+/// been promoted to `.owned`. Looks up callee conventions in
+/// `conventions`, the index of the whole program.
 pub fn rewriteOwnedConsumeSites(
     allocator: std.mem.Allocator,
     function: *ir.Function,
-    program: *const ir.Program,
+    conventions: *const ConventionIndex,
     fn_ownership: *const arc_liveness.ArcOwnership,
 ) !void {
     // The move-vs-copy decision below is keyed by InstructionId, so this
     // pass must receive ownership computed for the current IR shape.
     arc_liveness.assertConsumerWalkMatches(fn_ownership, try arc_liveness.countInstructionRecords(allocator, function));
 
-    var index = try ConventionIndex.build(allocator, program);
-    defer index.deinit();
-
     var rewriter = ConsumeSiteRewriter{
         .allocator = allocator,
-        .index = &index,
+        .index = conventions,
         .function = function,
         .ownership = fn_ownership,
     };
@@ -2741,21 +2438,25 @@ pub fn rewriteOwnedConsumeSites(
 /// Index from function name (and FunctionId) to that function's
 /// param_conventions slice. The index is read-only; entries point
 /// directly into the program's IR.
-const ConventionIndex = struct {
+///
+/// It has an entry for every function of the program, so a pass makes one
+/// for all the functions that it walks.
+pub const ConventionIndex = struct {
     by_name: std.StringHashMapUnmanaged([]const ir.ParamConvention),
     by_id: std.AutoHashMapUnmanaged(ir.FunctionId, []const ir.ParamConvention),
     allocator: std.mem.Allocator,
 
-    fn build(
+    pub fn build(
         allocator: std.mem.Allocator,
         program: *const ir.Program,
-    ) !ConventionIndex {
+    ) error{OutOfMemory}!ConventionIndex {
         var idx = ConventionIndex{
             .by_name = .empty,
             .by_id = .empty,
             .allocator = allocator,
         };
-        for (program.functions) |func| {
+        var callees = program.callees();
+        while (callees.next()) |func| {
             try idx.by_name.put(allocator, func.name, func.param_conventions);
             // The local_name index is best-effort: collisions favour
             // the first registration. Fall back to `by_id` lookups
@@ -2771,7 +2472,7 @@ const ConventionIndex = struct {
         return idx;
     }
 
-    fn deinit(self: *ConventionIndex) void {
+    pub fn deinit(self: *ConventionIndex) void {
         self.by_name.deinit(self.allocator);
         self.by_id.deinit(self.allocator);
     }
@@ -2880,25 +2581,14 @@ const ConsumeSiteRewriter = struct {
         defer rewrite_share_to_cow.deinit(self.allocator);
         var drop_release: std.AutoHashMapUnmanaged(usize, void) = .empty;
         defer drop_release.deinit(self.allocator);
-        // A fresh `box_as_protocol` temporary passed DIRECTLY into an
-        // `.owned` slot (no `share_value` in between — the IR builder
-        // materializes existential boxes per call site, so the box local
-        // has exactly this one use). The box is a caller-owned `+1`, so
-        // V7's discipline is satisfied by moving it into the slot:
+        // A call gets a protocol value as it is, without a `share_value`. V7
+        // asks for a move all the same: of the value itself, or of a second
+        // reference to it if the caller only borrows it or reads it again.
         //
-        //     box_as_protocol{box <- value}
-        //     move_value{moved <- box}          # inserted
+        //     move_value{moved <- value}        # inserted
         //     call_x(..., moved, ...)           # arg slot rewired
-        //
-        // Without this, the arg producer classifies as `none` and the
-        // pre-drop verifier rejects the call site (the EnumTest
-        // `Enum.sum(1..10)` shape: boxed `Enumerable` into a promoted
-        // `.owned` receiver — a caller shape the FU-13/FU-38 share
-        // rewrites never see because no share exists).
-        var insert_move_after_box: std.AutoHashMapUnmanaged(usize, BoxedOwnedArgMove) = .empty;
-        defer insert_move_after_box.deinit(self.allocator);
-        var boxed_owned_slot_rewrites: std.ArrayListUnmanaged(BoxedOwnedSlotRewrite) = .empty;
-        defer boxed_owned_slot_rewrites.deinit(self.allocator);
+        var direct_arguments: std.ArrayListUnmanaged(DirectOwnedArgument) = .empty;
+        defer direct_arguments.deinit(self.allocator);
 
         var i: usize = 0;
         while (i < stream.len) : (i += 1) {
@@ -2917,27 +2607,10 @@ const ConsumeSiteRewriter = struct {
                 // — share_values are emitted strictly before the
                 // call.
                 var j: usize = i;
-                while (j > 0) {
+                const is_prepared = while (j > 0) {
                     j -= 1;
                     const prev = rebuilt_children.items[j] orelse stream[j];
-                    if (prev == .box_as_protocol and prev.box_as_protocol.dest == arg_local) {
-                        // Fresh existential box (see the table doc
-                        // above): transfer its `+1` into the slot via
-                        // an explicit move.
-                        const moved_local = try self.allocOwnedLocal();
-                        try propagateProtocolBoxLocal(self.allocator, self.function, moved_local, arg_local);
-                        try insert_move_after_box.put(self.allocator, j, .{
-                            .moved_local = moved_local,
-                            .source_local = arg_local,
-                        });
-                        try boxed_owned_slot_rewrites.append(self.allocator, .{
-                            .call_index = i,
-                            .slot = slot,
-                            .moved_local = moved_local,
-                        });
-                        any_change = true;
-                        break;
-                    }
+                    if (prev == .move_value and prev.move_value.dest == arg_local) break true;
                     if (prev == .share_value and prev.share_value.dest == arg_local) {
                         // FU-13/FU-38: choose move vs copy-on-write by
                         // BOTH ownership and liveness. A direct move is
@@ -2956,19 +2629,34 @@ const ConsumeSiteRewriter = struct {
                             try rewrite_share_to_cow.put(self.allocator, j, {});
                         }
                         any_change = true;
-                        break;
+                        break true;
                     }
+                } else false;
+                if (!is_prepared) {
+                    try direct_arguments.append(self.allocator, .{
+                        .call_index = i,
+                        .slot = slot,
+                        .source = arg_local,
+                        .moved_local = try self.allocOwnedLocal(),
+                        .goes_over = std.mem.count(ir.LocalId, args, &.{arg_local}) == 1 and
+                            try sourceOwnsForConsumeRewrite(self.allocator, self.function, arg_local) and
+                            self.sourceAtLastUse(arg_local, top_level_ids.items[i]),
+                    });
+                    any_change = true;
+                    continue;
                 }
                 // Walk forward (just past the call) to find the
                 // matching `release{value=arg_local}`. Stop at the
                 // first non-release / non-arc-bookkeeping
                 // instruction — the IrBuilder packs all post-call
-                // releases together, so any other instruction means
-                // the search exhausted.
+                // releases together, behind the unwrap of the result
+                // of a call that can raise, so any other instruction
+                // means the search exhausted.
                 var k: usize = i + 1;
                 while (k < stream.len) : (k += 1) {
                     const peek = rebuilt_children.items[k] orelse stream[k];
                     switch (peek) {
+                        .unwrap_error_union => {},
                         .release => |rel| {
                             if (rel.value == arg_local) {
                                 try drop_release.put(self.allocator, k, {});
@@ -3070,19 +2758,20 @@ const ConsumeSiteRewriter = struct {
                     }
                 }
             } else {
-                // Rewire any `.owned` slots consuming a fresh box
-                // through their inserted move locals (table doc above).
                 var patched = effective;
-                for (boxed_owned_slot_rewrites.items) |rewrite| {
-                    if (rewrite.call_index != idx) continue;
-                    patched = try replaceCallArg(self.allocator, patched, rewrite.slot, rewrite.moved_local);
+                for (direct_arguments.items) |argument| {
+                    if (argument.call_index != idx) continue;
+                    const owner = if (argument.goes_over) argument.source else try self.allocOwnedLocal();
+                    if (!argument.goes_over) {
+                        try appendProtocolBoxAwareCopyValueWithPersistentRetain(self.allocator, self.function, &new_instrs, owner, argument.source);
+                    }
+                    try propagateProtocolBoxLocal(self.allocator, self.function, argument.moved_local, owner);
+                    try new_instrs.append(self.allocator, .{
+                        .move_value = .{ .dest = argument.moved_local, .source = owner },
+                    });
+                    patched = try replaceCallArg(self.allocator, patched, argument.slot, argument.moved_local);
                 }
                 try new_instrs.append(self.allocator, patched);
-            }
-            if (insert_move_after_box.get(idx)) |box_move| {
-                try new_instrs.append(self.allocator, .{
-                    .move_value = .{ .dest = box_move.moved_local, .source = box_move.source_local },
-                });
             }
         }
 
@@ -3169,20 +2858,16 @@ fn callArgs(instr: ir.Instruction) ?[]const ir.LocalId {
     };
 }
 
-/// A pending `move_value` insertion directly after a `box_as_protocol`
-/// whose fresh box feeds an `.owned` call slot (see the rewrite-table
-/// doc in `rewriteStream`).
-const BoxedOwnedArgMove = struct {
-    moved_local: ir.LocalId,
-    source_local: ir.LocalId,
-};
-
-/// A pending call-arg rewire pairing `BoxedOwnedArgMove`'s inserted
-/// move with the consuming call site's slot.
-const BoxedOwnedSlotRewrite = struct {
+/// An argument that stands in an `.owned` slot itself, without a `share_value`
+/// (see `ConsumeSiteRewriter.rewriteStream`).
+const DirectOwnedArgument = struct {
     call_index: usize,
     slot: usize,
+    source: ir.LocalId,
+    /// What stands there instead.
     moved_local: ir.LocalId,
+    /// Whether the reference of `source` goes over, which nothing reads any more.
+    goes_over: bool,
 };
 
 /// Rebuild a call-shaped instruction with `args[slot]` replaced by
@@ -3786,7 +3471,7 @@ fn sourceOwnsForConsumeRewrite(
 ) error{OutOfMemory}!bool {
     if (try paramIndexForLocal(allocator, function, source)) |index| {
         if (index >= function.param_conventions.len) return false;
-        return function.param_conventions[index] == .owned;
+        return function.param_conventions[index].calleeOwns();
     }
     if (source >= function.local_ownership.len) return false;
     return function.local_ownership[source] == .owned;
@@ -4489,21 +4174,18 @@ fn withRenamedCall(instr: ir.Instruction, new_name: []const u8) ir.Instruction {
 // The verifier is run on the post-rewrite IR; any soundness gap
 // surfaces as a hard build error rather than a runtime UAF.
 
-/// Run the borrowed pass-through elision over `function`. `program`
+/// Run the borrowed pass-through elision over `function`. `conventions`
 /// is consulted to resolve callee `param_conventions` for
 /// `call_named` / `call_direct` / `try_call_named` instructions.
 pub fn elideBorrowedPassThroughShares(
     allocator: std.mem.Allocator,
     function: *ir.Function,
-    program: *const ir.Program,
+    conventions: *const ConventionIndex,
 ) !void {
-    var index = try ConventionIndex.build(allocator, program);
-    defer index.deinit();
-
     var rewriter = BorrowedPassThroughRewriter{
         .allocator = allocator,
         .function = function,
-        .index = &index,
+        .index = conventions,
         .names_arena = std.heap.ArenaAllocator.init(allocator),
     };
     defer rewriter.names_arena.deinit();
@@ -4596,7 +4278,7 @@ const BorrowedPassThroughRewriter = struct {
                         // were already rewritten by
                         // rewriteOwnedConsumeSites; .trivial slots
                         // have non-ARC args (no share emitted at all).
-                        if (conv[slot] != .borrowed) continue;
+                        if (!conv[slot].callerLends()) continue;
                     } else {
                         // No convention info for this slot — skip.
                         continue;
@@ -6427,6 +6109,18 @@ test "arc_ownership: moves through owned local_get chain feeding move_value" {
 // ============================================================
 
 test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value and drops release for owned-convention call slot" {
+    try expectConsumedArgumentForTest(&.{});
+}
+
+test "arc_ownership: a call that can raise takes its argument over like any other" {
+    // The result is unwrapped before the caller's releases (#625).
+    try expectConsumedArgumentForTest(&.{.{ .unwrap_error_union = .{ .dest = 2, .source = 2, .mode = .propagate } }});
+    try expectConsumedArgumentForTest(&.{.{ .unwrap_error_union = .{ .dest = 2, .source = 2, .mode = .route_to_handler } }});
+}
+
+/// Expect that a caller moves its argument into a function that owns it, and
+/// releases it no more. `after_call` stands between the call and the release.
+fn expectConsumedArgumentForTest(after_call: []const ir.Instruction) !void {
     // Build a 2-function program:
     //   * `target_func`: declares a single ARC-managed parameter with
     //     `.owned` convention.
@@ -6466,13 +6160,13 @@ test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value
         .result_convention = .trivial,
     };
 
-    // Caller: const_int %0 ; share_value %1 <- %0 ; call_named "target" args=[%1] dest=%2 ; release %1
+    // Caller: const_int %0 ; share_value %1 <- %0 ; call_named "target" args=[%1] dest=%2 ; `after_call` ; release %1
     // After rewrite: const_int %0 ; move_value %1 <- %0 ; call_named ... args=[%1] dest=%2
     const caller_args = try arena.alloc(ir.LocalId, 1);
     caller_args[0] = 1;
     const caller_arg_modes = try arena.alloc(ir.ValueMode, 1);
     caller_arg_modes[0] = .share;
-    const caller_instrs = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
+    const call = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
         .{ .share_value = .{ .dest = 1, .source = 0 } },
         .{ .call_named = .{
@@ -6481,8 +6175,11 @@ test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value
             .args = caller_args,
             .arg_modes = caller_arg_modes,
         } },
-        .{ .release = .{ .value = 1 } },
-        .{ .ret = .{ .value = null } },
+    };
+    const caller_instrs = try std.mem.concat(arena, ir.Instruction, &.{
+        &call,
+        after_call,
+        &.{ .{ .release = .{ .value = 1 } }, .{ .ret = .{ .value = null } } },
     });
     const caller_blocks = try arena.alloc(ir.Block, 1);
     caller_blocks[0] = .{ .label = 0, .instructions = caller_instrs };
@@ -6521,7 +6218,7 @@ test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value
     var ownership: arc_liveness.ArcOwnership = .{};
     defer ownership.deinit(arena);
     try ownership.last_use_map.put(arena, 0, 1);
-    try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+    try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -6543,6 +6240,69 @@ test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value
     try std.testing.expect(!saw_release_of_1);
     try std.testing.expect(saw_move_dest_1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[1].local_ownership[1]);
+}
+
+test "arc_ownership: a protocol value goes into an owned slot, or a second reference to it" {
+    // A call gets a protocol value as it is, without a `share_value`.
+    for ([_]struct { arguments: []const ir.LocalId, owner: ir.OwnershipClass, is_read_later: bool, goes_over: bool }{
+        .{ .arguments = &.{0}, .owner = .owned, .is_read_later = false, .goes_over = true },
+        .{ .arguments = &.{0}, .owner = .owned, .is_read_later = true, .goes_over = false },
+        .{ .arguments = &.{0}, .owner = .borrowed, .is_read_later = false, .goes_over = false },
+        .{ .arguments = &.{ 0, 0 }, .owner = .owned, .is_read_later = false, .goes_over = false },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const callee_blocks = [_]ir.Block{.{ .label = 0, .instructions = &.{.{ .ret = .{ .value = null } }} }};
+        const caller_blocks = [_]ir.Block{.{ .label = 0, .instructions = try arena.dupe(ir.Instruction, &.{
+            .{ .call_named = .{ .dest = 0, .name = "Probe__make__0", .args = &.{}, .arg_modes = &.{} } },
+            .{ .call_named = .{ .dest = 1, .name = "Probe__take__2", .args = case.arguments, .arg_modes = &.{ .share, .share } } },
+            .{ .ret = .{ .value = null } },
+        }) }};
+        const functions = try arena.alloc(ir.Function, 2);
+        for (functions, [_][]const u8{ "Probe__take__2", "Probe__use__0" }, [_][]const ir.Block{ &callee_blocks, &caller_blocks }, 0..) |*function, name, blocks, id| {
+            function.* = .{
+                .id = @intCast(id),
+                .name = name,
+                .scope_id = 0,
+                .arity = 0,
+                .params = &.{},
+                .return_type = .void,
+                .body = blocks,
+                .is_closure = false,
+                .captures = &.{},
+                .local_count = 2,
+                .local_ownership = try arena.dupe(ir.OwnershipClass, &.{ case.owner, .trivial }),
+                .param_conventions = if (id == 0) &.{ .owned, .owned } else &.{},
+            };
+        }
+        const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
+        var ownership: arc_liveness.ArcOwnership = .{};
+        try ownership.last_use_map.put(arena, 0, if (case.is_read_later) 2 else 1);
+        try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
+
+        var arguments: []const ir.LocalId = &.{};
+        var moves: usize = 0;
+        var copies: usize = 0;
+        for (functions[1].body[0].instructions) |instruction| switch (instruction) {
+            .call_named => |call| arguments = call.args,
+            .copy_value => |copy| {
+                try std.testing.expectEqual(0, copy.source);
+                copies += 1;
+            },
+            .move_value => |move| {
+                try std.testing.expectEqual(ir.OwnershipClass.owned, functions[1].local_ownership[move.dest]);
+                if (case.goes_over) try std.testing.expectEqual(0, move.source);
+                moves += 1;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(case.arguments.len, moves);
+        try std.testing.expectEqual(if (case.goes_over) 0 else case.arguments.len, copies);
+        for (arguments) |argument| try std.testing.expect(argument != 0);
+    }
 }
 
 test "arc_ownership: rewriteOwnedConsumeSites clones owned sources that are not at last-use (FU-38)" {
@@ -6636,7 +6396,7 @@ test "arc_ownership: rewriteOwnedConsumeSites clones owned sources that are not 
     // Ids in caller_instrs: param_get=0, share=1, retain=2, call=3,
     // release=4, later local_get=5, ret=6. The share is not last-use.
     try ownership.last_use_map.put(arena, 0, 5);
-    try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+    try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
     const rewritten = functions[1].body[0].instructions;
     var saw_direct_move_from_source = false;
@@ -6783,7 +6543,7 @@ test "arc_ownership: rewriteOwnedConsumeSites is a no-op when callee param conve
 
     var ownership: arc_liveness.ArcOwnership = .{};
     defer ownership.deinit(arena);
-    try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+    try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
     // The stream must be unchanged: share_value still present,
     // release still present, no move_value with dest=1.
@@ -6913,7 +6673,7 @@ test "arc_ownership: rewriteOwnedConsumeSites copies-on-write a borrowed-param s
 
     var ownership: arc_liveness.ArcOwnership = .{};
     defer ownership.deinit(arena);
-    try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+    try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
     const rewritten = functions[1].body[0].instructions;
 
@@ -7089,12 +6849,12 @@ test "arc_ownership: classifier uses last-wins callee conventions for owned-cons
     var dummy_ownership: arc_liveness.ArcOwnership = .{};
     defer dummy_ownership.deinit(arena);
     var dummy_store: types_mod.TypeStore = undefined;
-    try classifyAndNormalizeWithProgram(arena, &functions[2], &dummy_ownership, &dummy_store, &program);
+    try classifyAndNormalizeWithConventions(arena, &functions[2], &dummy_ownership, &dummy_store, &try ConventionIndex.build(arena, &program));
 
     const totals = try countAliasOpcodes(&functions[2]);
     try std.testing.expectEqual(@as(usize, 0), totals.local_get_count);
     try std.testing.expectEqual(@as(usize, 0), totals.borrow_count);
-    try std.testing.expectEqual(@as(usize, 1), totals.copy_count);
+    try std.testing.expectEqual(@as(usize, 1), totals.move_count);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[2].local_ownership[1]);
 }
 
@@ -7197,11 +6957,11 @@ test "arc_ownership: classifier promotes existing borrow_value when merged conve
     var dummy_ownership: arc_liveness.ArcOwnership = .{};
     defer dummy_ownership.deinit(arena);
     var dummy_store: types_mod.TypeStore = undefined;
-    try classifyAndNormalizeWithProgram(arena, &functions[2], &dummy_ownership, &dummy_store, &program);
+    try classifyAndNormalizeWithConventions(arena, &functions[2], &dummy_ownership, &dummy_store, &try ConventionIndex.build(arena, &program));
 
     const totals = try countAliasOpcodes(&functions[2]);
     try std.testing.expectEqual(@as(usize, 0), totals.borrow_count);
-    try std.testing.expectEqual(@as(usize, 1), totals.copy_count);
+    try std.testing.expectEqual(@as(usize, 1), totals.move_count);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[2].local_ownership[1]);
 }
 
@@ -7293,12 +7053,10 @@ test "arc_ownership: classifier sees owned-consume shares inside switch_return d
     var dummy_ownership: arc_liveness.ArcOwnership = .{};
     defer dummy_ownership.deinit(arena);
     var dummy_store: types_mod.TypeStore = undefined;
-    try classifyAndNormalizeWithProgram(arena, &functions[1], &dummy_ownership, &dummy_store, &program);
+    try classifyAndNormalizeWithConventions(arena, &functions[1], &dummy_ownership, &dummy_store, &try ConventionIndex.build(arena, &program));
 
     const rewritten_switch = functions[1].body[0].instructions[1].switch_return;
-    try std.testing.expect(rewritten_switch.default_instrs[0] == .copy_value);
-    try std.testing.expectEqual(@as(ir.LocalId, 1), rewritten_switch.default_instrs[0].copy_value.dest);
-    try std.testing.expectEqual(@as(ir.LocalId, 0), rewritten_switch.default_instrs[0].copy_value.source);
+    try std.testing.expectEqual(ir.Instruction{ .move_value = .{ .dest = 1, .source = 0 } }, rewritten_switch.default_instrs[0]);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[1].local_ownership[1]);
 }
 
@@ -7340,177 +7098,55 @@ test "arc_ownership: still emits copy_value when source has additional uses (Pha
     try std.testing.expectEqual(@as(usize, 1), totals.copy_count);
 }
 
-test "arc_ownership: shouldMove returns true when source flat use_count=2 but local_get is at path-sensitive last-use" {
-    // Phase 1.4 / Phase 2.2 / commit `8e783b2` regression — the path-
-    // sensitive refinement: when `last_use_sites` is populated (the
-    // production case), `shouldMove` must consult
-    // `ArcOwnership.isLastUseAt` rather than the flat
-    // `total_use_count == 1` predicate.
-    //
-    // Spectral-norm's `iterate` is the canonical reproducer: the
-    // recursive-step tail_call's arg local has TWO flat reads — an
-    // earlier `borrow_value` (used as a share-source for an
-    // intermediate call) plus the tail_call's own `local_get`. The
-    // flat predicate sees `total_use_count == 2` and falls back to
-    // `copy_value`, retaining the cell at the tail-call boundary;
-    // the dataflow downgrades the resulting dest to non-unique and
-    // the interprocedural fixpoint cascades the demotion through
-    // every subsequent owned-consume site. Per `isLastUseAt`, the
-    // tail_call's `local_get` IS at the source's last use on its
-    // execution path — the earlier `borrow_value`'s own last-use
-    // site lies before this point, so the source is dead immediately
-    // after this read.
-    //
-    // This unit test pins the path-sensitive predicate directly:
-    // build a 2-use source where one use was a borrow (already at
-    // last-use earlier) and the other is the tail_call's local_get,
-    // then synthesise an `ArcOwnership` where ONLY the tail_call's
-    // local_get is a recorded last-use site for the source. The
-    // flat fallback would return false (total_use_count == 2); the
-    // path-sensitive predicate must return true.
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
+test "arc_ownership: a name takes over the reference of the value that nothing reads any more" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dummy_store: types_mod.TypeStore = undefined;
 
-    // Function shape:
-    //   %0 = (some owned producer; identity immaterial)
-    //   %1 = borrow_value %0          -- earlier reader of %0
-    //   %2 = local_get %0              -- tail_call's arg loader (last use)
-    //   tail_call self args=[%2]
-    //
-    // `%0` has total_use_count == 2 (borrow + local_get). The
-    // synthetic `ArcOwnership` records the local_get's id (2) as a
-    // last-use site for %0; the borrow's id (1) is NOT recorded.
-    const args = try arena.alloc(ir.LocalId, 1);
-    args[0] = 2;
-    const instrs = [_]ir.Instruction{
+    const second_name = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
         .{ .borrow_value = .{ .dest = 1, .source = 0 } },
         .{ .local_get = .{ .dest = 2, .source = 0 } },
-        .{ .tail_call = .{ .name = "self_loop", .args = args } },
+        .{ .tail_call = .{ .name = "next", .args = &.{2} } },
     };
-    const local_ownership = [_]ir.OwnershipClass{ .owned, .owned, .owned };
-
-    var function = try buildMoveValueTestFunction(arena, "self_loop", &instrs, &local_ownership, 0);
-
-    // Collect the use summary so the predicate's per-local counts
-    // (tail_call_arg_use_count, total_use_count) match production.
-    var use_summary: UseSummary = .{};
-    defer use_summary.deinit(arena);
-    try collectUseSummary(arena, &function, &use_summary);
-
-    // Sanity: %0's flat use count is 2 (borrow + local_get); the
-    // flat predicate WOULD reject the move. The path-sensitive
-    // predicate must override.
-    const source_counts = use_summary.get(0);
-    try std.testing.expectEqual(@as(u32, 2), source_counts.total_use_count);
-
-    // Build a synthetic ArcOwnership where %0's last-use is at the
-    // local_get's id only. The local_get is the 3rd instruction
-    // (id 2) in the top-level stream.
-    var ownership: arc_liveness.ArcOwnership = .{};
-    defer ownership.deinit(arena);
-    const local_get_id: arc_liveness.InstructionId = 2;
-    const local_get_key = (@as(u64, @intCast(@as(u32, 0))) << 32) | @as(u64, @intCast(local_get_id));
-    try ownership.last_use_sites.put(arena, local_get_key, {});
-    // Also record %2's last-use at the tail_call (id 3), since the
-    // shouldMove caller passes the local_get's id for `source` and
-    // the path-sensitive check ignores `dest`'s last-use entry —
-    // this entry only exists to keep the ownership table "populated"
-    // (last_use_sites.count() > 0) so the fallback path is skipped.
-    const dest_key = (@as(u64, @intCast(@as(u32, 2))) << 32) | @as(u64, @intCast(3));
-    try ownership.last_use_sites.put(arena, dest_key, {});
-
-    // Path-sensitive predicate must return true.
-    try std.testing.expect(shouldMove(&function, &use_summary, &ownership, 2, 0, local_get_id));
-
-    // Flip the synthetic ownership so %0 is NOT at last-use at
-    // local_get_id (only %2 has an entry, keeping the table non-
-    // empty so the fallback is skipped). The predicate must return
-    // false — the path-sensitive check fails.
-    var ownership_no_last_use: arc_liveness.ArcOwnership = .{};
-    defer ownership_no_last_use.deinit(arena);
-    try ownership_no_last_use.last_use_sites.put(arena, dest_key, {});
-    try std.testing.expect(!shouldMove(&function, &use_summary, &ownership_no_last_use, 2, 0, local_get_id));
-}
-
-test "arc_ownership: shouldMove falls back to flat total_use_count==1 when last_use_sites is empty" {
-    // The fallback path covers the unit-test shape where the caller
-    // hands a hand-rolled `ir.Function` to `classifyAndNormalize`
-    // without first running `arc_liveness.computeArcOwnership` — the
-    // resulting `ArcOwnership` is the zero-init `{}`, so
-    // `last_use_sites.count()` is 0. The flat check is sound but
-    // strictly weaker; production code paths always provide a
-    // populated ownership table.
-    //
-    // This test pins the fallback directly: when `last_use_sites`
-    // is empty AND the source has exactly one use (a `local_get`
-    // feeding a tail_call), `shouldMove` returns true. With two
-    // uses, it returns false.
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    // Single-use shape — flat predicate accepts.
-    {
-        const args = try arena.alloc(ir.LocalId, 1);
-        args[0] = 1;
-        const instrs = [_]ir.Instruction{
-            .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
-            .{ .local_get = .{ .dest = 1, .source = 0 } },
-            .{ .tail_call = .{ .name = "self_loop", .args = args } },
-        };
-        const local_ownership = [_]ir.OwnershipClass{ .owned, .owned };
-
-        var function = try buildMoveValueTestFunction(arena, "self_loop_single_use", &instrs, &local_ownership, 0);
-
-        var use_summary: UseSummary = .{};
-        defer use_summary.deinit(arena);
-        try collectUseSummary(arena, &function, &use_summary);
-
-        const source_counts = use_summary.get(0);
-        try std.testing.expectEqual(@as(u32, 1), source_counts.total_use_count);
-
-        var empty_ownership: arc_liveness.ArcOwnership = .{};
-        defer empty_ownership.deinit(arena);
-        try std.testing.expectEqual(@as(u32, 0), empty_ownership.last_use_sites.count());
-
-        // Fallback path: flat check passes (total_use_count == 1).
-        const local_get_id: arc_liveness.InstructionId = 1;
-        try std.testing.expect(shouldMove(&function, &use_summary, &empty_ownership, 1, 0, local_get_id));
-    }
-
-    // Two-use shape — flat predicate rejects.
-    {
-        const args = try arena.alloc(ir.LocalId, 1);
-        args[0] = 1;
-        const instrs = [_]ir.Instruction{
-            .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
-            .{ .local_get = .{ .dest = 1, .source = 0 } },
-            // Second use of source 0: a local_set carrying %0
-            // (non-borrow position). The use_summary counts this as
-            // a non-borrow use so total_use_count rises to 2.
-            .{ .local_set = .{ .dest = 2, .value = 0 } },
-            .{ .tail_call = .{ .name = "self_loop_two_uses", .args = args } },
-        };
-        const local_ownership = [_]ir.OwnershipClass{ .owned, .owned, .owned };
-
-        var function = try buildMoveValueTestFunction(arena, "self_loop_two_uses", &instrs, &local_ownership, 0);
-
-        var use_summary: UseSummary = .{};
-        defer use_summary.deinit(arena);
-        try collectUseSummary(arena, &function, &use_summary);
-
-        const source_counts = use_summary.get(0);
-        try std.testing.expectEqual(@as(u32, 2), source_counts.total_use_count);
-
-        var empty_ownership: arc_liveness.ArcOwnership = .{};
-        defer empty_ownership.deinit(arena);
-        try std.testing.expectEqual(@as(u32, 0), empty_ownership.last_use_sites.count());
-
-        // Fallback path: flat check fails (total_use_count == 2).
-        const local_get_id: arc_liveness.InstructionId = 1;
-        try std.testing.expect(!shouldMove(&function, &use_summary, &empty_ownership, 1, 0, local_get_id));
+    const name_of_a_name = [_]ir.Instruction{
+        .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
+        .{ .borrow_value = .{ .dest = 1, .source = 0 } },
+        .{ .local_get = .{ .dest = 2, .source = 1 } },
+        .{ .tail_call = .{ .name = "next", .args = &.{2} } },
+    };
+    const bound = [_]ir.Instruction{
+        .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
+        .{ .const_int = .{ .dest = 1, .value = 0, .type_hint = null } },
+        .{ .local_get = .{ .dest = 2, .source = 0 } },
+        .{ .local_set = .{ .dest = 3, .value = 2 } },
+    };
+    const move: ir.Instruction = .{ .move_value = .{ .dest = 2, .source = 0 } };
+    for ([_]struct {
+        instructions: []const ir.Instruction,
+        owner: ir.OwnershipClass = .owned,
+        is_last: bool = true,
+        expected: ir.Instruction,
+    }{
+        // What a name is for does not matter, nor what else had read the value.
+        .{ .instructions = &second_name, .expected = move },
+        .{ .instructions = &bound, .expected = move },
+        // The reference comes from the local that has it.
+        .{ .instructions = &name_of_a_name, .expected = move },
+        .{ .instructions = &second_name, .is_last = false, .expected = .{ .copy_value = .{ .dest = 2, .source = 0 } } },
+        .{ .instructions = &name_of_a_name, .is_last = false, .expected = .{ .copy_value = .{ .dest = 2, .source = 1 } } },
+        // Somebody outside of the function has the value.
+        .{ .instructions = &second_name, .owner = .borrowed, .expected = .{ .copy_value = .{ .dest = 2, .source = 0 } } },
+    }) |case| {
+        var function = try buildMoveValueTestFunction(arena, "taking_over", case.instructions, &.{ case.owner, .owned, .owned, .owned }, 0);
+        var ownership: arc_liveness.ArcOwnership = .{};
+        try ownership.owners_of_names.put(arena, 1, 0);
+        const source = case.instructions[2].local_get.source;
+        // Entry 2 is the name. Another entry says that the table is complete.
+        try ownership.last_use_sites.put(arena, arc_liveness.ArcOwnership.lastUseKey(if (case.is_last) source else 2, 2), {});
+        try classifyAndNormalize(arena, &function, &ownership, &dummy_store);
+        try std.testing.expectEqual(case.expected, function.body[0].instructions[2]);
     }
 }
 
@@ -7554,7 +7190,7 @@ test "arc_ownership: emits move_value for local_get whose dest's only use is a l
 
     const instrs = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 0, .value = 0, .type_hint = null } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .local_get = .{ .dest = 2, .source = 0 } },
         .{ .list_cons = .{ .dest = 3, .head = 2, .tail = 1 } },
         .{ .ret = .{ .value = null } },
@@ -8004,44 +7640,24 @@ test "arc_ownership: emits move_value for local_get whose dest's only use is a u
     try std.testing.expectEqual(@as(usize, 0), totals.copy_count);
 }
 
-test "arc_ownership: still emits copy_value for map_init operands — Map retains its inserted children (Phase E.10)" {
-    // Phase E.10 negative: `.map_init` is intentionally NOT in the
-    // consume-position set. Map cells are themselves ARC-managed and
-    // `Map.put` retains its inserted value via the Phase 6 substrate.
-    // A `.local_get` flowing into `.map_init.entry.value` therefore
-    // continues to classify as `.copy_value` — the runtime's retain
-    // handles the stored cell's lifetime, so the conservative copy is
-    // correct (and a `.move_value` would double-decrement at scope
-    // exit).
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const entries = try arena.alloc(ir.MapEntry, 1);
-    entries[0] = .{ .key = 0, .value = 2 };
-    const instrs = [_]ir.Instruction{
+test "arc_ownership: a name that goes into a map takes the value over and keeps it" {
+    // A map takes a reference of its own to what is put into it. The name keeps
+    // the one that it took over, and drop insertion releases it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var function = try buildMoveValueTestFunction(arena, "into_a_map", &.{
         .{ .const_atom = .{ .dest = 0, .value = "k" } },
         .{ .const_int = .{ .dest = 1, .value = 0, .type_hint = null } },
         .{ .local_get = .{ .dest = 2, .source = 1 } },
-        .{ .map_init = .{ .dest = 3, .entries = entries } },
+        .{ .map_init = .{ .dest = 3, .entries = &.{.{ .key = 0, .value = 2 }} } },
         .{ .ret = .{ .value = null } },
-    };
-    const ownership = [_]ir.OwnershipClass{ .trivial, .owned, .owned, .owned };
-
-    var function = try buildMoveValueTestFunction(arena, "map_consume", &instrs, &ownership, 0);
-
-    var dummy_ownership: arc_liveness.ArcOwnership = .{};
-    defer dummy_ownership.deinit(arena);
-    var dummy_store: types_mod.TypeStore = undefined;
-    try classifyAndNormalize(arena, &function, &dummy_ownership, &dummy_store);
-
-    const totals = try countAliasOpcodes(&function);
-    try std.testing.expectEqual(@as(usize, 0), totals.local_get_count);
-    // copy_value is correct here — Map.put's substrate retains the
-    // inserted child, and a move would clear source's +1 leaving the
-    // Map's runtime retain unbalanced.
-    try std.testing.expectEqual(@as(usize, 0), totals.move_count);
-    try std.testing.expectEqual(@as(usize, 1), totals.copy_count);
+    }, &.{ .trivial, .owned, .owned, .owned }, 0);
+    const no_table: arc_liveness.ArcOwnership = .{};
+    const dummy_store: types_mod.TypeStore = undefined;
+    try classifyAndNormalize(arena, &function, &no_table, &dummy_store);
+    try std.testing.expectEqual(ir.Instruction{ .move_value = .{ .dest = 2, .source = 1 } }, function.body[0].instructions[2]);
+    try std.testing.expectEqual(ir.OwnershipClass.owned, function.local_ownership[2]);
 }
 
 test "arc_ownership: still emits copy_value when source has additional uses outside the aggregate-init (Phase E.10 negative)" {
@@ -9431,7 +9047,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites leaves Map.put unchanged wh
     arg_modes[2] = .borrow;
     const instrs = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
         .{ .map_init = .{ .dest = 0, .entries = &.{} } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .const_int = .{ .dest = 3, .value = 0 } },
         .{ .const_int = .{ .dest = 4, .value = 0 } },
@@ -10412,7 +10028,7 @@ test "arc_ownership: elideBorrowedPassThroughShares rewrites share+retain+call+r
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -10532,7 +10148,7 @@ test "arc_ownership: elideBorrowedPassThroughShares preserves share when source 
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -10637,7 +10253,7 @@ test "arc_ownership: elideBorrowedPassThroughShares is a no-op when callee slot 
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -10717,7 +10333,7 @@ test "arc_ownership: elideBorrowedPassThroughShares rewrites share for call_buil
     functions[0] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[0], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[0], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[0].body[0].instructions;
     var saw_share = false;
@@ -10802,7 +10418,7 @@ test "arc_ownership: elideBorrowedPassThroughShares leaves consume call_builtin 
     functions[0] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[0], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[0], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[0].body[0].instructions;
     var saw_share = false;
@@ -10924,7 +10540,7 @@ test "arc_ownership: elideBorrowedPassThroughShares handles nested streams (if_e
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     // The share+retain+release must have been elided from the else arm.
     var saw_share = false;
@@ -11050,7 +10666,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses when share dest has 
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -11135,7 +10751,7 @@ test "arc_ownership: elideBorrowedPassThroughShares keeps the retain of a value 
         try functions.add("caller", &.{}, case.instructions);
         const program = functions.program();
         const caller = &functions.functions.items[3];
-        try elideBorrowedPassThroughShares(functions.arena.allocator(), caller, &program);
+        try elideBorrowedPassThroughShares(functions.arena.allocator(), caller, &try ConventionIndex.build(functions.arena.allocator(), &program));
         const elided = for (caller.body[0].instructions) |instr| {
             if (instr == .borrow_value and instr.borrow_value.dest == 2) break true;
         } else false;
@@ -11227,18 +10843,12 @@ test "arc_ownership: elided borrowed pass-through does not receive stale scope-e
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
     try std.testing.expectEqual(ir.OwnershipClass.borrowed, functions[1].local_ownership[1]);
 
-    var ownership: arc_liveness.ArcOwnership = .{};
+    var type_store: types_mod.TypeStore = undefined;
+    var ownership = try arc_liveness.computeArcOwnership(std.testing.allocator, &functions[1], &type_store, arc_liveness.defaultArcManagedTypeId);
     defer ownership.deinit(std.testing.allocator);
-    var live_set: arc_liveness.ArcLocalSet = .empty;
-    errdefer live_set.deinit(std.testing.allocator);
-    try live_set.put(std.testing.allocator, 1, {});
-    // Post-elision stream ids: param_get=0, borrow_value=1,
-    // call_named=2, ret=3.
-    try ownership.live_before_ret.putNoClobber(std.testing.allocator, 3, live_set);
-
     try arc_drop_insertion.insertScopeExitDrops(arena, &functions[1], &ownership);
 
     var releases_of_borrow_dest: usize = 0;
@@ -11392,7 +11002,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses always-consuming cal
     const functions = try arena.dupe(ir.Function, &[_]ir.Function{caller_function});
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[0], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[0], &try ConventionIndex.build(arena, &program));
 
     try expectBorrowedPassThroughUnchanged(&functions[0], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[0].local_ownership[1]);
@@ -11409,7 +11019,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses share dest with inte
         .{ .param_get = .{ .dest = 0, .index = 0 } },
         .{ .share_value = .{ .dest = 1, .source = 0 } },
         .{ .retain = .{ .value = 1, .kind = .normal } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .call_named = .{
             .dest = 2,
             .name = "Mod__target__1",
@@ -11425,7 +11035,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses share dest with inte
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
@@ -11471,7 +11081,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses try_call_named succe
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial, .trivial, .trivial, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
@@ -11517,7 +11127,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses try_call_named handl
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial, .trivial, .trivial, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
@@ -11563,7 +11173,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses try_call_named paylo
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial, .trivial, .trivial, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
@@ -11595,7 +11205,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses non-owned share dest
         &[_]ir.OwnershipClass{ .borrowed, .trivial, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.trivial, fixture.functions[1].local_ownership[1]);
@@ -11607,7 +11217,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses non-owned share dest
 // `rewriteOwnedConsumeBuiltinSites` changes the instruction count
 // (it drops the post-call `release` for a consumed receiver, and can
 // expand a `borrow_value` into `copy_value`+`retain`). The downstream
-// id-consuming passes — `classifyAndNormalizeWithProgram`'s three move
+// id-consuming passes — `classifyAndNormalizeWithConventions`'s three move
 // gates and the second builtin-consume run — reconstruct InstructionIds
 // purely positionally from the *current* IR. If they are handed the
 // same ownership table the analyzer built against the *pre-mutation* IR,

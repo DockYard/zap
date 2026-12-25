@@ -479,9 +479,9 @@ protocol Stringable {
 }
 
 protocol Numeric {
-  fn add(self, other :: Self) -> Self
-  fn multiply(self, other :: Self) -> Self
-  fn zero() -> Self
+  fn add(self, other) -> any
+  fn multiply(self, other) -> any
+  fn zero() -> any
 }
 ```
 

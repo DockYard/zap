@@ -1252,6 +1252,147 @@ pub const ScopeGraph = struct {
         return self.type_name_to_id.get(name);
     }
 
+    /// The type that source means by `name`: the type of that full name, or, for
+    /// `Outer.Inner`, the type `Inner` declared in the struct `Outer`, which is
+    /// registered as `Inner` alone. The last part of a name never stands for the
+    /// whole name, which it can share with any number of other types.
+    pub fn resolveTypeByStructName(
+        self: *const ScopeGraph,
+        allocator: std.mem.Allocator,
+        interner: *ast.StringInterner,
+        name: ast.StructName,
+    ) std.mem.Allocator.Error!?TypeId {
+        if (name.parts.len == 0) return null;
+        return self.resolveTypeByWrittenName(interner, try name.internDotted(allocator, interner));
+    }
+
+    /// `resolveTypeByStructName` for a name that is one text, dots and all, the
+    /// way a type annotation has it.
+    pub fn resolveTypeByWrittenName(self: *const ScopeGraph, interner: *const ast.StringInterner, name: ast.StringId) ?TypeId {
+        if (self.resolveTypeByName(name)) |type_id| return type_id;
+
+        const text = interner.get(name);
+        const last_dot = std.mem.lastIndexOfScalar(u8, text, '.') orelse return null;
+        const inner_name = interner.lookupExisting(text[last_dot + 1 ..]) orelse return null;
+        const nested_type_id = self.resolveTypeByName(inner_name) orelse return null;
+        const nested = &self.types.items[nested_type_id];
+        for (self.structs.items) |*entry| {
+            if (entry.scope_id != nested.scope_id) continue;
+            // The type of `Outer` itself is registered in the same scope.
+            const is_outer_itself = nested.kind == .struct_type and nested.kind.struct_type == entry.decl;
+            const is_named_outer = entry.name.dottedEquals(interner, text[0..last_dot]);
+            return if (is_named_outer and !is_outer_itself) nested_type_id else null;
+        }
+        return null;
+    }
+
+    /// The struct that `decl` extends, or null when it extends none, or one that
+    /// does not exist, which the collector reports.
+    pub fn parentStruct(
+        self: *const ScopeGraph,
+        allocator: std.mem.Allocator,
+        interner: *ast.StringInterner,
+        decl: *const ast.StructDecl,
+    ) std.mem.Allocator.Error!?*const ast.StructDecl {
+        const type_id = (try self.resolveTypeByStructName(allocator, interner, decl.parent orelse return null)) orelse return null;
+        return switch (self.types.items[type_id].kind) {
+            .struct_type => |parent| parent,
+            else => null,
+        };
+    }
+
+    /// What a name is meant to name, for the message about one that does not. A
+    /// struct is meant where its fields are: in a literal, an update, a pattern
+    /// and after `extends`.
+    pub const NamedKind = enum { type, struct_with_fields, protocol };
+
+    /// What to say about `name`, which names no `kind`: what it names instead,
+    /// the full names that end in its last word, or null. The caller owns the
+    /// text.
+    pub fn unknownNameHelp(
+        self: *const ScopeGraph,
+        allocator: std.mem.Allocator,
+        interner: *ast.StringInterner,
+        kind: NamedKind,
+        name: []const u8,
+    ) std.mem.Allocator.Error!?[]const u8 {
+        if (self.whatIsNamed(interner, kind, name)) |what| return try std.fmt.allocPrint(allocator, "`{s}` {s}", .{ name, what });
+
+        const last_word = name[if (std.mem.lastIndexOfScalar(u8, name, '.')) |last_dot| last_dot + 1 else 0..];
+        var full_names: std.ArrayListUnmanaged(ast.StringId) = .empty;
+        defer full_names.deinit(allocator);
+        if (kind != .protocol) {
+            for (self.structs.items) |entry| {
+                if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));
+            }
+            for (self.types.items) |entry| {
+                const type_name = interner.get(entry.name);
+                const word_start = if (std.mem.lastIndexOfScalar(u8, type_name, '.')) |last_dot| last_dot + 1 else 0;
+                if (!std.mem.eql(u8, type_name[word_start..], last_word)) continue;
+                // A struct type is among the structs already.
+                if (std.mem.indexOfScalar(ast.StringId, full_names.items, entry.name) == null) try full_names.append(allocator, entry.name);
+            }
+        }
+        for (self.protocols.items) |entry| {
+            if (endsInWord(interner, entry.name, last_word)) try full_names.append(allocator, try entry.name.internDotted(allocator, interner));
+        }
+        if (full_names.items.len == 0) {
+            if (kind == .protocol or ast.MacroSpliceKind.fromSyntaxName(name) == null) return null;
+            return try std.fmt.allocPrint(allocator, "`{s}` is a kind of syntax, which only a macro takes and returns{s}", .{
+                name,
+                if (kind == .type) "; write `any` for a value of every type" else "",
+            });
+        }
+
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer text.deinit(allocator);
+        try text.appendSlice(allocator, "did you mean ");
+        for (full_names.items, 0..) |full_name, index| {
+            if (index > 0) try text.appendSlice(allocator, if (index + 1 == full_names.items.len) " or " else ", ");
+            try text.print(allocator, "`{s}`", .{interner.get(full_name)});
+        }
+        try text.append(allocator, '?');
+        return try text.toOwnedSlice(allocator);
+    }
+
+    /// What `name`, which names no `kind`, is instead, or null when nothing has
+    /// that name.
+    fn whatIsNamed(self: *const ScopeGraph, interner: *const ast.StringInterner, kind: NamedKind, name: []const u8) ?[]const u8 {
+        for (self.protocols.items) |entry| {
+            if (entry.name.dottedEquals(interner, name)) return "is a protocol";
+        }
+        const name_id = interner.lookupExisting(name) orelse return null;
+        if (self.resolveTypeByWrittenName(interner, name_id)) |type_id| {
+            return switch (self.types.items[type_id].kind) {
+                .struct_type => "is a struct",
+                .union_type => if (kind == .protocol) "is a union" else "is a union, not a struct",
+                .type_alias => if (kind == .protocol) "is an alias of a type" else "is an alias of a type, not a struct",
+                .opaque_type => if (kind == .protocol) "is an opaque type" else "is an opaque type, not a struct",
+            };
+        }
+        if (!self.isStructOfFunctions(interner, name)) return null;
+        return switch (kind) {
+            .type => "holds only functions, so no value has that type",
+            .struct_with_fields => "has no fields",
+            .protocol => "is a struct",
+        };
+    }
+
+    /// Whether `name` is the full name of a struct that is no type, since it has
+    /// no fields.
+    pub fn isStructOfFunctions(self: *const ScopeGraph, interner: *const ast.StringInterner, name: []const u8) bool {
+        const name_id = interner.lookupExisting(name) orelse return false;
+        if (self.resolveTypeByWrittenName(interner, name_id) != null) return false;
+        for (self.structs.items) |entry| {
+            if (entry.name.dottedEquals(interner, name)) return true;
+        }
+        return false;
+    }
+
+    fn endsInWord(interner: *const ast.StringInterner, name: ast.StructName, word: []const u8) bool {
+        return name.parts.len > 0 and std.mem.eql(u8, interner.get(name.parts[name.parts.len - 1]), word);
+    }
+
     pub fn registerStruct(self: *ScopeGraph, name: ast.StructName, scope_id: ScopeId, decl: *const ast.StructDecl) !void {
         try self.structs.append(self.allocator, .{
             .name = name,
@@ -2017,6 +2158,51 @@ test "RESIDUAL-07 N3: registerType is the single type-name claim point: a second
     try std.testing.expectEqual(@as(usize, 1), graph.types.items.len);
     try std.testing.expectEqual(@as(?TypeId, first.registered), graph.resolveTypeByName(name));
     try std.testing.expect(graph.types.items[first.registered].kind == .type_alias);
+}
+
+test "a struct name is a type's full name, or the name of the struct around it and its own" {
+    const allocator = std.testing.allocator;
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
+    const span = ast.SourceSpan{ .start = 0, .end = 0 };
+
+    const box = try interner.intern("Box");
+    const shapes = try interner.intern("Shapes");
+    const outer = try interner.intern("Outer");
+    const inner = try interner.intern("Inner");
+    const names = [_][]const ast.StringId{ &.{ shapes, box }, &.{box}, &.{outer} };
+    var decls: [names.len]ast.StructDecl = undefined;
+    var type_ids: [names.len]TypeId = undefined;
+    var outer_scope: ScopeId = undefined;
+    for (names, &decls, &type_ids) |parts, *decl, *type_id| {
+        decl.* = .{ .meta = .{ .span = span }, .name = .{ .parts = parts, .span = span } };
+        const scope_id = try graph.createScope(graph.prelude_scope, .struct_scope);
+        type_id.* = (try graph.registerType(try decl.name.internDotted(allocator, &interner), scope_id, .{ .struct_type = decl }, &.{}, span)).registered;
+        try graph.registerStruct(decl.name, scope_id, decl);
+        outer_scope = scope_id;
+    }
+    const inner_decl = ast.StructDecl{ .meta = .{ .span = span }, .name = .{ .parts = &.{inner}, .span = span } };
+    const inner_type_id = (try graph.registerType(inner, outer_scope, .{ .struct_type = &inner_decl }, &.{}, span)).registered;
+
+    const cases = [_]struct { parts: []const ast.StringId, expected: ?TypeId }{
+        .{ .parts = &.{ shapes, box }, .expected = type_ids[0] },
+        .{ .parts = &.{box}, .expected = type_ids[1] },
+        .{ .parts = &.{inner}, .expected = inner_type_id },
+        .{ .parts = &.{ outer, inner }, .expected = inner_type_id },
+        // None of these is a type's name: each only ends in one.
+        .{ .parts = &.{ outer, box }, .expected = null },
+        .{ .parts = &.{ box, box }, .expected = null },
+        .{ .parts = &.{ shapes, inner }, .expected = null },
+        .{ .parts = &.{ shapes, outer, inner }, .expected = null },
+        .{ .parts = &.{shapes}, .expected = null },
+        .{ .parts = &.{}, .expected = null },
+    };
+    for (cases) |case| {
+        const name = ast.StructName{ .parts = case.parts, .span = span };
+        try std.testing.expectEqual(case.expected, try graph.resolveTypeByStructName(allocator, &interner, name));
+    }
 }
 
 /// A bare protocol declaration at `span`. `registerProtocol` takes the

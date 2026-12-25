@@ -1679,8 +1679,8 @@ fn resolveMemoryManagerBackendFromSourceGraph(
     manager_type_name: []const u8,
 ) ![]const u8 {
     for (scope_graph.impls.items) |impl_entry| {
-        if (!structNameMatchesDotted(interner, impl_entry.protocol_name, "Memory.Manager")) continue;
-        if (!structNameMatchesDotted(interner, impl_entry.target_type, manager_type_name)) continue;
+        if (!impl_entry.protocol_name.dottedEquals(interner, "Memory.Manager")) continue;
+        if (!impl_entry.target_type.dottedEquals(interner, manager_type_name)) continue;
 
         const source_id = impl_entry.decl.meta.span.source_id orelse {
             zap.diagnostics.emitStderrFmt(
@@ -1745,27 +1745,6 @@ fn buildEnvConst(target_name: []const u8) zap.ctfe.ConstValue {
             .{ .name = "arch", .value = .{ .atom = arch_name } },
         },
     } };
-}
-
-fn structNameMatchesDotted(
-    interner: *const zap.ast.StringInterner,
-    struct_name: zap.ast.StructName,
-    dotted_name: []const u8,
-) bool {
-    var offset: usize = 0;
-    for (struct_name.parts, 0..) |part_id, part_index| {
-        if (part_index > 0) {
-            if (offset >= dotted_name.len or dotted_name[offset] != '.') return false;
-            offset += 1;
-        }
-
-        const part = interner.get(part_id);
-        if (offset + part.len > dotted_name.len) return false;
-        if (!std.mem.eql(u8, dotted_name[offset .. offset + part.len], part)) return false;
-        offset += part.len;
-    }
-
-    return offset == dotted_name.len;
 }
 
 fn findManifestField(manifest_value: zap.ctfe.ConstValue, field_name: []const u8) ?zap.ctfe.ConstValue {

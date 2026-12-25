@@ -1,3 +1,66 @@
+@doc = """
+  A value whose guarded functions use what the guard has looked at.
+  """
+
+pub struct GuardTest.Parcel {
+  width :: i64
+  label :: String
+}
+
+@doc = """
+  A value that says how it is sent.
+  """
+
+pub protocol GuardTest.Sent {
+  @doc = """
+    How the value is sent when `heavy`.
+    """
+
+  fn sent(value, heavy :: Bool) -> String
+}
+
+@doc = """
+  `GuardTest.Sent` for a parcel, with a guard in the method.
+  """
+
+pub impl GuardTest.Sent for GuardTest.Parcel {
+  @doc = """
+    By ship when it is wide or `heavy`.
+    """
+
+  pub fn sent(parcel :: GuardTest.Parcel, heavy :: Bool) -> String if heavy or parcel.width > 10 {
+    parcel.label <> " by ship"
+  }
+
+  @doc = """
+    By plane.
+    """
+
+  pub fn sent(parcel :: GuardTest.Parcel, _heavy :: Bool) -> String {
+    parcel.label <> " by plane"
+  }
+}
+
+@doc = """
+  Macros for guards.
+  """
+
+pub struct GuardTest.Checks {
+  @doc = """
+    Whether `values` starts with more than `least`, with variables of its own.
+    """
+
+  pub macro starts_above(values :: Expr, least :: Expr) -> Expr {
+    quote {
+      lowest = unquote(least)
+      case unquote(values) {
+        [first | rest] -> first > lowest and List.length(rest) >= 0
+        _ -> false
+      }
+    }
+  }
+}
+
 pub struct GuardTest {
   use Zest.Case
 
@@ -190,6 +253,209 @@ pub struct GuardTest {
 
   fn neither_big(_ :: i64, _ :: i64) -> String {
     "at least one big"
+  }
+
+  describe("a guard that uses a macro leaves the parameters to the body") {
+    test("a Bool") {
+      assert(own_flag(false, true) == false)
+      assert(own_flag(true, false) == true)
+      assert(own_flag(false, false) == true)
+    }
+
+    test("numbers and a String") {
+      assert(sum_of_large(20, 1) == 21)
+      assert(sum_of_large(1, 20) == 21)
+      assert(sum_of_large(1, 2) == 0)
+      assert(named("lamp", 1) == "lamp!")
+      assert(named("", 7) == "!")
+      assert(named("", 1) == "none")
+    }
+
+    test("a struct, in a function and in the method of an impl") {
+      wide = %GuardTest.Parcel{width: 12, label: "table"}
+      narrow = %GuardTest.Parcel{width: 2, label: "lamp"}
+      assert(shelf(wide, false) == 12)
+      assert(shelf(narrow, true) == 2)
+      assert(shelf(narrow, false) == 0)
+      assert(GuardTest.Sent.sent(wide, false) == "table by ship")
+      assert(GuardTest.Sent.sent(narrow, true) == "lamp by ship")
+      assert(GuardTest.Sent.sent(narrow, false) == "lamp by plane")
+    }
+
+    test("a list, in a function and in a local one") {
+      fn last_or(values :: [i64], otherwise :: i64) -> i64 if List.empty?(values) or otherwise > 5 {
+        List.length(values) + otherwise
+      }
+
+      fn last_or(values :: [i64], _otherwise :: i64) -> i64 {
+        List.last(values)
+      }
+
+      assert(count_of([1, 2, 3], false) == 3)
+      assert(count_of([1], true) == 1)
+      assert(count_of([1], false) == 0)
+      assert(last_or([], 1) == 1)
+      assert(last_or([4, 5], 6) == 8)
+      assert(last_or([4, 5], 1) == 5)
+    }
+
+    test("the parts of a list and of a tuple") {
+      assert(first_and_count([5, 6, 7]) == 7)
+      assert(first_and_count([1, 6, 7, 8]) == 4)
+      assert(first_and_count([1, 6]) == 0)
+      assert(difference({9, 2}) == 7)
+      assert(difference({3, 2}) == 0)
+    }
+
+    test("the parameters and the captured variables of a closure") {
+      limit = 10
+      choose = fn(left :: i64, right :: i64) -> i64 if left > limit or right > limit {
+        left * 100 + right + limit
+      }
+
+      assert(choose(11, 2) == 1112)
+      assert(choose(2, 11) == 221)
+    }
+
+    test("several in a row, and a macro with variables and patterns") {
+      assert(outside(-1, 5) == -1)
+      assert(outside(3, 25) == 28)
+      assert(outside(3, 5) == 0)
+      assert(started([7, 8], 5) == 12)
+      assert(started([3, 8], 5) == 0)
+    }
+  }
+
+  describe("a guard stops at the operand that decides") {
+    # The second operand divides by zero where the first one decides.
+    test("in a function") {
+      assert(share(10, 2) == "large")
+      assert(share(10, 0) == "small")
+      assert(share_or_none(10, 2) == "large or none")
+      assert(share_or_none(10, 0) == "large or none")
+      assert(share_or_none(2, 2) == "small")
+    }
+
+    test("in a local function and in a closure") {
+      fn local_share(total :: i64, parts :: i64) -> String if parts != 0 and total / parts > 1 {
+        "large"
+      }
+
+      fn local_share(_total :: i64, _parts :: i64) -> String {
+        "small"
+      }
+
+      closure = fn(total :: i64, parts :: i64) -> String if parts == 0 or total / parts > 1 {
+        "large or none"
+      }
+
+      assert(local_share(10, 2) == "large")
+      assert(local_share(10, 0) == "small")
+      assert(closure(10, 2) == "large or none")
+      assert(closure(10, 0) == "large or none")
+    }
+
+    test("in the arm of a case") {
+      assert(share_of_pair({10, 2}) == "large")
+      assert(share_of_pair({10, 0}) == "none")
+      assert(share_of_pair({2, 2}) == "small")
+    }
+  }
+
+  fn share(total :: i64, parts :: i64) -> String if parts != 0 and total / parts > 1 {
+    "large"
+  }
+
+  fn share(_total :: i64, _parts :: i64) -> String {
+    "small"
+  }
+
+  fn share_or_none(total :: i64, parts :: i64) -> String if parts == 0 or total / parts > 1 {
+    "large or none"
+  }
+
+  fn share_or_none(_total :: i64, _parts :: i64) -> String {
+    "small"
+  }
+
+  fn share_of_pair(pair :: {i64, i64}) -> String {
+    case pair {
+      {total, parts} if parts != 0 and total / parts > 1 -> "large"
+      {total, parts} if parts == 0 or total / parts > 1 -> "none"
+      _ -> "small"
+    }
+  }
+
+  fn own_flag(flag :: Bool, other :: Bool) -> Bool if other or flag {
+    flag
+  }
+
+  fn own_flag(_flag :: Bool, _other :: Bool) -> Bool {
+    true
+  }
+
+  fn sum_of_large(left :: i64, right :: i64) -> i64 if left > 10 or right > 10 {
+    left + right
+  }
+
+  fn sum_of_large(_left :: i64, _right :: i64) -> i64 {
+    0
+  }
+
+  fn named(name :: String, count :: i64) -> String if String.length(name) > 0 or count > 5 {
+    name <> "!"
+  }
+
+  fn named(_name :: String, _count :: i64) -> String {
+    "none"
+  }
+
+  fn shelf(parcel :: GuardTest.Parcel, forced :: Bool) -> i64 if forced or parcel.width > 10 {
+    parcel.width
+  }
+
+  fn shelf(_parcel :: GuardTest.Parcel, _forced :: Bool) -> i64 {
+    0
+  }
+
+  fn count_of(values :: [i64], forced :: Bool) -> i64 if forced or List.length(values) > 2 {
+    List.length(values)
+  }
+
+  fn count_of(_values :: [i64], _forced :: Bool) -> i64 {
+    0
+  }
+
+  fn first_and_count([first | rest] :: [i64]) -> i64 if first > 4 or List.length(rest) > 2 {
+    first + List.length(rest)
+  }
+
+  fn first_and_count(_values :: [i64]) -> i64 {
+    0
+  }
+
+  fn difference({left, right} :: {i64, i64}) -> i64 if left > 5 or right > 5 {
+    left - right
+  }
+
+  fn difference(_pair :: {i64, i64}) -> i64 {
+    0
+  }
+
+  fn outside(column :: i64, row :: i64) -> i64 if column < 0 or column > 19 or row < 0 or row > 19 {
+    if column < 0 { column } else { column + row }
+  }
+
+  fn outside(_column :: i64, _row :: i64) -> i64 {
+    0
+  }
+
+  fn started(values :: [i64], least :: i64) -> i64 if GuardTest.Checks.starts_above(values, least) {
+    List.head(values) + least
+  }
+
+  fn started(_values :: [i64], _least :: i64) -> i64 {
+    0
   }
 
   describe("in operator") {

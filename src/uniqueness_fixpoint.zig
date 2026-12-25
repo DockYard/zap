@@ -2280,7 +2280,7 @@ test "uniqueness_fixpoint: function storing param into list_cons is AL" {
     const arena = arena_obj.allocator();
     const instrs = [_]ir.Instruction{
         .{ .param_get = .{ .dest = 0, .index = 0 } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .ret = .{ .value = 2 } },
     };
@@ -2425,7 +2425,7 @@ test "uniqueness_fixpoint: borrow-passthrough callee with top signature does not
     // remains `.borrowed`.
     const callee_instrs = [_]ir.Instruction{
         .{ .param_get = .{ .dest = 0, .index = 0 } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .ret = .{ .value = 0 } },
     };
@@ -2542,7 +2542,7 @@ test "uniqueness_fixpoint: aliases-out callee via list_cons still poisons caller
     //   [3] ret         value=2
     const callee_instrs = [_]ir.Instruction{
         .{ .param_get = .{ .dest = 0, .index = 0 } },
-        .{ .const_nil = 1 },
+        .{ .const_nil = .{ .dest = 1 } },
         .{ .list_cons = .{ .dest = 2, .head = 0, .tail = 1 } },
         .{ .ret = .{ .value = 2 } },
     };
@@ -3010,7 +3010,7 @@ test "uniqueness_fixpoint: tuple stored in list still ALs the carrier (Phase 2.1
     const callee_instrs = [_]ir.Instruction{
         .{ .param_get = .{ .dest = 0, .index = 0 } },
         .{ .tuple_init = .{ .dest = 1, .elements = tuple_elems } },
-        .{ .const_nil = 2 },
+        .{ .const_nil = .{ .dest = 2 } },
         .{ .list_cons = .{ .dest = 3, .head = 1, .tail = 2 } },
         .{ .ret = .{ .value = 3 } },
     };

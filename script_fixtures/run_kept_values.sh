@@ -15,7 +15,9 @@
 #
 # Whether a function may change its parameter in place depends on its callers, and the
 # build daemon does not compile everything again. So one project is built three times,
-# with an edit of only the callers in between, and then the first box of a type.
+# with an edit of only the callers in between, and then the first box of a type. In
+# Debug as well: there the callers have to know which lists the other functions take
+# over (#242).
 #
 # The programs run with the default manager in every optimize mode, and in ReleaseFast
 # with two managers that change values in place by another rule: Memory.ORC (its counts
@@ -141,6 +143,7 @@ echo "== two suites, an edited project, and random programs that keep, hand on a
 {
   echo "suite_cell test/kept_values_test.zap"
   echo "suite_cell test/replaced_calls_test.zap"
+  echo "warm_cell Debug"
   echo "warm_cell ReleaseFast"
   echo "warm_cell ReleaseSafe"
   seed=$first_seed
