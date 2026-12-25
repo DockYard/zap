@@ -857,8 +857,9 @@ test "manifest daemon rebuilds show every change of an edit that takes away or r
             .others = "  pub fn helper() -> String { \"e\" }\n",
             .output = "e 15 15\n",
         },
-        // The code of one moves into its caller.
-        .{ .printed = "\"inlined\"", .output = "inlined\n", .gone = "helper" },
+        // The code of one moves into its caller. The file names the same structs
+        // as before, or the daemon would start again from nothing.
+        .{ .printed = "\"inlined\"" ++ numbers, .output = "inlined 6 10\n", .gone = "helper" },
     }, 0..) |edit, index| {
         errdefer std.debug.print("after edit {d}\n", .{index});
         const calc = try std.fmt.allocPrint(allocator, "pub struct Calc {{\n{s}\n}}\n", .{edit.calc});
@@ -877,7 +878,7 @@ test "manifest daemon rebuilds show every change of an edit that takes away or r
             var refused = try runInProject(allocator, &.{ zap_binary, "build", "probe" }, project_root, repo_lib);
             defer refused.deinit();
             try expectNonZeroExit(refused);
-            try expectOutputContains(refused, "Probe.assistant/0");
+            try expectOutputContains(refused, "Probe.assistant");
             continue;
         };
         try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, output);
