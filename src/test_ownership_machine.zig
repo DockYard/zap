@@ -140,14 +140,19 @@ pub const Machine = struct {
         return null;
     }
 
-    /// The method that the vtable of `target` for the protocol has in the slot
-    /// `method_index`.
-    fn functionBehind(self: *const Machine, protocol_name: []const u8, target: []const u8, method_index: u32) Error!?*const ir.Function {
+    /// The vtable of `target` for the protocol.
+    fn vtable(self: *const Machine, protocol_name: []const u8, target: []const u8) ?ir.ProtocolVTableInstanceDef {
         for (self.program.type_defs) |type_def| {
             if (type_def.kind != .protocol_vtable_instance_def) continue;
             const instance = type_def.kind.protocol_vtable_instance_def;
-            if (!std.mem.eql(u8, instance.protocol_name, protocol_name) or !std.mem.eql(u8, instance.target_type_name, target)) continue;
-            return self.program.functionOfVTableMethod(self.arena, instance, instance.methods[method_index]);
+            if (std.mem.eql(u8, instance.protocol_name, protocol_name) and std.mem.eql(u8, instance.target_type_name, target)) return instance;
+        }
+        return null;
+    }
+
+    fn vtableByName(self: *const Machine, name: []const u8) ?ir.ProtocolVTableInstanceDef {
+        for (self.program.type_defs) |type_def| {
+            if (type_def.kind == .protocol_vtable_instance_def and std.mem.eql(u8, type_def.name, name)) return type_def.kind.protocol_vtable_instance_def;
         }
         return null;
     }
@@ -229,26 +234,36 @@ pub const Machine = struct {
 
     /// What a second owner of `value` holds.
     fn share(self: *Machine, value: Value) Error!Value {
-        if (self.sharing == .counted) {
-            try self.retain(value);
-            return value;
-        }
+        if (self.sharing == .copied) return self.clone(value);
+        try self.retain(value);
+        return value;
+    }
+
+    /// `value` for a second owner who may change what is in a box. So each box
+    /// has a cell of its own in the copy, whether the lists are counted or not.
+    fn clone(self: *Machine, value: Value) Error!Value {
         return switch (value) {
             .nil, .int, .bool, .text, .closure => value,
             .counted, .box => blk: {
                 const cell = value.reference().?.cell orelse break :blk value;
                 if (cell.count == 0) return self.fail("{f} copies what {f} made after its last reference is gone", .{ self.place, cell.made_by });
-                const copy = try self.newCell(try self.shareAll(cell.items));
-                break :blk if (value == .box) .{ .box = .{ .inner = copy.counted, .target = value.box.target } } else copy;
+                if (value == .counted and self.sharing == .counted) {
+                    try self.retain(value);
+                    break :blk value;
+                }
+                const items = try self.arena.dupe(Value, cell.items);
+                for (items) |*item| item.* = try self.clone(item.*);
+                const own = try self.newCell(items);
+                break :blk if (value == .box) .{ .box = .{ .inner = own.counted, .target = value.box.target } } else own;
             },
             .aggregate => |fields| blk: {
                 const copies = try self.arena.dupe(Value.Field, fields);
-                for (copies) |*copy| copy.value = try self.share(copy.value);
+                for (copies) |*field| field.value = try self.clone(field.value);
                 break :blk .{ .aggregate = copies };
             },
             .variant => |variant| blk: {
                 const payload = try self.arena.create(Value);
-                payload.* = try self.share(variant.payload.*);
+                payload.* = try self.clone(variant.payload.*);
                 break :blk .{ .variant = .{ .name = variant.name, .payload = payload } };
             },
         };
@@ -389,7 +404,8 @@ pub const Machine = struct {
                 const value = try self.get(frame, x.value);
                 switch (x.kind) {
                     .normal, .protocol_box_retain => if (self.sharing == .counted) try self.retain(value),
-                    .persistent, .protocol_box_share => try self.set(frame, x.value, try self.share(value)),
+                    .persistent => try self.set(frame, x.value, try self.share(value)),
+                    .protocol_box_share => try self.set(frame, x.value, try self.clone(value)),
                 }
             },
             .release => |x| {
@@ -509,20 +525,9 @@ pub const Machine = struct {
             },
             .call_builtin => |x| try self.set(frame, x.dest, try self.runtimeCall(x.name, try self.operands(frame, x.args))),
             .box_as_protocol => |x| {
-                const inner = try self.newCell(try self.arena.dupe(Value, &.{try self.operand(frame, x.value)}));
-                try self.set(frame, x.dest, .{ .box = .{ .inner = inner.counted, .target = x.target_type_name } });
+                try self.set(frame, x.dest, try self.newBox(try self.operand(frame, x.value), x.target_type_name));
             },
-            .protocol_dispatch => |x| {
-                const receiver = try self.operand(frame, x.receiver);
-                if (x.receiver_consuming) return self.unsupported("a method that takes its box over", .{});
-                const function = try self.functionBehind(x.protocol_name, receiver.box.target, x.method_index) orelse
-                    return self.unsupported("no {s} for {s}", .{ x.method_name, receiver.box.target });
-                // The adapter in the vtable lends the method what it was lent.
-                const args = try self.arena.alloc(Value, x.args.len + 1);
-                args[0] = receiver.box.inner.contents[0];
-                @memcpy(args[1..], try self.operands(frame, x.args));
-                try self.set(frame, x.dest, try self.call(function, args, &.{}));
-            },
+            .protocol_dispatch => |x| try self.set(frame, x.dest, try self.callThroughBox(frame, x)),
             .tail_call => |x| return .{ .tail_call = try self.operands(frame, x.args) },
             .ret => |x| return .{ .returned = if (x.value) |local| try self.operand(frame, local) else .nil },
             .case_break => |x| return .{ .case_break = if (x.value) |local| try self.operand(frame, local) else .nil },
@@ -577,6 +582,61 @@ pub const Machine = struct {
             else => return self.unsupported("{s}", .{@tagName(instruction.*)}),
         }
         return .end;
+    }
+
+    fn newBox(self: *Machine, value: Value, target: []const u8) Error!Value {
+        const inner = try self.newCell(try self.arena.dupe(Value, &.{value}));
+        return .{ .box = .{ .inner = inner.counted, .target = target } };
+    }
+
+    /// Calls a method like its adapter in the vtable does
+    /// (`ZirDriver.emitVTableMethodAdapter`).
+    fn callThroughBox(self: *Machine, frame: *const Frame, dispatch: ir.ProtocolDispatch) Error!Value {
+        const place = self.place;
+        const receiver = try self.operand(frame, dispatch.receiver);
+        const instance = self.vtable(dispatch.protocol_name, receiver.box.target) orelse
+            return self.unsupported("no {s} for {s}", .{ dispatch.protocol_name, receiver.box.target });
+        const method = instance.methods[dispatch.method_index];
+        const function = try self.program.functionOfVTableMethod(self.arena, instance, method) orelse
+            return self.unsupported("no {s} for {s}", .{ dispatch.method_name, receiver.box.target });
+        const args = try self.arena.alloc(Value, dispatch.args.len + 1);
+        args[0] = receiver.box.inner.contents[0];
+        @memcpy(args[1..], try self.operands(frame, dispatch.args));
+        const result = try self.call(function, args, &.{});
+        self.place = place;
+        var reused = false;
+        const glued = try self.glue(method.return_glue, result, receiver, &reused);
+        if (dispatch.receiver_consuming and !reused) {
+            // A method that owns its receiver has given back what was in the
+            // box; the cell is left.
+            const cell = receiver.box.inner.cell.?;
+            if (function.param_conventions[0] != .owned) try self.release(cell.items[0]);
+            cell.count -= 1;
+        }
+        return glued;
+    }
+
+    /// What the caller through a box gets for the result of the method. A
+    /// receiver that the method took over leaves its cell to the next one.
+    fn glue(self: *Machine, plan: ir.VTableReturnGlue, result: Value, receiver: Value, reused: *bool) Error!Value {
+        switch (plan) {
+            .direct => return result,
+            .box => |box| {
+                if (box.reuse_receiver_cell) {
+                    const cell = receiver.box.inner.cell.?;
+                    cell.items = try self.arena.dupe(Value, &.{result});
+                    reused.* = true;
+                    return .{ .box = .{ .inner = .{ .cell = cell, .contents = cell.items }, .target = receiver.box.target } };
+                }
+                const instance = self.vtableByName(box.vtable_instance_name) orelse return self.unsupported("no {s}", .{box.vtable_instance_name});
+                return self.newBox(result, instance.target_type_name);
+            },
+            .tuple => |plans| {
+                const fields = try self.arena.dupe(Value.Field, result.aggregate);
+                for (fields, plans) |*field, field_plan| field.value = try self.glue(field_plan, field.value, receiver, reused);
+                return .{ .aggregate = fields };
+            },
+        }
     }
 
     fn bindFields(self: *Machine, frame: *Frame, case: ir.UnionCase, scrutinee: Value) Error!void {
@@ -741,7 +801,7 @@ pub const ProgramMaker = struct {
     /// The kinds of values that the program uses.
     kinds: []const Kind = std.enums.values(Kind),
 
-    pub const Kind = enum { number, list, rows, map, pair, nest, maybe, holder, cargo, boxed, closure };
+    pub const Kind = enum { number, list, rows, map, pair, nest, maybe, holder, cargo, boxed, source, closure };
     const Name = struct { text: []const u8, kind: Kind };
     /// A loop has the number of its rounds as one more parameter.
     const Function = struct { name: []const u8, params: []const Kind, result: Kind, is_loop: bool = false };
@@ -861,12 +921,27 @@ pub const ProgramMaker = struct {
         \\  pub fn boxed(value :: Growing) -> i64 {
         \\    Growing.amount(value)
         \\  }
+        \\
+        \\  pub fn source(value :: unique Source(i64)) -> i64 {
+        \\    case Source.next(value) {
+        \\      {:done, _, rest} -> Source.stop(rest)
+        \\      {:cont, item, rest} -> item + Source.stop(rest)
+        \\    }
+        \\  }
         \\}
         },
         .{ .name = "B", .source =
         \\pub struct B {
         \\  pub fn boxed(value :: Holder) -> Growing {
         \\    value
+        \\  }
+        \\
+        \\  pub fn items(list :: [i64]) -> Source(i64) {
+        \\    %Items{list: list}
+        \\  }
+        \\
+        \\  pub fn through(source :: Source(i64)) -> Source(i64) {
+        \\    %Through{source: source}
         \\  }
         \\
         \\  pub fn filled(items :: [i64], count :: i64) -> [i64] {
@@ -882,6 +957,48 @@ pub const ProgramMaker = struct {
         \\pub protocol Growing {
         \\  fn amount(value) -> i64
         \\  fn grown(value, items :: [i64]) -> [i64]
+        \\}
+        },
+        .{ .name = "Source", .source =
+        \\pub protocol Source(element) {
+        \\  fn next(value :: unique Source(element)) -> {Atom, element, Source(element)}
+        \\  fn stop(value :: unique Source(element)) -> i64
+        \\}
+        },
+        .{ .name = "Items", .source =
+        \\pub struct Items {
+        \\  list :: [i64]
+        \\}
+        \\
+        \\pub impl Source(i64) for Items {
+        \\  pub fn next(value :: unique Items) -> {Atom, i64, Items} {
+        \\    case L.next(value.list) {
+        \\      {:done, _, rest} -> {:done, 0, %Items{list: rest}}
+        \\      {:cont, item, rest} -> {:cont, item, %Items{list: rest}}
+        \\    }
+        \\  }
+        \\
+        \\  pub fn stop(value :: unique Items) -> i64 {
+        \\    L.length(value.list)
+        \\  }
+        \\}
+        },
+        .{ .name = "Through", .source =
+        \\pub struct Through {
+        \\  source :: Source(i64)
+        \\}
+        \\
+        \\pub impl Source(i64) for Through {
+        \\  pub fn next(value :: unique Through) -> {Atom, i64, Through} {
+        \\    case Source.next(value.source) {
+        \\      {:done, _, rest} -> {:done, 0, %Through{source: rest}}
+        \\      {:cont, item, rest} -> {:cont, item, %Through{source: rest}}
+        \\    }
+        \\  }
+        \\
+        \\  pub fn stop(value :: unique Through) -> i64 {
+        \\    Source.stop(value.source)
+        \\  }
         \\}
         },
         .{ .name = "G", .source =
@@ -911,6 +1028,12 @@ pub const ProgramMaker = struct {
         \\  }
         \\}
         },
+        .{ .name = "Pocket", .source =
+        \\pub struct Pocket {
+        \\  source :: Source(i64)
+        \\  count :: i64
+        \\}
+        },
         .{ .name = "Cargo", .source =
         \\pub union Cargo {
         \\  Nothing,
@@ -931,6 +1054,7 @@ pub const ProgramMaker = struct {
             .holder => "Holder",
             .cargo => "Cargo",
             .boxed => "Growing",
+            .source => "Source(i64)",
             .closure => "fn(i64) -> i64",
         };
     }
@@ -963,7 +1087,14 @@ pub const ProgramMaker = struct {
         try self.write("    ", .{});
         for (self.names.items, 0..) |name, index| {
             if (index > 0) try self.write(" + ", .{});
-            try self.look(name.text, name.kind);
+            const looked_at_again = for (self.names.items[index + 1 ..]) |later| {
+                if (std.mem.eql(u8, later.text, name.text)) break true;
+            } else false;
+            if (name.kind == .source and !looked_at_again) {
+                try self.write("S.source({s})", .{name.text});
+            } else {
+                try self.look(name.text, name.kind);
+            }
         }
         try self.write("\n  }}\n}}\n", .{});
         return .{ .name = self.name, .source = self.text.items };
@@ -1031,6 +1162,8 @@ pub const ProgramMaker = struct {
             .holder => try self.write("L.length({s}.items) + {s}.count", .{ name, name }),
             .cargo => try self.write("(case {s} {{ Cargo.Load(items) -> L.length(items)  Cargo.Nothing -> 0 }})", .{name}),
             .boxed => try self.write("Growing.amount({s})", .{name}),
+            // Its methods use a box up. So they get one that holds a copy of it.
+            .source => try self.write("S.source(B.through({s}))", .{name}),
             .closure => try self.write("{s}(1)", .{name}),
         }
     }
@@ -1180,12 +1313,14 @@ pub const ProgramMaker = struct {
     }
 
     /// An argument of a generic function. A sum in it does not compile yet
-    /// (#600), and neither does a union with a payload (#603).
+    /// (#600), or a name for one, and neither does a union with a payload
+    /// (#603) or a protocol value from another such call (#665).
     fn genericArgument(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
-        return self.expression(kind, switch (kind) {
-            .number, .pair, .nest => 0,
-            else => depth,
-        });
+        return switch (kind) {
+            .number => self.leaf(kind),
+            .pair, .nest, .boxed, .source => self.expression(kind, 0),
+            else => self.expression(kind, depth),
+        };
     }
 
     fn expression(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
@@ -1213,8 +1348,13 @@ pub const ProgramMaker = struct {
             return if (callee.is_loop) self.write(", 2)", .{}) else self.write(")", .{});
         };
         switch (kind) {
-            .number => switch (self.below(6)) {
+            .number => switch (self.below(7)) {
                 0 => try self.leaf(.number),
+                6 => if (self.uses(.source)) {
+                    try self.write("S.source(B.through(", .{});
+                    try self.expression(.source, depth - 1);
+                    try self.write("))", .{});
+                } else try self.leaf(.number),
                 1 => {
                     try self.expression(.number, depth - 1);
                     try self.write(" + ", .{});
@@ -1317,6 +1457,10 @@ pub const ProgramMaker = struct {
                 try self.write(")", .{});
             },
             .boxed => try self.write("B.boxed({s})", .{try self.expressionText(.holder, depth - 1)}),
+            .source => if (self.random.boolean())
+                try self.write("B.items({s})", .{try self.expressionText(.list, depth - 1)})
+            else
+                try self.write("B.through({s})", .{try self.expressionText(.source, depth - 1)}),
             .closure => unreachable,
         }
     }
@@ -1350,6 +1494,7 @@ pub const ProgramMaker = struct {
             .holder => try self.write("%Holder{{items: [{d}], count: {d}}}", .{ self.below(9), self.below(9) }),
             .cargo => if (self.random.boolean()) try self.write("Cargo.Nothing", .{}) else try self.write("Cargo.Load([{d}])", .{self.below(9)}),
             .boxed => try self.write("B.boxed(%Holder{{items: [{d}], count: {d}}})", .{ self.below(9), self.below(9) }),
+            .source => try self.write("B.items([{d}])", .{self.below(9)}),
             .closure => unreachable,
         }
     }
@@ -1798,6 +1943,102 @@ const known_programs = [_]ProgramMaker.Unit{
     \\
     \\  pub fn run(seed :: i64) -> i64 {
     \\    ClosureLeavesItsArm.over_box(seed) * 10 + ClosureLeavesItsArm.over_list(seed)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxInABox", .source =
+    \\pub struct BoxInABox {
+    \\  pub fn sum(source :: unique Source(i64), total :: i64) -> i64 {
+    \\    case Source.next(source) {
+    \\      {:done, _, rest} -> total + Source.stop(rest)
+    \\      {:cont, item, rest} -> BoxInABox.sum(rest, total + item)
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    BoxInABox.sum(%Through{source: %Items{list: [seed, 2, 3]}}, 0)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxFromATuple", .source =
+    \\pub struct BoxFromATuple {
+    \\  pub fn boxed(items :: [i64]) -> Source(i64) {
+    \\    %Through{source: %Items{list: items}}
+    \\  }
+    \\
+    \\  pub fn first(source :: unique Source(i64)) -> i64 {
+    \\    case Source.next(source) {
+    \\      {:done, _, rest} -> Source.stop(rest)
+    \\      {:cont, item, rest} -> item * 10 + Source.stop(rest)
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    source = BoxFromATuple.boxed([seed, 2, 3])
+    \\    pair = {source, 4}
+    \\    left = case pair { {again, count} -> BoxFromATuple.first(again) + count }
+    \\    right = case pair { {again, count} -> BoxFromATuple.first(again) + count }
+    \\    left * 1000 + right
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxComesBack", .source =
+    \\pub struct BoxComesBack {
+    \\  pub fn same(source :: Source(i64)) -> Source(i64) {
+    \\    source
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    source = B.items([seed, 2, 3])
+    \\    other = BoxComesBack.same(source)
+    \\    first = case Source.next(other) {
+    \\      {:done, _, rest} -> Source.stop(rest)
+    \\      {:cont, item, rest} -> item * 10 + Source.stop(rest)
+    \\    }
+    \\    first * 100 + Source.stop(source)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxFromAListAndAStruct", .source =
+    \\pub struct BoxFromAListAndAStruct {
+    \\  pub fn once(source :: unique Source(i64)) -> i64 {
+    \\    case Source.next(source) {
+    \\      {:done, _, rest} -> Source.stop(rest)
+    \\      {:cont, item, rest} -> item * 10 + Source.stop(rest)
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    source = B.items([seed, 2, 3])
+    \\    pocket = %Pocket{source: source, count: 1}
+    \\    left = BoxFromAListAndAStruct.once(pocket.source)
+    \\    right = BoxFromAListAndAStruct.once(pocket.source)
+    \\    sources = [source, B.items([seed])]
+    \\    third = case sources {
+    \\      [head | _] -> BoxFromAListAndAStruct.once(head)
+    \\      [] -> 0
+    \\    }
+    \\    left * 10000 + right * 100 + third + Source.stop(source)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxInALoop", .source =
+    \\pub struct BoxInALoop {
+    \\  pub fn walk(source :: unique Source(i64), times :: i64, sum :: i64) -> i64 {
+    \\    case times {
+    \\      0 -> sum + Source.stop(source)
+    \\      _ -> case Source.next(source) {
+    \\        {:done, _, rest} -> BoxInALoop.walk(rest, times - 1, sum)
+    \\        {:cont, item, rest} -> BoxInALoop.walk(rest, times - 1, sum + item)
+    \\      }
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    source = B.through(B.items([seed, 2, 3]))
+    \\    first = BoxInALoop.walk(source, 2, 0)
+    \\    second = BoxInALoop.walk(source, 1, 0)
+    \\    first * 100 + second * 10 + Source.stop(source)
     \\  }
     \\}
     },

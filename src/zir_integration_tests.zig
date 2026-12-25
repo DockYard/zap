@@ -7175,6 +7175,102 @@ test "values: a second owner of a value has its own list in it, whatever the mem
     try expectOutputWithEveryManager("shared_values.zap", source, expected);
 }
 
+test "values: a protocol value stays what it was for each of its owners, whatever the memory manager" {
+    // A method with a `unique` receiver writes the next state into the box. The
+    // suite `box_owners_test` asks more of the default manager.
+    const source =
+        \\pub protocol Ticker(value) {
+        \\  fn advance(ticker :: unique Ticker(value)) -> Ticker(value)
+        \\  fn reading(ticker :: Ticker(value)) -> value
+        \\}
+        \\
+        \\pub struct Countdown {
+        \\  remaining :: i64
+        \\  seen :: [i64]
+        \\}
+        \\
+        \\pub impl Ticker(i64) for Countdown {
+        \\  pub fn advance(countdown :: unique Countdown) -> Countdown {
+        \\    %Countdown{remaining: countdown.remaining - 1, seen: List.push(countdown.seen, countdown.remaining)}
+        \\  }
+        \\
+        \\  pub fn reading(countdown :: Countdown) -> i64 {
+        \\    countdown.remaining * 10 + List.length(countdown.seen)
+        \\  }
+        \\}
+        \\
+        \\pub struct Pocket {
+        \\  ticker :: Ticker(i64)
+        \\  count :: i64
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  fn ticker(remaining :: i64) -> Ticker(i64) {
+        \\    %Countdown{remaining: remaining, seen: [remaining]}
+        \\  }
+        \\
+        \\  fn same(ticker :: Ticker(i64)) -> Ticker(i64) {
+        \\    ticker
+        \\  }
+        \\
+        \\  fn looked_at(ticker :: Ticker(i64)) -> i64 {
+        \\    Ticker.reading(ticker)
+        \\  }
+        \\
+        \\  fn stepped(ticker :: unique Ticker(i64)) -> i64 {
+        \\    Ticker.reading(Ticker.advance(ticker))
+        \\  }
+        \\
+        \\  pub fn names(first :: unique Ticker(i64)) -> i64 {
+        \\    second = first
+        \\    left = stepped(first)
+        \\    left * 100 + stepped(second)
+        \\  }
+        \\
+        \\  pub fn returned(first :: Ticker(i64)) -> i64 {
+        \\    second = same(first)
+        \\    left = stepped(second)
+        \\    left * 100 + Ticker.reading(first)
+        \\  }
+        \\
+        \\  pub fn passed(first :: unique Ticker(i64)) -> i64 {
+        \\    before = looked_at(first)
+        \\    before * 100 + stepped(first)
+        \\  }
+        \\
+        \\  pub fn in_a_list(first :: Ticker(i64)) -> i64 {
+        \\    tickers = [first, first]
+        \\    left = stepped(List.head(tickers))
+        \\    left * 100 + stepped(List.head(tickers))
+        \\  }
+        \\
+        \\  pub fn in_a_struct(first :: Ticker(i64)) -> i64 {
+        \\    pocket = %Pocket{ticker: first, count: 1}
+        \\    copy = pocket
+        \\    left = stepped(pocket.ticker)
+        \\    left * 100 + stepped(copy.ticker)
+        \\  }
+        \\
+        \\  pub fn run(remaining :: i64) -> String {
+        \\    left = "names #{names(ticker(remaining))} returned #{returned(ticker(remaining))}"
+        \\    right = "passed #{passed(ticker(remaining))} list #{in_a_list(ticker(remaining))}"
+        \\    "#{left} #{right} struct #{in_a_struct(ticker(remaining))}"
+        \\  }
+        \\}
+        \\
+        \\fn main(_args :: [String]) -> u8 {
+        \\  IO.puts(Probe.run(3))
+        \\  IO.puts(Probe.run(5))
+        \\  0
+        \\}
+    ;
+    try expectOutputWithEveryManager("box_owners.zap", source,
+        \\names 2222 returned 2231 passed 3122 list 2222 struct 2222
+        \\names 4242 returned 4251 passed 5142 list 4242 struct 4242
+        \\
+    );
+}
+
 /// Runs a program with managers that free values in different ways, or never,
 /// in Debug and in ReleaseFast.
 fn expectOutputWithEveryManager(file_name: []const u8, source: []const u8, expected: []const u8) !void {
