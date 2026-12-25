@@ -20385,25 +20385,19 @@ pub const IrBuilder = struct {
                 defer ir_entries.deinit(self.allocator);
                 // Read key/value types from the unified map type computed in
                 // HIR (which already collapses disagreeing scalars to TERM and
-                // unifies tuple shapes component-wise). Fall back to the first
-                // entry's types only when HIR couldn't fix a unified type.
+                // unifies tuple shapes component-wise), or from what its
+                // entries say where it has the result of a generic call. Fall
+                // back to the first entry's types only when there is no such
+                // type.
                 var key_type: ZigType = .atom;
                 var value_type: ZigType = .i64;
-                blk: {
-                    if (self.type_store) |ts| {
-                        if (expr.type_id < ts.types.items.len) {
-                            const map_t = ts.types.items[expr.type_id];
-                            if (map_t == .map) {
-                                key_type = try typeIdToZigTypeWithStore(map_t.map.key, self.type_store);
-                                value_type = try typeIdToZigTypeWithStore(map_t.map.value, self.type_store);
-                                break :blk;
-                            }
-                        }
-                    }
-                    if (entries.len > 0) {
-                        key_type = try typeIdToZigTypeWithStore(entries[0].key.type_id, self.type_store);
-                        value_type = try typeIdToZigTypeWithStore(entries[0].value.type_id, self.type_store);
-                    }
+                const map_type_id = if (self.partType(tracked_hir_type, .key) != null) tracked_hir_type else expr.type_id;
+                if (self.partType(map_type_id, .key)) |key_type_id| {
+                    key_type = try typeIdToZigTypeWithStore(key_type_id, self.type_store);
+                    value_type = try typeIdToZigTypeWithStore(self.partType(map_type_id, .value).?, self.type_store);
+                } else if (entries.len > 0) {
+                    key_type = try typeIdToZigTypeWithStore(entries[0].key.type_id, self.type_store);
+                    value_type = try typeIdToZigTypeWithStore(entries[0].value.type_id, self.type_store);
                 }
                 for (entries) |entry| {
                     const key = try self.lowerPart(entry.key, self.partType(tracked_hir_type, .key));
