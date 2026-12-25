@@ -113,6 +113,21 @@ pub struct MixedLiteralTest {
       assert(List.length(row.cells) == 2)
     }
 
+    test("in a list of pairs that is declared with any values") {
+      assert(List.length(named_pairs(words())) == 2)
+      assert(List.length(named_pairs_or_none(words())) == 2)
+      assert(List.length(renamed_pairs(words())) == 2)
+      pairs = [{:name, Enum.first(words())}, {:other, "x"}]
+      assert(List.length(turned(pairs)) == 2)
+    }
+
+    test("in a list of lists that is declared as a list of any values") {
+      assert(List.length(named_rows([["a"], ["b", "c"]])) == 2)
+      rows = [Enum.first([["a"], ["b"]]), ["x"]]
+      row = %MixedLiteralTest.Row{cells: rows}
+      assert(List.length(row.cells) == 2)
+    }
+
     test("and is a list that can be taken apart") {
       rows = [same([1, 2]), [3]]
       case rows {
@@ -148,6 +163,31 @@ pub struct MixedLiteralTest {
 
   fn cells_of(words :: [String]) -> [Term] {
     [Enum.first(words), List.length(words)]
+  }
+
+  fn named_pairs(words :: [String]) -> [{Atom, Term}] {
+    pairs = [{:name, Enum.first(words)}, {:other, "x"}]
+    pairs
+  }
+
+  fn named_pairs_or_none(words :: [String]) -> [{Atom, Term}] {
+    pairs = [{:name, Enum.first(words)}, {:other, "x"}]
+    if List.length(words) > 1 { pairs } else { [] }
+  }
+
+  fn renamed_pairs(words :: [String]) -> [{Atom, Term}] {
+    pairs = [{:name, Enum.first(words)}, {:other, "x"}]
+    again = pairs
+    again
+  }
+
+  fn turned(pairs :: [{Atom, Term}]) -> [{Atom, Term}] {
+    List.reverse(pairs)
+  }
+
+  fn named_rows(groups :: [[String]]) -> [Term] {
+    rows = [Enum.first(groups), ["x"]]
+    rows
   }
 
   fn named_cells(words :: [String]) -> [Term] {
