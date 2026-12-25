@@ -1101,7 +1101,7 @@ const Analyzer = struct {
             },
             .map_get => |read| {
                 // The result can be the default.
-                try self.handOver(read.default);
+                if (read.default) |default| try self.handOver(default);
                 try self.define(read.dest, null);
             },
 
