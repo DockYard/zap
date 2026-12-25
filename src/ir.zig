@@ -340,6 +340,10 @@ pub const ProtocolVTableInstanceDef = struct {
     impl_module: ?[]const u8 = null,
     /// Method-pointer entries in protocol declaration order.
     methods: []const ProtocolVTableInstanceMethod,
+    /// Whether any box of the program can have this vtable. If not, nothing
+    /// calls the methods through it: every call of them is a direct one.
+    /// Assumed until `findBoxedVTables` has looked at the whole program.
+    boxed: bool = true,
 };
 
 pub const Program = struct {
@@ -627,6 +631,7 @@ fn cloneTypeDef(allocator: std.mem.Allocator, type_def: TypeDef) CloneError!Type
                     null,
                 .impl_module = try cloneOptionalBytes(allocator, vt_inst.impl_module),
                 .methods = try cloneProtocolVTableInstanceMethods(allocator, vt_inst.methods),
+                .boxed = vt_inst.boxed,
             } },
         },
     };
@@ -4439,7 +4444,7 @@ pub fn collectValueEscapingFunctions(
     return result;
 }
 
-/// Mark the functions behind the method slots of the program's vtables.
+/// Mark the functions behind the method slots of the vtables that a box can have.
 fn markVTableMethodsEscaping(
     allocator: std.mem.Allocator,
     program: *const Program,
@@ -4469,6 +4474,7 @@ fn markVTableMethodsEscaping(
     for (program.type_defs) |type_def| {
         if (type_def.kind != .protocol_vtable_instance_def) continue;
         const instance = type_def.kind.protocol_vtable_instance_def;
+        if (!instance.boxed) continue;
         const module = instance.impl_module orelse continue;
         for (instance.methods) |method| {
             const symbol = try method.implLocalSymbol(allocator);
@@ -4542,6 +4548,59 @@ fn markGroupEscaping(
                 try result.set.put(allocator, function.id, {});
             }
         }
+    }
+}
+
+/// Finds out for each vtable whether a box of `program` can have it
+/// (`ProtocolVTableInstanceDef.boxed`). Every implementation has a vtable, also
+/// if none of its values is ever boxed.
+///
+/// Two things make a box: `box_as_protocol`, and a method that is called
+/// through one and returns a protocol value (`VTableReturnGlue.box`).
+pub fn findBoxedVTables(allocator: std.mem.Allocator, program: *Program) std.mem.Allocator.Error!void {
+    const Search = struct {
+        allocator: std.mem.Allocator,
+        program: *const Program,
+        boxed: std.StringHashMapUnmanaged(void) = .empty,
+        failed: ?std.mem.Allocator.Error = null,
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            if (instruction.* != .box_as_protocol) return;
+            const box = instruction.box_as_protocol;
+            const name = findProtocolImplVTable(self.program, box.protocol_name, box.target_type_name) orelse return;
+            self.add(name) catch |err| {
+                self.failed = err;
+            };
+        }
+
+        fn addBoxesOf(self: *@This(), glue: VTableReturnGlue) std.mem.Allocator.Error!void {
+            switch (glue) {
+                .direct => {},
+                .box => |box| try self.add(box.vtable_instance_name),
+                .tuple => |elements| for (elements) |element| try self.addBoxesOf(element),
+            }
+        }
+
+        fn add(self: *@This(), name: []const u8) std.mem.Allocator.Error!void {
+            try self.boxed.put(self.allocator, name, {});
+        }
+    };
+    var search: Search = .{ .allocator = allocator, .program = program };
+    defer search.boxed.deinit(allocator);
+    for (program.functions) |*function| try forEachInstruction(allocator, function, &search, Search.visit);
+    if (search.failed) |err| return err;
+
+    const type_defs: []TypeDef = @constCast(program.type_defs);
+    var known: usize = 0;
+    while (known != search.boxed.count()) {
+        known = search.boxed.count();
+        for (type_defs) |type_def| {
+            if (type_def.kind != .protocol_vtable_instance_def or !search.boxed.contains(type_def.name)) continue;
+            for (type_def.kind.protocol_vtable_instance_def.methods) |method| try search.addBoxesOf(method.return_glue);
+        }
+    }
+    for (type_defs) |*type_def| {
+        if (type_def.kind == .protocol_vtable_instance_def) type_def.kind.protocol_vtable_instance_def.boxed = search.boxed.contains(type_def.name);
     }
 }
 
@@ -28934,6 +28993,62 @@ test "stale-symbols: a rescue arm that re-raises inside an enclosing try is a re
     try std.testing.expect(saw_nested);
     try std.testing.expect(context.recoverable_raise_calls > 0);
     try std.testing.expectEqual(@as(usize, 0), context.noreturn_branches_ending_in_recoverable_raise);
+}
+
+test "findBoxedVTables: a box is made by an instruction, or by a method that is called through a box" {
+    const Def = struct { name: []const u8, returns: VTableReturnGlue = .direct, boxed: bool };
+    const boxOf = struct {
+        fn boxOf(comptime name: []const u8) VTableReturnGlue {
+            return .{ .box = .{ .vtable_instance_name = name, .reuse_receiver_cell = false } };
+        }
+    }.boxOf;
+    const defs = [_]Def{
+        // Boxed two steps after the first one, before which it stands.
+        .{ .name = "ShowVTable_for_Third", .boxed = true },
+        .{ .name = "ShowVTable_for_First", .returns = .{ .tuple = &.{ .direct, .{ .tuple = &.{boxOf("ShowVTable_for_Second")} } } }, .boxed = true },
+        .{ .name = "ShowVTable_for_Second", .returns = boxOf("ShowVTable_for_Third"), .boxed = true },
+        // The same type in a box of another protocol.
+        .{ .name = "HideVTable_for_First", .boxed = false },
+        // Nothing calls the method that would make the box.
+        .{ .name = "ShowVTable_for_Fourth", .returns = boxOf("ShowVTable_for_Fifth"), .boxed = false },
+        .{ .name = "ShowVTable_for_Fifth", .boxed = false },
+    };
+    var methods: [defs.len][1]ProtocolVTableInstanceMethod = undefined;
+    var type_defs: [defs.len]TypeDef = undefined;
+    for (&type_defs, &methods, defs) |*type_def, *method, def| {
+        method.* = .{.{ .method_name = "of", .arity = 1, .extra_param_types = &.{}, .return_type = .any, .return_glue = def.returns }};
+        type_def.* = .{ .name = def.name, .kind = .{ .protocol_vtable_instance_def = .{
+            .protocol_name = def.name[0..4],
+            .target_type_name = def.name["ShowVTable_for_".len..],
+            .methods = method,
+        } } };
+    }
+    const box: Instruction = .{ .box_as_protocol = .{ .dest = 1, .value = 0, .protocol_name = "Show", .target_type_name = "First", .value_zig_type = .any } };
+    const unknown: Instruction = .{ .box_as_protocol = .{ .dest = 1, .value = 0, .protocol_name = "Show", .target_type_name = "Sixth", .value_zig_type = .any } };
+    const blocks = [_]Block{.{ .label = 0, .instructions = &.{ unknown, .{ .guard_block = .{ .condition = 0, .body = &.{box} } } } }};
+    const functions = [_]Function{.{
+        .id = 0,
+        .name = "boxes",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .void,
+        .body = &blocks,
+        .is_closure = false,
+        .captures = &.{},
+    }};
+
+    var program = Program{ .functions = &functions, .type_defs = &type_defs, .entry = null };
+    try findBoxedVTables(std.testing.allocator, &program);
+    for (type_defs, defs) |type_def, def| {
+        errdefer std.debug.print("{s}\n", .{def.name});
+        try std.testing.expectEqual(def.boxed, type_def.kind.protocol_vtable_instance_def.boxed);
+    }
+
+    // It looks at the program anew: without the box there is none.
+    program.functions = &.{};
+    try findBoxedVTables(std.testing.allocator, &program);
+    for (type_defs) |type_def| try std.testing.expect(!type_def.kind.protocol_vtable_instance_def.boxed);
 }
 
 test "findProtocolImplVTable resolves parametric specialization" {

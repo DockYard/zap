@@ -3887,6 +3887,7 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
     alloc: std.mem.Allocator,
     dependency_graph: *zap.incremental_graph.Graph,
     program: ir.Program,
+    cached_final_program: ?ir.Program,
     policy: FrontendPassPolicy,
 ) CompileError!void {
     var callers_by_callee = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId)).init(alloc);
@@ -3912,7 +3913,9 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
     var callee_iter = callers_by_callee.iterator();
     while (callee_iter.next()) |entry| {
         const callee = functionById(program, entry.key_ptr.*) orelse continue;
-        if (!calleeBodyMayAffectCallerFinalIr(callee.*, policy)) continue;
+        const flows_to_callers = calleeBodyMayAffectCallerFinalIr(callee.*, policy);
+        const flows_from_callers = cachedCodeReliesOnCallers(cached_final_program, callee.id, policy);
+        if (!flows_to_callers and !flows_from_callers) continue;
 
         const callee_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(alloc, callee.*));
         for (entry.value_ptr.items) |caller_id| {
@@ -3921,7 +3924,8 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
             // These edges are deliberately separate from `.call_edge`: normal
             // calls depend on signatures, while body-derived analysis summaries
             // only flow to callers for passes whose summaries can change caller IR.
-            try dependency_graph.addEdge(caller_body_id, callee_body_id, .analysis_summary);
+            if (flows_to_callers) try dependency_graph.addEdge(caller_body_id, callee_body_id, .analysis_summary);
+            if (flows_from_callers) try dependency_graph.addEdge(callee_body_id, caller_body_id, .analysis_summary);
         }
     }
 }
@@ -3956,10 +3960,18 @@ fn addAnalysisSummaryEdgesFromInstructions(
             }
         }
 
+        fn addDispatchTargets(self: *@This(), group_id: ir.FunctionId) void {
+            if (self.err != null) return;
+            addReverseDispatchCallEdges(self.alloc, self.program, self.caller_id, group_id, self.callers_by_callee) catch |err| {
+                self.err = err;
+            };
+        }
+
         fn visit(self: *@This(), instruction: *const ir.Instruction) void {
             if (self.err != null) return;
             switch (instruction.*) {
                 .call_direct => |call| self.addTarget(call.function),
+                .call_dispatch => |call| self.addDispatchTargets(call.group_id),
                 .call_named => |call| self.addNamedTarget(call.name),
                 .tail_call => |call| self.addNamedTarget(call.name),
                 .try_call_named => |call| self.addNamedTarget(call.name),
@@ -3982,6 +3994,18 @@ fn addAnalysisSummaryEdgesFromInstructions(
     };
     try ir.forEachInstructionInStream(alloc, instructions, &context, Context.visit);
     if (context.err) |err| return err;
+}
+
+/// Whether the final code of a function that is not compiled again can be
+/// wrong because one of its callers has changed. A function that owns a
+/// parameter changes it in place without a look at its count if every caller
+/// passes a value that nothing else refers to
+/// (`uniqueness_interprocedural.ProgramUniqueness.uniqueOnEntry`). A caller
+/// that passes another value now, or takes the function as a value, ends that.
+fn cachedCodeReliesOnCallers(cached_final_program: ?ir.Program, function_id: ir.FunctionId, policy: FrontendPassPolicy) bool {
+    if (!policy.rewrite_unchecked_uniqueness) return false;
+    const cached = functionById(cached_final_program orelse return false, function_id) orelse return false;
+    return std.mem.indexOfScalar(ir.ParamConvention, cached.param_conventions, .owned) != null;
 }
 
 fn calleeBodyMayAffectCallerFinalIr(function: ir.Function, policy: FrontendPassPolicy) bool {
@@ -7387,6 +7411,7 @@ fn compileStructsToPreFinalIr(
         .entry = entry_id,
     };
     try ir.passCapturesAsParameters(alloc, &program);
+    try ir.findBoxedVTables(alloc, &program);
     return .{ .shared_store = shared_store, .program = program };
 }
 
@@ -7512,13 +7537,15 @@ fn compileStructByStructIncrementalFinal(
     changed_struct_names: []const []const u8,
     dependency_graph: *zap.incremental_graph.Graph,
 ) CompileError!CompileResult {
+    const policy = options.frontend_optimize_mode.passPolicy();
     const pre_final = try compileStructsToPreFinalIr(alloc, ctx, struct_order, options);
     try augmentFrontendGraphWithFunctions(alloc, dependency_graph, pre_final.program);
     try augmentFrontendGraphWithAnalysisSummaryEdges(
         alloc,
         dependency_graph,
         pre_final.program,
-        options.frontend_optimize_mode.passPolicy(),
+        cached_final_program,
+        policy,
     );
     const cached_program = cached_final_program orelse {
         incrementalTrace("function-selection skipped reason=no-cached-final-program", .{});
@@ -7539,7 +7566,7 @@ fn compileStructByStructIncrementalFinal(
         incrementalTrace("function-selection fallback reason={s}", .{@tagName(graph_selection)});
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, invalidated_structs, &affected_functions);
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, changed_declaration_structs, &affected_functions);
-        try expandAffectedFunctionsToCallers(alloc, pre_final.program, &affected_functions);
+        try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
     }
     incrementalTrace(
         "function-selection mode={s} invalidated_structs={d} changed_declaration_structs={d} changed_roots={d} affected_functions={d}",
@@ -7742,6 +7769,9 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             const right_inst = right.kind.protocol_vtable_instance_def;
             if (!std.mem.eql(u8, left_inst.protocol_name, right_inst.protocol_name)) break :blk false;
             if (!std.mem.eql(u8, left_inst.target_type_name, right_inst.target_type_name)) break :blk false;
+            // The first box of a type ends what the final code of its methods
+            // relies on (`ProtocolVTableInstanceDef.boxed`).
+            if (left_inst.boxed != right_inst.boxed) break :blk false;
             if (left_inst.methods.len != right_inst.methods.len) break :blk false;
             for (left_inst.methods, right_inst.methods) |left_method, right_method| {
                 if (!optionalStringEql(left_method.impl_local_symbol, right_method.impl_local_symbol)) break :blk false;
@@ -8095,21 +8125,36 @@ fn addCallEdgesFromInstructions(
     if (context.err) |err| return err;
 }
 
-fn expandAffectedFunctionsToCallers(
+/// Adds the functions whose final code can depend on an affected one: those
+/// that call it, and those that it calls and whose cached code relies on their
+/// callers.
+fn expandAffectedFunctions(
     alloc: std.mem.Allocator,
     program: ir.Program,
+    cached_final_program: ?ir.Program,
+    policy: FrontendPassPolicy,
     affected_functions: *std.AutoHashMap(ir.FunctionId, void),
 ) CompileError!void {
-    var callers_by_callee = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId)).init(alloc);
-    defer {
-        var lists = callers_by_callee.valueIterator();
+    const FunctionLists = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId));
+    var callers_by_callee = FunctionLists.init(alloc);
+    var reliant_callees_by_caller = FunctionLists.init(alloc);
+    defer for ([_]*FunctionLists{ &callers_by_callee, &reliant_callees_by_caller }) |dependents| {
+        var lists = dependents.valueIterator();
         while (lists.next()) |list| list.deinit(alloc);
-        callers_by_callee.deinit();
-    }
+        dependents.deinit();
+    };
 
     for (program.functions) |function| {
         for (function.body) |block| {
             try addCallEdgesFromInstructions(alloc, program, function.id, block.instructions, &callers_by_callee);
+        }
+    }
+    var callees = callers_by_callee.iterator();
+    while (callees.next()) |entry| {
+        if (!cachedCodeReliesOnCallers(cached_final_program, entry.key_ptr.*, policy)) continue;
+        for (entry.value_ptr.items) |caller_id| {
+            const reliant = try reliant_callees_by_caller.getOrPutValue(caller_id, .empty);
+            try reliant.value_ptr.append(alloc, entry.key_ptr.*);
         }
     }
 
@@ -8120,12 +8165,13 @@ fn expandAffectedFunctionsToCallers(
 
     var cursor: usize = 0;
     while (cursor < queue.items.len) : (cursor += 1) {
-        const function_id = queue.items[cursor];
-        const callers = callers_by_callee.get(function_id) orelse continue;
-        for (callers.items) |caller_id| {
-            if (affected_functions.contains(caller_id)) continue;
-            try affected_functions.put(caller_id, {});
-            try queue.append(alloc, caller_id);
+        for ([_]*const FunctionLists{ &callers_by_callee, &reliant_callees_by_caller }) |dependents_by_function| {
+            const dependents = dependents_by_function.get(queue.items[cursor]) orelse continue;
+            for (dependents.items) |dependent_id| {
+                if (affected_functions.contains(dependent_id)) continue;
+                try affected_functions.put(dependent_id, {});
+                try queue.append(alloc, dependent_id);
+            }
         }
     }
 }
@@ -8221,7 +8267,7 @@ test "incremental caller expansion follows dispatch group changes" {
     defer affected_functions.deinit();
     try affected_functions.put(1, {});
 
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
 
     try std.testing.expect(affected_functions.contains(0));
 }
@@ -8288,7 +8334,7 @@ test "incremental caller expansion follows dispatch source clause changes" {
     defer affected_functions.deinit();
     try affected_functions.put(2, {});
 
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
 
     try std.testing.expect(affected_functions.contains(0));
 }
@@ -8667,6 +8713,7 @@ test "incremental graph analysis summary edges select callers for callee body-de
         std.testing.allocator,
         &dependency_graph,
         program,
+        null,
         FrontendOptimizeMode.debug.passPolicy(),
     );
 
@@ -8947,13 +8994,82 @@ test "incremental backend affected ids use changed structs and caller closure" {
     var affected_functions = std.AutoHashMap(ir.FunctionId, void).init(std.testing.allocator);
     defer affected_functions.deinit();
     try seedAffectedFunctionsFromStructNames(std.testing.allocator, program, &[_][]const u8{"Bool"}, &affected_functions);
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
     const affected_ids = try affectedFunctionIdsInProgramOrder(std.testing.allocator, program, &affected_functions);
     defer std.testing.allocator.free(affected_ids);
 
     try std.testing.expectEqual(@as(usize, 2), affected_ids.len);
     try std.testing.expectEqual(@as(ir.FunctionId, 0), affected_ids[0]);
     try std.testing.expectEqual(@as(ir.FunctionId, 1), affected_ids[1]);
+}
+
+test "an edited function's callees are finished again if their code relies on their callers" {
+    const alloc = std.testing.allocator;
+    // Each function reaches the next one, and each in another way.
+    const names = [_][]const u8{ "First__run__1", "Second__run__1", "Third__run__1", "Fourth__run__1", "Fifth__run__1" };
+    const bodies = [names.len][1]ir.Instruction{
+        .{.{ .call_direct = .{ .dest = 0, .function = 1, .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .call_named = .{ .dest = 0, .name = "Third__run__1", .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .call_dispatch = .{ .dest = 0, .group_id = 3, .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .make_closure = .{ .dest = 0, .function = 4, .captures = &.{} } }},
+        .{.{ .const_nil = 0 }},
+    };
+    const Case = struct { mode: FrontendOptimizeMode, owned: [names.len]bool, affected: []const ir.FunctionId };
+    for ([_]Case{
+        .{ .mode = .release_fast, .owned = .{ false, true, true, true, true }, .affected = &.{ 0, 1, 2, 3, 4 } },
+        .{ .mode = .release_fast, .owned = .{ false, true, true, false, true }, .affected = &.{ 0, 1, 2 } },
+        .{ .mode = .release_fast, .owned = .{ false, false, true, true, true }, .affected = &.{0} },
+        // In Debug every change of a list or map asks the reference count.
+        .{ .mode = .debug, .owned = .{ false, true, true, true, true }, .affected = &.{0} },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var blocks: [names.len][1]ir.Block = undefined;
+        var functions: [names.len]ir.Function = undefined;
+        for (&functions, &blocks, &bodies, names, case.owned, 0..) |*function, *block, *body, name, owned, id| {
+            block.* = .{.{ .label = 0, .instructions = body }};
+            function.* = .{
+                .id = @intCast(id),
+                .name = name,
+                .struct_name = name[0 .. name.len - "__run__1".len],
+                .local_name = "run__1",
+                .scope_id = 0,
+                .arity = 1,
+                .params = &.{},
+                .return_type = .void,
+                .body = block,
+                .is_closure = false,
+                .captures = &.{},
+                .param_conventions = if (owned) &.{.owned} else &.{.borrowed},
+            };
+        }
+        const program = ir.Program{ .functions = &functions, .type_defs = &.{}, .entry = null };
+
+        var by_graph = std.AutoHashMap(ir.FunctionId, void).init(alloc);
+        defer by_graph.deinit();
+        var dependency_graph = zap.incremental_graph.Graph.init(alloc);
+        defer dependency_graph.deinit();
+        try augmentFrontendGraphWithFunctions(alloc, &dependency_graph, program);
+        try augmentFrontendGraphWithAnalysisSummaryEdges(alloc, &dependency_graph, program, program, case.mode.passPolicy());
+        const edited = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, functions[0]))).?;
+        var no_structs = std.StringHashMap(void).init(alloc);
+        defer no_structs.deinit();
+        try std.testing.expectEqual(
+            GraphFunctionSelection.graph,
+            try selectAffectedFunctionsFromGraph(alloc, &dependency_graph, program, &no_structs, &.{edited}, &by_graph),
+        );
+
+        // Without the graph, as in a build that cannot use it.
+        var by_calls = std.AutoHashMap(ir.FunctionId, void).init(alloc);
+        defer by_calls.deinit();
+        try by_calls.put(0, {});
+        try expandAffectedFunctions(alloc, program, program, case.mode.passPolicy(), &by_calls);
+
+        for ([_]*std.AutoHashMap(ir.FunctionId, void){ &by_graph, &by_calls }) |affected_functions| {
+            const affected_ids = try affectedFunctionIdsInProgramOrder(alloc, program, affected_functions);
+            defer alloc.free(affected_ids);
+            try std.testing.expectEqualSlices(ir.FunctionId, case.affected, affected_ids);
+        }
+    }
 }
 
 test "incremental frontend invalidates dispatch callers when callee clauses change" {
@@ -9283,6 +9399,177 @@ test "incremental frontend macro provider body changes select only expansion con
     ).?;
     try std.testing.expectEqualStrings("Caller", affected_function.struct_name.?);
     try std.testing.expectEqualStrings("value__0", affected_function.local_name);
+}
+
+/// The calls in the function `name` that change a list or map in place without
+/// a look at its count.
+fn uncheckedChangesIn(allocator: std.mem.Allocator, program: ir.Program, name: []const u8) !usize {
+    const Counter = struct {
+        count: usize = 0,
+
+        fn visit(self: *@This(), instruction: *const ir.Instruction) void {
+            if (instruction.* != .call_builtin) return;
+            if (zap.arc_liveness.isUncheckedOwnedMutatingBuiltin(instruction.call_builtin.name)) self.count += 1;
+        }
+    };
+    var counter: Counter = .{};
+    for (program.functions) |*function| {
+        if (std.mem.eql(u8, function.name, name)) try ir.forEachInstruction(allocator, function, &counter, Counter.visit);
+    }
+    return counter.count;
+}
+
+test "incremental frontend finishes a function again that relied on what its callers pass" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state = FrontendIncrementalState.init(std.testing.allocator);
+    defer state.deinit();
+
+    const taker_structs = [_][]const u8{"Taker"};
+    const caller_structs = [_][]const u8{"Caller"};
+    var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+    try file_to_structs.put("lib/taker.zap", &taker_structs);
+    try file_to_structs.put("lib/caller.zap", &caller_structs);
+    var file_imported_by = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_globs = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_files = std.StringHashMap([]const []const u8).init(alloc);
+    const graph = FrontendDependencyGraph{
+        .file_to_structs = &file_to_structs,
+        .file_imported_by = &file_imported_by,
+        .file_compile_after_globs = &file_compile_after_globs,
+        .file_compile_after_files = &file_compile_after_files,
+    };
+    const options = CompileOptions{
+        .show_progress = false,
+        .struct_order = &.{ "Taker", "Caller" },
+        .frontend_optimize_mode = .release_fast,
+    };
+
+    // `taken` may change its list in place as long as no caller uses the list
+    // afterwards. That depends on `run`, which does not call it directly.
+    const taker_source =
+        \\pub struct Taker {
+        \\  pub fn taken(values :: unique [i64]) -> [i64] {
+        \\    :zig.List.set(values, 0, 9)
+        \\  }
+        \\
+        \\  pub fn handed_on(values :: unique [i64]) -> [i64] {
+        \\    Taker.taken(values)
+        \\  }
+        \\}
+        \\
+    ;
+    const caller_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    one = [first, 2, 3]
+        \\    changed = Taker.handed_on(one)
+        \\    :zig.List.get(changed, 0)
+        \\  }
+        \\}
+        \\
+    ;
+    const edited_caller_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    one = [first, 2, 3]
+        \\    changed = Taker.handed_on(one)
+        \\    :zig.List.get(changed, 0) + :zig.List.get(one, 0)
+        \\  }
+        \\}
+        \\
+    ;
+
+    for ([_][]const u8{ caller_source, edited_caller_source, caller_source }, [_]usize{ 1, 0, 1 }) |source, unchecked| {
+        var units = [_]SourceUnit{
+            .{ .file_path = "lib/taker.zap", .source = taker_source, .primary_struct_name = "Taker" },
+            .{ .file_path = "lib/caller.zap", .source = source, .primary_struct_name = "Caller" },
+        };
+        var prepared = try state.prepare(alloc, &units, graph, options);
+        defer prepared.deinit();
+        try std.testing.expectEqual(unchecked, try uncheckedChangesIn(alloc, prepared.result.ir_program, "Taker__taken__1"));
+        try prepared.commit();
+    }
+}
+
+test "a protocol's method may rely on its callers until a value of its type is boxed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state = FrontendIncrementalState.init(std.testing.allocator);
+    defer state.deinit();
+
+    const structs = [_][]const u8{ "Change", "Counter", "Caller" };
+    const paths = [_][]const u8{ "lib/change.zap", "lib/counter.zap", "lib/caller.zap" };
+    var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+    for (paths, 0..) |path, index| try file_to_structs.put(path, structs[index..][0..1]);
+    var file_imported_by = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_globs = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_files = std.StringHashMap([]const []const u8).init(alloc);
+    const graph = FrontendDependencyGraph{
+        .file_to_structs = &file_to_structs,
+        .file_imported_by = &file_imported_by,
+        .file_compile_after_globs = &file_compile_after_globs,
+        .file_compile_after_files = &file_compile_after_files,
+    };
+    const options = CompileOptions{
+        .show_progress = false,
+        .struct_order = &structs,
+        .frontend_optimize_mode = .release_fast,
+    };
+
+    const change_source =
+        \\pub protocol Change {
+        \\  fn change(changer, values :: [i64]) -> [i64]
+        \\}
+        \\
+    ;
+    const counter_source =
+        \\pub struct Counter {
+        \\  number :: i64
+        \\}
+        \\
+        \\pub impl Change for Counter {
+        \\  pub fn change(changer :: Counter, values :: [i64]) -> [i64] {
+        \\    :zig.List.set(values, 0, changer.number)
+        \\  }
+        \\}
+        \\
+    ;
+    // Both versions have the same functions. Only the second one boxes a
+    // `Counter`, and it does so in a function that has nothing to do with `run`.
+    const direct_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    :zig.List.get(Change.change(%Counter{number: first}, [first, 2, 3]), 0)
+        \\  }
+        \\
+        \\  pub fn through(changer :: Change) -> i64 {
+        \\    :zig.List.get(Change.change(changer, [1, 2, 3]), 0)
+        \\  }
+        \\
+        \\  pub fn other(first :: i64) -> i64 {
+        \\    first
+        \\  }
+        \\}
+        \\
+    ;
+    const boxed_source = try std.mem.replaceOwned(u8, alloc, direct_source, "    first\n", "    Caller.through(%Counter{number: first})\n");
+    try std.testing.expect(!std.mem.eql(u8, direct_source, boxed_source));
+
+    for ([_][]const u8{ direct_source, boxed_source, direct_source }, [_]usize{ 1, 0, 1 }) |source, unchecked| {
+        var units: [structs.len]SourceUnit = undefined;
+        for (&units, paths, structs, [_][]const u8{ change_source, counter_source, source }) |*unit, path, struct_name, text| {
+            unit.* = .{ .file_path = path, .source = text, .primary_struct_name = struct_name };
+        }
+        var prepared = try state.prepare(alloc, &units, graph, options);
+        defer prepared.deinit();
+        try std.testing.expectEqual(unchecked, try uncheckedChangesIn(alloc, prepared.result.ir_program, "Counter__change__2"));
+        try prepared.commit();
+    }
 }
 
 test "incremental frontend commit stores durable source and struct graph nodes" {
@@ -10831,12 +11118,10 @@ fn runArcOwnershipAndVerify(
 
 const ArcUniquenessArtifacts = struct {
     post_ownership: zap.arc_liveness.ProgramArcOwnership,
-    signatures: zap.uniqueness_signature.ProgramSignatures,
     program_uniqueness: zap.uniqueness_interprocedural.ProgramUniqueness,
 
     fn deinit(self: *ArcUniquenessArtifacts, alloc: std.mem.Allocator) void {
         self.program_uniqueness.deinit(alloc);
-        self.signatures.deinit(alloc);
         self.post_ownership.deinit();
     }
 };
@@ -10961,87 +11246,31 @@ fn computeArcUniquenessArtifacts(
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!ArcUniquenessArtifacts {
-    // Phase 2.5 + A1: compute the inputs the interprocedural fixpoint
-    // (`uniqueness_interprocedural.analyzeProgramFull`) and the per-
-    // function uniqueness dataflow both need:
-    //
-    //   1. `post_ownership` — per-function ARC ownership recomputed
-    //      against the post-rewrite IR (after
-    //      `rewriteOwnedConsumeBuiltinSites` / `classifyAndNormalize` /
-    //      `rewriteOwnedConsumeSites`). The recompute is necessary so
-    //      `last_use_sites` keys align with the InstructionIds the
-    //      uniqueness dataflow assigns; `classifyAndNormalize` strips
-    //      `local_get`/`retain` pairs which shifts the id space.
-    //
-    //   2. `signatures` — per-callee parameter uniqueness signatures
-    //      (Phase 2.1 PU/CU/AL lattice + per-component return witness).
-    //      Computed against the post-rewrite IR so the witness
-    //      propagation matches the shape the uniqueness dataflow walks.
-    //
-    // Both inputs are produced BEFORE the fixpoint so the fixpoint's
-    // per-iteration intraprocedural pass can synthesize `tuple_pending`
-    // entries for callee tuple-returns and recognise the
-    // `index_get + retain` destructure idiom as a uniqueness-preserving
-    // move at the parent tuple's last-use. Without these in scope, the
-    // fixpoint's intraprocedural pass would observe destructured tuple
-    // components as non-unique and incorrectly demote the receiver
-    // slot of every tail call fed by such a destructure — the cause of
-    // the 28-50% COW rate that fannkuch's `pp_flips = count_flips(pp)
-    // ; {pp, flips} = pp_flips; main_loop(p, pp, ...)` pattern exhibits.
-    //
-    // Architectural note: signatures and ownership are computed
-    // against the same post-classify IR shape the fixpoint sees, and
-    // neither depends on the fixpoint's output. The dependency chain
-    // is therefore:
-    //
-    //   post_ownership  →  signatures  →  interprocedural fixpoint  →
-    //   per-function uniqueness rewrite
-    //
-    // All three are then consumed by `analyzeUniquenessFull` for the
-    // per-function rewrite pass.
+    // The last uses must be those of the IR as it is now, after
+    // `rewriteOwnedConsumeBuiltinSites`, `classifyAndNormalize` and
+    // `rewriteOwnedConsumeSites`: they are looked up by instruction number,
+    // and these passes add and remove instructions.
     progressStage(options, "ARC: computing uniqueness ownership", .{});
     var post_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     errdefer post_ownership.deinit();
 
-    progressStage(options, "ARC: computing uniqueness signatures", .{});
-    var signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    errdefer signatures.deinit(alloc);
-
-    // A1 (interprocedural uniqueness): run the whole-program fixpoint
-    // to compute per-callee per-param unique-on-entry contracts. The
-    // per-function pass then consults the fixpoint when classifying
-    // `param_get`: a slot proven unique-on-entry across every
-    // reachable caller produces a unique dest, propagating into the
-    // function's owned-mutating call sites. This activates uniqueness
-    // on accumulator-recursion patterns (fannkuch-redux, k-nucleotide)
-    // where the receiver is passed through tail-recursive calls.
-    //
-    // Pass `signatures` and `post_ownership` so the fixpoint's
-    // per-iteration intraprocedural pass propagates per-component
-    // uniqueness through tuple destructure (Phase 2.5).
+    // What every function does with its arguments, when its result is unique,
+    // and which parameters are unique at every call.
     progressStage(options, "ARC: interprocedural uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &signatures,
-        &post_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     errdefer program_uniqueness.deinit(alloc);
 
     return .{
         .post_ownership = post_ownership,
-        .signatures = signatures,
         .program_uniqueness = program_uniqueness,
     };
 }
 
-/// Optional uniqueness rewrite. The ownership/signature/fixpoint artifacts are
+/// Optional uniqueness rewrite. The ownership and uniqueness artifacts are
 /// computed by `computeArcUniquenessArtifacts` even when this optimization is
 /// disabled so the verifier surface stays active in Debug.
 fn runOptionalUncheckedUniquenessRewrite(
@@ -11055,12 +11284,10 @@ fn runOptionalUncheckedUniquenessRewrite(
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = uniqueness_artifacts.post_ownership.get(function.id);
-        var uniqueness = zap.uniqueness.analyzeUniquenessFull(
+        var uniqueness = zap.uniqueness.analyzeUniquenessWithOwnership(
             alloc,
             function,
-            program,
             &uniqueness_artifacts.program_uniqueness,
-            &uniqueness_artifacts.signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11122,7 +11349,7 @@ fn runArcOwnershipVerifier(
     options: CompileOptions,
 ) CompileError!void {
     // arc-own-1--02: `verifyFull` re-invokes the per-function uniqueness
-    // analysis (`analyzeUniquenessFull`), which keys
+    // analysis (`analyzeUniquenessWithOwnership`), which keys
     // `ownership.isLastUseAt(local, id)` by positionally-reconstructed
     // InstructionIds. `uniqueness_artifacts.post_ownership` was computed
     // in `computeArcUniquenessArtifacts` BEFORE the optional
@@ -11132,13 +11359,13 @@ fn runArcOwnershipVerifier(
     // the current IR. Recompute ownership fresh against the post-rewrite
     // IR — matching the discipline the post-drop and post-materialize
     // verifiers already follow (`runArcDropInsertionVerifier`,
-    // `runArcVerifier`). `signatures`/`program_uniqueness` are keyed by
-    // (function, slot), not per-instruction id, so a count change does
-    // not invalidate them; only the id-keyed ownership table needs the
+    // `runArcVerifier`). `program_uniqueness` is keyed by function and
+    // parameter, not per-instruction id, so a count change does not
+    // invalidate it; only the id-keyed ownership table needs the
     // recompute. This is also the path the P1J1 audit explicitly left
     // un-asserted because the table was stale here; with the recompute
-    // it is now id-consistent and the consistency assertion inside
-    // `analyzeUniquenessFullEx` (added below) holds.
+    // it is now id-consistent and the consistency assertion in
+    // `uniqueness` holds.
     progressStage(options, "ARC: recomputing ownership for verification", .{});
     var verify_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -11157,7 +11384,6 @@ fn runArcOwnershipVerifier(
             function,
             program,
             &uniqueness_artifacts.program_uniqueness,
-            &uniqueness_artifacts.signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11267,29 +11493,16 @@ fn runArcVerifier(
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!void {
-    // Recompute Phase-2.5 inputs against the post-materialize IR so the
-    // fixpoint and verifier observe the same Phase 2.5 semantics the
-    // Phase 5b rewriter observed. Without this the verifier rejects
-    // unchecked sites the rewriter legitimately produced.
+    // The verifier analyzes the IR as it is now, so the last uses have to be
+    // those of the IR as it is now.
     progressStage(options, "ARC: verifying materialized ownership", .{});
     var post_materialize_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer post_materialize_ownership.deinit();
 
-    progressStage(options, "ARC: verifying materialized signatures", .{});
-    var post_materialize_signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_materialize_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_materialize_signatures.deinit(alloc);
-
     progressStage(options, "ARC: verifying interprocedural uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &post_materialize_signatures,
-        &post_materialize_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_materialize_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer program_uniqueness.deinit(alloc);
@@ -11302,7 +11515,6 @@ fn runArcVerifier(
             function,
             program,
             &program_uniqueness,
-            &post_materialize_signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11366,41 +11578,25 @@ fn runArcScopeExitDropInsertion(
     }
 }
 
-/// Correctness verifier for post-drop IR. It recomputes ownership,
-/// signatures, and uniqueness against the final drop-inserted shape so
-/// verifier diagnostics match the IR that will be lowered.
+/// Correctness verifier for post-drop IR. It recomputes ownership and
+/// uniqueness against the final drop-inserted shape so verifier diagnostics
+/// match the IR that will be lowered.
 fn runArcDropInsertionVerifier(
     alloc: std.mem.Allocator,
     program: *const ir.Program,
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!void {
-    // Recompute Phase-2.5 inputs (post_ownership + signatures) against
-    // the post-drop-insertion IR and pass them into the fixpoint and
-    // the verifier so the post-drop check observes the same Phase 2.5
-    // semantics the Phase 5b rewriter observed. Without this the
-    // verifier rejects unchecked sites that the rewriter legitimately
-    // produced — Phase 2.5 tuple-destructure propagation only fires
-    // when both signatures and ownership are threaded through.
+    // The verifier analyzes the IR as it is now, so the last uses have to be
+    // those of the IR as it is now.
     progressStage(options, "ARC: verifying drop ownership", .{});
     var post_drop_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer post_drop_ownership.deinit();
 
-    progressStage(options, "ARC: verifying drop signatures", .{});
-    var post_drop_signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_drop_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_drop_signatures.deinit(alloc);
-
     progressStage(options, "ARC: verifying drop uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &post_drop_signatures,
-        &post_drop_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_drop_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer program_uniqueness.deinit(alloc);
@@ -11413,7 +11609,6 @@ fn runArcDropInsertionVerifier(
             function,
             program,
             &program_uniqueness,
-            &post_drop_signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -17484,6 +17679,7 @@ test "P4J2: analysis summary graph handles deep guard and if child streams" {
         alloc,
         &dependency_graph,
         program,
+        null,
         FrontendOptimizeMode.debug.passPolicy(),
     );
 

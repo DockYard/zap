@@ -93,12 +93,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A function that gives nil on one way has to say so in its result. With
   `-> [i64]`, the body `case seed { 0 -> nil  _ -> [seed] }` is an error now.
   Write `-> [i64] | nil`; the function returned an empty list for nil. (#608)
+- A program built with ReleaseSafe looks at the reference count before a list or
+  map changes in place because the compiler said that nothing else refers to it.
+  If something does, the program stops and reports a compiler bug, instead of
+  going on with a changed value. ReleaseFast and ReleaseSmall do not look. (#543)
 
 ### Fixed
 
 - `Option(user-struct)` values miscompiled (or crashed the compiler) in
   gate-on builds; option specialization payloads are now importable across
   struct boundaries.
+- A function inside a function that uses a list from around it takes its own
+  arguments like any other function. A list that was passed to it could be
+  released twice, a `unique` parameter did not compile, and neither did a call of
+  the function to itself. Where such a function cannot be used yet, in a function
+  that is written before it, in one inside of it or as a step before `~>`, the
+  compiler says so and names the place. That was an internal error. (#619, #127)
+- In the release modes a list or map stays as it is when a copy of it changes.
+  When a function had returned, stored or captured a list, a later `List.set` on
+  the original could change that one too, and the same with maps. (#543)
+- In the release modes a call does all that the called function does when that
+  function calls the runtime to change a list or map. In
+  `:zig.List.set(values, index, value + 1)` the `+ 1` could be lost. (#571)
 - Types that differ only in the elements of a list or a map, in how their parts
   are joined, in `usize` and `u64`, or in the tag of a tuple could count as one
   type. A struct that called a generic function for two of them did not compile
@@ -142,9 +158,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A union without payloads can be a field, the element of a tuple, and a value
   that may be nil, and can be compared with `==` there. A protocol can have a
   method with a tuple in its signature. (#481, #73)
-- A function inside a function that uses a list from around it takes its own
-  arguments like any other function. A list that was passed to it could be
-  released twice, a `unique` parameter did not compile, and neither did a call of
-  the function to itself. (#619, #127)
 
 [Unreleased]: https://github.com/DockYard/zap/commits/main

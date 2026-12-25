@@ -1483,10 +1483,9 @@ fn liftSetSurvivesUniquenessCheck(
     // Run program-level uniqueness fixpoint under the tentative state, with
     // post-rewrite simulation of share_value→move_value conversion at
     // owned-arg sites. `signatures` and `ownerships` are threaded
-    // through to `TentativeAnalyzer` so it mirrors
-    // `uniqueness.Analyzer`'s tuple_pending propagation, including
-    // Phase 2.7 last-use entries for non-ARC aggregates that hold
-    // ARC-managed components.
+    // through to `TentativeAnalyzer` for its tuple_pending propagation,
+    // including Phase 2.7 last-use entries for non-ARC aggregates that
+    // hold ARC-managed components.
     var uniqueness = try analyzeProgramTentative(allocator, program, signatures, ownerships);
     defer uniqueness.deinit(allocator);
 
@@ -1513,7 +1512,7 @@ fn liftSetSurvivesUniquenessCheck(
 const RewrittenShareSet = struct {
     /// Keyed by (function_id, instruction_id) packed into u64. The
     /// instruction_id is in the same depth-first id space that
-    /// `uniqueness.Analyzer` and `arc_liveness.assignInstructionIds`
+    /// `uniqueness` and `arc_liveness.assignInstructionIds`
     /// agree on. Membership means "rewrite this share_value to
     /// move_value during the uniqueness dataflow walk".
     set: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -1718,15 +1717,18 @@ const ShareSetWalker = struct {
     }
 };
 
-/// Tentative-rewrite-aware program-level uniqueness fixpoint. Mirrors
-/// `uniqueness_interprocedural.analyzeProgram` but uses
-/// `analyzeFunctionTentative` (a custom intraprocedural pass that
-/// applies move-style semantics to share_value sites in a
-/// `RewrittenShareSet`).
+/// Tentative-rewrite-aware program-level uniqueness fixpoint over
+/// `analyzeFunctionTentative` (an intraprocedural pass that applies
+/// move-style semantics to share_value sites in a `RewrittenShareSet`).
+///
+/// This is an analysis of its own, older and less exact than the one in
+/// `uniqueness` and `uniqueness_interprocedural`. It only finds the slots
+/// that are worth handing over. Whether a value may be changed in place is
+/// never decided here: a slot that is `.owned` takes over one reference,
+/// however many others there are.
 ///
 /// Phase 2.6.2 — `signatures` and `ownerships` are threaded through
-/// to `TentativeAnalyzer` so it can mirror
-/// `uniqueness.Analyzer`'s `tuple_pending` propagation. The
+/// to `TentativeAnalyzer` for its `tuple_pending` propagation. The
 /// per-function `ArcOwnership` is looked up by id at each function
 /// dispatch and passed to `analyzeFunctionTentative`; `null` is
 /// permitted (the analyzer falls back to the legacy intraprocedural
@@ -1766,7 +1768,7 @@ fn analyzeProgramTentative(
     // queries it once per call SITE — without the memo each query rebuilds
     // `uniqueness_decision.ProgramFunctionIndex` from scratch, an
     // O(call sites × program functions) compile-time grind on the merged
-    // whole-program analysis (mirrors `uniqueness.Analyzer`'s memo).
+    // whole-program analysis.
     var fresh_wrapper_memo: std.StringHashMapUnmanaged(bool) = .empty;
     defer fresh_wrapper_memo.deinit(allocator);
 
@@ -1953,8 +1955,7 @@ fn recordTentativeEdge(
     try gop.value_ptr.append(allocator, caller);
 }
 
-/// Per-call-site receiver and per-arg uniqueness, mirroring
-/// `uniqueness_interprocedural.FunctionUniqueness` but produced by the
+/// Per-call-site receiver and per-arg uniqueness, produced by the
 /// tentative-rewrite-aware analyzer.
 const TentativeFunctionUniqueness = struct {
     sites: std.AutoHashMapUnmanaged(arc_liveness.InstructionId, bool) = .empty,
@@ -1975,17 +1976,15 @@ const TentativeFunctionUniqueness = struct {
     }
 };
 
-/// Tentative-rewrite-aware intraprocedural uniqueness dataflow. Mirrors
-/// `uniqueness_interprocedural.ParameterizedAnalyzer` but adds a
-/// `RewrittenShareSet` that adjusts the `share_value` effect: when
-/// the share is in the rewritten set, applies move-value semantics
+/// Tentative-rewrite-aware intraprocedural uniqueness dataflow. A
+/// `RewrittenShareSet` adjusts the `share_value` effect: when the
+/// share is in the rewritten set, applies move-value semantics
 /// (transfer uniqueness from source to dest) instead of clearing
 /// both.
 ///
-/// Phase 2.6.2 — accepts `signatures` and `ownership` to mirror
-/// `uniqueness.analyzeUniquenessFull`'s tuple_pending tracking.
-/// Without these, the analyzer falls back to the legacy
-/// intraprocedural behaviour: no per-component witness propagation
+/// Phase 2.6.2 — accepts `signatures` and `ownership` for its
+/// tuple_pending tracking. Without these, the analyzer falls back to
+/// the legacy intraprocedural behaviour: no per-component witness propagation
 /// on call dests, no destructure-promotion-at-last-use. With them,
 /// SCC candidates whose chain crosses a tuple-returning callee
 /// followed by a destructure are admitted under the uniqueness pre-flight
@@ -2038,8 +2037,8 @@ fn analyzeFunctionTentative(
     return analyzer.result;
 }
 
-/// Phase 2.6.2 — per-tuple deferred classification record. Mirrors
-/// `uniqueness.TuplePendingEntry`. One entry per `tuple_init` (or
+/// Phase 2.6.2 — per-tuple deferred classification record. One entry
+/// per `tuple_init` (or
 /// per call dest synthesized from a callee's `return_components`)
 /// whose components carry per-slot uniqueness information.
 ///
@@ -2109,7 +2108,7 @@ const TentativeAnalyzer = struct {
     /// `applyEffect` (where the pre-call per-arg uniqueness snapshot is
     /// available, before the receiver is consumed) and consumed in
     /// `walkChildren` when meeting the handler and success arm results
-    /// into `tcn.dest`. Mirrors `uniqueness.Analyzer.try_call_success_unique`.
+    /// into `tcn.dest`.
     /// The stash is required because `walkChildren` runs AFTER
     /// `applyEffect` has already cleared the receiver's uniqueness bit and
     /// could no longer reconstruct the success-callee contract.
@@ -2140,7 +2139,7 @@ const TentativeAnalyzer = struct {
     /// Phase 2.6.2 — escape a pending entry. Drops the parent's
     /// reverse-map entries for every extracted local (so a later
     /// sink doesn't try to trace back), then removes the parent
-    /// entry. Mirrors `uniqueness.Analyzer.escapePending`.
+    /// entry.
     fn escapePending(self: *TentativeAnalyzer, tuple_local: ir.LocalId) void {
         if (self.tuple_pending.getPtr(tuple_local)) |entry| {
             for (entry.extracted.items) |ref| {
@@ -3064,10 +3063,8 @@ const TentativeAnalyzer = struct {
                     }
                     try self.unique.put(self.allocator, cb.dest, {});
                 } else if (arc_liveness.consBuiltinTailSlot(cb.name)) |tail_slot| {
-                    // Mirror `uniqueness.Analyzer.applyEffect`'s cons-
-                    // tail-at-last-use gate (Layer 2) so the pre-flight
-                    // observes the same uniqueness as the production
-                    // dataflow the verifier runs: a `:zig.List.cons` dest
+                    // Cons-tail-at-last-use gate (Layer 2): a
+                    // `:zig.List.cons` dest
                     // inherits the tail's uniqueness ONLY when the tail
                     // was unique AND at its last use here (the rc-1 in-
                     // place fast path). This is what lets a
@@ -3131,8 +3128,7 @@ const TentativeAnalyzer = struct {
                 // over-optimism could admit an UNSOUND `.borrowed -> .owned`
                 // promotion (the pre-flight gate this dataflow feeds), so the
                 // dest must be classified by MEETING both arm results in
-                // `walkChildren` — exactly as the canonical
-                // `uniqueness.Analyzer` does.
+                // `walkChildren`.
                 //
                 // Here in `applyEffect` we only apply the call's ARG effect
                 // (consume the receiver, dissolve arg pending entries) and
@@ -3318,10 +3314,9 @@ const TentativeAnalyzer = struct {
         }
     }
 
-    /// uniqueness--04 (tentative mirror) — convention-pair result-unique
-    /// decision keyed by callee name. Delegates to the shared
-    /// `uniqueness_decision` authority so it cannot drift from the
-    /// canonical `uniqueness.Analyzer`. Unique only when the callee's
+    /// uniqueness--04 — convention-pair result-unique
+    /// decision keyed by callee name (`uniqueness_decision`).
+    /// Unique only when the callee's
     /// signature proves whole-return PU AND the receiver was unique at the
     /// call site; the `.owned`/`.owned` convention pair alone is NOT
     /// sufficient evidence of result freshness.
@@ -3334,9 +3329,9 @@ const TentativeAnalyzer = struct {
         return uniqueness_decision.conventionPairResultUnique(self.signatures, self.program, name, slot, pre_arg_unique);
     }
 
-    /// uniqueness--04 (tentative mirror) — convention-pair result-unique
-    /// decision keyed by a resolved `call_direct` callee. Delegates to the
-    /// shared `uniqueness_decision` authority.
+    /// uniqueness--04 — convention-pair result-unique
+    /// decision keyed by a resolved `call_direct` callee
+    /// (`uniqueness_decision`).
     fn conventionPairResultUniqueByFunction(
         self: *const TentativeAnalyzer,
         function: *const ir.Function,
@@ -3346,12 +3341,10 @@ const TentativeAnalyzer = struct {
         return uniqueness_decision.conventionPairResultUniqueByFunction(self.signatures, function, slot, pre_arg_unique);
     }
 
-    /// GAP-P2-03T (tentative mirror) — whether the SUCCESS-path result of
+    /// GAP-P2-03T — whether the SUCCESS-path result of
     /// calling `name` is unique by the callee's runtime contract, given
-    /// the pre-call per-arg uniqueness snapshot. Delegates to the shared
-    /// `uniqueness_decision` authority — the SAME function the canonical
-    /// `uniqueness.Analyzer` consumes — so the `try_call_named`
-    /// success-arm classification is identical in both analyzers. Propagates
+    /// the pre-call per-arg uniqueness snapshot (`uniqueness_decision`).
+    /// Propagates
     /// fresh-wrapper recognition OOM instead of demoting it to "not unique."
     fn calleeContractResultUnique(
         self: *const TentativeAnalyzer,
@@ -3361,10 +3354,9 @@ const TentativeAnalyzer = struct {
         return try uniqueness_decision.calleeContractResultUnique(self.allocator, self.signatures, self.program, name, pre_arg_unique);
     }
 
-    /// GAP-P2-03T (tentative mirror) — the receiver slot a `try_call_named`
+    /// GAP-P2-03T — the receiver slot a `try_call_named`
     /// to `name` consumes when its success-callee contract is
-    /// owned-mutating. Delegates to the shared `uniqueness_decision`
-    /// authority. Used by `applyEffect`'s `try_call_named` arg-effect to
+    /// owned-mutating (`uniqueness_decision`). Used by `applyEffect`'s `try_call_named` arg-effect to
     /// clear the consumed receiver's uniqueness, matching the plain-call
     /// receiver removal.
     fn calleeReceiverSlotForTryCall(self: *const TentativeAnalyzer, name: []const u8) ?usize {
@@ -3387,8 +3379,7 @@ const TentativeAnalyzer = struct {
             return;
         }
         // uniqueness--04: fresh-allocator wrappers (unique on every path)
-        // take precedence over the convention-pair gate, mirroring the
-        // canonical `uniqueness.Analyzer`.
+        // take precedence over the convention-pair gate.
         if (try self.calleeIsFreshAllocatorWrapper(name)) {
             try self.unique.put(self.allocator, dest, {});
             return;
@@ -3400,10 +3391,7 @@ const TentativeAnalyzer = struct {
             }
             // uniqueness--04: the convention pair does NOT prove the result
             // is fresh. Mark dest unique ONLY with a whole-return-PU
-            // signature witness AND a unique receiver at this call site,
-            // matching the canonical `uniqueness.Analyzer`. Keeping this
-            // tentative-rewrite dataflow in lockstep prevents it from
-            // promoting a parameter on a false uniqueness assumption.
+            // signature witness AND a unique receiver at this call site.
             if (self.conventionPairResultUnique(name, slot, pre_arg_unique)) {
                 try self.unique.put(self.allocator, dest, {});
             } else {
@@ -3495,17 +3483,9 @@ const TentativeSnapshot = struct {
 };
 
 // The owned-receiver-slot lookup and the fresh-allocator-wrapper recognition
-// that used to live here (duplicated from `uniqueness.zig` to avoid the
-// `arc_param_convention -> uniqueness_interprocedural -> uniqueness` import
-// cycle) are now the single source of truth in the leaf module
-// `uniqueness_decision.zig`, shared with the canonical `uniqueness.Analyzer`.
-// Consolidating them closes audit follow-up FU-15: the two copies had already
-// drifted (this copy's scanner hand-maintained a variant list with an
-// `else => {}` instead of the canonical `ir.forEachChildStream`, so it would
-// have silently dropped any new child-stream-bearing instruction). The
-// `TentativeAnalyzer`'s method wrappers (`calleeOwnedReceiverSlot`,
-// `calleeIsFreshAllocatorWrapper`, `conventionPairResultUnique`, etc.) all
-// delegate into that module.
+// live in the leaf module `uniqueness_decision.zig`. The `TentativeAnalyzer`'s
+// method wrappers (`calleeOwnedReceiverSlot`, `calleeIsFreshAllocatorWrapper`,
+// `conventionPairResultUnique`, etc.) all delegate into that module.
 
 const TentativeDemotionWalker = struct {
     allocator: std.mem.Allocator,
@@ -7146,11 +7126,7 @@ test "arc_param_convention: liftSetSurvivesUniquenessCheck observes approved slo
 // the dest unique; if it does, a downstream owned-mutating builtin over
 // that dest is wrongly recorded unique and the promotion gate is fooled.
 //
-// The canonical `uniqueness.Analyzer` mirrors of these live at
-// `uniqueness.zig` "uniqueness--03: ..." / "uniqueness--04: ...". The
-// TentativeAnalyzer copy of the dataflow historically drifted (FU-15);
-// these lock parity on the soundness-relevant `try_call_named` dest
-// classification.
+// These lock the `try_call_named` dest classification.
 // ============================================================
 
 /// Build a minimal caller `ir.Function` for hand-rolled TentativeAnalyzer

@@ -4005,6 +4005,11 @@ pub const HirBuilder = struct {
     current_function_emits_error_union: bool = false,
     family_to_group: std.AutoHashMap(scope_mod.FunctionFamilyId, u32),
     group_captures: std.AutoHashMap(u32, []const Capture),
+    /// The local functions that have not been built yet, with their uses so
+    /// far. Such a use cannot pass on what the function captures.
+    uses_before_captures: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(UseBeforeCaptures)) = .empty,
+    /// The groups of local functions that are being built, the innermost last.
+    groups_being_built: std.ArrayListUnmanaged(u32) = .empty,
     current_capture_map: std.AutoHashMap(scope_mod.BindingId, u32),
     /// AST reference nodes minted by the HIR builder itself (synthetic
     /// rescue re-raise, Callable receiver). ONLY these may resolve
@@ -4108,6 +4113,10 @@ pub const HirBuilder = struct {
     pub fn deinit(self: *HirBuilder) void {
         self.family_to_group.deinit();
         self.group_captures.deinit();
+        var uses_before_captures = self.uses_before_captures.valueIterator();
+        while (uses_before_captures.next()) |uses| uses.deinit(self.allocator);
+        self.uses_before_captures.deinit(self.allocator);
+        self.groups_being_built.deinit(self.allocator);
         self.current_capture_map.deinit();
         self.synthetic_references.deinit();
         self.current_capture_list.deinit(self.allocator);
@@ -5496,7 +5505,7 @@ pub const HirBuilder = struct {
     }
 
     fn buildFunctionValueExpr(self: *HirBuilder, group_id: u32, type_id: types_mod.TypeId, span: ast.SourceSpan) anyerror!*const Expr {
-        const group_captures = self.group_captures.get(group_id) orelse &.{};
+        const group_captures = try self.capturesForUse(group_id, span);
         var capture_values: std.ArrayList(CaptureValue) = .empty;
         for (group_captures) |capture| {
             try capture_values.append(self.allocator, .{
@@ -5515,6 +5524,68 @@ pub const HirBuilder = struct {
             } },
             .type_id = type_id,
             .span = span,
+        });
+    }
+
+    /// A use of a local function at a place that does not know what the
+    /// function captures.
+    const UseBeforeCaptures = struct {
+        span: ast.SourceSpan,
+        place: Place,
+
+        const Place = enum {
+            /// In a local function that is written before it.
+            before,
+            /// In a function inside of it, or as a value in its own body.
+            inside,
+            /// As a step before `~>`. The piped value is its first argument, so
+            /// nothing can come in front of it.
+            step,
+        };
+    };
+
+    /// What a use of the function `group_id` at `span` has to pass on. If that
+    /// is not known yet, the use is an error as soon as it is known and not
+    /// nothing. Without that, an argument would take the place of a captured
+    /// value, and a default the place of the argument.
+    fn capturesForUse(self: *HirBuilder, group_id: u32, span: ast.SourceSpan) ![]const Capture {
+        if (self.group_captures.get(group_id)) |captures| return captures;
+        const uses = self.uses_before_captures.getPtr(group_id) orelse return &.{};
+        const inside = std.mem.indexOfScalar(u32, self.groups_being_built.items, group_id) != null;
+        try uses.append(self.allocator, .{ .span = span, .place = if (inside) .inside else .before });
+        return &.{};
+    }
+
+    /// Records what the function `name` captures, now that it has been built.
+    fn recordCaptures(self: *HirBuilder, group_id: u32, name: ast.StringId, captures: []const Capture) !void {
+        try self.group_captures.put(group_id, captures);
+        var uses = (self.uses_before_captures.fetchRemove(group_id) orelse return).value;
+        defer uses.deinit(self.allocator);
+        if (captures.len == 0) return;
+        for (uses.items) |use| try self.reportUseBeforeCaptures(name, captures, use);
+    }
+
+    fn reportUseBeforeCaptures(self: *HirBuilder, name_id: ast.StringId, captures: []const Capture, use: UseBeforeCaptures) !void {
+        const name = self.interner.get(name_id);
+        var captured: std.ArrayListUnmanaged(u8) = .empty;
+        for (captures, 0..) |capture, index| {
+            const separator = if (index == 0) "" else if (index + 1 == captures.len) " and " else ", ";
+            try captured.print(self.allocator, "{s}`{s}`", .{ separator, self.interner.get(capture.name) });
+        }
+        const parameters = if (captures.len == 1) "a parameter" else "parameters";
+        try self.errors.append(self.allocator, .{
+            .message = switch (use.place) {
+                .before => try std.fmt.allocPrint(self.allocator, "`{s}` is used before it is written", .{name}),
+                .inside => try std.fmt.allocPrint(self.allocator, "`{s}` cannot be used here, inside of itself", .{name}),
+                .step => try std.fmt.allocPrint(self.allocator, "`{s}` cannot be a step before `~>`", .{name}),
+            },
+            .span = use.span,
+            .label = try std.fmt.allocPrint(self.allocator, "`{s}` uses {s}, which cannot be passed on from here yet", .{ name, captured.items }),
+            .help = switch (use.place) {
+                .before => try std.fmt.allocPrint(self.allocator, "write `{s}` above the function that uses it, or give it {s} as {s}", .{ name, captured.items, parameters }),
+                .inside => try std.fmt.allocPrint(self.allocator, "call `{s}` directly in its own body, or give it {s} as {s}", .{ name, captured.items, parameters }),
+                .step => try std.fmt.allocPrint(self.allocator, "call `{s}` outside of the pipe, or give it {s} as {s}", .{ name, captured.items, parameters }),
+            },
         });
     }
 
@@ -6034,6 +6105,9 @@ pub const HirBuilder = struct {
             try self.family_to_group.put(family_id, group_id);
         }
 
+        try self.groups_being_built.append(self.allocator, group_id);
+        defer _ = self.groups_being_built.pop();
+
         const saved_function_name = self.current_function_name;
         const saved_function_name_id = self.current_function_name_id;
         self.current_function_name = self.interner.get(first.name);
@@ -6112,7 +6186,7 @@ pub const HirBuilder = struct {
         }
 
         const captures = try self.current_capture_list.toOwnedSlice(self.allocator);
-        try self.group_captures.put(group_id, captures);
+        try self.recordCaptures(group_id, first.name, captures);
 
         // Validate function naming conventions:
         // - Functions ending with ? must return Bool
@@ -7193,6 +7267,7 @@ pub const HirBuilder = struct {
         for (local_families.order.items, local_group_ids) |key, *group_id| {
             group_id.* = self.next_group_id;
             self.next_group_id += 1;
+            try self.uses_before_captures.put(self.allocator, group_id.*, .empty);
             if (self.graph.resolveFamily(group_scope, key.name, key.arity)) |family_id| {
                 try self.family_to_group.put(family_id, group_id.*);
             }
@@ -8216,7 +8291,10 @@ pub const HirBuilder = struct {
 
                 if (target == .direct) {
                     const group_id = target.direct.function_group_id;
-                    const group_captures = self.group_captures.get(group_id) orelse &.{};
+                    // `ir.passCapturesAsParameters` completes the calls of a
+                    // function to itself.
+                    const calls_itself = self.groups_being_built.getLastOrNull() == group_id;
+                    const group_captures = if (calls_itself) &.{} else try self.capturesForUse(group_id, call.meta.span);
                     if (group_captures.len > 0) {
                         var full_args: std.ArrayList(CallArg) = .empty;
                         for (group_captures) |capture| {
@@ -9896,8 +9974,10 @@ pub const HirBuilder = struct {
         else
             null;
         if (piped_group_id) |group_id| {
+            try self.checkCapturesOfStep(group_id, callee_name, step.call.meta.span);
             step_call.target = .{ .direct = .{ .function_group_id = group_id } };
-            step_call.args = try self.pipeStepArgumentsAtPipedArity(step_call.args, resolved_family.?.family_id);
+            const own_args = step_call.args[step_call.args.len - step.call.args.len ..];
+            step_call.args = try self.pipeStepArgumentsAtPipedArity(own_args, resolved_family.?.family_id);
         } else if (step_call.target == .direct) {
             step_call.target = .{ .named = .{
                 .struct_name = null,
@@ -9907,6 +9987,24 @@ pub const HirBuilder = struct {
         var step_expr = built_expr.*;
         step_expr.kind = .{ .call = step_call };
         return try self.create(Expr, step_expr);
+    }
+
+    /// Reports a step whose function captures something, or remembers the step
+    /// until that is known.
+    fn checkCapturesOfStep(self: *HirBuilder, group_id: u32, name: ast.StringId, span: ast.SourceSpan) !void {
+        // The step was built as a call at its own arity first. What that found
+        // is not about the function that the step calls.
+        var uses_of_functions = self.uses_before_captures.valueIterator();
+        while (uses_of_functions.next()) |uses| {
+            const last = uses.getLastOrNull() orelse continue;
+            if (last.place != .step and std.meta.eql(last.span, span)) _ = uses.pop();
+        }
+        const step: UseBeforeCaptures = .{ .span = span, .place = .step };
+        if (self.group_captures.get(group_id)) |captures| {
+            if (captures.len != 0) try self.reportUseBeforeCaptures(name, captures, step);
+        } else if (self.uses_before_captures.getPtr(group_id)) |uses| {
+            try uses.append(self.allocator, step);
+        }
     }
 
     /// A step's own arguments were built at the call's arity, so their modes
@@ -18336,6 +18434,105 @@ test "a local function's later clause calls a sibling declared between its claus
     const target = tail.expr.kind.call.target;
     try std.testing.expect(target == .direct);
     try std.testing.expectEqual(step.?.id, target.direct.function_group_id);
+}
+
+test "a local function that captures is not used where its captures are unknown" {
+    const Case = struct {
+        /// The body of `run(base :: i64, seed :: i64) -> i64`.
+        body: []const u8,
+        /// The use that is wrong, and what is said about it.
+        use: []const u8 = "",
+        message: []const u8 = "",
+        help: []const u8 = "",
+    };
+    const early = "`second` is used before it is written";
+    const move_or_pass = "write `second` above the function that uses it, or give it `base` as a parameter";
+    for ([_]Case{
+        // The default of `more` could take the place of what is missing.
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64 = 1, more :: i64 = 5) -> i64 { base * 100 + number * 10 + more }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64) -> i64 { base * 100 + number }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64) -> i64 { base * 100 + number + seed }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = "write `second` above the function that uses it, or give it `base` and `seed` as parameters",
+        },
+        // In a closure inside of the function that stands before it.
+        .{
+            .body = "fn first(number :: i64) -> i64 {\n apply = fn(value :: i64) -> i64 { second(value) }\n apply(number)\n }\n fn second(number :: i64) -> i64 { base + number }\n first(seed)",
+            .use = "second(value)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        // Inside of itself: in a closure, and as a value.
+        .{
+            .body = "fn count(number :: i64) -> i64 {\n again = fn(value :: i64) -> i64 { count(value - 1) }\n case number {\n 0 -> base\n _ -> again(number)\n }\n }\n count(seed)",
+            .use = "count(value - 1)",
+            .message = "`count` cannot be used here, inside of itself",
+            .help = "call `count` directly in its own body, or give it `base` as a parameter",
+        },
+        .{
+            .body = "fn count(number :: i64) -> i64 {\n again = count\n case number {\n 0 -> base\n _ -> again(number - 1)\n }\n }\n count(seed)",
+            .use = "count",
+            .message = "`count` cannot be used here, inside of itself",
+            .help = "call `count` directly in its own body, or give it `base` as a parameter",
+        },
+        // In a local function inside of itself, which captures as well.
+        .{
+            .body = "fn outer(number :: i64 = 1, more :: i64 = 5) -> i64 {\n fn inner(one :: i64) -> i64 { outer(one) + seed }\n case number {\n 0 -> base\n _ -> inner(number - 1) + more\n }\n }\n outer(seed)",
+            .use = "outer(one)",
+            .message = "`outer` cannot be used here, inside of itself",
+            .help = "call `outer` directly in its own body, or give it `base` and `seed` as parameters",
+        },
+        // As a step, which has no place for them: written before its use, and after it.
+        .{
+            .body = "fn over(value :: i64 = 1, more :: i64 = 2) -> i64 { value + more - base }\n seed\n |> over()\n ~> {\n _ -> 8\n }",
+            .use = "over()",
+            .message = "`over` cannot be a step before `~>`",
+            .help = "call `over` outside of the pipe, or give it `base` as a parameter",
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 {\n number\n |> over()\n ~> {\n _ -> 8\n }\n }\n fn over(value :: i64) -> i64 { value - base }\n first(seed)",
+            .use = "over()",
+            .message = "`over` cannot be a step before `~>`",
+            .help = "call `over` outside of the pipe, or give it `base` as a parameter",
+        },
+        // These are right: written before, without captures, by itself, by the function around it.
+        .{ .body = "fn second(number :: i64 = 1, more :: i64 = 5) -> i64 { base * 100 + number * 10 + more }\n fn first(number :: i64) -> i64 { second(number) }\n first(seed)" },
+        .{ .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64, more :: i64 = 5) -> i64 { number * 10 + more }\n first(seed) + base" },
+        .{ .body = "fn count(number :: i64) -> i64 {\n case number {\n 0 -> base\n _ -> count(number - 1)\n }\n }\n count(seed)" },
+        .{ .body = "early = second(seed)\n fn second(number :: i64) -> i64 { base + number }\n early + second(1)" },
+        .{ .body = "fn over(value :: i64, more :: i64 = 2) -> i64 { value + more }\n base\n |> over()\n ~> {\n _ -> seed\n }" },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const source = try std.fmt.allocPrint(
+            arena.allocator(),
+            "pub struct Demo {{\n pub fn run(base :: i64, seed :: i64) -> i64 {{\n {s}\n }}\n}}\n",
+            .{case.body},
+        );
+        const errors = try hirBuildErrorsForTest(arena.allocator(), source);
+        if (case.use.len == 0) {
+            for (errors) |found| std.debug.print("{s}\n", .{found.message});
+            try std.testing.expectEqual(@as(usize, 0), errors.len);
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 1), errors.len);
+        try std.testing.expectEqualStrings(case.message, errors[0].message);
+        try std.testing.expectEqualStrings(case.help, errors[0].help.?);
+        try std.testing.expectEqualStrings(case.use, source[errors[0].span.start..errors[0].span.end]);
+    }
 }
 
 test "where bound: clauses with different bounds cannot also be chosen by a guard" {

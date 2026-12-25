@@ -3033,6 +3033,27 @@ fn stripOwnedUncheckedSuffix(method_full: []const u8) []const u8 {
     return method_full;
 }
 
+/// A function of the runtime's `List` or `Map`.
+pub const CollectionMethod = struct {
+    collection: enum { list, map },
+    /// Without the suffix of the `_owned_unchecked` functions.
+    name: []const u8,
+};
+
+/// Splits the name of a function of the runtime's `List` or `Map`, whether it
+/// names the element types or not: `List.get`, `List:i64.get`,
+/// `MapNested:str:list.put`. Null for every other name.
+pub fn collectionMethod(name: []const u8) ?CollectionMethod {
+    const dot_index = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    const prefix = name[0..dot_index];
+    const method = stripOwnedUncheckedSuffix(name[dot_index + 1 ..]);
+    if (isListBuiltinPrefix(prefix)) return .{ .collection = .list, .name = method };
+    const is_map = std.mem.eql(u8, prefix, "Map") or
+        std.mem.startsWith(u8, prefix, "Map:") or
+        std.mem.startsWith(u8, prefix, "MapNested:");
+    return if (is_map) .{ .collection = .map, .name = method } else null;
+}
+
 fn listElementConsumingBuiltinArg(name: []const u8, slot: usize) bool {
     const dot_index = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
     const method = stripOwnedUncheckedSuffix(name[dot_index + 1 ..]);
