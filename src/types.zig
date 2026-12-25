@@ -20086,6 +20086,36 @@ test "a name in a head has the type that the instance of a generic struct has fo
     }
 }
 
+test "a place asks for the type of a part that is a Term or not known yet" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    const result = try store.freshVar();
+    const parameter = try store.freshVar();
+    const numbers = try store.addType(.{ .list = .{ .element = TypeStore.I64 } });
+    const rows = try store.addType(.{ .list = .{ .element = numbers } });
+    const terms = try store.addType(.{ .list = .{ .element = TypeStore.TERM } });
+    const results = try store.addType(.{ .list = .{ .element = result } });
+    const any_list = try store.addType(.{ .list = .{ .element = parameter } });
+    // The type of the place, that of the value, and whether the place asks.
+    for ([_]struct { TypeId, TypeId, bool }{
+        .{ rows, terms, true },
+        .{ rows, results, true },
+        .{ numbers, result, true },
+        .{ any_list, TypeStore.TERM, true },
+        .{ TypeStore.STRING, result, true },
+        .{ terms, results, false },
+        .{ any_list, results, false },
+        .{ any_list, terms, false },
+        .{ TypeStore.TERM, result, false },
+        .{ numbers, numbers, false },
+        .{ TypeStore.I64, terms, false },
+    }) |case| try std.testing.expectEqual(case[2], try store.namesOpenPart(case[0], case[1]));
+    for ([_]TypeId{ result, results, TypeStore.TERM, terms }) |open| try std.testing.expect(try store.hasOpenPart(open));
+    for ([_]TypeId{ TypeStore.I64, numbers, rows }) |known| try std.testing.expect(!try store.hasOpenPart(known));
+}
+
 test "a literal of a generic struct is the instance that its fields tell" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
