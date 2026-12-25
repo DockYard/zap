@@ -816,6 +816,8 @@ pub const ZirDriver = struct {
     /// its definition up (`findTypeDef`); a scan there would make the time of a
     /// build grow with the square of the program.
     type_defs_by_name: std.StringHashMapUnmanaged(*const ir.TypeDef) = .empty,
+    /// The functions of `program` that are used as values (`buildProgram`).
+    value_functions: ir.ValueEscapingFunctions = .{},
     lib_mode: bool = false,
     /// Phase 2.b — set true once a root `main` entry point has been
     /// emitted (executable output). Gates the injection of the root
@@ -1156,6 +1158,7 @@ pub const ZirDriver = struct {
 
     fn deinitOwnedState(self: *ZirDriver) void {
         self.type_defs_by_name.deinit(self.allocator);
+        self.value_functions.deinit(self.allocator);
         self.emitted_function_names.deinit(self.allocator);
         self.local_refs.deinit(self.allocator);
         self.param_refs.deinit(self.allocator);
@@ -4074,6 +4077,9 @@ pub const ZirDriver = struct {
 
     pub fn buildProgram(self: *ZirDriver, program: ir.Program) !void {
         try self.setProgram(program);
+        const value_functions = try ir.collectValueEscapingFunctions(self.allocator, &program);
+        self.value_functions.deinit(self.allocator);
+        self.value_functions = value_functions;
         self.capture_closure_function_map.clearRetainingCapacity();
         self.capture_param_derived_closure_map.clearRetainingCapacity();
         try self.collectClosureConstructionCaptureTypes(program);
@@ -5067,6 +5073,27 @@ pub const ZirDriver = struct {
         return .any;
     }
 
+    /// Emits the parameters of `func`, which `param_get` reads from `param_refs`.
+    fn emitParams(self: *ZirDriver, func: ir.Function) !void {
+        for (func.params) |param| {
+            const param_ref = if (self.takesFunctionInAnyForm(func, param))
+                try self.emitParamOfZigType(param.name, .any)
+            else
+                try self.emitTypedParam(param);
+            try self.param_refs.append(self.allocator, param_ref);
+        }
+        for (func.params, self.param_refs.items) |param, *param_ref| {
+            if (!self.takesFunctionInAnyForm(func, param)) continue;
+            param_ref.* = try self.emitCallRefOf(try self.emitZapRuntimeField("functionOrNil"), &.{param_ref.*});
+        }
+    }
+
+    /// Whether `param` takes a function in a box or in none, or nil. A function that
+    /// is used as a value has one type, in which only a box can stand.
+    fn takesFunctionInAnyForm(self: *const ZirDriver, func: ir.Function, param: ir.Param) bool {
+        return ir.isFunctionOrNil(param.type_expr) and !self.value_functions.contains(func.id);
+    }
+
     fn emitTypedParam(self: *ZirDriver, param: ir.Param) !u32 {
         // A recursive struct, an enum, a union with payloads, a tuple and
         // a value that may be nil have one concrete type, which
@@ -5084,7 +5111,7 @@ pub const ZirDriver = struct {
             self.zigTypeIsEnum(param.type_expr) or
             self.zigTypeIsUnion(param.type_expr) or
             param.type_expr == .tuple or
-            ir.isNilableOfOneType(param.type_expr))
+            (param.type_expr == .optional and param.type_expr.optional.* != .any and param.type_expr.optional.* != .function))
         {
             return try self.emitParamOfZigType(param.name, param.type_expr);
         }
@@ -5687,11 +5714,7 @@ pub const ZirDriver = struct {
         if (closure_lowering.needs_env_param) {
             const env_param_ref = try self.emitClosureEnvParam(func.captures);
             self.current_closure_env_ref = env_param_ref;
-            for (func.params, 0..) |param, i| {
-                _ = i;
-                const param_ref = try self.emitTypedParam(param);
-                try self.param_refs.append(self.allocator, param_ref);
-            }
+            try self.emitParams(func);
         } else if (is_main and func.params.len == 1) {
             // Inject: const args = @import("zap_runtime").getArgv()
             // In Zig 0.16, std.os.argv was removed; use runtime helper instead.
@@ -5706,10 +5729,7 @@ pub const ZirDriver = struct {
             // materializes it into real IR locals as needed.
             try self.param_refs.append(self.allocator, args_ref);
         } else {
-            for (func.params) |param| {
-                const param_ref = try self.emitTypedParam(param);
-                try self.param_refs.append(self.allocator, param_ref);
-            }
+            try self.emitParams(func);
         }
 
         // Pre-resolve List method refs at function scope so they're available

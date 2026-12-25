@@ -12862,6 +12862,8 @@ pub const ArcRuntime = struct {
         // would (wrongly) see only opaque pointers. Force the deep-walk on so
         // the `isTerm` arm in each walker dispatches through the vtable.
         if (comptime isTerm(T)) return which == .in_terms_too;
+        // A closure in no box only refers to what the function that made it owns.
+        if (comptime isZapClosure(T)) return false;
         return switch (@typeInfo(T)) {
             .@"struct" => |s| blk: {
                 inline for (s.fields) |field| {
@@ -23379,9 +23381,12 @@ test "BinaryHelpers.rangeInBounds accepts only complete frame-local ranges" {
 // Handle both bare function pointers and Zap closure structs transparently.
 // Used by List and Map higher-order helpers.
 
+/// Whether `Callback` is the type of a closure in no box. A field of a struct of
+/// the program that is a function holds a box, whatever its name is.
 fn isZapClosure(comptime Callback: type) bool {
     return switch (@typeInfo(Callback)) {
-        .@"struct" => @hasField(Callback, "call_fn") and @hasField(Callback, "env"),
+        .@"struct" => @hasField(Callback, "call_fn") and @hasField(Callback, "env") and
+            isBareFunction(@FieldType(Callback, "call_fn")),
         else => false,
     };
 }
@@ -24308,13 +24313,26 @@ pub const Term = union(enum) {
 /// one of them would keep a reference that the other gives back.
 pub inline fn expectUncounted(value: anytype) void {
     const Value = @TypeOf(value);
-    // A closure in no box only refers to what the function that made it owns.
-    if (comptime isZapClosure(Value)) return;
     // A large function has thousands of these values.
     @setEvalBranchQuota(100_000_000);
     if (comptime ArcRuntime.compilerCountsType(Value)) @compileError(
         "the compiler does not count the references in a value of type " ++ @typeName(Value),
     );
+}
+
+/// What a parameter that is a function or nil gets, as a value that may be nil. The
+/// function is in a box or in none, and a closure in no box has a type of its own,
+/// so such a parameter takes any type.
+pub inline fn functionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
+    return argument;
+}
+
+fn FunctionOrNil(comptime Argument: type) type {
+    return switch (@typeInfo(Argument)) {
+        .optional => Argument,
+        .null => ?ProtocolBox,
+        else => ?Argument,
+    };
 }
 
 /// Coerce a value of any type back to the type produced by
@@ -30574,6 +30592,13 @@ test "a closure in no box owns nothing, and a struct with fields of its names do
     try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
     try std.testing.expectEqual(@as(i64, 3), closure.?.call_fn(closure.?.env, 2));
     ArcRuntime.releaseAny(std.testing.allocator, items);
+}
+
+test "a parameter that is a function or nil can be compared with nil" {
+    try std.testing.expect(functionOrNil(null) == null);
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(functionOrNil(null)));
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(functionOrNil(@as(?ProtocolBox, null))));
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(functionOrNil(@as(ProtocolBox, undefined))));
 }
 
 test "a string literal beside a list in a tuple is no counted part of it" {

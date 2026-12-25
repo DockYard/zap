@@ -788,14 +788,23 @@ fn zigTypeCanBe(value_type: ZigType, target_type: ZigType) bool {
     };
 }
 
-/// Whether the backend has one type for all values of `zig_type`, which may be
-/// nil. A function in no box has a type of its own if it captured something, so
-/// nothing can be said about nil beside it.
-pub fn isNilableOfOneType(zig_type: ZigType) bool {
-    return zig_type == .optional and switch (zig_type.optional.*) {
-        .any, .function => false,
-        else => true,
-    };
+/// The type of nil where a value of `zig_type` can stand, which may be nil. Null if
+/// the backend has no one type for these values: a function is in a box or in none,
+/// and one in no box has a type of its own if it captured something.
+fn typeOfNil(zig_type: ZigType) ?ZigType {
+    if (zig_type != .optional or zig_type.optional.* == .any or isFunctionOrNil(zig_type)) return null;
+    return zig_type;
+}
+
+/// Whether `zig_type` is a function, in a box or in none, that may be nil.
+pub fn isFunctionOrNil(zig_type: ZigType) bool {
+    return zig_type == .optional and
+        (zig_type.optional.* == .function or zigTypeIsBoxedCallable(zig_type.optional.*));
+}
+
+fn zigTypeIsBoxedCallable(zig_type: ZigType) bool {
+    if (zig_type != .protocol_box) return false;
+    return std.mem.eql(u8, protocolOfVTableFamily(zig_type.protocol_box), "Callable");
 }
 
 /// Optional-payload counterpart of `zigTypeEql` (`null` = unit variant).
@@ -8166,10 +8175,10 @@ pub const IrBuilder = struct {
                 const box_local = try self.maybeBoxAsProtocol(value_local, zig_type);
                 return if (box_local == value_local) null else box_local;
             },
-            .optional => {
-                if (!isNilableOfOneType(zig_type) or self.local_hir_types.get(arg_local) != types_mod.TypeStore.NIL) return null;
+            .optional => |payload_type| {
+                if (payload_type.* == .any or self.local_hir_types.get(arg_local) != types_mod.TypeStore.NIL) return null;
                 const nil_local = self.newLocal();
-                try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = nil_local, .optional_type = zig_type } });
+                try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = nil_local, .optional_type = typeOfNil(zig_type) } });
                 try self.local_hir_types.put(nil_local, parameter_type);
                 try self.known_local_types.put(nil_local, zig_type);
                 return nil_local;
@@ -14240,9 +14249,10 @@ pub const IrBuilder = struct {
         const joined_zig = try typeIdToZigTypeWithStore(joined_type, self.type_store);
         if (joined_zig == .optional) {
             const tail_type = self.known_local_types.get(tail) orelse return tail;
-            if (tail_type != .nil or !isNilableOfOneType(joined_zig)) return tail;
+            if (tail_type != .nil) return tail;
+            const nil_type = typeOfNil(joined_zig) orelse return tail;
             const typed_nil = self.newLocal();
-            try target.append(self.allocator, .{ .const_nil = .{ .dest = typed_nil, .optional_type = joined_zig } });
+            try target.append(self.allocator, .{ .const_nil = .{ .dest = typed_nil, .optional_type = nil_type } });
             return typed_nil;
         }
 
@@ -16283,7 +16293,7 @@ pub const IrBuilder = struct {
             // ZigType as ARC-managed would route `arc_drop_insertion`
             // toward a `drop` helper that doesn't exist; explicitly
             // exclude them here by consulting the scope graph.
-            .protocol_box => |protocol_name| self.protocolHasVTable(protocol_name) or self.zigTypeIsBoxedCallable(type_expr),
+            .protocol_box => |protocol_name| self.protocolHasVTable(protocol_name) or zigTypeIsBoxedCallable(type_expr),
             .optional => |inner| self.isArcManagedZigType(inner.*),
             .ptr => |pointee| self.isArcManagedZigType(pointee.*),
             .struct_ref => |type_name| blk: {
@@ -17822,9 +17832,8 @@ pub const IrBuilder = struct {
             const dest = branchDest(branch) orelse return false;
             const type_id = builder.local_hir_types.get(dest.*) orelse return false;
             if (builder.trueOptionalPayloadTypeId(type_id) == null) return false;
-            const zig_type = try typeIdToZigTypeWithStore(type_id, builder.type_store);
-            if (!isNilableOfOneType(zig_type)) return false;
-            var nils = TypedNils{ .builder = builder, .type_id = type_id, .zig_type = zig_type };
+            const nil_type = typeOfNil(try typeIdToZigTypeWithStore(type_id, builder.type_store)) orelse return false;
+            var nils = TypedNils{ .builder = builder, .type_id = type_id, .zig_type = nil_type };
             var ways = WaysOut(TypedNils){ .allocator = builder.allocator, .results = &nils };
             try ways.rewrite(branch);
             return ways.changed;
@@ -19189,12 +19198,6 @@ pub const IrBuilder = struct {
             try self.local_hir_types.put(box_dest, constraint_type_id);
         }
         return box_dest;
-    }
-
-    fn zigTypeIsBoxedCallable(self: *const IrBuilder, zig_type: ZigType) bool {
-        _ = self;
-        if (zig_type != .protocol_box) return false;
-        return std.mem.eql(u8, protocolOfVTableFamily(zig_type.protocol_box), "Callable");
     }
 
     /// Find the `protocol_constraint` TypeId in the store whose protocol
