@@ -5333,6 +5333,38 @@ test "collectAllStructFields includes inherited fields in parent-first order" {
     try std.testing.expectEqualStrings("child", interner.get(collected.fields[2].name));
 }
 
+test "an update of a generic struct is a literal of the same instance" {
+    const Collector = @import("collector.zig").Collector;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc,
+        \\pub struct Crate(item) {
+        \\  value :: item
+        \\  size :: i64
+        \\}
+        \\
+        \\pub struct Test {
+        \\  pub fn run(crate :: Crate([i64])) -> Crate([i64]) {
+        \\    %Crate([i64]){crate | size: 5}
+        \\  }
+        \\}
+    );
+    const program = try parser.parseProgram();
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    var desugarer = Desugarer.init(alloc, parser.interner, &collector.graph);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    const literal = desugared.structs[1].items[0].function.clauses[0].body.?[0].expr.struct_expr;
+    try std.testing.expectEqual(@as(?*const ast.Expr, null), literal.update_source);
+    try std.testing.expectEqual(@as(usize, 2), literal.fields.len);
+    try std.testing.expect(literal.type_args_parens_present);
+    try std.testing.expectEqual(@as(usize, 1), literal.type_args.len);
+    try std.testing.expect(literal.type_args[0].* == .list);
+}
+
 test "struct update propagates OOM while collecting inherited fields" {
     const setup_allocator = std.testing.allocator;
     var interner = ast.StringInterner.init(setup_allocator);
