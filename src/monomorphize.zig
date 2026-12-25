@@ -2187,8 +2187,10 @@ const MonomorphContext = struct {
     /// the functions that they call are made. If the fields do not tell it, the literal is
     /// one of the struct as it is declared.
     fn settleInstance(self: *const MonomorphContext, literal: *const hir.Expr) TypeWalkError!void {
+        // The body of a generic function is walked before it is made for any type.
+        if (self.current_scan_is_generic) return;
         const struct_type = self.store.getType(literal.kind.struct_init.type_id);
-        if (!self.callsAreMade() or struct_type != .applied or try self.isResolvedType(literal.kind.struct_init.type_id)) return;
+        if (struct_type != .applied or try self.isResolvedType(literal.kind.struct_init.type_id)) return;
         const instance = try hir.typeFromParts(TypeWalkError, self.store, literal, self) orelse struct_type.applied.base;
         const settled = @constCast(literal);
         settled.type_id = instance;
@@ -2202,11 +2204,6 @@ const MonomorphContext = struct {
 
     pub fn isResolvedType(self: *const MonomorphContext, type_id: TypeId) TypeWalkError!bool {
         return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
-    }
-
-    /// The body of a generic function is walked before it is made for any type.
-    pub fn callsAreMade(self: *const MonomorphContext) bool {
-        return !self.current_scan_is_generic;
     }
 
     fn recordCaseBindingType(
@@ -3542,12 +3539,6 @@ const MonomorphContext = struct {
         return self.cloneExprBudgeted(expr, &budget, 0);
     }
 
-    /// `type_id` in the clone that is being made.
-    fn cloneTypeId(self: *MonomorphContext, type_id: TypeId) TypeWalkError!TypeId {
-        const substituted = if (self.current_subs) |subs| try subs.applyToType(self.store, type_id) else type_id;
-        return self.applyActiveProtocolParamTypes(substituted);
-    }
-
     fn cloneExprBudgeted(
         self: *MonomorphContext,
         expr: *const hir.Expr,
@@ -3567,12 +3558,14 @@ const MonomorphContext = struct {
                     }
                 }
             }
-            break :blk try self.cloneTypeId(expr.type_id);
+            if (self.current_subs) |subs| {
+                break :blk try self.applyActiveProtocolParamTypes(try subs.applyToType(self.store, expr.type_id));
+            }
+            break :blk try self.applyActiveProtocolParamTypes(expr.type_id);
         };
         result.* = .{
             .kind = try self.cloneExprKindBudgeted(expr.kind, budget, depth),
             .type_id = substituted_type,
-            .open_type = try self.cloneTypeId(expr.open_type),
             .span = expr.span,
             .expansion = expr.expansion,
         };

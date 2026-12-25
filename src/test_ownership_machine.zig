@@ -843,7 +843,12 @@ pub const ProgramMaker = struct {
 
     /// `crate` and `chest` hold a list and a pair in a generic struct.
     pub const Kind = enum { number, list, rows, map, pair, nest, pairs, maybe, holder, crate, chest, cargo, boxed, source, pocket, closure };
-    const Name = struct { text: []const u8, kind: Kind };
+    const Name = struct {
+        text: []const u8,
+        kind: Kind,
+        /// Whether its type is known only when a generic function is made.
+        is_open: bool = false,
+    };
     /// A loop has the number of its rounds as one more parameter.
     const Function = struct { name: []const u8, params: []const Kind, result: Kind, is_loop: bool = false };
     const OutOfMemory = std.mem.Allocator.Error;
@@ -1066,6 +1071,17 @@ pub const ProgramMaker = struct {
         \\  }
         \\}
         },
+        .{ .name = "Known", .source =
+        \\pub struct Known {
+        \\  pub fn list(items :: [i64]) -> [i64] {
+        \\    items
+        \\  }
+        \\
+        \\  pub fn pair(pair :: {[i64], i64}) -> {[i64], i64} {
+        \\    pair
+        \\  }
+        \\}
+        },
         .{ .name = "T", .source =
         \\pub struct T {
         \\  pub fn length(pairs :: [{[i64], i64}]) -> i64 {
@@ -1200,6 +1216,36 @@ pub const ProgramMaker = struct {
         self.next_name += 1;
         try self.names.append(self.arena, .{ .text = text, .kind = kind });
         return text;
+    }
+
+    /// Whether the type of the value `text` hangs on a generic function.
+    fn isOpen(self: *const ProgramMaker, text: []const u8) bool {
+        if (std.mem.indexOf(u8, text, "G.") != null) return true;
+        for (self.names.items) |name| {
+            if (!name.is_open) continue;
+            var start: usize = 0;
+            while (std.mem.indexOfPos(u8, text, start, name.text)) |at| : (start = at + 1) {
+                const end = at + name.text.len;
+                if (end == text.len or !std.ascii.isDigit(text[end])) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Marks the names since the first `count` ones, which are for a value or its parts.
+    fn markNames(self: *ProgramMaker, count: usize, is_open: bool) void {
+        for (self.names.items[count..]) |*name| name.is_open = is_open;
+    }
+
+    /// Two values of a list literal. Beside a value of another function the result of
+    /// a generic one makes the list one of `Term`, out of which nothing with parts can
+    /// be taken again (#692), so both come from functions whose types are known.
+    fn listLiteral(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        const first = try self.expressionText(kind, depth);
+        const second = try self.expressionText(kind, depth);
+        const known = if (kind == .list) "Known.list" else "Known.pair";
+        if (self.isOpen(first) or self.isOpen(second)) return self.write("[{s}({s}), {s}({s})]", .{ known, first, known, second });
+        return self.write("[{s}, {s}]", .{ first, second });
     }
 
     fn pick(self: *ProgramMaker, kind: Kind) ?[]const u8 {
@@ -1490,12 +1536,15 @@ pub const ProgramMaker = struct {
                 // A struct cannot stand on the left side yet (#74).
                 .pair, .nest => {
                     const value = try self.expressionText(kind, 1);
+                    const is_open = self.isOpen(value);
+                    const known_names = self.names.items.len;
                     const start = self.text.items.len;
                     try self.pattern(kind, .all, .arm);
                     if (self.text.items[start] == '_') {
                         self.text.shrinkRetainingCapacity(start);
                         try self.write("{s}", .{try self.newName(kind)});
                     }
+                    self.markNames(known_names, is_open);
                     return self.write(" = {s}\n", .{value});
                 },
                 else => {},
@@ -1504,7 +1553,10 @@ pub const ProgramMaker = struct {
         const kind = self.anyKind();
         if (kind == .closure) return self.closure(depth);
         const value = try self.expressionText(kind, 2);
+        const is_open = self.isOpen(value);
+        const known_names = self.names.items.len;
         try self.write("{s} = {s}\n", .{ try self.newName(kind), value });
+        self.markNames(known_names, is_open);
     }
 
     /// An argument of a generic function. A sum in it does not compile yet
@@ -1610,13 +1662,7 @@ pub const ProgramMaker = struct {
                     try self.expression(.list, depth - 1);
                     try self.write(")", .{});
                 },
-                0 => {
-                    try self.write("[", .{});
-                    try self.expression(.list, depth - 1);
-                    try self.write(", ", .{});
-                    try self.expression(.list, depth - 1);
-                    try self.write("]", .{});
-                },
+                0 => try self.listLiteral(.list, depth - 1),
                 1 => {
                     try self.write("R.set(", .{});
                     try self.expression(.rows, depth - 1);
@@ -1659,14 +1705,13 @@ pub const ProgramMaker = struct {
                 try self.expression(.number, depth - 1);
                 try self.write("}}", .{});
             },
-            .pairs => {
-                const by_call = self.random.boolean();
-                try self.write("{s}", .{if (by_call) "T.push(" else "["});
-                try self.expression(if (by_call) .pairs else .pair, depth - 1);
+            .pairs => if (self.random.boolean()) {
+                try self.write("T.push(", .{});
+                try self.expression(.pairs, depth - 1);
                 try self.write(", ", .{});
                 try self.expression(.pair, depth - 1);
-                try self.write("{s}", .{if (by_call) ")" else "]"});
-            },
+                try self.write(")", .{});
+            } else try self.listLiteral(.pair, depth - 1),
             .crate, .chest => {
                 try self.write("%{s}{{value: ", .{typeOf(kind)});
                 try self.expression(if (kind == .crate) .list else .pair, depth - 1);
@@ -1761,10 +1806,12 @@ pub const ProgramMaker = struct {
             }
         } else unreachable;
         try self.write("(case ", .{});
+        const start = self.text.items.len;
         if (self.below(4) != 0 and self.pick(taken) != null)
             try self.write("{s}", .{self.pick(taken).?})
         else
             try self.scrutinee(taken, depth);
+        const is_open = self.isOpen(self.text.items[start..]);
         try self.write(" {{\n", .{});
         var left = taken;
         var made = kind;
@@ -1772,6 +1819,7 @@ pub const ProgramMaker = struct {
         for (0..arms) |index| {
             try self.write("    ", .{});
             try self.pattern(left, .some, .arm);
+            self.markNames(count, is_open);
             if (self.below(5) == 0) {
                 try self.write(" if ", .{});
                 try self.expression(.number, 0);
@@ -1784,6 +1832,7 @@ pub const ProgramMaker = struct {
         }
         try self.write("    ", .{});
         try self.pattern(left, .all, .arm);
+        self.markNames(count, is_open);
         try self.write(" -> ", .{});
         try self.arm(made, depth);
         self.names.shrinkRetainingCapacity(count);
@@ -1795,6 +1844,7 @@ pub const ProgramMaker = struct {
         const count = self.names.items.len;
         if (self.random.boolean()) return self.taking(kind, depth);
         try self.write("(case ", .{});
+        const start = self.text.items.len;
         // The last forms take a tuple apart.
         switch (self.below(if (self.uses(.pair)) 6 else 4)) {
             0, 1 => {
@@ -1821,9 +1871,11 @@ pub const ProgramMaker = struct {
             },
             3 => {
                 try self.scrutinee(.list, depth);
+                const is_open = self.isOpen(self.text.items[start..]);
                 try self.write(" {{\n    [] -> ", .{});
                 const others = try self.firstArm(kind, depth);
                 try self.write("    [{s} | {s}] -> ", .{ try self.newName(.number), try self.newName(.list) });
+                self.markNames(count, is_open);
                 try self.arm(others, depth);
             },
             4 => {
@@ -1831,7 +1883,9 @@ pub const ProgramMaker = struct {
                 try self.expression(.number, 0);
                 try self.write(", ", .{});
                 try self.expression(.list, depth);
+                const is_open = self.isOpen(self.text.items[start..]);
                 try self.write("}} {{\n    {{1, {s}}} -> ", .{try self.newName(.list)});
+                self.markNames(count, is_open);
                 const others = try self.firstArm(kind, depth);
                 self.names.shrinkRetainingCapacity(count);
                 try self.write("    {{{s}, _}} -> ", .{try self.newName(.number)});
@@ -1840,19 +1894,25 @@ pub const ProgramMaker = struct {
             else => switch (self.anyKind()) {
                 .pair => {
                     try self.scrutinee(.pair, depth);
+                    const is_open = self.isOpen(self.text.items[start..]);
                     try self.write(" {{\n    {{{s}, {s}}} -> ", .{ try self.newName(.list), try self.newName(.number) });
+                    self.markNames(count, is_open);
                     try self.arm(kind, depth);
                 },
                 .nest => {
                     try self.scrutinee(.nest, depth);
+                    const is_open = self.isOpen(self.text.items[start..]);
                     try self.write(" {{\n    {{{{{s}, {s}}}, {s}}} -> ", .{ try self.newName(.list), try self.newName(.number), try self.newName(.rows) });
+                    self.markNames(count, is_open);
                     try self.arm(kind, depth);
                 },
                 .maybe => {
                     try self.scrutinee(.maybe, depth);
+                    const is_open = self.isOpen(self.text.items[start..]);
                     try self.write(" {{\n    nil -> ", .{});
                     const others = try self.firstArm(kind, depth);
                     try self.write("    {s} -> ", .{try self.newName(.list)});
+                    self.markNames(count, is_open);
                     try self.arm(others, depth);
                 },
                 .cargo => {

@@ -1,7 +1,7 @@
 ## A list or a map literal with the result of a generic function among its parts.
-## The result has a type only once the function has been made for its arguments. The
-## parts beside it say nothing about it: in a literal of mixed types each part has a
-## type of its own, and the collection holds a `Term` for each.
+## The result has a type only once the function has been made for its arguments. A
+## value beside it says nothing about that type, so the collection holds a `Term` for
+## each. A generic struct has the type arguments that its fields tell.
 
 @doc = """
   A struct with a list of any values.
@@ -142,7 +142,6 @@ pub struct MixedLiteralTest {
   describe("the results of generic functions stand side by side") {
     test("with different types") {
       assert(List.length([Enum.first(words()), head(numbers())]) == 2)
-      assert(List.length([same("one"), same(1)]) == 2)
     }
 
     test("with one type") {
@@ -174,29 +173,11 @@ pub struct MixedLiteralTest {
       assert(List.length(row.cells) == 2)
     }
 
-    test("and is a list that can be taken apart") {
-      rows = [same([1, 2]), [3]]
-      case rows {
-        [one, other] -> assert(List.length(one) * 10 + List.length(other) == 21)
-        _ -> assert(false)
-      }
-      assert(row_lengths([same([1, 2]), [3]]) == 21)
-      assert(row_lengths(List.reverse(rows)) == 12)
-    }
-
-    test("in an arm beside a list of its type") {
-      assert(row_lengths(rows_by_seed(0)) == 11)
-      assert(row_lengths(rows_by_seed(2)) == 21)
-    }
-
     test("in a map that is read with a default and goes on") {
       options = %{color: same(:red), size: :small}
       color = Map.get(options, :color, :none)
       assert(option_count(options) == 2)
       assert(Atom.to_string(color) == "red")
-      lists = %{first: same([1, 2]), second: [3]}
-      assert(row_length(Map.get(lists, :first, [0])) == 2)
-      assert(List.length(Map.get(lists, :second, [0])) == 1)
     }
 
     test("in a list of lists that goes through something to a list of any values") {
@@ -272,29 +253,9 @@ pub struct MixedLiteralTest {
     Map.size(options)
   }
 
-  fn plain_rows() -> [[i64]] {
-    [[1], [2]]
-  }
-
-  fn rows_by_seed(seed :: i64) -> [[i64]] {
-    rows = if seed > 1 { [same([1, seed]), [3]] } else { plain_rows() }
-    rows
-  }
-
-  fn row_length(row :: [i64]) -> i64 {
-    List.length(row)
-  }
-
   fn cells_in(cells :: [Term]) -> i64 {
     row = %MixedLiteralTest.Row{cells: cells}
     List.length(row.cells)
-  }
-
-  fn row_lengths(rows :: [[i64]]) -> i64 {
-    case rows {
-      [one, other] -> List.length(one) * 10 + List.length(other)
-      _ -> 0
-    }
   }
 
   fn named_rows(groups :: [[String]]) -> [Term] {

@@ -968,93 +968,29 @@ pub const TypeStore = struct {
         return try self.addTypeWithOwnedTypeIds(.{ .applied = .{ .base = declaration, .args = args } }, args);
     }
 
-    /// Whether the type of a place names the type of a part that is a `Term` in
-    /// `value_type`, or a type variable: `[{i64, i64}]` does for `[Term]` and for
-    /// `[result]`. A place for `Term`s takes any part, and a type variable names none.
-    pub fn namesOpenPart(self: *const TypeStore, place_type: TypeId, value_type: TypeId) TypeGraphError!bool {
-        var budget = TypeGraphBudget.init(default_type_graph_limits);
-        return self.namesOpenPartBudgeted(place_type, value_type, 0, &budget);
-    }
-
-    fn namesOpenPartBudgeted(self: *const TypeStore, place_type: TypeId, value_type: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
-        try budget.enter(depth);
-        if (place_type == value_type) return false;
-        const place = self.getType(self.optionalPayload(place_type) orelse place_type);
-        const value = self.getType(value_type);
-        if (isOpenPart(value)) return switch (place) {
-            .type_var, .term_type, .unknown, .error_type, .never, .protocol_constraint => false,
-            else => true,
-        };
-        if (std.meta.activeTag(place) != std.meta.activeTag(value)) return false;
-        return switch (value) {
-            .list => self.anyNamesOpenPart(&.{place.list.element}, &.{value.list.element}, depth, budget),
-            .map => self.anyNamesOpenPart(&.{ place.map.key, place.map.value }, &.{ value.map.key, value.map.value }, depth, budget),
-            .tuple => self.anyNamesOpenPart(place.tuple.elements, value.tuple.elements, depth, budget),
-            .applied => self.anyNamesOpenPart(place.applied.args, value.applied.args, depth, budget),
-            else => false,
-        };
-    }
-
-    fn anyNamesOpenPart(self: *const TypeStore, place_parts: []const TypeId, value_parts: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
-        if (place_parts.len != value_parts.len) return false;
-        for (place_parts, value_parts) |place_part, value_part| {
-            if (try self.namesOpenPartBudgeted(place_part, value_part, try budget.childDepth(depth), budget)) return true;
-        }
-        return false;
-    }
-
-    /// Whether the values of `type_id`, which may be nil besides, have parts with types
-    /// of their own. A number, a string or an atom has none.
-    pub fn hasParts(self: *const TypeStore, type_id: TypeId) bool {
-        return switch (self.getType(self.optionalPayload(type_id) orelse type_id)) {
-            .int, .float, .bool_type, .string_type, .atom_type, .nil_type, .never, .term_type, .type_var, .unknown, .error_type => false,
-            .tuple, .list, .map, .struct_type, .union_type, .function, .applied, .tagged_union, .opaque_type, .protocol_constraint => true,
-        };
-    }
-
-    fn isOpenPart(typ: Type) bool {
-        return typ == .type_var or typ == .term_type;
-    }
-
-    /// Whether `type_id` is a `Term` or a type variable, or has one in it.
-    pub fn hasOpenPart(self: *const TypeStore, type_id: TypeId) TypeGraphError!bool {
-        var budget = TypeGraphBudget.init(default_type_graph_limits);
-        return self.anyPart(type_id, 0, &budget, isOpenPart);
-    }
-
     /// Whether `type_id` is a generic struct or union without type arguments, or has
     /// one in it: nobody knows yet which instance that is.
     fn hasUntoldInstance(self: *const TypeStore, type_id: TypeId) TypeGraphError!bool {
         var budget = TypeGraphBudget.init(default_type_graph_limits);
-        return self.anyPart(type_id, 0, &budget, isUntoldInstance);
+        return self.hasUntoldInstanceBudgeted(type_id, 0, &budget);
     }
 
-    fn isUntoldInstance(typ: Type) bool {
-        return switch (typ) {
+    fn hasUntoldInstanceBudgeted(self: *const TypeStore, type_id: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        try budget.enter(depth);
+        return switch (self.getType(type_id)) {
             .struct_type => |struct_type| struct_type.type_params.len > 0,
             .tagged_union => |tagged_union| tagged_union.type_params.len > 0,
+            .list => |list_type| self.anyHasUntoldInstance(&.{list_type.element}, depth, budget),
+            .map => |map_type| self.anyHasUntoldInstance(&.{ map_type.key, map_type.value }, depth, budget),
+            .tuple => |tuple_type| self.anyHasUntoldInstance(tuple_type.elements, depth, budget),
+            .union_type => |union_type| self.anyHasUntoldInstance(union_type.members, depth, budget),
+            .applied => |applied_type| self.anyHasUntoldInstance(applied_type.args, depth, budget),
             else => false,
         };
     }
 
-    /// Whether `counts` holds for `type_id`, or for a type in it: an element, a key, a
-    /// value, a member or a type argument.
-    fn anyPart(self: *const TypeStore, type_id: TypeId, depth: usize, budget: *TypeGraphBudget, comptime counts: fn (Type) bool) TypeGraphError!bool {
-        try budget.enter(depth);
-        const typ = self.getType(type_id);
-        if (counts(typ)) return true;
-        return switch (typ) {
-            .list => |list_type| self.anyOfParts(&.{list_type.element}, depth, budget, counts),
-            .map => |map_type| self.anyOfParts(&.{ map_type.key, map_type.value }, depth, budget, counts),
-            .tuple => |tuple_type| self.anyOfParts(tuple_type.elements, depth, budget, counts),
-            .union_type => |union_type| self.anyOfParts(union_type.members, depth, budget, counts),
-            .applied => |applied_type| self.anyOfParts(applied_type.args, depth, budget, counts),
-            else => false,
-        };
-    }
-
-    fn anyOfParts(self: *const TypeStore, parts: []const TypeId, depth: usize, budget: *TypeGraphBudget, comptime counts: fn (Type) bool) TypeGraphError!bool {
-        for (parts) |part| if (try self.anyPart(part, try budget.childDepth(depth), budget, counts)) return true;
+    fn anyHasUntoldInstance(self: *const TypeStore, parts: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        for (parts) |part| if (try self.hasUntoldInstanceBudgeted(part, try budget.childDepth(depth), budget)) return true;
         return false;
     }
 
@@ -20093,36 +20029,6 @@ test "a name in a head has the type that the instance of a generic struct has fo
         const wrong = try std.fmt.allocPrint(arena.allocator(), source, .{ "String", part[0] });
         try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), wrong), "this function returns the wrong type");
     }
-}
-
-test "a place asks for the type of a part that is a Term or not known yet" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-    const result = try store.freshVar();
-    const parameter = try store.freshVar();
-    const numbers = try store.addType(.{ .list = .{ .element = TypeStore.I64 } });
-    const rows = try store.addType(.{ .list = .{ .element = numbers } });
-    const terms = try store.addType(.{ .list = .{ .element = TypeStore.TERM } });
-    const results = try store.addType(.{ .list = .{ .element = result } });
-    const any_list = try store.addType(.{ .list = .{ .element = parameter } });
-    // The type of the place, that of the value, and whether the place asks.
-    for ([_]struct { TypeId, TypeId, bool }{
-        .{ rows, terms, true },
-        .{ rows, results, true },
-        .{ numbers, result, true },
-        .{ any_list, TypeStore.TERM, true },
-        .{ TypeStore.STRING, result, true },
-        .{ terms, results, false },
-        .{ any_list, results, false },
-        .{ any_list, terms, false },
-        .{ TypeStore.TERM, result, false },
-        .{ numbers, numbers, false },
-        .{ TypeStore.I64, terms, false },
-    }) |case| try std.testing.expectEqual(case[2], try store.namesOpenPart(case[0], case[1]));
-    for ([_]TypeId{ result, results, TypeStore.TERM, terms }) |open| try std.testing.expect(try store.hasOpenPart(open));
-    for ([_]TypeId{ TypeStore.I64, numbers, rows }) |known| try std.testing.expect(!try store.hasOpenPart(known));
 }
 
 test "a literal of a generic struct is the instance that its fields tell" {
