@@ -482,12 +482,16 @@ pub struct PatternPartsTest {
 
   fn rows_or_nil(seed :: i64) -> i64 {
     first = [seed, 2]
-    maybe = if seed > 0 { [List.push(first, 5), first] } else { nil }
+    maybe = if seed > 0 { [with_five(first), first] } else { nil }
     one = case maybe {
       nil -> first
       [items, _] -> items
     }
     List.length(one) * 10 + List.length(first)
+  }
+
+  fn with_five(items :: [i64]) -> [i64] {
+    List.push(items, 5)
   }
 
   fn map_or_nil(seed :: i64) -> i64 {

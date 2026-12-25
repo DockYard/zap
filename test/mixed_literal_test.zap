@@ -139,6 +139,20 @@ pub struct MixedLiteralTest {
     }
   }
 
+  describe("the result of a closure stands beside that of a generic function") {
+    test("in a list") {
+      assert(rows_of_a_closure(1) == 3)
+    }
+
+    test("in a map") {
+      assert(summary_of_a_closure(1) == 3)
+    }
+
+    test("in a tuple in a list") {
+      assert(pairs_of_a_closure(1) == 3)
+    }
+  }
+
   describe("the results of generic functions stand side by side") {
     test("with different types") {
       assert(List.length([Enum.first(words()), head(numbers())]) == 2)
@@ -176,7 +190,7 @@ pub struct MixedLiteralTest {
     test("in a map that is read with a default and goes on") {
       options = %{color: same(:red), size: :small}
       color = Map.get(options, :color, :none)
-      assert(option_count(options) == 2)
+      assert(Map.size(options) == 2)
       assert(Atom.to_string(color) == "red")
     }
 
@@ -245,12 +259,23 @@ pub struct MixedLiteralTest {
     }
   }
 
-  fn turned(pairs :: [{Atom, Term}]) -> [{Atom, Term}] {
-    List.reverse(pairs)
+  fn rows_of_a_closure(seed :: i64) -> i64 {
+    give = fn(number :: i64) -> [i64] { [number, 2] }
+    List.length([give(seed), same([3]), give(2)])
   }
 
-  fn option_count(options :: %{Atom => Term}) -> i64 {
-    Map.size(options)
+  fn summary_of_a_closure(seed :: i64) -> i64 {
+    give = fn(number :: i64) -> %{Atom => i64} { %{given: number} }
+    Map.size(%{first: same(4), second: give(seed), third: give(2)})
+  }
+
+  fn pairs_of_a_closure(seed :: i64) -> i64 {
+    give = fn(number :: i64) -> [i64] { [number, 2] }
+    List.length([{:first, give(seed)}, {:second, same(:red)}, {:third, give(2)}])
+  }
+
+  fn turned(pairs :: [{Atom, Term}]) -> [{Atom, Term}] {
+    List.reverse(pairs)
   }
 
   fn cells_in(cells :: [Term]) -> i64 {
