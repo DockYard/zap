@@ -2970,6 +2970,9 @@ fn listElementConsumingBuiltinArgWithParts(prefix: []const u8, method: []const u
     if (!isListBuiltinPrefix(prefix)) return false;
     if (std.mem.eql(u8, method, "push")) return slot == 1;
     if (std.mem.eql(u8, method, "set")) return slot == 2;
+    // The first place of the new list takes the value over, and each other one
+    // gets a reference of its own.
+    if (std.mem.eql(u8, method, "new_filled")) return slot == 1;
     return false;
 }
 
