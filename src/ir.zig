@@ -29361,6 +29361,76 @@ test "what a call through a box returns in a tuple has an owner" {
     try std.testing.expectEqual(OwnershipClass.owned, owner);
 }
 
+test "a box that goes from a name into a struct gets one reference for it" {
+    // Reading the name gives the box a reference of its own. Nobody would give
+    // a second one back.
+    const source =
+        \\pub protocol Walkable(element) {
+        \\  fn next(state :: unique Walkable(element)) -> {Atom, element, Walkable(element)}
+        \\}
+        \\pub struct Countdown {
+        \\  left :: i64 = 0
+        \\}
+        \\pub impl Walkable(i64) for Countdown {
+        \\  pub fn next(state :: unique Countdown) -> {Atom, i64, Countdown} {
+        \\    {:cont, state.left, state}
+        \\  }
+        \\}
+        \\pub struct Around {
+        \\  state :: Walkable(i64)
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn step(state :: unique Walkable(i64)) -> Around {
+        \\    case Walkable.next(state) {
+        \\      {:cont, _, rest} -> %Around{state: rest}
+        \\      {:done, _, rest} -> %Around{state: rest}
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const References = struct {
+        allocator: std.mem.Allocator,
+        retains: std.AutoHashMapUnmanaged(LocalId, usize) = .empty,
+        structs: usize = 0,
+        failed: ?anyerror = null,
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            self.count(instruction) catch |err| {
+                self.failed = err;
+            };
+        }
+
+        fn count(self: *@This(), instruction: *const Instruction) !void {
+            switch (instruction.*) {
+                .retain => |retain| {
+                    const entry = try self.retains.getOrPutValue(self.allocator, retain.value, 0);
+                    entry.value_ptr.* += 1;
+                },
+                .struct_init => |init| for (init.fields) |field| {
+                    try std.testing.expectEqual(@as(?usize, 1), self.retains.get(field.value));
+                    self.structs += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    var references = References{ .allocator = alloc };
+    for (program.functions) |*func| {
+        if (std.mem.eql(u8, func.name, "UseSite__step__1")) try forEachInstruction(alloc, func, &references, References.visit);
+    }
+    if (references.failed) |err| return err;
+    try std.testing.expectEqual(@as(usize, 2), references.structs);
+}
+
 test "a nil that leaves an arm is the nil of what the branch yields" {
     // Without a type it would be the null of the list beside it, an empty list.
     // The same for a nil under a name.
