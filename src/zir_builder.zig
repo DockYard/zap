@@ -8362,6 +8362,8 @@ pub const ZirDriver = struct {
                         if (i < comps.len and comps[i] == .term) {
                             ref = try self.emitTermWrap(ref);
                         }
+                        // The runtime gives back a box in the tuple with the tuple.
+                        if (i < comps.len and ir.holdsFunctionInNoBox(comps[i]) and self.isUncounted(elem)) try self.expectUncounted(elem);
                     }
                     const name = index_field_name_batch.get(i);
                     try names_ptrs.append(self.allocator, name.ptr);

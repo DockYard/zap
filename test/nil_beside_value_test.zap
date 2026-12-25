@@ -717,8 +717,7 @@ pub struct NilBesideValueTest {
 
   fn pair_of(change :: fn(i64) -> i64, seed :: i64) -> {(fn(i64) -> i64) | nil, i64} {
     chosen = if seed > 0 { change } else { nil }
-    made = {chosen, seed}
-    made
+    {chosen, seed}
   }
 
   fn pair_given(seed :: i64) -> {(fn(i64) -> i64) | nil, i64} {

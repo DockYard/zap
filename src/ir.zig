@@ -802,7 +802,7 @@ pub fn isFunctionOrNil(zig_type: ZigType) bool {
 }
 
 /// Whether the values of `zig_type` are functions in no box, or may be nil besides.
-fn holdsFunctionInNoBox(zig_type: ZigType) bool {
+pub fn holdsFunctionInNoBox(zig_type: ZigType) bool {
     return zig_type == .function or (zig_type == .optional and zig_type.optional.* == .function);
 }
 
@@ -8249,45 +8249,32 @@ pub const IrBuilder = struct {
     }
 
     /// `value` as a place of the type `place_type` takes it: a function as
-    /// `functionForPlace` makes it, alone or in a tuple, and a struct in a box of the
-    /// place's protocol.
+    /// `functionForPlace` makes it, a struct in a box of the place's protocol.
     fn valueForPlace(self: *IrBuilder, value: LocalId, place_type: ?types_mod.TypeId, place_zig_type: ZigType) anyerror!LocalId {
         if (try self.functionForPlace(value, place_type, place_zig_type)) |function| {
             try self.current_instrs.append(self.allocator, function);
             return primaryDefinedLocal(&function).?;
         }
-        if (place_type) |type_id| if (try self.tupleForPlace(value, type_id)) |tuple| return tuple;
         return self.maybeBoxAsProtocol(value, place_zig_type);
     }
 
-    /// `tuple` made anew for a place of the type `place_type`, if a component of it is
-    /// a function in no box that the place counts. Null if it goes there as it is.
-    fn tupleForPlace(self: *IrBuilder, tuple: LocalId, place_type: types_mod.TypeId) anyerror!?LocalId {
+    /// The type that a tuple literal of the type `tuple_type` has where it stands, if a
+    /// component of it is a function in no box and is counted there
+    /// (`functionForPlace`). Null if its own type is as good.
+    fn tupleTypeInPlace(self: *const IrBuilder, tuple_type: types_mod.TypeId) TypeWalkError!?types_mod.TypeId {
         const store = self.type_store orelse return null;
-        const tuple_type = self.local_hir_types.get(tuple) orelse return null;
+        const expected_type = self.current_expected_type orelse return null;
+        const place_type = store.optionalPayload(expected_type) orelse expected_type;
         if (store.getType(tuple_type) != .tuple or store.getType(place_type) != .tuple) return null;
         const components = store.getType(tuple_type).tuple.elements;
         const place_components = store.getType(place_type).tuple.elements;
         if (components.len != place_components.len) return null;
         for (components, place_components) |component, place_component| {
             if (component == place_component) continue;
-            if (holdsFunctionInNoBox(try typeIdToZigTypeWithStore(component, store)) and
-                countsFunctions(try typeIdToZigTypeWithStore(place_component, store))) break;
-        } else return null;
-
-        const elements = try self.allocator.alloc(LocalId, components.len);
-        const element_types = try self.allocator.alloc(ZigType, components.len);
-        for (elements, element_types, place_components, 0..) |*element, *element_type, place_component, index| {
-            const taken_out = self.newLocal();
-            try self.takeOutTupleElement(taken_out, tuple, tuple_type, @intCast(index));
-            element.* = try self.valueForPlace(taken_out, place_component, try typeIdToZigTypeWithStore(place_component, store));
-            element_type.* = try self.zigTypeOfLocal(element.*);
+            if (!countsFunctions(try typeIdToZigTypeWithStore(place_component, store))) return null;
+            if (component != types_mod.TypeStore.NIL and !holdsFunctionInNoBox(try typeIdToZigTypeWithStore(component, store))) return null;
         }
-        const made = self.newLocal();
-        try self.current_instrs.append(self.allocator, .{ .tuple_init = .{ .dest = made, .elements = elements } });
-        try self.local_hir_types.put(made, place_type);
-        try self.known_local_types.put(made, .{ .tuple = element_types });
-        return made;
+        return if (tuple_type == place_type) null else place_type;
     }
 
     /// The type of `local` in the backend, `.any` if nothing is known about it.
@@ -15946,7 +15933,9 @@ pub const IrBuilder = struct {
                                     isConcreteIntegerZigType(block_zig) and
                                     outer != block_result_type;
                             };
-                            if (!keep_outer_integer) {
+                            // The declared type also counts a function in a tuple that
+                            // the tuple's own type has in no box.
+                            if (!keep_outer_integer and try self.tupleTypeInPlace(block_result_type) == null) {
                                 self.current_expected_type = block_result_type;
                             }
                         }
@@ -20235,12 +20224,14 @@ pub const IrBuilder = struct {
                 unreachable;
             },
             .tuple_init => |elems| {
+                const tuple_type = try self.tupleTypeInPlace(tracked_hir_type) orelse tracked_hir_type;
+                try self.local_hir_types.put(dest, tuple_type);
                 var locals: std.ArrayList(LocalId) = .empty;
                 defer locals.deinit(self.allocator);
                 var elem_zig_types: std.ArrayList(ZigType) = .empty;
                 defer elem_zig_types.deinit(self.allocator);
                 for (elems, 0..) |elem, index| {
-                    const component_type = self.partType(tracked_hir_type, .{ .component = index });
+                    const component_type = self.partType(tuple_type, .{ .component = index });
                     const raw_local = try self.lowerPart(elem, component_type);
                     // A bare `comptime_int`/`comptime_float` literal field would
                     // make this tuple comptime-only, tripping Zig's
