@@ -695,6 +695,11 @@ fn writeShelf(tmp_dir: *std.testing.TmpDir, comptime label_suffix: []const u8) !
     });
 }
 
+/// The symbol table installed with the `probe` binary.
+fn readProbeSymbolTable(allocator: std.mem.Allocator, tmp_dir: *std.testing.TmpDir) ![]u8 {
+    return tmp_dir.dir.readFileAlloc(getTestIo(), "zap-out/bin/probe.zap-symbols", allocator, .limited(OUTPUT_LIMIT));
+}
+
 /// Asserts that the symbol table installed with the `probe` binary names
 /// `mangled` as `zap_struct`.`zap_local`.
 fn expectProbeSymbol(
@@ -704,7 +709,7 @@ fn expectProbeSymbol(
     zap_struct: []const u8,
     zap_local: []const u8,
 ) !void {
-    const symbol_table = try tmp_dir.dir.readFileAlloc(getTestIo(), "zap-out/bin/probe.zap-symbols", allocator, .limited(OUTPUT_LIMIT));
+    const symbol_table = try readProbeSymbolTable(allocator, tmp_dir);
     defer allocator.free(symbol_table);
     const reader = try zap_symbol_table.Reader.init(symbol_table);
     const row = reader.findByMangled(mangled) orelse {
@@ -749,4 +754,142 @@ test "manifest daemon rebuilds keep the symbols of the functions they do not re-
     try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, "shelf-b\n");
     try expectProbeSymbol(allocator, &tmp_dir, "Shelf.Wide__Label.name__1", "Shelf.Wide_Label", "name");
     try expectProbeSymbol(allocator, &tmp_dir, "zap_root_process_main", "Probe", "main");
+}
+
+/// Asserts that the symbol table installed with the `probe` binary does not
+/// name `mangled`.
+fn expectNoProbeSymbol(allocator: std.mem.Allocator, tmp_dir: *std.testing.TmpDir, mangled: []const u8) !void {
+    const symbol_table = try readProbeSymbolTable(allocator, tmp_dir);
+    defer allocator.free(symbol_table);
+    const reader = try zap_symbol_table.Reader.init(symbol_table);
+    if (reader.findByMangled(mangled) == null) return;
+    std.debug.print("the installed symbol table still has an entry for {s}\n", .{mangled});
+    return error.TestUnexpectedResult;
+}
+
+// Every edit is one save, and the daemon of the build before makes the next
+// one. A function that goes, or gets another name or another number of
+// parameters, may not hide what else has changed in its file.
+test "manifest daemon rebuilds show every change of an edit that takes away or renames a function" {
+    const allocator = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try writeEntryOnlyProject(&tmp_dir);
+
+    const project_root = try tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator);
+    defer allocator.free(project_root);
+    const repo_lib = try resolveRepoStdlibDir(allocator);
+    defer allocator.free(repo_lib);
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+    defer shutdownManifestDaemons(allocator, zap_binary, project_root);
+
+    const numbers = " <> \" \" <> Integer.to_string(Calc.sum(5)) <> \" \" <> Integer.to_string(Calc.times(5))";
+    const Edit = struct {
+        /// The functions of `Calc`.
+        calc: []const u8 =
+        \\  pub fn sum(number :: i64) -> i64 { number + 1 }
+        \\
+        \\  pub fn times(number :: i64) -> i64 { number * 2 }
+        ,
+        /// What `Probe.main` prints.
+        printed: []const u8,
+        /// The functions of `Probe` beside `main`.
+        others: []const u8 = "",
+        /// What the program prints then. Null if it must not compile.
+        output: ?[]const u8,
+        /// A function of `Probe` that has come, and one that has gone.
+        come: ?[]const u8 = null,
+        gone: ?[]const u8 = null,
+    };
+    for ([_]Edit{
+        .{
+            .printed = "Probe.helper()" ++ numbers,
+            .others = "  pub fn helper() -> String { \"a\" }\n\n  pub fn spare() -> i64 { 1 }\n",
+            .output = "a 6 10\n",
+            .come = "spare",
+        },
+        // A function that nobody calls gets another name, and then it goes.
+        .{
+            .printed = "Probe.helper()" ++ numbers,
+            .others = "  pub fn helper() -> String { \"b\" }\n\n  pub fn rest() -> i64 { 1 }\n",
+            .output = "b 6 10\n",
+            .come = "rest",
+            .gone = "spare",
+        },
+        .{
+            .printed = "Probe.helper()" ++ numbers,
+            .others = "  pub fn helper() -> String { \"c\" }\n",
+            .output = "c 6 10\n",
+            .gone = "rest",
+        },
+        // One that is called gets another name, first with its call and then
+        // without.
+        .{
+            .printed = "Probe.assistant()" ++ numbers,
+            .others = "  pub fn assistant() -> String { \"d\" }\n",
+            .output = "d 6 10\n",
+            .come = "assistant",
+            .gone = "helper",
+        },
+        .{
+            .printed = "Probe.assistant()" ++ numbers,
+            .others = "  pub fn helper() -> String { \"d\" }\n",
+            .output = null,
+        },
+        .{
+            .printed = "Probe.helper()" ++ numbers,
+            .others = "  pub fn helper() -> String { \"e\" }\n",
+            .output = "e 6 10\n",
+            .come = "helper",
+            .gone = "assistant",
+        },
+        // One gets a parameter. Its call is in another file.
+        .{
+            .calc =
+            \\  pub fn sum(number :: i64, more :: i64) -> i64 { number + more }
+            \\
+            \\  pub fn times(number :: i64) -> i64 { number * 3 }
+            ,
+            .printed = "Probe.helper() <> \" \" <> Integer.to_string(Calc.sum(5, 10)) <> \" \" <> Integer.to_string(Calc.times(5))",
+            .others = "  pub fn helper() -> String { \"e\" }\n",
+            .output = "e 15 15\n",
+        },
+        // The code of one moves into its caller.
+        .{ .printed = "\"inlined\"", .output = "inlined\n", .gone = "helper" },
+    }, 0..) |edit, index| {
+        errdefer std.debug.print("after edit {d}\n", .{index});
+        const calc = try std.fmt.allocPrint(allocator, "pub struct Calc {{\n{s}\n}}\n", .{edit.calc});
+        defer allocator.free(calc);
+        try tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "lib/calc.zap", .data = calc });
+        const probe = try std.fmt.allocPrint(allocator, "pub struct Probe {{\n" ++
+            "  pub fn main(_args :: [String]) -> u8 {{\n" ++
+            "    IO.puts({s})\n" ++
+            "    0\n" ++
+            "  }}\n\n" ++
+            "{s}}}\n", .{ edit.printed, edit.others });
+        defer allocator.free(probe);
+        try tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "lib/probe.zap", .data = probe });
+
+        const output = edit.output orelse {
+            var refused = try runInProject(allocator, &.{ zap_binary, "build", "probe" }, project_root, repo_lib);
+            defer refused.deinit();
+            try expectNonZeroExit(refused);
+            try expectOutputContains(refused, "Probe.assistant/0");
+            continue;
+        };
+        try buildAndRunProbe(allocator, zap_binary, project_root, repo_lib, output);
+        if (edit.come) |name| {
+            const mangled = try std.fmt.allocPrint(allocator, "Probe.{s}__0", .{name});
+            defer allocator.free(mangled);
+            try expectProbeSymbol(allocator, &tmp_dir, mangled, "Probe", name);
+        }
+        if (edit.gone) |name| {
+            const mangled = try std.fmt.allocPrint(allocator, "Probe.{s}__0", .{name});
+            defer allocator.free(mangled);
+            try expectNoProbeSymbol(allocator, &tmp_dir, mangled);
+        }
+    }
 }

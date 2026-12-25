@@ -9649,7 +9649,9 @@ const WarmBuilds = struct {
             .frontend_optimize_mode = self.mode,
         });
         try self.prepared.?.commit();
-        return self.prepared.?.result.ir_program;
+        // What `commit` keeps. The result of the build has functions of the one
+        // before, which are gone now.
+        return self.state.final_program.?;
     }
 
     /// Whether the last build has finished the function `name` of `program`
@@ -9879,6 +9881,71 @@ test "a warm build lends to a function that something takes as a value" {
             try std.testing.expectEqual(case.captures[version], function.captures.len);
             // Back at the first version, code that borrows is right as well.
             if (build_number < 2) try std.testing.expectEqualSlices(ir.ParamConvention, case.conventions[version], function.param_conventions);
+        }
+    };
+}
+
+test "a warm build has every change of an edit, whatever functions it takes away or gives another name" {
+    const calc =
+        \\  pub fn sum(number :: i64) -> i64 { number + 1 }
+        \\  pub fn times(number :: i64) -> i64 { number * 2 }
+    ;
+    const run = "  pub fn run() -> i64 { Work.helper() * 1000 + Calc.sum(5) * 10 + Calc.times(5) }\n";
+    const helper = "  pub fn helper() -> i64 { 1 }\n";
+    const spare = "  pub fn spare() -> i64 { 7 }\n";
+    const macro = "  pub macro same(value :: Expr) -> Expr { value }\n";
+    const Sources = struct { calc: []const u8 = calc, work: []const u8 };
+    const Edit = struct {
+        before: Sources = .{ .work = run ++ helper ++ spare },
+        after: Sources,
+        /// What `Work.run()` gives after the edit. Before it is 1070. Null if the
+        /// edit takes away a function that `run` still calls.
+        result: ?i64,
+    };
+    for ([_]Edit{
+        // A function goes: one that was called, and one that nobody calls.
+        .{ .after = .{ .work = "  pub fn run() -> i64 { 2000 + Calc.sum(5) * 10 + Calc.times(5) }\n" ++ spare }, .result = 2070 },
+        .{ .after = .{ .work = run ++ "  pub fn helper() -> i64 { 3 }\n" }, .result = 3070 },
+        .{ .after = .{ .work = "  pub fn run() -> i64 { Work.helper() * 4000 + Calc.sum(5) * 10 + Calc.times(5) }\n" ++ helper }, .result = 4070 },
+        // It gets another name, with its call and without.
+        .{ .after = .{ .work = "  pub fn run() -> i64 { Work.other() * 1000 + Calc.sum(5) * 10 + Calc.times(5) }\n  pub fn other() -> i64 { 5 }\n" ++ spare }, .result = 5070 },
+        .{ .after = .{ .work = run ++ "  pub fn helper() -> i64 { 6 }\n  pub fn rest() -> i64 { 7 }\n" }, .result = 6070 },
+        .{ .after = .{ .work = run ++ "  pub fn other() -> i64 { 1 }\n" ++ spare }, .result = null },
+        // It gets a parameter, and so its number stands for another function. Its
+        // caller is in the same file or in another one.
+        .{ .after = .{ .work = run ++ "  pub fn helper() -> i64 { 8 }\n  pub fn spare(number :: i64) -> i64 { number }\n" }, .result = 8070 },
+        .{
+            .after = .{
+                .calc = "  pub fn sum(number :: i64, more :: i64) -> i64 { number + more }\n  pub fn times(number :: i64) -> i64 { number * 3 }\n",
+                .work = "  pub fn run() -> i64 { Work.helper() * 1000 + Calc.sum(5, 10) * 10 + Calc.times(5) }\n" ++ helper ++ spare,
+            },
+            .result = 1165,
+        },
+        // A macro goes. The functions are the same as before.
+        .{
+            .before = .{ .work = run ++ helper ++ macro },
+            .after = .{ .work = run ++ "  pub fn helper() -> i64 { 9 }\n" },
+            .result = 9070,
+        },
+        // The same, and a change in another file.
+        .{
+            .before = .{ .calc = calc ++ "\n" ++ macro, .work = run ++ helper },
+            .after = .{ .calc = "  pub fn sum(number :: i64) -> i64 { number + 1 }\n  pub fn times(number :: i64) -> i64 { number * 4 }\n", .work = run ++ "  pub fn helper() -> i64 { 10 }\n" },
+            .result = 10080,
+        },
+    }, 0..) |edit, index| for ([_]FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        errdefer std.debug.print("edit {d}, {t}\n", .{ index, mode });
+        var builds = WarmBuilds.init(&.{ "Calc", "Work" }, mode);
+        defer builds.deinit();
+        const alloc = builds.arena.allocator();
+        for ([_]Sources{ edit.before, edit.after, edit.before }, [_]?i64{ 1070, edit.result, 1070 }) |sources, wanted| {
+            const program = try builds.build(&.{
+                try std.fmt.allocPrint(alloc, "pub struct Calc {{\n{s}\n}}\n", .{sources.calc}),
+                try std.fmt.allocPrint(alloc, "pub struct Work {{\n{s}}}\n", .{sources.work}),
+            });
+            if (wanted) |result| {
+                try expectCtfeInt(alloc, program, "Work__run__0", result);
+            } else try std.testing.expectEqual(null, functionIdByName(program, "Work__helper__0"));
         }
     };
 }
