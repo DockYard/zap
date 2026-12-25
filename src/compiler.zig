@@ -9012,7 +9012,7 @@ test "an edited function's callees are finished again if their code relies on th
         .{.{ .call_named = .{ .dest = 0, .name = "Third__run__1", .args = &.{}, .arg_modes = &.{} } }},
         .{.{ .call_dispatch = .{ .dest = 0, .group_id = 3, .args = &.{}, .arg_modes = &.{} } }},
         .{.{ .make_closure = .{ .dest = 0, .function = 4, .captures = &.{} } }},
-        .{.{ .const_nil = 0 }},
+        .{.{ .const_nil = .{ .dest = 0 } }},
     };
     const Case = struct { mode: FrontendOptimizeMode, owned: [names.len]bool, affected: []const ir.FunctionId };
     for ([_]Case{

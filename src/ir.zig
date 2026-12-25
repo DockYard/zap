@@ -29010,7 +29010,7 @@ test "findBoxedVTables: a box is made by an instruction, or by a method that is 
     var methods: [defs.len][1]ProtocolVTableInstanceMethod = undefined;
     var type_defs: [defs.len]TypeDef = undefined;
     for (&type_defs, &methods, defs) |*type_def, *method, def| {
-        method.* = .{.{ .method_name = "of", .arity = 1, .extra_param_types = &.{}, .return_type = .any, .return_glue = def.returns }};
+        method.* = .{.{ .slot = .{ .name = "of", .arity = 1, .extra_param_types = &.{}, .return_type = .any }, .return_glue = def.returns }};
         type_def.* = .{ .name = def.name, .kind = .{ .protocol_vtable_instance_def = .{
             .protocol_name = def.name[0..4],
             .target_type_name = def.name["ShowVTable_for_".len..],
