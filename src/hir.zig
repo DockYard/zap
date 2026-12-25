@@ -12079,7 +12079,17 @@ pub const HirBuilder = struct {
     /// that is made for its arguments, which say nothing: `typeFromParts` finds
     /// the type then. The variables in the parameters of the function that is
     /// being built are types like others in it.
-    fn typeSoFar(self: *const HirBuilder, expr: *const Expr) types_mod.TypeGraphError!types_mod.TypeId {
+    fn typeSoFar(self: *HirBuilder, expr: *const Expr) HirCollectionTypeError!types_mod.TypeId {
+        return self.typeWithoutForeignVariables(expr) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeGraphDepthLimitExceeded, error.TypeGraphNodeLimitExceeded => {
+                try self.reportCollectionTypeError(error.HirCollectionTypeBudgetExceeded, expr.span);
+                return error.HirCollectionTypeBudgetExceeded;
+            },
+        };
+    }
+
+    fn typeWithoutForeignVariables(self: *const HirBuilder, expr: *const Expr) types_mod.TypeGraphError!types_mod.TypeId {
         if (!try self.type_store.containsTypeVars(expr.type_id)) return expr.type_id;
         if (expr.kind == .call) return types_mod.TypeStore.UNKNOWN;
         var own = types_mod.SubstitutionMap.init(self.allocator);

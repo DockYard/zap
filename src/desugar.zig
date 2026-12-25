@@ -1354,7 +1354,10 @@ pub const Desugarer = struct {
             },
             .struct_expr => |literal| {
                 if (literal.update_source) |source| if (self.putsIntoBoxedSlot(name, source, false)) return true;
-                for (literal.fields) |field| if (self.putsIntoBoxedSlot(name, field.value, true)) return true;
+                // A closure captures the value as it is. The struct of one is here
+                // already if the program was desugared before (`compileForCtfe`).
+                const takes_boxes = !self.exprIsSynthesizedClosureStruct(expr);
+                for (literal.fields) |field| if (self.putsIntoBoxedSlot(name, field.value, takes_boxes)) return true;
                 return false;
             },
             .list => |list| return self.anyPutsIntoBoxedSlot(name, list.elements, true),

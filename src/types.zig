@@ -10901,13 +10901,8 @@ pub const TypeChecker = struct {
                 // Infer object type; for known struct types, look up field type
                 const obj_type = try self.inferExpr(fa.object);
                 if (obj_type != TypeStore.UNKNOWN) {
+                    if (try self.store.structFieldType(obj_type, fa.field)) |field_type| return field_type;
                     const t = self.store.getType(obj_type);
-                    if (t == .struct_type) {
-                        // Look up the field's type in the struct definition
-                        for (t.struct_type.fields) |field| {
-                            if (field.name == fa.field) return field.type_id;
-                        }
-                    }
                     if (t == .tuple) {
                         const field_name = self.interner.get(fa.field);
                         const tuple_index = std.fmt.parseUnsigned(u32, field_name, 10) catch {
