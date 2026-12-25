@@ -3018,9 +3018,6 @@ pub const ZirDriver = struct {
     /// `.borrowed` callee leaves the value itself still owned by the
     /// adapter (`freeAny`'s model-routed disposal).
     ///
-    /// Resolution mirrors the adapter's own callee reference
-    /// (`emitVTableImplModuleRef`): the impl function is published in
-    /// `impl_module` under `implMethodLocalSymbol`.
     /// Conventions are inferred program-wide before ZIR emission
     /// (`arc_param_convention.inferConventions`), so `self.program`'s
     /// function table carries the final answer. An unresolved symbol
@@ -3031,19 +3028,8 @@ pub const ZirDriver = struct {
         method: ir.ProtocolVTableInstanceMethod,
     ) BuildError!bool {
         const program = self.program orelse return false;
-        const module_name = inst_def.impl_module orelse return false;
-
-        const local_symbol = try implMethodLocalSymbol(self.allocator, method);
-        defer self.allocator.free(local_symbol);
-
-        for (program.functions) |function| {
-            const function_struct_name = function.struct_name orelse continue;
-            if (!std.mem.eql(u8, function_struct_name, module_name)) continue;
-            if (!std.mem.eql(u8, function.local_name, local_symbol)) continue;
-            return function.param_conventions.len > 0 and
-                function.param_conventions[0] == .owned;
-        }
-        return false;
+        const function = try program.functionOfVTableMethod(self.allocator, inst_def, method) orelse return false;
+        return function.param_conventions.len > 0 and function.param_conventions[0] == .owned;
     }
 
     /// Emit a reference to the module that publishes the impl's method
@@ -3057,20 +3043,9 @@ pub const ZirDriver = struct {
         return import_ref;
     }
 
-    /// The local symbol an impl method is published under in its module:
-    /// the monomorphized `impl_local_symbol` of a parametric-target impl,
-    /// else the method's own local symbol as the IR packs it
-    /// (`ir.qualifiedFunctionSymbol`; `to_label/1` is `to__label__1`). The
-    /// caller owns the returned slice.
-    fn implMethodLocalSymbol(allocator: std.mem.Allocator, method: ir.ProtocolVTableInstanceMethod) std.mem.Allocator.Error![]const u8 {
-        if (method.impl_local_symbol) |impl_local_symbol| return allocator.dupe(u8, impl_local_symbol);
-        return ir.qualifiedFunctionSymbol(allocator, .{ .function_name = method.slot.name, .arity = method.slot.arity });
-    }
-
-    /// Emit a reference to the impl method inside its publishing module
-    /// (`implMethodLocalSymbol`).
+    /// Emit a reference to the impl method inside its publishing module.
     fn emitVTableImplMethodRef(self: *ZirDriver, impl_mod_ref: u32, method: ir.ProtocolVTableInstanceMethod) BuildError!u32 {
-        const local_symbol = try implMethodLocalSymbol(self.allocator, method);
+        const local_symbol = try method.implLocalSymbol(self.allocator);
         defer self.allocator.free(local_symbol);
         return self.emitFieldValOf(impl_mod_ref, local_symbol);
     }
@@ -12066,13 +12041,13 @@ test "stale-symbols: a vtable adapter names a concrete impl method by the IR's p
         .extra_param_types = &.{},
         .return_type = .string,
     } };
-    const concrete_symbol = try ZirDriver.implMethodLocalSymbol(allocator, concrete);
+    const concrete_symbol = try concrete.implLocalSymbol(allocator);
     defer allocator.free(concrete_symbol);
     try std.testing.expectEqualStrings("display__label__1", concrete_symbol);
 
     var parametric = concrete;
     parametric.impl_local_symbol = "List_colonnext____i64__1";
-    const parametric_symbol = try ZirDriver.implMethodLocalSymbol(allocator, parametric);
+    const parametric_symbol = try parametric.implLocalSymbol(allocator);
     defer allocator.free(parametric_symbol);
     try std.testing.expectEqualStrings("List_colonnext____i64__1", parametric_symbol);
 }

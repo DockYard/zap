@@ -285,6 +285,14 @@ pub const ProtocolVTableInstanceMethod = struct {
     /// pre-existing single-expression `return TargetMod.m(...)` adapter
     /// body.
     return_glue: VTableReturnGlue = .direct,
+
+    /// The local symbol that the impl method is published under in its module:
+    /// `impl_local_symbol`, or the packed symbol of the slot's name and arity.
+    /// The caller owns the result.
+    pub fn implLocalSymbol(self: ProtocolVTableInstanceMethod, allocator: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        if (self.impl_local_symbol) |symbol| return allocator.dupe(u8, symbol);
+        return qualifiedFunctionSymbol(allocator, .{ .function_name = self.slot.name, .arity = self.slot.arity });
+    }
 };
 
 /// Per-impl vtable instance constant. One IR `TypeDef` carries
@@ -338,6 +346,24 @@ pub const Program = struct {
     functions: []const Function,
     type_defs: []const TypeDef,
     entry: ?FunctionId,
+
+    /// The function that `method` of `instance` calls, or null if the program
+    /// has none.
+    pub fn functionOfVTableMethod(
+        self: *const Program,
+        allocator: std.mem.Allocator,
+        instance: ProtocolVTableInstanceDef,
+        method: ProtocolVTableInstanceMethod,
+    ) std.mem.Allocator.Error!?*const Function {
+        const module = instance.impl_module orelse return null;
+        const symbol = try method.implLocalSymbol(allocator);
+        defer allocator.free(symbol);
+        for (self.functions) |*function| {
+            const struct_name = function.struct_name orelse continue;
+            if (std.mem.eql(u8, struct_name, module) and std.mem.eql(u8, function.local_name, symbol)) return function;
+        }
+        return null;
+    }
 };
 
 const CloneError = std.mem.Allocator.Error || error{
