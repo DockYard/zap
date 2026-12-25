@@ -4,7 +4,7 @@
   layer). A function whose declared return type is a protocol existential
   (`-> Enumerable(i64)`) that RETURNS a parametric-struct instantiation
   literal (`\#{%OneWrap(i64){...}}`) failed ZIR emission with `expected type
-  'zap_runtime.ProtocolBox', found 'OneWrap_i64'`: the concrete->box
+  'zap_runtime.ProtocolBox', found 'OneWrap(i64)'`: the concrete->box
   coercion had no `BoxedImplSpec` to consult because the monomorphizer's
   forced-specialization pass rejected the whole impl the moment one of its
   methods was an impl-private helper — a boxed-dispatch router whose first

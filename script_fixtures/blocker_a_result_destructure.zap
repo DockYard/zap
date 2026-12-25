@@ -3,7 +3,7 @@
 # Verifies that the consistent threading rule for `union_init` extends
 # beyond single-type-arg unions: `Result(i64, String).Ok(42)` and
 # `Result(i64, String).Err("bad")` materialise as
-# `@unionInit(Result_i64_String, "Ok"|"Err", payload)`, the
+# `@unionInit(Result(i64,String), "Ok"|"Err", payload)`, the
 # per-instantiation type's synthetic Zig file from step 3.6 carries
 # both substituted payload types (`i64` and `[]const u8`), and the
 # destructure side reads the active variant via `activeTag`.

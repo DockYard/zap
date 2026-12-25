@@ -28,7 +28,7 @@ pub struct Test.FunctionTest {
     x
   }
 
-  # These tests pass — monomorphized to identity__i64, identity__Bool, identity__String
+  # These tests pass — monomorphized to `identity(i64)`, `identity(Bool)`, `identity(String)`
   test("integer") { assert(identity(42) == 42) }
   test("bool")    { assert(identity(true) == true) }
   test("string")  { assert(identity("hello") == "hello") }
@@ -64,7 +64,7 @@ The following pieces are implemented and working:
 
 2. **Call-site unification** (`src/types.zig`): When calling a generic function, argument types are unified against parameter types via Hindley-Milner unification. The resolved substitution is applied to the return type.
 
-3. **Monomorphization** (`src/monomorphize.zig`): Full pipeline — detect generic function groups, scan all call sites, unify arg types, create specialized copies with mangled names (`identity__i64`), rewrite call targets from original → specialized via pointer-identity mapping.
+3. **Monomorphization** (`src/monomorphize.zig`): Full pipeline — detect generic function groups, scan all call sites, unify arg types, create specialized copies named after their types (`identity(i64)`), rewrite call targets from original → specialized via pointer-identity mapping.
 
 4. **IR generic skip** (`src/ir.zig`): Generic functions (containing type_var in params/return) are skipped during IR building (emit empty stub to preserve ID ordering). Only monomorphized copies are compiled.
 
