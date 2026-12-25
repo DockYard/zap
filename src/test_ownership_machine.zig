@@ -1647,6 +1647,32 @@ const known_programs = [_]ProgramMaker.Unit{
     \\  }
     \\}
     },
+    .{ .name = "ClausesTakeAStructApart", .source =
+    \\pub struct ClausesTakeAStructApart {
+    \\  pub fn first(%Holder{items: items, count: 3} :: Holder) -> [i64] {
+    \\    items
+    \\  }
+    \\
+    \\  pub fn first(%Holder{items: _, count: count} :: Holder) -> [i64] {
+    \\    [count]
+    \\  }
+    \\
+    \\  pub fn second(%Holder{items: _, count: 3} :: Holder) -> i64 {
+    \\    1
+    \\  }
+    \\
+    \\  pub fn second(%Holder{items: items, count: count} :: Holder) -> i64 {
+    \\    L.length(items) + count
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    holder = %Holder{items: [seed, 2], count: seed + 1}
+    \\    first = ClausesTakeAStructApart.first(holder)
+    \\    second = ClausesTakeAStructApart.second(holder)
+    \\    L.length(first) * 100 + second * 10 + L.length(holder.items)
+    \\  }
+    \\}
+    },
 };
 
 test "ownership machine: programs that went wrong once" {
