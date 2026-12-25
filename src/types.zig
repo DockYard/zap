@@ -19434,6 +19434,29 @@ test "only a function or nil fits where a function may be missing" {
     }
 }
 
+test "a name in a head has the type that the instance of a generic struct has for the field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub struct Crate(item) {{
+        \\  value :: item
+        \\  size :: i64
+        \\}}
+        \\
+        \\pub struct Test {{
+        \\  pub fn total(%Crate{{value: value, size: size}} :: Crate([i64])) -> {s} {{
+        \\    {s}
+        \\  }}
+        \\}}
+    ;
+    inline for (.{ .{ "value", "[i64]" }, .{ "size", "i64" } }) |part| {
+        const right = try std.fmt.allocPrint(arena.allocator(), source, .{ part[1], part[0] });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), right));
+        const wrong = try std.fmt.allocPrint(arena.allocator(), source, .{ "String", part[0] });
+        try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), wrong), "this function returns the wrong type");
+    }
+}
+
 test "the value of a branch with nil in it can be used behind a check for nil" {
     // The type of the first arm says nothing about the others.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
