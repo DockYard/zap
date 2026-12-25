@@ -4149,22 +4149,13 @@ fn typeReferencesTargetStruct(
     };
 }
 
+/// The type `payload_type_id | nil`, if the table has it. Every type is in it
+/// once, so the payload is this very one: `TypeStore.typeEquals` takes a protocol
+/// for equal to every type.
 fn findOptionalUnionTypeId(type_store: *const types_mod.TypeStore, payload_type_id: types_mod.TypeId) ?types_mod.TypeId {
     for (type_store.types.items, 0..) |candidate_type, candidate_index| {
         if (candidate_type != .union_type) continue;
-        const union_type = candidate_type.union_type;
-        if (union_type.members.len != 2) continue;
-
-        var saw_payload = false;
-        var saw_nil = false;
-        for (union_type.members) |member_type_id| {
-            if (member_type_id == types_mod.TypeStore.NIL) {
-                saw_nil = true;
-            } else if (type_store.typeEquals(member_type_id, payload_type_id)) {
-                saw_payload = true;
-            }
-        }
-        if (saw_payload and saw_nil) return @intCast(candidate_index);
+        if (type_store.optionalPayload(@intCast(candidate_index)) == payload_type_id) return @intCast(candidate_index);
     }
     return null;
 }
