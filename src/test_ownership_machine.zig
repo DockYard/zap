@@ -1365,10 +1365,6 @@ pub const ProgramMaker = struct {
             try self.write("{s}.{s}(", .{ self.name, callee.name });
             for (callee.params, 0..) |param, position| {
                 if (position > 0) try self.write(", ", .{});
-                if (callee.is_loop and position == 0) {
-                    try self.ownValue(param, depth - 1);
-                    continue;
-                }
                 if (param == .closure) try self.write("{s}", .{self.pick(.closure).?}) else try self.argument(param, depth - 1);
             }
             return if (callee.is_loop) self.write(", 2)", .{}) else self.write(")", .{});
@@ -1497,23 +1493,6 @@ pub const ProgramMaker = struct {
             },
             .closure => unreachable,
         }
-    }
-
-    /// A value that nothing else has a name for. A loop needs one to start with:
-    /// if its caller uses the first value again, every round leaks (#111).
-    fn ownValue(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
-        try self.write("{s}(", .{switch (kind) {
-            .list => "L.push",
-            .rows => "R.push",
-            .map => "M.put",
-            else => unreachable,
-        }});
-        try self.expression(kind, depth);
-        try self.write("{s})", .{switch (kind) {
-            .list => ", 1",
-            .rows => ", [1]",
-            else => ", 1, 1",
-        }});
     }
 
     fn leaf(self: *ProgramMaker, kind: Kind) OutOfMemory!void {
@@ -2248,6 +2227,97 @@ const known_programs = [_]ProgramMaker.Unit{
     \\    captured = [1, 2, 3]
     \\    one = LocalFunctionTakesOver.over(captured, seed)
     \\    L.length(one) * 10 + L.length(captured)
+    \\  }
+    \\}
+    },
+    .{ .name = "LocalLoop", .source =
+    \\pub struct LocalLoop {
+    \\  pub fn over(captured :: [i64], other :: %{i64 => i64}, first :: i64) -> i64 {
+    \\    fn walk(items :: [i64], times :: i64) -> i64 {
+    \\      case times {
+    \\        0 -> L.length(items) + M.size(other)
+    \\        1 -> walk(captured, 0)
+    \\        _ -> walk(L.push(items, first), times - 1)
+    \\      }
+    \\    }
+    \\
+    \\    items = [first]
+    \\    walk(items, 3) * 10 + L.length(items) + L.length(captured)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    captured = [1, 2, 3]
+    \\    LocalLoop.over(captured, %{1 => seed}, seed) * 10 + L.length(captured)
+    \\  }
+    \\}
+    },
+    .{ .name = "AccumulatorUsedAgain", .source =
+    \\pub struct AccumulatorUsedAgain {
+    \\  pub fn grow(held :: %{i64 => i64}, times :: i64) -> %{i64 => i64} {
+    \\    case times {
+    \\      0 -> held
+    \\      _ -> AccumulatorUsedAgain.grow(M.put(held, times, 1), times - 1)
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    first = %{9 => seed}
+    \\    second = AccumulatorUsedAgain.grow(first, 2)
+    \\    M.size(first) * 10 + M.size(second)
+    \\  }
+    \\}
+    },
+    .{ .name = "SlotsTradePlaces", .source =
+    \\pub struct SlotsTradePlaces {
+    \\  pub fn turn(left :: [i64], right :: [i64], times :: i64) -> i64 {
+    \\    case times {
+    \\      0 -> L.length(left) * 10 + L.length(right)
+    \\      _ -> SlotsTradePlaces.turn(right, L.push(left, times), times - 1)
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    first = [seed]
+    \\    second = [seed, 2]
+    \\    SlotsTradePlaces.turn(first, second, 3) * 100 + L.length(first) * 10 + L.length(second)
+    \\  }
+    \\}
+    },
+    .{ .name = "OneArmPassesItOn", .source =
+    \\pub struct OneArmPassesItOn {
+    \\  pub fn walk(items :: [i64], other :: [i64], times :: i64) -> i64 {
+    \\    case times {
+    \\      0 -> L.length(items)
+    \\      1 -> OneArmPassesItOn.walk(other, other, 0)
+    \\      2 -> OneArmPassesItOn.walk(items, other, 1)
+    \\      _ -> OneArmPassesItOn.walk(L.push(items, times), other, times - 1)
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    first = [seed]
+    \\    second = [seed, 2]
+    \\    OneArmPassesItOn.walk(first, second, 4) * 100 + L.length(first) * 10 + L.length(second)
+    \\  }
+    \\}
+    },
+    .{ .name = "LoopAsAValue", .source =
+    \\pub struct LoopAsAValue {
+    \\  pub fn grow(held :: [i64]) -> [i64] {
+    \\    case L.length(held) {
+    \\      4 -> held
+    \\      _ -> LoopAsAValue.grow(L.push(held, 1))
+    \\    }
+    \\  }
+    \\
+    \\  pub fn both(callback :: fn([i64]) -> [i64], items :: [i64]) -> i64 {
+    \\    L.length(callback(items)) * 10 + L.length(items)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    items = [seed]
+    \\    first = LoopAsAValue.both(&LoopAsAValue.grow/1, items)
+    \\    first * 10 + L.length(LoopAsAValue.grow(items)) + L.length(items)
     \\  }
     \\}
     },

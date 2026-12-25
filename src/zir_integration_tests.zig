@@ -7369,6 +7369,51 @@ test "memory: a program gives back what each of its rounds makes" {
         \\}
         \\
         \\pub struct TestProg {
+        \\  fn grow(held :: [i64], times :: i64) -> [i64] {
+        \\    case times {
+        \\      0 -> held
+        \\      _ -> grow(List.push(held, times), times - 1)
+        \\    }
+        \\  }
+        \\
+        \\  fn started_with_a_name(seed :: i64) -> i64 {
+        \\    first = [seed]
+        \\    List.length(grow(first, 3)) + List.length(first)
+        \\  }
+        \\
+        \\  fn turn(left :: [i64], right :: [i64], times :: i64) -> i64 {
+        \\    case times {
+        \\      0 -> List.length(left) + List.length(right)
+        \\      _ -> turn(right, List.push(left, times), times - 1)
+        \\    }
+        \\  }
+        \\
+        \\  fn traded_places(seed :: i64) -> i64 {
+        \\    first = [seed]
+        \\    second = [seed, 2]
+        \\    turn(first, second, 3) + List.length(first) + List.length(second)
+        \\  }
+        \\
+        \\  fn local_function(seed :: i64) -> i64 {
+        \\    fn collect(more :: [i64], times :: i64) -> [i64] {
+        \\      if times == 0 { more } else { collect(List.push(more, seed), times - 1) }
+        \\    }
+        \\
+        \\    List.length(collect([seed], 3))
+        \\  }
+        \\
+        \\  fn walk_over(captured :: [i64]) -> i64 {
+        \\    fn walk(items :: [i64], times :: i64) -> i64 {
+        \\      if times == 0 { List.length(items) } else { walk(captured, times - 1) }
+        \\    }
+        \\
+        \\    walk([1], 3)
+        \\  }
+        \\
+        \\  fn local_function_passes_on(seed :: i64) -> i64 {
+        \\    walk_over([seed, 2, 3])
+        \\  }
+        \\
         \\  fn made_in_an_arm(seed :: i64) -> i64 {
         \\    if seed == 0 {
         \\      0
@@ -7456,6 +7501,10 @@ test "memory: a program gives back what each of its rounds makes" {
         \\
         \\  fn round(form :: String, seed :: i64) -> i64 {
         \\    case form {
+        \\      "started_with_a_name" -> started_with_a_name(seed)
+        \\      "traded_places" -> traded_places(seed)
+        \\      "local_function" -> local_function(seed)
+        \\      "local_function_passes_on" -> local_function_passes_on(seed)
         \\      "made_in_an_arm" -> made_in_an_arm(seed)
         \\      "in_a_tuple" -> in_a_tuple(seed)
         \\      "in_a_struct" -> in_a_struct(seed)
@@ -7487,9 +7536,11 @@ test "memory: a program gives back what each of its rounds makes" {
         \\}
     ;
     const forms = [_][]const u8{
-        "made_in_an_arm",               "in_a_tuple",                     "in_a_struct",
-        "in_an_option",                 "beside_nil",                     "from_a_closure",
-        "protocol_value_out_of_an_arm", "protocol_value_out_of_a_struct", "closure_out_of_an_arm",
+        "started_with_a_name",      "traded_places",                "local_function",
+        "local_function_passes_on", "made_in_an_arm",               "in_a_tuple",
+        "in_a_struct",              "in_an_option",                 "beside_nil",
+        "from_a_closure",           "protocol_value_out_of_an_arm", "protocol_value_out_of_a_struct",
+        "closure_out_of_an_arm",
     };
     const Memory = struct {
         fn expectConstant(_: std.mem.Allocator, binary: []const u8, manager: []const u8) anyerror!void {
