@@ -1882,7 +1882,11 @@ fn runScript(
         std.debug.print("Error: could not hash Zig lib identity for the script cache key: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
-    const content_key = computeScriptContentKey(alloc, script_source, stdlib_identity_digest, compiler_identity_digest, zig_lib_identity_digest, .{
+    const script = ScriptIdentity.of(alloc, script_path, script_source) catch |err| {
+        std.debug.print("Error: could not resolve the current directory for the script cache key: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    const content_key = computeScriptContentKey(alloc, script, stdlib_identity_digest, compiler_identity_digest, zig_lib_identity_digest, .{
         .optimize = config.optimize,
         .frontend_policy_tag = script_optimize_policy.frontend_policy_tag,
         .memory_manager_name = if (config.memory_manager) |m| m.type_name else "",
@@ -2364,7 +2368,11 @@ fn runTestFile(
         std.process.exit(1);
     };
     const cache_source = try std.fmt.allocPrint(alloc, "{s}\n{s}", .{ test_source, runner_source });
-    const content_key = computeScriptContentKey(alloc, cache_source, stdlib_identity_digest, compiler_identity_digest, zig_lib_identity_digest, .{
+    const test_file = ScriptIdentity.of(alloc, test_path, cache_source) catch |err| {
+        std.debug.print("Error: could not resolve the current directory for the test cache key: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    const content_key = computeScriptContentKey(alloc, test_file, stdlib_identity_digest, compiler_identity_digest, zig_lib_identity_digest, .{
         .optimize = config.optimize,
         .frontend_policy_tag = test_optimize_policy.frontend_policy_tag,
         .memory_manager_name = if (config.memory_manager) |m| m.type_name else "",
@@ -7824,7 +7832,7 @@ fn buildTargetOnce(
 /// everything to a process-private temp directory.
 const OutputLayout = union(enum) {
     /// Historical manifest behavior: cwd-relative `zap-out/<kind>` for
-    /// the installed artifact and `.zap-cache` for backend/CTFE caches.
+    /// the installed artifact and `.zap-cache` for backend caches.
     manifest,
     /// Script behavior: every path rooted under `base_dir` (an
     /// absolute, process-private temp directory created by the script
@@ -8120,16 +8128,6 @@ fn compileAndLink(
     const compile_cpu = config.cpu;
     const optimize_policy = optimizePolicyForBuildConfig(config.optimize);
 
-    // The CTFE/`@target` target is the ACTUAL compilation target —
-    // `config.target` (the override-applied cross triple, null ⇒ native).
-    // `inputs.target_name` is only a cache/identity LABEL (e.g. the literal
-    // `"script"` in script mode), so it must NOT drive `@target`: using it
-    // would leave `@target.os` unresolvable under `zap run`. The native
-    // sentinel `"default"` resolves to the host triple in `target_triple`
-    // and `ctfe.hashCompileOptions`. This single value feeds both the CTFE
-    // cache key and the `@target` intrinsic — one channel, `config.target`.
-    const ctfe_target = compile_target orelse "default";
-
     const external_progress_parent = inputs.progress_parent != null;
     const compile_parent_node = if (inputs.progress_parent) |parent_node|
         parent_node
@@ -8196,7 +8194,6 @@ fn compileAndLink(
         .manifest => ".zap-cache",
         .script => |s| try std.fs.path.join(alloc, &.{ s.base_dir, "zap-cache" }),
     };
-    const ctfe_cache_dir = try std.fs.path.join(alloc, &.{ backend_cache_dir, "ctfe" });
     const memory_cache_dir = try std.fs.path.join(alloc, &.{ backend_cache_dir, "memory" });
 
     var output_cache_node = ScopedProgressNode.start(progress, compile_parent_node, "Output/cache preparation");
@@ -8471,9 +8468,7 @@ fn compileAndLink(
         .frontend_optimize_mode = optimize_policy.frontend_optimize_mode,
         .struct_order = inputs.struct_order,
         .level_boundaries = inputs.level_boundaries,
-        .cache_dir = ctfe_cache_dir,
-        .ctfe_target = ctfe_target,
-        .ctfe_optimize = @tagName(config.optimize),
+        .ctfe_target = compile_target,
         .io = global_io,
         .declared_caps = resolved_manager.declared_caps,
         .spawn_manager_resolver = spawn_manager_accumulator.resolver(),
@@ -9276,7 +9271,8 @@ fn computeBuildCacheKey(
 //
 // Inputs (each length-prefixed so "ab"+"c" can't collide with
 // "a"+"bc"):
-//   * the resolved script source bytes,
+//   * the resolved script source bytes, and which file they come from
+//     (`ScriptIdentity`),
 //   * a stdlib IDENTITY hash — the resolved stdlib dir path plus the
 //     path+content of every `.zap` file beneath it (so two different
 //     stdlibs, even byte-identical ones at different paths, never
@@ -9309,7 +9305,8 @@ const SCRIPT_CONTENT_KEY_MAGIC: u32 = 0x5a_53_43_31; // "ZSC1"
 // v6: this key is only the known part of a program's key
 // (`build_cache.recordKeyHex`).
 // v7: the files of the concurrency kernel are left to the rest of it.
-const SCRIPT_CONTENT_KEY_VERSION: u16 = 7;
+// v8: the path of the script.
+const SCRIPT_CONTENT_KEY_VERSION: u16 = 8;
 
 fn hashUpdateLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     const len: u64 = bytes.len;
@@ -9451,13 +9448,32 @@ fn validateRuntimeTracingGate(config: zap.builder.BuildConfig) void {
     }
 }
 
+/// Which script a program comes from. The text alone does not tell: a macro
+/// reads the files beside the script, and the program names the script in its
+/// messages, by the path that zap was given.
+const ScriptIdentity = struct {
+    source: []const u8,
+    path: []const u8,
+    /// Where `path` starts. Empty for an absolute path, which leads to the same
+    /// script from everywhere.
+    working_directory: []const u8,
+
+    fn of(alloc: std.mem.Allocator, path: []const u8, source: []const u8) !ScriptIdentity {
+        return .{
+            .source = source,
+            .path = path,
+            .working_directory = if (std.fs.path.isAbsolute(path)) "" else try std.Io.Dir.cwd().realPathFileAlloc(global_io, ".", alloc),
+        };
+    }
+};
+
 /// Compute the hex content key for a script. Same full-SHA-256
 /// construction as `computeBuildCacheKey` so the script and manifest
 /// caches share key semantics. The result names the artifact directory
 /// `<cache root>/zap/scripts/<key>`. Allocated in `alloc`.
 fn computeScriptContentKey(
     alloc: std.mem.Allocator,
-    script_source: []const u8,
+    script: ScriptIdentity,
     stdlib_identity_digest: BuildCacheDigest,
     compiler_identity_digest: BuildCacheDigest,
     zig_lib_identity_digest: BuildCacheDigest,
@@ -9469,7 +9485,9 @@ fn computeScriptContentKey(
     hasher.update(std.mem.asBytes(&magic));
     hasher.update(std.mem.asBytes(&version));
 
-    hashUpdateLenPrefixed(&hasher, script_source);
+    for ([_][]const u8{ script.source, script.path, script.working_directory }) |field| {
+        hashUpdateLenPrefixed(&hasher, field);
+    }
     hasher.update(&stdlib_identity_digest);
     hasher.update(&compiler_identity_digest);
     hasher.update(&zig_lib_identity_digest);
@@ -10729,9 +10747,7 @@ const IncrementalWatchState = struct {
             .frontend_optimize_mode = self.frontend_optimize_mode,
             .struct_order = manifest_sources.struct_order,
             .level_boundaries = manifest_sources.level_boundaries,
-            .cache_dir = ".zap-cache/ctfe",
-            .ctfe_target = target_name,
-            .ctfe_optimize = @tagName(config.optimize),
+            .ctfe_target = config.target,
             .io = global_io,
             // Threading the cached `declared_caps` here is the key
             // Phase 6 plumbing: `compileProjectFrontend` forwards it
@@ -20316,6 +20332,36 @@ test "computeBuildCacheKey includes frontend policy tag separately from optimize
     try testing.expect(!std.mem.eql(u8, first_key[0..], second_key[0..]));
 }
 
+fn scriptForTest(source: []const u8) ScriptIdentity {
+    return .{ .source = source, .path = "script.zap", .working_directory = "/scripts" };
+}
+
+test "a script that lies elsewhere has another key, although its text is the same" {
+    const previous_io = global_io;
+    global_io = testing.io;
+    defer global_io = previous_io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const controls: ScriptContentKeyControls = .{ .optimize = .debug, .memory_manager_name = "Memory.ARC", .target = "", .cpu = "" };
+    var keys: std.StringHashMapUnmanaged(void) = .empty;
+    const scripts = [_]ScriptIdentity{
+        .{ .source = "text", .path = "report.zap", .working_directory = "/2025" },
+        .{ .source = "text", .path = "report.zap", .working_directory = "/2026" },
+        .{ .source = "text", .path = "./report.zap", .working_directory = "/2025" },
+        .{ .source = "text", .path = "2025/report.zap", .working_directory = "/" },
+        .{ .source = "text", .path = "/2025/report.zap", .working_directory = "" },
+    };
+    for (scripts) |script| {
+        const key = try computeScriptContentKey(alloc, script, testBuildCacheDigest(1), testBuildCacheDigest(2), testBuildCacheDigest(3), controls);
+        try keys.put(alloc, key, {});
+    }
+    try testing.expectEqual(scripts.len, keys.count());
+
+    try testing.expectEqualStrings("", (try ScriptIdentity.of(alloc, "/2025/report.zap", "text")).working_directory);
+    try testing.expect(std.fs.path.isAbsolute((try ScriptIdentity.of(alloc, "report.zap", "text")).working_directory));
+}
+
 test "Phase5 content key: every input flips the key (no silent collision)" {
     const a = testing.allocator;
     const base_controls: ScriptContentKeyControls = .{
@@ -20326,34 +20372,34 @@ test "Phase5 content key: every input flips the key (no silent collision)" {
         .cpu = "",
     };
 
-    const k_base = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), base_controls);
+    const k_base = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), base_controls);
     defer a.free(k_base);
 
     // Script source change ⇒ different key.
-    const k_src = try computeScriptContentKey(a, "fn main(_ :: [String]) { IO.puts(\"x\") }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), base_controls);
+    const k_src = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { IO.puts(\"x\") }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), base_controls);
     defer a.free(k_src);
     try testing.expect(!std.mem.eql(u8, k_base, k_src));
 
     // Stdlib identity change ⇒ different key (no false hit across
     // stdlibs).
-    const k_lib = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAC), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), base_controls);
+    const k_lib = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAC), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), base_controls);
     defer a.free(k_lib);
     try testing.expect(!std.mem.eql(u8, k_base, k_lib));
 
     // Compiler identity change ⇒ different key (rebuilt compiler must
     // not reuse a stale binary).
-    const k_cc = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBC), testBuildCacheDigest(0xCC), base_controls);
+    const k_cc = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBC), testBuildCacheDigest(0xCC), base_controls);
     defer a.free(k_cc);
     try testing.expect(!std.mem.eql(u8, k_base, k_cc));
 
     // Zig lib identity change ⇒ different key (mutating the toolchain
     // support library in place must invalidate script artifacts).
-    const k_zig_lib = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCD), base_controls);
+    const k_zig_lib = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCD), base_controls);
     defer a.free(k_zig_lib);
     try testing.expect(!std.mem.eql(u8, k_base, k_zig_lib));
 
     // Each post-override build control flips the key independently.
-    const k_opt = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
+    const k_opt = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
         .optimize = .release_fast,
         .frontend_policy_tag = compiler.FrontendOptimizeMode.release_fast.cacheTag(),
         .memory_manager_name = "Memory.ARC",
@@ -20363,7 +20409,7 @@ test "Phase5 content key: every input flips the key (no silent collision)" {
     defer a.free(k_opt);
     try testing.expect(!std.mem.eql(u8, k_base, k_opt));
 
-    const k_policy = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
+    const k_policy = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
         .optimize = .debug,
         .frontend_policy_tag = compiler.FrontendOptimizeMode.release_fast.cacheTag(),
         .memory_manager_name = "Memory.ARC",
@@ -20373,7 +20419,7 @@ test "Phase5 content key: every input flips the key (no silent collision)" {
     defer a.free(k_policy);
     try testing.expect(!std.mem.eql(u8, k_base, k_policy));
 
-    const k_mem = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
+    const k_mem = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
         .optimize = .debug,
         .frontend_policy_tag = compiler.FrontendOptimizeMode.debug.cacheTag(),
         .memory_manager_name = "Memory.Arena",
@@ -20383,7 +20429,7 @@ test "Phase5 content key: every input flips the key (no silent collision)" {
     defer a.free(k_mem);
     try testing.expect(!std.mem.eql(u8, k_base, k_mem));
 
-    const k_tgt = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
+    const k_tgt = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
         .optimize = .debug,
         .frontend_policy_tag = compiler.FrontendOptimizeMode.debug.cacheTag(),
         .memory_manager_name = "Memory.ARC",
@@ -20393,7 +20439,7 @@ test "Phase5 content key: every input flips the key (no silent collision)" {
     defer a.free(k_tgt);
     try testing.expect(!std.mem.eql(u8, k_base, k_tgt));
 
-    const k_cpu = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
+    const k_cpu = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0xAA), testBuildCacheDigest(0xBB), testBuildCacheDigest(0xCC), .{
         .optimize = .debug,
         .frontend_policy_tag = compiler.FrontendOptimizeMode.debug.cacheTag(),
         .memory_manager_name = "Memory.ARC",
@@ -20413,9 +20459,9 @@ test "Phase5 content key: identical inputs are stable (cache HIT is possible)" {
         .target = "aarch64-linux-musl",
         .cpu = "baseline",
     };
-    const k1 = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0x12), testBuildCacheDigest(0x56), testBuildCacheDigest(0x9A), controls);
+    const k1 = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0x12), testBuildCacheDigest(0x56), testBuildCacheDigest(0x9A), controls);
     defer a.free(k1);
-    const k2 = try computeScriptContentKey(a, "fn main(_ :: [String]) { }", testBuildCacheDigest(0x12), testBuildCacheDigest(0x56), testBuildCacheDigest(0x9A), controls);
+    const k2 = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) { }"), testBuildCacheDigest(0x12), testBuildCacheDigest(0x56), testBuildCacheDigest(0x9A), controls);
     defer a.free(k2);
     // Determinism is the whole point: same inputs ⇒ same key ⇒ the
     // skip-recompile fast path can find the prior artifact.
@@ -20427,14 +20473,14 @@ test "Phase5 content key: control length-prefixing prevents boundary collisions"
     const a = testing.allocator;
     // ("ab","") must NOT collide with ("a","b") for adjacent string
     // controls — length-prefixing guarantees this.
-    const k_ab = try computeScriptContentKey(a, "s", testBuildCacheDigest(1), testBuildCacheDigest(2), testBuildCacheDigest(3), .{
+    const k_ab = try computeScriptContentKey(a, scriptForTest("s"), testBuildCacheDigest(1), testBuildCacheDigest(2), testBuildCacheDigest(3), .{
         .optimize = .debug,
         .memory_manager_name = "ab",
         .target = "",
         .cpu = "",
     });
     defer a.free(k_ab);
-    const k_a_b = try computeScriptContentKey(a, "s", testBuildCacheDigest(1), testBuildCacheDigest(2), testBuildCacheDigest(3), .{
+    const k_a_b = try computeScriptContentKey(a, scriptForTest("s"), testBuildCacheDigest(1), testBuildCacheDigest(2), testBuildCacheDigest(3), .{
         .optimize = .debug,
         .memory_manager_name = "a",
         .target = "b",
@@ -20460,27 +20506,27 @@ test "Phase 0 Gap C: script content key folds debug-info and frame-pointer overr
         .target = "",
         .cpu = "",
     };
-    const k_base = try computeScriptContentKey(a, "fn main(_ :: [String]) -> u8 { 0 }", testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), base_controls);
+    const k_base = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) -> u8 { 0 }"), testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), base_controls);
     defer a.free(k_base);
 
     // `-Ddebug-info=full` flips the key.
     var dbg_controls = base_controls;
     dbg_controls.debug_info_tag = debugInfoCacheTagFor(.full);
-    const k_dbg_full = try computeScriptContentKey(a, "fn main(_ :: [String]) -> u8 { 0 }", testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), dbg_controls);
+    const k_dbg_full = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) -> u8 { 0 }"), testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), dbg_controls);
     defer a.free(k_dbg_full);
     try testing.expect(!std.mem.eql(u8, k_base, k_dbg_full));
 
     // `-Ddebug-info=split` is a distinct key from `=full`.
     var dbg_split = base_controls;
     dbg_split.debug_info_tag = debugInfoCacheTagFor(.split);
-    const k_dbg_split = try computeScriptContentKey(a, "fn main(_ :: [String]) -> u8 { 0 }", testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), dbg_split);
+    const k_dbg_split = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) -> u8 { 0 }"), testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), dbg_split);
     defer a.free(k_dbg_split);
     try testing.expect(!std.mem.eql(u8, k_dbg_full, k_dbg_split));
 
     // `-Ddebug-info=none` is distinct from both.
     var dbg_none = base_controls;
     dbg_none.debug_info_tag = debugInfoCacheTagFor(.none);
-    const k_dbg_none = try computeScriptContentKey(a, "fn main(_ :: [String]) -> u8 { 0 }", testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), dbg_none);
+    const k_dbg_none = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) -> u8 { 0 }"), testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), dbg_none);
     defer a.free(k_dbg_none);
     try testing.expect(!std.mem.eql(u8, k_dbg_full, k_dbg_none));
     try testing.expect(!std.mem.eql(u8, k_dbg_split, k_dbg_none));
@@ -20488,7 +20534,7 @@ test "Phase 0 Gap C: script content key folds debug-info and frame-pointer overr
     // `-Dframe-pointers=on` flips the key (the regression Gap C closed).
     var fp_on_controls = base_controls;
     fp_on_controls.frame_pointers_tag = framePointersCacheTagFor(true);
-    const k_fp_on = try computeScriptContentKey(a, "fn main(_ :: [String]) -> u8 { 0 }", testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), fp_on_controls);
+    const k_fp_on = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) -> u8 { 0 }"), testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), fp_on_controls);
     defer a.free(k_fp_on);
     try testing.expect(!std.mem.eql(u8, k_base, k_fp_on));
 
@@ -20497,7 +20543,7 @@ test "Phase 0 Gap C: script content key folds debug-info and frame-pointer overr
     // each case.
     var fp_off_controls = base_controls;
     fp_off_controls.frame_pointers_tag = framePointersCacheTagFor(false);
-    const k_fp_off = try computeScriptContentKey(a, "fn main(_ :: [String]) -> u8 { 0 }", testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), fp_off_controls);
+    const k_fp_off = try computeScriptContentKey(a, scriptForTest("fn main(_ :: [String]) -> u8 { 0 }"), testBuildCacheDigest(0x10), testBuildCacheDigest(0x20), testBuildCacheDigest(0x30), fp_off_controls);
     defer a.free(k_fp_off);
     try testing.expect(!std.mem.eql(u8, k_fp_on, k_fp_off));
     try testing.expect(!std.mem.eql(u8, k_base, k_fp_off));

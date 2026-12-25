@@ -12,7 +12,6 @@ const builtin = @import("builtin");
 const ir = @import("ir.zig");
 const ast = @import("ast.zig");
 const env = @import("env.zig");
-const build_cache = @import("build_cache.zig");
 const build_inputs = @import("build_inputs.zig");
 const test_allocation_probe = @import("test_allocation_probe.zig");
 const test_child_process = @import("test_child_process.zig");
@@ -208,9 +207,9 @@ pub const CtValue = union(enum) {
     /// `limbs[0..len]` is the normalized magnitude (a `std.math.big.int.Const`
     /// with `positive`); `limbs` is the full owned buffer, sized by the declared
     /// width, freed as one allocation. `bits`/`signedness` are retained for
-    /// re-export and serialization; equality/order/hash use only the numeric
-    /// value, so a wide value that fits `i64` compares and hashes exactly like
-    /// the corresponding `.int`.
+    /// re-export; equality/order/hash use only the numeric value, so a wide
+    /// value that fits `i64` compares and hashes exactly like the corresponding
+    /// `.int`.
     pub const CtWideInt = struct {
         limbs: []Limb,
         len: usize,
@@ -663,7 +662,7 @@ pub const CtValue = union(enum) {
 
         while (stack.pop()) |frame| {
             switch (frame) {
-                .bytes => |bytes| hasher.update(bytes),
+                .bytes => |bytes| build_inputs.hashBytes(hasher, bytes),
                 .value => |value_frame| {
                     try budget.visit(value_frame.depth);
                     // Integers hash by NUMERIC VALUE so an `.int` and a
@@ -680,7 +679,7 @@ pub const CtValue = union(enum) {
                                 const wide_const = value_frame.value.wide_int.toConst();
                                 hasher.update(&[_]u8{wide_hash_tag});
                                 hasher.update(&[_]u8{@intFromBool(wide_const.positive)});
-                                hasher.update(std.mem.sliceAsBytes(wide_const.limbs));
+                                build_inputs.hashBytes(hasher, std.mem.sliceAsBytes(wide_const.limbs));
                             }
                             continue;
                         },
@@ -691,15 +690,16 @@ pub const CtValue = union(enum) {
                     switch (value_frame.value) {
                         .int, .wide_int => unreachable,
                         .float => |value| hasher.update(std.mem.asBytes(&value)),
-                        .string => |value| hasher.update(value),
+                        .string => |value| build_inputs.hashBytes(hasher, value),
                         .bool_val => |value| hasher.update(&[_]u8{@intFromBool(value)}),
-                        .atom => |value| hasher.update(value),
+                        .atom => |value| build_inputs.hashBytes(hasher, value),
                         .nil, .void, .consumed => {},
                         .reuse_token => |reuse_token| {
                             hasher.update(std.mem.asBytes(&reuse_token.alloc_id));
                             hasher.update(&[_]u8{@intFromEnum(reuse_token.kind)});
                         },
                         .tuple => |tuple_value| {
+                            hashCount(hasher, tuple_value.elems.len);
                             try budget.ensureChildren(value_frame.depth, tuple_value.elems.len);
                             var index = tuple_value.elems.len;
                             while (index > 0) {
@@ -711,6 +711,7 @@ pub const CtValue = union(enum) {
                             }
                         },
                         .list => |list_value| {
+                            hashCount(hasher, list_value.elems.len);
                             try budget.ensureChildren(value_frame.depth, list_value.elems.len);
                             var index = list_value.elems.len;
                             while (index > 0) {
@@ -722,6 +723,7 @@ pub const CtValue = union(enum) {
                             }
                         },
                         .map => |map_value| {
+                            hashCount(hasher, map_value.entries.len);
                             try budget.ensureChildren(value_frame.depth, try checkedChildCount(map_value.entries.len, 2));
                             var index = map_value.entries.len;
                             while (index > 0) {
@@ -732,7 +734,8 @@ pub const CtValue = union(enum) {
                             }
                         },
                         .struct_val => |struct_value| {
-                            hasher.update(struct_value.type_name);
+                            build_inputs.hashBytes(hasher, struct_value.type_name);
+                            hashCount(hasher, struct_value.fields.len);
                             try budget.ensureChildren(value_frame.depth, struct_value.fields.len);
                             var index = struct_value.fields.len;
                             while (index > 0) {
@@ -743,8 +746,8 @@ pub const CtValue = union(enum) {
                             }
                         },
                         .union_val => |union_value| {
-                            hasher.update(union_value.type_name);
-                            hasher.update(union_value.variant);
+                            build_inputs.hashBytes(hasher, union_value.type_name);
+                            build_inputs.hashBytes(hasher, union_value.variant);
                             try budget.ensureChildren(value_frame.depth, 1);
                             try stack.push(allocator, .{ .value = .{
                                 .value = union_value.payload.*,
@@ -752,10 +755,11 @@ pub const CtValue = union(enum) {
                             } });
                         },
                         .enum_val => |enum_value| {
-                            hasher.update(enum_value.type_name);
-                            hasher.update(enum_value.variant);
+                            build_inputs.hashBytes(hasher, enum_value.type_name);
+                            build_inputs.hashBytes(hasher, enum_value.variant);
                         },
                         .optional => |optional_value| {
+                            hasher.update(&[_]u8{@intFromBool(optional_value.value != null)});
                             if (optional_value.value) |child_value| {
                                 try budget.ensureChildren(value_frame.depth, 1);
                                 try stack.push(allocator, .{ .value = .{
@@ -766,6 +770,7 @@ pub const CtValue = union(enum) {
                         },
                         .closure => |closure_value| {
                             hasher.update(std.mem.asBytes(&closure_value.function_id));
+                            hashCount(hasher, closure_value.captures.len);
                             try budget.ensureChildren(value_frame.depth, closure_value.captures.len);
                             var index = closure_value.captures.len;
                             while (index > 0) {
@@ -782,6 +787,13 @@ pub const CtValue = union(enum) {
         }
     }
 };
+
+/// Adds the number of parts that a value has to its hash, before the parts:
+/// without it, the hash would not hold where the value ends.
+fn hashCount(hasher: *std.hash.Wyhash, count: usize) void {
+    const fixed_size_count: u64 = count;
+    hasher.update(std.mem.asBytes(&fixed_size_count));
+}
 
 fn initCtValueSlots(values: []CtValue) void {
     for (values) |*value| {
@@ -1294,7 +1306,7 @@ pub const ConstValue = union(enum) {
     struct_val: ConstStructValue,
     wide_int: ConstWideInt,
 
-    /// Serialized wide integer: the normalized sign-magnitude limbs plus the
+    /// Exported wide integer: the normalized sign-magnitude limbs plus the
     /// declared two's-complement width, owned by the `ConstValue` and freed by
     /// `deinitConstValue`.
     pub const ConstWideInt = struct {
@@ -1504,18 +1516,6 @@ pub const CapabilitySet = struct {
     pub const build = CapabilitySet{ .flags = 0b1_1111 }; // pure + read_file + read_env + reflection
 };
 
-// ============================================================
-// Dependencies
-// ============================================================
-
-/// What an evaluation has read, or has seen of the program by reflection.
-pub const CtDependency = build_inputs.Dependency;
-
-/// Errors that mean persistent dependency validation could not complete.
-pub const DependencyValidationError =
-    SourcePathCanonicalizationError ||
-    ValueTraversalError;
-
 const SourcePathCanonicalizationError = error{
     OutOfMemory,
     SourcePathCanonicalizationFailed,
@@ -1523,14 +1523,11 @@ const SourcePathCanonicalizationError = error{
 
 pub const CtEvalResult = struct {
     value: ConstValue,
-    dependencies: []const CtDependency,
     result_hash: u64,
 
-    /// Free the deep-exported value and owned dependency slice returned by
-    /// `Interpreter.evalAndExport` or `PersistentCache.load`.
+    /// Free the deep-exported value returned by `Interpreter.evalAndExport`.
     pub fn deinit(self: CtEvalResult, alloc: std.mem.Allocator) void {
         deinitConstValue(alloc, self.value);
-        build_inputs.deinitDependencies(alloc, self.dependencies);
     }
 };
 
@@ -1584,10 +1581,6 @@ fn initConstFieldValues(fields: []ConstValue.ConstFieldValue) void {
             .value = .void,
         };
     }
-}
-
-fn deinitCachedEvalResult(alloc: std.mem.Allocator, result: CtEvalResult) void {
-    result.deinit(alloc);
 }
 
 // ============================================================
@@ -1781,11 +1774,8 @@ pub fn emitCtfeErrors(alloc: std.mem.Allocator, errors: []const CtfeError) void 
 
 pub const CacheKey = struct {
     function_id: ir.FunctionId,
-    function_hash: u64,
     args_hash: u64,
     capability_flags: u8,
-    /// Combined hash of target triple + optimize mode + compile options
-    options_hash: u64 = 0,
 };
 
 fn deinitMemoCache(alloc: std.mem.Allocator, memo_cache: *std.AutoHashMapUnmanaged(CacheKey, CtValue)) void {
@@ -1797,600 +1787,7 @@ fn deinitMemoCache(alloc: std.mem.Allocator, memo_cache: *std.AutoHashMapUnmanag
     memo_cache.* = .empty;
 }
 
-/// Schema version for cache invalidation when interpreter semantics change.
-pub const CTFE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_CONST_EXPR_RECURSION_DEPTH: u32 = 2048;
-
-/// Build a complete options hash from compile-relevant settings.
-pub fn hashCompileOptions(target: []const u8, optimize: []const u8) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    hasher.update(target);
-    hasher.update(optimize);
-    hasher.update(std.mem.asBytes(&CTFE_SCHEMA_VERSION));
-    return hasher.final();
-}
-
-fn hashBuildOptions(build_opts: std.StringHashMapUnmanaged([]const u8)) u64 {
-    var combined: u64 = 0;
-    var count: u32 = 0;
-    var iter = build_opts.iterator();
-    while (iter.next()) |entry| {
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(entry.key_ptr.*);
-        hasher.update(entry.value_ptr.*);
-        combined ^= hasher.final();
-        count += 1;
-    }
-
-    var final_hasher = std.hash.Wyhash.init(0);
-    final_hasher.update(std.mem.asBytes(&combined));
-    final_hasher.update(std.mem.asBytes(&count));
-    final_hasher.update(std.mem.asBytes(&CTFE_SCHEMA_VERSION));
-    return final_hasher.final();
-}
-
-fn hashEvaluationOptions(explicit_compile_options_hash: u64, build_opts: std.StringHashMapUnmanaged([]const u8)) u64 {
-    const build_opts_hash = hashBuildOptions(build_opts);
-    var hasher = std.hash.Wyhash.init(0);
-    hasher.update(std.mem.asBytes(&explicit_compile_options_hash));
-    hasher.update(std.mem.asBytes(&build_opts_hash));
-    hasher.update(std.mem.asBytes(&CTFE_SCHEMA_VERSION));
-    return hasher.final();
-}
-
-fn hashLocalIds(hasher: *std.hash.Wyhash, locals: []const ir.LocalId) void {
-    for (locals) |local_id| hasher.update(std.mem.asBytes(&local_id));
-}
-
-fn hashZigType(hasher: *std.hash.Wyhash, ty: ir.ZigType) void {
-    const tag = std.meta.activeTag(ty);
-    hasher.update(&[_]u8{@intFromEnum(tag)});
-    switch (ty) {
-        .tuple => |items| for (items) |item| hashZigType(hasher, item),
-        .list => |item| hashZigType(hasher, item.*),
-        .map => |m| {
-            hashZigType(hasher, m.key.*);
-            hashZigType(hasher, m.value.*);
-        },
-        .struct_ref => |name| hasher.update(name),
-        .function => |fn_ty| {
-            for (fn_ty.params) |param| hashZigType(hasher, param);
-            hashZigType(hasher, fn_ty.return_type.*);
-        },
-        .tagged_union => |name| hasher.update(name),
-        .optional => |item| hashZigType(hasher, item.*),
-        .ptr => |item| hashZigType(hasher, item.*),
-        else => {},
-    }
-}
-
-fn hashBinOffset(hasher: *std.hash.Wyhash, offset: ir.BinOffset) void {
-    const tag = std.meta.activeTag(offset);
-    hasher.update(&[_]u8{@intFromEnum(tag)});
-    switch (offset) {
-        .static => |value| hasher.update(std.mem.asBytes(&value)),
-        .dynamic => |local_id| hasher.update(std.mem.asBytes(&local_id)),
-    }
-}
-
-fn hashLiteralValueForIr(hasher: *std.hash.Wyhash, value: ir.LiteralValue) void {
-    const tag = std.meta.activeTag(value);
-    hasher.update(&[_]u8{@intFromEnum(tag)});
-    switch (value) {
-        .int => |v| hasher.update(std.mem.asBytes(&v)),
-        .float => |v| hasher.update(std.mem.asBytes(&v)),
-        .bool_val => |v| hasher.update(&[_]u8{@intFromBool(v)}),
-        .string => |v| hasher.update(v),
-    }
-}
-
-fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
-    const tag = std.meta.activeTag(instr);
-    hasher.update(&[_]u8{@intFromEnum(tag)});
-    switch (instr) {
-        .const_int => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.value));
-            if (v.type_hint) |hint| hashZigType(hasher, hint);
-        },
-        .const_float => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.value));
-            if (v.type_hint) |hint| hashZigType(hasher, hint);
-        },
-        .const_string => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(v.value);
-        },
-        .const_bool => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(&[_]u8{@intFromBool(v.value)});
-        },
-        .const_atom => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(v.value);
-        },
-        .const_nil => |dest| hasher.update(std.mem.asBytes(&dest)),
-        .local_get => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-        },
-        .borrow_value => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-        },
-        .copy_value => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-        },
-        .local_set => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.value));
-        },
-        .move_value => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-        },
-        .share_value => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-        },
-        .param_get => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.index));
-        },
-        .tuple_init => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            for (v.elements) |elem| hasher.update(std.mem.asBytes(&elem));
-        },
-        .list_init => |li| {
-            hasher.update(std.mem.asBytes(&li.dest));
-            for (li.elements) |elem| hasher.update(std.mem.asBytes(&elem));
-        },
-        .list_cons => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.head));
-            hasher.update(std.mem.asBytes(&v.tail));
-        },
-        .map_init => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            for (v.entries) |entry| {
-                hasher.update(std.mem.asBytes(&entry.key));
-                hasher.update(std.mem.asBytes(&entry.value));
-            }
-        },
-        .struct_init => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(v.type_name);
-            for (v.fields) |field| {
-                hasher.update(field.name);
-                hasher.update(std.mem.asBytes(&field.value));
-            }
-        },
-        .union_init => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(v.union_type);
-            hasher.update(v.variant_name);
-            hasher.update(std.mem.asBytes(&v.value));
-        },
-        .box_as_protocol => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.value));
-            hasher.update(v.protocol_name);
-            hasher.update(v.target_type_name);
-            hashZigType(hasher, v.value_zig_type);
-        },
-        .protocol_dispatch => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.receiver));
-            hasher.update(v.protocol_name);
-            hasher.update(v.method_name);
-            hasher.update(std.mem.asBytes(&v.method_index));
-            hasher.update(std.mem.asBytes(&v.arity));
-            for (v.args) |arg| hasher.update(std.mem.asBytes(&arg));
-            for (v.arg_modes) |mode| hasher.update(std.mem.asBytes(&mode));
-            hashZigType(hasher, v.return_type);
-        },
-        .protocol_box_unbox => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.box));
-            hasher.update(v.protocol_name);
-            hasher.update(v.target_type_name);
-            hashZigType(hasher, v.target_zig_type);
-        },
-        .protocol_box_vtable_eq => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.box));
-            hasher.update(v.protocol_name);
-            hasher.update(v.target_type_name);
-        },
-        .enum_literal => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(v.type_name);
-            hasher.update(v.variant);
-        },
-        .field_get => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.object));
-            hasher.update(v.field);
-        },
-        .field_set => |v| {
-            hasher.update(std.mem.asBytes(&v.object));
-            hasher.update(v.field);
-            hasher.update(std.mem.asBytes(&v.value));
-        },
-        .index_get => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.object));
-            hasher.update(std.mem.asBytes(&v.index));
-        },
-        .list_len_check => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hasher.update(std.mem.asBytes(&v.expected_len));
-            hasher.update(std.mem.asBytes(&v.minimum));
-        },
-        .list_get => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.list));
-            hasher.update(std.mem.asBytes(&v.index));
-        },
-        .list_is_not_empty => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.list));
-        },
-        .list_head, .list_tail => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.list));
-            hasher.update(std.mem.asBytes(&v.start_index));
-        },
-        .map_has_key => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.map));
-            hasher.update(std.mem.asBytes(&v.key));
-        },
-        .map_get => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.map));
-            hasher.update(std.mem.asBytes(&v.key));
-            hasher.update(std.mem.asBytes(&v.default));
-        },
-        .binary_op => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(&[_]u8{@intFromEnum(v.op)});
-            hasher.update(std.mem.asBytes(&v.lhs));
-            hasher.update(std.mem.asBytes(&v.rhs));
-            hashZigType(hasher, v.result_type);
-        },
-        .unary_op => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(&[_]u8{@intFromEnum(v.op)});
-            hasher.update(std.mem.asBytes(&v.operand));
-        },
-        .call_direct => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.function));
-            hashLocalIds(hasher, v.args);
-        },
-        .call_named => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(v.name);
-            hashLocalIds(hasher, v.args);
-            for (v.arg_modes) |mode| hasher.update(&[_]u8{@intFromEnum(mode)});
-        },
-        .try_call_named => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(v.name);
-            hashLocalIds(hasher, v.args);
-            for (v.arg_modes) |mode| hasher.update(&[_]u8{@intFromEnum(mode)});
-            // The handler and success continuation bodies are part of the
-            // instruction's identity: two try_call_named instructions
-            // differing only in those bodies (or their result/payload
-            // bindings) must hash distinctly, or a CTFE memo cache returns
-            // the wrong cached comptime result.
-            hasher.update(std.mem.asBytes(&v.input_local));
-            for (v.handler_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.handler_result) |hr| hasher.update(std.mem.asBytes(&hr));
-            for (v.success_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.success_result) |sr| hasher.update(std.mem.asBytes(&sr));
-            if (v.payload_local) |pl| hasher.update(std.mem.asBytes(&pl));
-        },
-        .call_closure => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.callee));
-            hashLocalIds(hasher, v.args);
-            for (v.arg_modes) |mode| hasher.update(&[_]u8{@intFromEnum(mode)});
-        },
-        .call_dispatch => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.group_id));
-            hashLocalIds(hasher, v.args);
-        },
-        .call_builtin => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(v.name);
-            hashLocalIds(hasher, v.args);
-            for (v.arg_modes) |mode| hasher.update(&[_]u8{@intFromEnum(mode)});
-            hashZigType(hasher, v.result_type);
-            hasher.update(&[_]u8{@intFromBool(v.runtime_bridge)});
-        },
-        .tail_call => |v| {
-            hasher.update(v.name);
-            hashLocalIds(hasher, v.args);
-        },
-        .error_catch => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-            hasher.update(std.mem.asBytes(&v.catch_value));
-        },
-        .unwrap_error_union => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-        },
-        .if_expr => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.condition));
-            for (v.then_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.then_result) |res| hasher.update(std.mem.asBytes(&res));
-            for (v.else_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.else_result) |res| hasher.update(std.mem.asBytes(&res));
-        },
-        .guard_block => |v| {
-            hasher.update(std.mem.asBytes(&v.condition));
-            for (v.body) |nested| hashInstruction(hasher, nested);
-        },
-        .case_block => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            for (v.pre_instrs) |nested| hashInstruction(hasher, nested);
-            for (v.arms) |arm| {
-                hasher.update(std.mem.asBytes(&arm.condition));
-                for (arm.cond_instrs) |nested| hashInstruction(hasher, nested);
-                for (arm.body_instrs) |nested| hashInstruction(hasher, nested);
-                if (arm.result) |res| hasher.update(std.mem.asBytes(&res));
-            }
-            for (v.default_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.default_result) |res| hasher.update(std.mem.asBytes(&res));
-        },
-        .branch => |v| hasher.update(std.mem.asBytes(&v.target)),
-        .cond_branch => |v| {
-            hasher.update(std.mem.asBytes(&v.condition));
-            hasher.update(std.mem.asBytes(&v.then_target));
-            hasher.update(std.mem.asBytes(&v.else_target));
-        },
-        .switch_tag => |v| {
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            for (v.cases) |case| {
-                hasher.update(case.tag);
-                hasher.update(std.mem.asBytes(&case.target));
-            }
-            hasher.update(std.mem.asBytes(&v.default));
-        },
-        .switch_literal => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            for (v.cases) |case| {
-                hashLiteralValueForIr(hasher, case.value);
-                for (case.body_instrs) |nested| hashInstruction(hasher, nested);
-                if (case.result) |res| hasher.update(std.mem.asBytes(&res));
-            }
-            for (v.default_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.default_result) |res| hasher.update(std.mem.asBytes(&res));
-        },
-        .switch_return => |v| {
-            hasher.update(std.mem.asBytes(&v.scrutinee_param));
-            for (v.cases) |case| {
-                hashLiteralValueForIr(hasher, case.value);
-                for (case.body_instrs) |nested| hashInstruction(hasher, nested);
-                if (case.return_value) |rv| hasher.update(std.mem.asBytes(&rv));
-            }
-            for (v.default_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.default_result) |dr| hasher.update(std.mem.asBytes(&dr));
-        },
-        .union_switch_return => |v| {
-            hasher.update(std.mem.asBytes(&v.scrutinee_param));
-            for (v.cases) |case| {
-                hasher.update(case.variant_name);
-                for (case.field_bindings) |binding| {
-                    hasher.update(binding.field_name);
-                    hasher.update(std.mem.asBytes(&binding.local_index));
-                }
-                for (case.body_instrs) |nested| hashInstruction(hasher, nested);
-            }
-        },
-        .union_switch => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            for (v.cases) |case| {
-                hasher.update(case.variant_name);
-                for (case.field_bindings) |binding| {
-                    hasher.update(binding.field_name);
-                    hasher.update(std.mem.asBytes(&binding.local_index));
-                }
-                for (case.body_instrs) |nested| hashInstruction(hasher, nested);
-            }
-            // The catch-all `_` prong is part of the instruction's identity:
-            // two union_switches differing only in `else_instrs`/`else_result`
-            // must hash distinctly, or a CTFE memo cache returns the wrong
-            // cached comptime result.
-            hasher.update(std.mem.asBytes(&v.has_else));
-            for (v.else_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.else_result) |er| hasher.update(std.mem.asBytes(&er));
-        },
-        .optional_dispatch => |v| {
-            hasher.update(std.mem.asBytes(&v.scrutinee_param));
-            for (v.nil_instrs) |nested| hashInstruction(hasher, nested);
-            for (v.struct_instrs) |nested| hashInstruction(hasher, nested);
-        },
-        .match_atom => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hasher.update(v.atom_name);
-        },
-        .match_variant_tag => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hasher.update(v.variant_name);
-        },
-        .variant_payload_get => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hasher.update(v.variant_name);
-        },
-        .match_int => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hasher.update(std.mem.asBytes(&v.value));
-        },
-        .match_float => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hasher.update(std.mem.asBytes(&v.value));
-        },
-        .match_string => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hasher.update(v.expected);
-        },
-        .match_type => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hashZigType(hasher, v.expected_type);
-        },
-        .match_fail, .match_error_return, .ret_raise => {},
-        .ret => |v| if (v.value) |value| hasher.update(std.mem.asBytes(&value)),
-        .cond_return => |v| {
-            hasher.update(std.mem.asBytes(&v.condition));
-            if (v.value) |value| hasher.update(std.mem.asBytes(&value));
-        },
-        .case_break => |v| if (v.value) |value| hasher.update(std.mem.asBytes(&value)),
-        .jump => |v| {
-            hasher.update(std.mem.asBytes(&v.target));
-            if (v.bind_dest) |dest| hasher.update(std.mem.asBytes(&dest));
-            if (v.value) |value| hasher.update(std.mem.asBytes(&value));
-        },
-        .make_closure => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.function));
-            hashLocalIds(hasher, v.captures);
-        },
-        .capture_get => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.index));
-        },
-        .optional_unwrap => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-            hasher.update(std.mem.asBytes(&v.safety_check));
-        },
-        .bin_len_check => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.scrutinee));
-            hashBinOffset(hasher, v.offset);
-            hashBinOffset(hasher, v.length);
-        },
-        .bin_read_int => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-            hashBinOffset(hasher, v.offset);
-            hasher.update(std.mem.asBytes(&v.bits));
-            hasher.update(&[_]u8{@intFromEnum(v.endianness)});
-            hasher.update(&[_]u8{@intFromBool(v.signed)});
-            hasher.update(std.mem.asBytes(&v.bit_offset));
-        },
-        .bin_read_float => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-            hashBinOffset(hasher, v.offset);
-            hasher.update(std.mem.asBytes(&v.bits));
-            hasher.update(&[_]u8{@intFromEnum(v.endianness)});
-        },
-        .bin_slice => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-            hashBinOffset(hasher, v.offset);
-            hasher.update(&[_]u8{@intFromBool(v.length != null)});
-            if (v.length) |length| hashBinOffset(hasher, length);
-        },
-        .bin_read_utf8 => |v| {
-            hasher.update(std.mem.asBytes(&v.dest_valid));
-            hasher.update(std.mem.asBytes(&v.dest_codepoint));
-            hasher.update(std.mem.asBytes(&v.dest_len));
-            hasher.update(std.mem.asBytes(&v.source));
-            hashBinOffset(hasher, v.offset);
-        },
-        .bin_match_prefix => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-            hashBinOffset(hasher, v.offset);
-            hasher.update(v.expected);
-        },
-        .retain => |v| hasher.update(std.mem.asBytes(&v.value)),
-        .release => |v| {
-            hasher.update(std.mem.asBytes(&v.value));
-            hasher.update(std.mem.asBytes(&v.kind));
-            if (v.protocol_name) |name| hasher.update(name);
-        },
-        .reset => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-        },
-        .reuse_alloc => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            if (v.token) |t| hasher.update(std.mem.asBytes(&t));
-            hasher.update(std.mem.asBytes(&v.constructor_tag));
-            hashZigType(hasher, v.dest_type);
-        },
-        .int_widen, .float_widen => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hasher.update(std.mem.asBytes(&v.source));
-            hashZigType(hasher, v.dest_type);
-        },
-        .typed_undef => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            hashZigType(hasher, v.ty);
-        },
-        .phi => |v| {
-            hasher.update(std.mem.asBytes(&v.dest));
-            for (v.sources) |src| {
-                hasher.update(std.mem.asBytes(&src.from_block));
-                hasher.update(std.mem.asBytes(&src.value));
-            }
-        },
-        .set_safety => {},
-        .dbg_stmt => |v| {
-            hasher.update(std.mem.asBytes(&v.line));
-            hasher.update(std.mem.asBytes(&v.column));
-        },
-        .dbg_var => |v| {
-            hasher.update(std.mem.asBytes(&v.value));
-            hasher.update(std.mem.asBytes(&v.is_ptr));
-            hasher.update(v.name);
-        },
-    }
-}
-
-fn hashFunctionIdentity(func: *const ir.Function) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    hasher.update(func.name);
-    hasher.update(std.mem.asBytes(&func.arity));
-    hashZigType(&hasher, func.return_type);
-    hasher.update(std.mem.asBytes(&func.local_count));
-    hasher.update(&[_]u8{@intFromBool(func.is_closure)});
-    for (func.params) |param| {
-        hasher.update(param.name);
-        hashZigType(&hasher, param.type_expr);
-    }
-    for (func.captures) |capture| {
-        hasher.update(capture.name);
-        hashZigType(&hasher, capture.type_expr);
-        hasher.update(&[_]u8{@intFromEnum(capture.ownership)});
-    }
-    for (func.body) |block| {
-        hasher.update(std.mem.asBytes(&block.label));
-        for (block.instructions) |instr| hashInstruction(&hasher, instr);
-    }
-    return hasher.final();
-}
 
 pub const Interpreter = struct {
     allocator: std.mem.Allocator,
@@ -2402,11 +1799,7 @@ pub const Interpreter = struct {
     const_expr_recursion_limit: u32,
     const_expr_depth: u32,
     allocation_store: AllocationStore,
-    persistent_cache: ?PersistentCache = null,
     capabilities: CapabilitySet,
-    /// What the evaluations since `evalAndExport` depend on. The strings
-    /// belong to `inputs`.
-    dependencies: std.ArrayListUnmanaged(CtDependency),
     /// The build that this evaluation is part of, if there is one: files are
     /// read through its reader, which also records what is read.
     build_reader: ?*build_inputs.Reader = null,
@@ -2418,7 +1811,6 @@ pub const Interpreter = struct {
     interner: ?*const ast.StringInterner,
     current_struct_scope: ?scope.ScopeId = null,
     build_opts: std.StringHashMapUnmanaged([]const u8) = .empty,
-    compile_options_hash: u64 = 0,
     current_attribute_context: ?CtfeError.AttributeContext = null,
 
     pub fn init(
@@ -2435,7 +1827,6 @@ pub const Interpreter = struct {
             .const_expr_recursion_limit = MAX_CONST_EXPR_RECURSION_DEPTH,
             .const_expr_depth = 0,
             .capabilities = CapabilitySet.pure_only,
-            .dependencies = .empty,
             .own_reader = .initUnkept(allocator, std.Options.debug_io),
             .call_stack = .empty,
             .errors = .empty,
@@ -2457,7 +1848,6 @@ pub const Interpreter = struct {
 
     pub fn deinit(self: *Interpreter) void {
         self.function_by_name.deinit(self.allocator);
-        self.dependencies.deinit(self.allocator);
         self.own_reader.deinit();
         self.call_stack.deinit(self.allocator);
         deinitCtfeErrorEntries(self.allocator, self.errors.items);
@@ -2480,7 +1870,6 @@ pub const Interpreter = struct {
             try self.emitError(.recursion_limit_exceeded, "recursion limit exceeded");
             return error.CtfeFailure;
         }
-        const is_top_level_eval = self.call_stack.items.len == 0;
 
         // Look up function by ID (not array index) — function IDs may not
         // match array indices when generic stubs or monomorphized copies are present.
@@ -2492,51 +1881,13 @@ pub const Interpreter = struct {
             return error.CtfeFailure;
         };
 
-        // Memoization: check in-process cache
-        const args_hash = self.hashArgs(args) catch |err| return self.traversalFailure(err);
         const cache_key = CacheKey{
             .function_id = function_id,
-            .function_hash = hashFunctionIdentity(func),
-            .args_hash = args_hash,
+            .args_hash = self.hashArgs(args) catch |err| return self.traversalFailure(err),
             .capability_flags = self.capabilities.flags,
-            .options_hash = hashEvaluationOptions(self.compile_options_hash, self.build_opts),
         };
         if (self.memo_cache.get(cache_key)) |cached| {
             return cached;
-        }
-
-        // Persistent cache: check disk cache (top-level calls only)
-        if (self.persistent_cache) |*pc| {
-            if (is_top_level_eval) {
-                const pk = PersistentCache.cacheKeyFor(
-                    func.name,
-                    cache_key.function_hash,
-                    cache_key.args_hash,
-                    cache_key.capability_flags,
-                    cache_key.options_hash,
-                );
-                const maybe_cached_result = pc.load(self.allocator, pk) catch |err| return self.persistentCacheLoadFailure(err);
-                if (maybe_cached_result) |cached_result| {
-                    defer deinitCachedEvalResult(self.allocator, cached_result);
-                    const dependencies_valid = PersistentCache.validateDependencies(self.allocator, self.inputs(), cached_result.dependencies, self.scope_graph, self.interner) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.ValueTraversalDepthExceeded,
-                        error.ValueTraversalBudgetExceeded,
-                        => |traversal_err| return self.traversalFailure(traversal_err),
-                        else => {
-                            try self.emitErrorFmt(.host_io_failure, "persistent CTFE cache dependency validation failed: {s}", .{@errorName(err)});
-                            return error.CtfeFailure;
-                        },
-                    };
-                    if (dependencies_valid) {
-                        // Whoever uses the result depends on them as well.
-                        for (cached_result.dependencies) |dependency| try self.recordDependency(dependency);
-                        const imported = importConstValue(self.allocator, cached_result.value) catch |err| return self.traversalFailure(err);
-                        defer deinitOwnedCtValue(self.allocator, imported);
-                        return try self.putMemoizedCtValue(cache_key, imported);
-                    }
-                }
-            }
         }
 
         var frame = Frame.init(self.allocator, func, args) catch return error.OutOfMemory;
@@ -2553,37 +1904,7 @@ pub const Interpreter = struct {
         if (func.body.len == 0) return .void;
         const result = try self.execFunctionBlocks(func, &frame);
 
-        // Store in memo cache
         _ = try self.putMemoizedCtValue(cache_key, result);
-
-        // Store in persistent cache (top-level calls only)
-        if (self.persistent_cache) |*pc| {
-            if (is_top_level_eval) {
-                const exported = exportValue(self.allocator, result) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ValueTraversalDepthExceeded,
-                    error.ValueTraversalBudgetExceeded,
-                    => |traversal_err| return self.traversalFailure(traversal_err),
-                    error.CannotExport => return result,
-                };
-                defer deinitConstValue(self.allocator, exported);
-
-                const pk = PersistentCache.cacheKeyFor(
-                    func.name,
-                    cache_key.function_hash,
-                    cache_key.args_hash,
-                    cache_key.capability_flags,
-                    cache_key.options_hash,
-                );
-                const result_hash = hashConstValue(self.allocator, exported) catch |err| return self.traversalFailure(err);
-                pc.store(self.allocator, pk, .{
-                    .value = exported,
-                    .dependencies = self.dependencies.items,
-                    .result_hash = result_hash,
-                }) catch |err| return self.persistentCacheStoreFailure(err);
-            }
-        }
-
         return result;
     }
 
@@ -2627,7 +1948,6 @@ pub const Interpreter = struct {
         caps: CapabilitySet,
     ) CtfeInterpretError!CtEvalResult {
         self.capabilities = caps;
-        self.dependencies.clearRetainingCapacity();
         self.steps_remaining = self.step_budget;
 
         // Import ConstValue args to CtValue
@@ -2649,19 +1969,9 @@ pub const Interpreter = struct {
             error.CannotExport => return error.CtfeFailure,
         };
         errdefer deinitConstValue(self.allocator, exported);
-        const dependencies = build_inputs.cloneDependencies(self.allocator, self.dependencies.items) catch return error.OutOfMemory;
-        errdefer {
-            for (dependencies) |dependency| {
-                dependency.deinitOwned(self.allocator);
-            }
-            self.allocator.free(dependencies);
-        }
-        const result_hash = hashConstValue(self.allocator, exported) catch |err| return self.traversalFailure(err);
-
         return .{
             .value = exported,
-            .dependencies = dependencies,
-            .result_hash = result_hash,
+            .result_hash = hashConstValue(self.allocator, exported) catch |err| return self.traversalFailure(err),
         };
     }
 
@@ -2689,31 +1999,35 @@ pub const Interpreter = struct {
 
         while (stack.pop()) |frame| {
             switch (frame) {
-                .bytes => |bytes| hasher.update(bytes),
+                .bytes => |bytes| build_inputs.hashBytes(hasher, bytes),
                 .value => |value_frame| {
                     try budget.visit(value_frame.depth);
+                    // As in `CtValue.hashInto`, an integer hashes by its
+                    // numeric value, whatever its declared width is.
+                    const small_integer: ?i64 = switch (value_frame.value) {
+                        .int => |value| value,
+                        .wide_int => |wide| wide.toConst().toInt(i64) catch null,
+                        else => null,
+                    };
+                    const tag: std.meta.Tag(ConstValue) = if (small_integer != null) .int else value_frame.value;
+                    hasher.update(&[_]u8{@intFromEnum(tag)});
+                    if (small_integer) |value| {
+                        hasher.update(std.mem.asBytes(&value));
+                        continue;
+                    }
                     switch (value_frame.value) {
-                        .int => |value| hasher.update(std.mem.asBytes(&value)),
-                        // Hash a wide integer by numeric value: a value that
-                        // fits i64 hashes identically to the `.int` of that
-                        // value; a larger one hashes by a distinct tag plus its
-                        // normalized sign and limbs, so interior-bit changes
-                        // land on distinct persistent-cache keys.
+                        .int => unreachable,
                         .wide_int => |wide| {
-                            if (wide.toConst().toInt(i64)) |small| {
-                                hasher.update(std.mem.asBytes(&small));
-                            } else |_| {
-                                hasher.update(&[_]u8{wide_hash_tag});
-                                hasher.update(&[_]u8{@intFromBool(wide.positive)});
-                                hasher.update(std.mem.sliceAsBytes(wide.limbs));
-                            }
+                            hasher.update(&[_]u8{@intFromBool(wide.positive)});
+                            build_inputs.hashBytes(hasher, std.mem.sliceAsBytes(wide.limbs));
                         },
                         .float => |value| hasher.update(std.mem.asBytes(&value)),
-                        .string => |value| hasher.update(value),
+                        .string => |value| build_inputs.hashBytes(hasher, value),
                         .bool_val => |value| hasher.update(&[_]u8{@intFromBool(value)}),
-                        .atom => |value| hasher.update(value),
+                        .atom => |value| build_inputs.hashBytes(hasher, value),
                         .nil, .void => {},
                         .tuple => |elems| {
+                            hashCount(hasher, elems.len);
                             try budget.ensureChildren(value_frame.depth, elems.len);
                             var index = elems.len;
                             while (index > 0) {
@@ -2725,6 +2039,7 @@ pub const Interpreter = struct {
                             }
                         },
                         .list => |elems| {
+                            hashCount(hasher, elems.len);
                             try budget.ensureChildren(value_frame.depth, elems.len);
                             var index = elems.len;
                             while (index > 0) {
@@ -2736,6 +2051,7 @@ pub const Interpreter = struct {
                             }
                         },
                         .map => |entries| {
+                            hashCount(hasher, entries.len);
                             try budget.ensureChildren(value_frame.depth, try checkedChildCount(entries.len, 2));
                             var index = entries.len;
                             while (index > 0) {
@@ -2745,7 +2061,8 @@ pub const Interpreter = struct {
                             }
                         },
                         .struct_val => |struct_value| {
-                            hasher.update(struct_value.type_name);
+                            build_inputs.hashBytes(hasher, struct_value.type_name);
+                            hashCount(hasher, struct_value.fields.len);
                             try budget.ensureChildren(value_frame.depth, struct_value.fields.len);
                             var index = struct_value.fields.len;
                             while (index > 0) {
@@ -4624,17 +3941,14 @@ pub const Interpreter = struct {
             },
         };
 
-        const reader = self.inputs();
-        const read_content = reader.readFileAtCompileTime(path, .limited(10 * 1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => null,
+        const content = self.inputs().readFileAtCompileTime(path, .limited(10 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return .nil,
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 try self.emitErrorFmt(.host_io_failure, "File.read failed for `{s}`: {s}", .{ path, @errorName(err) });
                 return error.CtfeFailure;
             },
         };
-        try self.recordDependency((try reader.fileDependency(path)).?);
-        const content = read_content orelse return .nil;
         return .{ .string = try self.allocator.dupe(u8, content) };
     }
 
@@ -4664,7 +3978,6 @@ pub const Interpreter = struct {
                 return error.CtfeFailure;
             },
         };
-        try self.recordDependency(.ofMatches(pattern, matches));
 
         const result_items = try self.allocator.alloc(CtValue, matches.len);
         var item_count: usize = 0;
@@ -4700,10 +4013,8 @@ pub const Interpreter = struct {
             },
         };
 
-        const value = try self.inputs().variableAtCompileTime(name);
-        try self.recordDependency(.ofVariable(name, value));
-        const present_value = value orelse return .nil;
-        return .{ .string = try self.allocator.dupe(u8, present_value) };
+        const value = try self.inputs().variableAtCompileTime(name) orelse return .nil;
+        return .{ .string = try self.allocator.dupe(u8, value) };
     }
 
     fn builtinGetBuildOpt(self: *Interpreter, args: []const CtValue) CtfeInterpretError!CtValue {
@@ -4749,27 +4060,13 @@ pub const Interpreter = struct {
             try self.emitError(.unsupported_instruction, "no scope graph available for reflection");
             return error.CtfeFailure;
         };
-        const interner = self.interner orelse {
+        if (self.interner == null) {
             try self.emitError(.unsupported_instruction, "no string interner available for reflection");
             return error.CtfeFailure;
-        };
+        }
 
         const path_filter = try self.extractPathFilter(args[0]);
         defer self.allocator.free(path_filter);
-
-        const graph_hash = computeSourceReflectionHash(self.allocator, graph, interner, path_filter) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.SourcePathCanonicalizationFailed => {
-                try self.emitError(.host_io_failure, "source reflection path canonicalization failed");
-                return error.CtfeFailure;
-            },
-        };
-        try self.recordDependency(.{
-            .reflected_source = .{
-                .paths = path_filter,
-                .graph_hash = graph_hash,
-            },
-        });
 
         var result_list: std.ArrayListUnmanaged(CtValue) = .empty;
         errdefer {
@@ -4822,9 +4119,6 @@ pub const Interpreter = struct {
             try self.emitError(.undefined_function, "struct not found for reflection");
             return error.CtfeFailure;
         };
-
-        const iface_hash = computeStructInterfaceHash(self.allocator, graph, struct_scope_id, self.interner, struct_name) catch |err| return self.traversalFailure(err);
-        try self.recordReflectedStructDependency(struct_name, iface_hash);
 
         var result_list: std.ArrayListUnmanaged(CtValue) = .empty;
         errdefer {
@@ -5066,10 +4360,6 @@ pub const Interpreter = struct {
             return error.CtfeFailure;
         };
 
-        // Record dependency with interface hash
-        const iface_hash = computeStructInterfaceHash(self.allocator, graph, mod_scope_id, self.interner, mod_name_str) catch |err| return self.traversalFailure(err);
-        try self.recordReflectedStructDependency(mod_name_str, iface_hash);
-
         // Collect public functions from this struct's scope
         const mod_scope = graph.getScope(mod_scope_id);
         var result_list: std.ArrayListUnmanaged(CtValue) = .empty;
@@ -5124,13 +4414,6 @@ pub const Interpreter = struct {
             try self.emitError(.unsupported_instruction, "no scope graph available for reflection");
             return error.CtfeFailure;
         };
-
-        // Record dependency with interface hash
-        const mod_scope_id = self.findStructScopeByName(graph, mod_name_str);
-        const iface_hash = if (mod_scope_id) |sid| blk: {
-            break :blk computeStructInterfaceHash(self.allocator, graph, sid, self.interner, mod_name_str) catch |err| return self.traversalFailure(err);
-        } else 0;
-        try self.recordReflectedStructDependency(mod_name_str, iface_hash);
 
         // Find struct entry and collect its attributes
         var result_list: std.ArrayListUnmanaged(CtValue) = .empty;
@@ -5191,13 +4474,7 @@ pub const Interpreter = struct {
             return error.CtfeFailure;
         };
 
-        // Record dependency with interface hash
-        const mod_scope_id = self.findStructScopeByName(graph, mod_name_str) orelse {
-            try self.recordReflectedStructDependency(mod_name_str, 0);
-            return .{ .list = .{ .alloc_id = 0, .elems = &.{} } };
-        };
-        const iface_hash = computeStructInterfaceHash(self.allocator, graph, mod_scope_id, self.interner, mod_name_str) catch |err| return self.traversalFailure(err);
-        try self.recordReflectedStructDependency(mod_name_str, iface_hash);
+        if (self.findStructScopeByName(graph, mod_name_str) == null) return .{ .list = .{ .alloc_id = 0, .elems = &.{} } };
 
         var result_list: std.ArrayListUnmanaged(CtValue) = .empty;
         errdefer result_list.deinit(self.allocator);
@@ -5434,24 +4711,6 @@ pub const Interpreter = struct {
         return result;
     }
 
-    fn recordDependency(self: *Interpreter, dependency: CtDependency) CtfeInterpretError!void {
-        const owned_dependency = try dependency.cloneOwned(self.inputs().arena.allocator());
-        try build_inputs.appendDependency(self.allocator, &self.dependencies, owned_dependency);
-    }
-
-    fn recordReflectedStructDependency(
-        self: *Interpreter,
-        struct_name: []const u8,
-        interface_hash: u64,
-    ) CtfeInterpretError!void {
-        try self.recordDependency(.{
-            .reflected_struct = .{
-                .struct_name = struct_name,
-                .interface_hash = interface_hash,
-            },
-        });
-    }
-
     fn emitError(self: *Interpreter, kind: CtfeErrorKind, message: []const u8) !void {
         const message_copy = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(message_copy);
@@ -5501,41 +4760,6 @@ pub const Interpreter = struct {
             },
             error.ValueTraversalBudgetExceeded => {
                 self.emitError(.value_traversal_limit_exceeded, "compile-time value traversal budget exceeded") catch return error.OutOfMemory;
-                return error.CtfeFailure;
-            },
-        }
-    }
-
-    fn persistentCacheLoadFailure(self: *Interpreter, err: PersistentCache.LoadError) CtfeInterpretError {
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ReadFailure => {
-                self.emitError(.host_io_failure, "persistent CTFE cache read failed") catch return error.OutOfMemory;
-                return error.CtfeFailure;
-            },
-            error.CorruptEntry => {
-                self.emitError(.host_io_failure, "persistent CTFE cache entry is corrupt") catch return error.OutOfMemory;
-                return error.CtfeFailure;
-            },
-            error.HostIoFailure => {
-                self.emitError(.host_io_failure, "persistent CTFE cache host I/O failed") catch return error.OutOfMemory;
-                return error.CtfeFailure;
-            },
-        }
-    }
-
-    fn persistentCacheStoreFailure(self: *Interpreter, err: PersistentCache.StoreError) CtfeInterpretError {
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ValueTraversalDepthExceeded,
-            error.ValueTraversalBudgetExceeded,
-            => |traversal_err| return self.traversalFailure(traversal_err),
-            error.SerializationFailure => {
-                self.emitError(.host_io_failure, "persistent CTFE cache serialization failed") catch return error.OutOfMemory;
-                return error.CtfeFailure;
-            },
-            error.HostIoFailure => {
-                self.emitError(.host_io_failure, "persistent CTFE cache store host I/O failed") catch return error.OutOfMemory;
                 return error.CtfeFailure;
             },
         }
@@ -5759,89 +4983,6 @@ pub const Interpreter = struct {
         };
     }
 };
-
-/// Compute a deterministic hash of a struct's public interface.
-/// Hashes public function families (sorted by name+arity) and struct attribute names/values.
-fn computeStructInterfaceHash(
-    allocator: std.mem.Allocator,
-    graph: *const scope.ScopeGraph,
-    mod_scope_id: scope.ScopeId,
-    interner: ?*const ast.StringInterner,
-    mod_name_str: []const u8,
-) ValueTraversalError!u64 {
-    var hasher = std.hash.Wyhash.init(0);
-
-    // Hash struct name for disambiguation
-    hasher.update(mod_name_str);
-
-    // Hash public function families from this struct's scope
-    const mod_scope = graph.getScope(mod_scope_id);
-    var family_iter = mod_scope.function_families.iterator();
-    // Collect and hash family entries (order-independent via commutative accumulation)
-    var family_hash: u64 = 0;
-    while (family_iter.next()) |entry| {
-        const family = &graph.families.items[entry.value_ptr.*];
-        if (family.visibility == .public) {
-            var fh = std.hash.Wyhash.init(0);
-            const name_str = if (interner) |int| int.get(family.name) else "";
-            fh.update(name_str);
-            fh.update(std.mem.asBytes(&family.arity));
-            family_hash ^= fh.final(); // XOR for order independence
-        }
-    }
-    hasher.update(std.mem.asBytes(&family_hash));
-
-    // Hash struct attributes
-    var attr_hash: u64 = 0;
-    for (graph.structs.items) |mod_entry| {
-        if (mod_entry.scope_id == mod_scope_id) {
-            for (mod_entry.attributes.items) |attr| {
-                var ah = std.hash.Wyhash.init(0);
-                const attr_name = if (interner) |int| int.get(attr.name) else "";
-                ah.update(attr_name);
-                if (attr.computed_value) |cv| {
-                    const cv_hash = try Interpreter.hashConstValue(allocator, cv);
-                    ah.update(std.mem.asBytes(&cv_hash));
-                }
-                attr_hash ^= ah.final();
-            }
-            break;
-        }
-    }
-    hasher.update(std.mem.asBytes(&attr_hash));
-
-    return hasher.final();
-}
-
-fn computeSourceReflectionHash(
-    alloc: std.mem.Allocator,
-    graph: *const scope.ScopeGraph,
-    interner: *const ast.StringInterner,
-    paths: []const []const u8,
-) SourcePathCanonicalizationError!u64 {
-    var aggregate_hash: u64 = 0;
-    var matched_count: u64 = 0;
-
-    for (graph.structs.items) |struct_entry| {
-        const source_id = struct_entry.decl.meta.span.source_id orelse continue;
-        const path = graph.sourcePathById(source_id) orelse continue;
-        if (!try pathFilterContains(alloc, paths, path)) continue;
-
-        var struct_hasher = std.hash.Wyhash.init(0);
-        struct_hasher.update(normalizeSourcePath(path));
-        for (struct_entry.name.parts) |part| {
-            struct_hasher.update(interner.get(part));
-            struct_hasher.update(".");
-        }
-        aggregate_hash ^= struct_hasher.final();
-        matched_count += 1;
-    }
-
-    var final_hasher = std.hash.Wyhash.init(0);
-    final_hasher.update(std.mem.asBytes(&matched_count));
-    final_hasher.update(std.mem.asBytes(&aggregate_hash));
-    return final_hasher.final();
-}
 
 fn pathFilterContains(alloc: std.mem.Allocator, paths: []const []const u8, path: []const u8) SourcePathCanonicalizationError!bool {
     for (paths) |candidate| {
@@ -6829,19 +5970,13 @@ pub fn evaluateComputedAttributes(
     program: *const ir.Program,
     graph: *scope.ScopeGraph,
     interner: *const ast.StringInterner,
-    cache_dir: ?[]const u8,
-    compile_options_hash: u64,
     build_reader: ?*build_inputs.Reader,
 ) EvalAttrError!EvalAttrResult {
     var interp = try Interpreter.init(alloc, program);
     defer interp.deinit();
     interp.scope_graph = graph;
     interp.interner = interner;
-    interp.compile_options_hash = compile_options_hash;
     interp.build_reader = build_reader;
-    if (!try enableComputedAttributePersistentCache(&interp, cache_dir)) {
-        return finishEvalAttrResult(alloc, &interp, 0, 0);
-    }
 
     var evaluated: u32 = 0;
     var failed: u32 = 0;
@@ -6898,23 +6033,6 @@ fn finishEvalAttrResult(
     };
 }
 
-fn enableComputedAttributePersistentCache(
-    interp: *Interpreter,
-    cache_dir: ?[]const u8,
-) EvalAttrError!bool {
-    const dir = cache_dir orelse return true;
-    std.Io.Dir.cwd().createDirPath(std.Options.debug_io, dir) catch |err| {
-        try interp.emitErrorFmt(
-            .host_io_failure,
-            "persistent CTFE cache setup failed for `{s}`: {s}",
-            .{ dir, @errorName(err) },
-        );
-        return false;
-    };
-    interp.persistent_cache = PersistentCache.init(dir);
-    return true;
-}
-
 /// Evaluate computed attributes in dependency order.
 ///
 /// Like `evaluateComputedAttributes`, but processes structs in the given
@@ -6927,19 +6045,13 @@ pub fn evaluateStructAttributesInOrder(
     graph: *scope.ScopeGraph,
     interner: *const ast.StringInterner,
     struct_order: []const []const u8,
-    cache_dir: ?[]const u8,
-    compile_options_hash: u64,
     build_reader: ?*build_inputs.Reader,
 ) EvalAttrError!EvalAttrResult {
     var interp = try Interpreter.init(alloc, program);
     defer interp.deinit();
     interp.scope_graph = graph;
     interp.interner = interner;
-    interp.compile_options_hash = compile_options_hash;
     interp.build_reader = build_reader;
-    if (!try enableComputedAttributePersistentCache(&interp, cache_dir)) {
-        return finishEvalAttrResult(alloc, &interp, 0, 0);
-    }
 
     var evaluated: u32 = 0;
     var failed: u32 = 0;
@@ -7002,19 +6114,13 @@ pub fn evaluateComputedAttributesForStruct(
     graph: *scope.ScopeGraph,
     interner: *const ast.StringInterner,
     struct_name: []const u8,
-    cache_dir: ?[]const u8,
-    compile_options_hash: u64,
     build_reader: ?*build_inputs.Reader,
 ) EvalAttrError!EvalAttrResult {
     var interp = try Interpreter.init(alloc, program);
     defer interp.deinit();
     interp.scope_graph = graph;
     interp.interner = interner;
-    interp.compile_options_hash = compile_options_hash;
     interp.build_reader = build_reader;
-    if (!try enableComputedAttributePersistentCache(&interp, cache_dir)) {
-        return finishEvalAttrResult(alloc, &interp, 0, 0);
-    }
 
     var evaluated: u32 = 0;
     var failed: u32 = 0;
@@ -7645,19 +6751,6 @@ fn findStructForScope(graph: *const scope.ScopeGraph, scope_id: scope.ScopeId) ?
     return null;
 }
 
-fn findStructScopeByNameForCache(
-    graph: *const scope.ScopeGraph,
-    interner: *const ast.StringInterner,
-    struct_name: []const u8,
-) ?scope.ScopeId {
-    for (graph.structs.items) |mod_entry| {
-        if (structNameMatchesStr(mod_entry.name, struct_name, interner)) {
-            return mod_entry.scope_id;
-        }
-    }
-    return null;
-}
-
 // ============================================================
 // Tests
 // ============================================================
@@ -7871,7 +6964,7 @@ test "P4J2: computed attribute export releases temporary aggregate value" {
         .value = &list_expr,
     });
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null);
     defer deinitClonedCtfeErrors(alloc, result.errors);
 
     try testing.expectEqual(@as(u32, 1), result.evaluated);
@@ -7965,587 +7058,8 @@ test "P4J2: isKnownTypeReference propagates dotted name allocation failure" {
 }
 
 // ============================================================
-// Persistent CTFE Cache
+// Tests of the interpreter
 // ============================================================
-
-pub const PersistentCache = struct {
-    cache_dir: []const u8,
-
-    pub const LoadError = error{
-        OutOfMemory,
-        HostIoFailure,
-        ReadFailure,
-        CorruptEntry,
-    };
-
-    pub const StoreError = error{
-        OutOfMemory,
-        HostIoFailure,
-        SerializationFailure,
-        ValueTraversalDepthExceeded,
-        ValueTraversalBudgetExceeded,
-    };
-
-    pub fn init(cache_dir: []const u8) PersistentCache {
-        return .{ .cache_dir = cache_dir };
-    }
-
-    /// Generate a cache key for a function evaluation.
-    pub fn cacheKeyFor(function_name: []const u8, function_hash: u64, args_hash: u64, capability_flags: u8, options_hash: u64) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(function_name);
-        hasher.update(std.mem.asBytes(&function_hash));
-        hasher.update(std.mem.asBytes(&args_hash));
-        hasher.update(&[_]u8{capability_flags});
-        hasher.update(std.mem.asBytes(&options_hash));
-        hasher.update("ctfe_v3"); // schema version
-        return hasher.final();
-    }
-
-    fn entryPath(self: *const PersistentCache, alloc: std.mem.Allocator, key: u64) std.mem.Allocator.Error![]const u8 {
-        return std.fmt.allocPrint(alloc, "{s}/{x:0>16}.ctfe", .{ self.cache_dir, key });
-    }
-
-    fn mapLoadReadError(err: std.Io.Dir.ReadFileAllocError) LoadError {
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.ConnectionResetByPeer,
-            error.FileTooBig,
-            error.InputOutput,
-            error.IsDir,
-            error.NotOpenForReading,
-            error.SocketUnconnected,
-            error.StreamTooLong,
-            => error.ReadFailure,
-            else => error.HostIoFailure,
-        };
-    }
-
-    fn mapDeserializeError(err: DeserializeError) LoadError {
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.TrailingData,
-            error.UnexpectedEndOfData,
-            error.ValueTraversalDepthExceeded,
-            error.ValueTraversalBudgetExceeded,
-            => error.CorruptEntry,
-        };
-    }
-
-    fn mapSerializeError(err: SerializeError) StoreError {
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.ValueTraversalDepthExceeded,
-            error.ValueTraversalBudgetExceeded,
-            => |traversal_err| traversal_err,
-            error.UnexpectedEndOfData => error.SerializationFailure,
-        };
-    }
-
-    fn mapStoreWriteError(err: anyerror) StoreError {
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.HostIoFailure,
-        };
-    }
-
-    /// Try to load a cached result. Returns null only when the entry is absent.
-    pub fn load(self: *const PersistentCache, alloc: std.mem.Allocator, key: u64) LoadError!?CtEvalResult {
-        const path = try self.entryPath(alloc, key);
-        defer alloc.free(path);
-
-        const data = std.Io.Dir.cwd().readFileAlloc(std.Options.debug_io, path, alloc, .limited(1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => |read_err| return mapLoadReadError(read_err),
-        };
-        defer alloc.free(data);
-
-        return deserializeResult(alloc, data) catch |err| return mapDeserializeError(err);
-    }
-
-    /// Store a result in the persistent cache.
-    pub fn store(self: *const PersistentCache, alloc: std.mem.Allocator, key: u64, result: CtEvalResult) StoreError!void {
-        return self.storeWithFileWriter(alloc, key, result, PersistentCacheFileWriter{});
-    }
-
-    fn storeWithFileWriter(
-        self: *const PersistentCache,
-        alloc: std.mem.Allocator,
-        key: u64,
-        result: CtEvalResult,
-        file_writer: anytype,
-    ) StoreError!void {
-        const path = try self.entryPath(alloc, key);
-        defer alloc.free(path);
-
-        const data = serializeResult(alloc, result) catch |err| return mapSerializeError(err);
-        defer alloc.free(data);
-
-        file_writer.writeFileAtomic(alloc, path, data) catch |err| return mapStoreWriteError(err);
-    }
-
-    const PersistentCacheFileWriter = struct {
-        fn writeFileAtomic(
-            _: PersistentCacheFileWriter,
-            alloc: std.mem.Allocator,
-            path: []const u8,
-            contents: []const u8,
-        ) !void {
-            try build_cache.writeFileAtomic(alloc, path, contents);
-        }
-    };
-
-    /// Validate that all dependencies of a cached result are still current. If
-    /// so, whatever uses the result takes over the ones on the outside world:
-    /// they become dependencies of the build that `inputs` reads for.
-    pub fn validateDependencies(
-        alloc: std.mem.Allocator,
-        inputs: *build_inputs.Reader,
-        deps: []const CtDependency,
-        graph: ?*const scope.ScopeGraph,
-        interner: ?*const ast.StringInterner,
-    ) DependencyValidationError!bool {
-        for (deps) |dep| {
-            switch (dep) {
-                .file, .source_files, .real_path, .env_var, .glob => {},
-                .reflected_struct => |rm| {
-                    const current_graph = graph orelse return false;
-                    const current_interner = interner orelse return false;
-                    const mod_scope_id = findStructScopeByNameForCache(current_graph, current_interner, rm.struct_name) orelse return false;
-                    const current_hash = computeStructInterfaceHash(alloc, current_graph, mod_scope_id, current_interner, rm.struct_name) catch |err| switch (err) {
-                        error.OutOfMemory,
-                        error.ValueTraversalDepthExceeded,
-                        error.ValueTraversalBudgetExceeded,
-                        => |validation_err| return validation_err,
-                    };
-                    if (current_hash != rm.interface_hash) return false;
-                },
-                .reflected_source => |rs| {
-                    const current_graph = graph orelse return false;
-                    const current_interner = interner orelse return false;
-                    const current_hash = try computeSourceReflectionHash(alloc, current_graph, current_interner, rs.paths);
-                    if (current_hash != rs.graph_hash) return false;
-                },
-            }
-        }
-        return inputs.takeOverAtCompileTime(deps);
-    }
-};
-
-// Tag bytes for ConstValue serialization
-const CONST_TAG_INT: u8 = 1;
-const CONST_TAG_FLOAT: u8 = 2;
-const CONST_TAG_STRING: u8 = 3;
-const CONST_TAG_BOOL: u8 = 4;
-const CONST_TAG_ATOM: u8 = 5;
-const CONST_TAG_NIL: u8 = 6;
-const CONST_TAG_VOID: u8 = 7;
-const CONST_TAG_TUPLE: u8 = 8;
-const CONST_TAG_LIST: u8 = 9;
-const CONST_TAG_MAP: u8 = 10;
-const CONST_TAG_STRUCT: u8 = 11;
-const CONST_TAG_WIDE_INT: u8 = 12;
-
-fn appendSerializedLength(alloc: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), len: usize) SerializeError!void {
-    if (len > std.math.maxInt(u32)) return error.ValueTraversalBudgetExceeded;
-    const serialized_len: u32 = @intCast(len);
-    try buf.appendSlice(alloc, std.mem.asBytes(&serialized_len));
-}
-
-fn appendLengthPrefixedBytes(alloc: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), bytes: []const u8) SerializeError!void {
-    try appendSerializedLength(alloc, buf, bytes.len);
-    try buf.appendSlice(alloc, bytes);
-}
-
-fn ensureDeserializeAvailable(data: []const u8, pos: usize, len: usize) SerializeError!void {
-    if (pos > data.len or len > data.len - pos) return error.UnexpectedEndOfData;
-}
-
-fn readSerializedU32(data: []const u8, pos: *usize) SerializeError!u32 {
-    try ensureDeserializeAvailable(data, pos.*, 4);
-    const value = std.mem.readInt(u32, data[pos.*..][0..4], .little);
-    pos.* += 4;
-    return value;
-}
-
-fn readSerializedBytes(alloc: std.mem.Allocator, data: []const u8, pos: *usize, len: usize) SerializeError![]const u8 {
-    try ensureDeserializeAvailable(data, pos.*, len);
-    const bytes = try alloc.dupe(u8, data[pos.*..][0..len]);
-    pos.* += len;
-    return bytes;
-}
-
-fn serializeConstValue(alloc: std.mem.Allocator, val: ConstValue) SerializeError![]const u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(alloc);
-    try serializeConstValueInto(alloc, &buf, val);
-    return buf.toOwnedSlice(alloc);
-}
-
-fn serializeConstValueInto(alloc: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), val: ConstValue) SerializeError!void {
-    const SerializeValueFrame = struct {
-        value: ConstValue,
-        depth: usize,
-    };
-    const SerializeFrame = union(enum) {
-        value: SerializeValueFrame,
-        field_name: []const u8,
-    };
-
-    var budget = ValueTraversalBudget{};
-    var stack = InlineTraversalStack(SerializeFrame){};
-    defer stack.deinit(alloc);
-
-    try stack.push(alloc, .{ .value = .{ .value = val, .depth = 1 } });
-
-    while (stack.pop()) |frame| {
-        switch (frame) {
-            .field_name => |name| try appendLengthPrefixedBytes(alloc, buf, name),
-            .value => |value_frame| {
-                try budget.visit(value_frame.depth);
-                switch (value_frame.value) {
-                    .int => |value| {
-                        try buf.append(alloc, CONST_TAG_INT);
-                        try buf.appendSlice(alloc, std.mem.asBytes(&value));
-                    },
-                    .wide_int => |wide| {
-                        try buf.append(alloc, CONST_TAG_WIDE_INT);
-                        try buf.append(alloc, @intFromEnum(wide.signedness));
-                        try buf.append(alloc, @intFromBool(wide.positive));
-                        try buf.appendSlice(alloc, std.mem.asBytes(&wide.bits));
-                        try appendSerializedLength(alloc, buf, wide.limbs.len);
-                        for (wide.limbs) |limb| {
-                            const limb_word: u64 = limb;
-                            try buf.appendSlice(alloc, std.mem.asBytes(&limb_word));
-                        }
-                    },
-                    .float => |value| {
-                        try buf.append(alloc, CONST_TAG_FLOAT);
-                        try buf.appendSlice(alloc, std.mem.asBytes(&value));
-                    },
-                    .string => |value| {
-                        try buf.append(alloc, CONST_TAG_STRING);
-                        try appendLengthPrefixedBytes(alloc, buf, value);
-                    },
-                    .bool_val => |value| {
-                        try buf.append(alloc, CONST_TAG_BOOL);
-                        try buf.append(alloc, @intFromBool(value));
-                    },
-                    .atom => |value| {
-                        try buf.append(alloc, CONST_TAG_ATOM);
-                        try appendLengthPrefixedBytes(alloc, buf, value);
-                    },
-                    .nil => try buf.append(alloc, CONST_TAG_NIL),
-                    .void => try buf.append(alloc, CONST_TAG_VOID),
-                    .tuple => |elems| {
-                        try budget.ensureChildren(value_frame.depth, elems.len);
-                        try buf.append(alloc, CONST_TAG_TUPLE);
-                        try appendSerializedLength(alloc, buf, elems.len);
-                        var index = elems.len;
-                        while (index > 0) {
-                            index -= 1;
-                            try stack.push(alloc, .{ .value = .{
-                                .value = elems[index],
-                                .depth = value_frame.depth + 1,
-                            } });
-                        }
-                    },
-                    .list => |elems| {
-                        try budget.ensureChildren(value_frame.depth, elems.len);
-                        try buf.append(alloc, CONST_TAG_LIST);
-                        try appendSerializedLength(alloc, buf, elems.len);
-                        var index = elems.len;
-                        while (index > 0) {
-                            index -= 1;
-                            try stack.push(alloc, .{ .value = .{
-                                .value = elems[index],
-                                .depth = value_frame.depth + 1,
-                            } });
-                        }
-                    },
-                    .map => |entries| {
-                        try budget.ensureChildren(value_frame.depth, try checkedChildCount(entries.len, 2));
-                        try buf.append(alloc, CONST_TAG_MAP);
-                        try appendSerializedLength(alloc, buf, entries.len);
-                        var index = entries.len;
-                        while (index > 0) {
-                            index -= 1;
-                            try stack.push(alloc, .{ .value = .{ .value = entries[index].value, .depth = value_frame.depth + 1 } });
-                            try stack.push(alloc, .{ .value = .{ .value = entries[index].key, .depth = value_frame.depth + 1 } });
-                        }
-                    },
-                    .struct_val => |struct_value| {
-                        try budget.ensureChildren(value_frame.depth, struct_value.fields.len);
-                        try buf.append(alloc, CONST_TAG_STRUCT);
-                        try appendLengthPrefixedBytes(alloc, buf, struct_value.type_name);
-                        try appendSerializedLength(alloc, buf, struct_value.fields.len);
-                        var index = struct_value.fields.len;
-                        while (index > 0) {
-                            index -= 1;
-                            try stack.push(alloc, .{ .value = .{
-                                .value = struct_value.fields[index].value,
-                                .depth = value_frame.depth + 1,
-                            } });
-                            try stack.push(alloc, .{ .field_name = struct_value.fields[index].name });
-                        }
-                    },
-                }
-            },
-        }
-    }
-}
-
-fn deserializeConstValue(alloc: std.mem.Allocator, data: []const u8, pos: *usize) SerializeError!ConstValue {
-    const DeserializeValueFrame = struct {
-        dest: *ConstValue,
-        depth: usize,
-        is_root: bool = false,
-    };
-    const DeserializeStructFieldFrame = struct {
-        fields: []ConstValue.ConstFieldValue,
-        index: usize,
-        depth: usize,
-    };
-    const DeserializeFrame = union(enum) {
-        value: DeserializeValueFrame,
-        struct_field: DeserializeStructFieldFrame,
-    };
-
-    var budget = ValueTraversalBudget{};
-    var stack = InlineTraversalStack(DeserializeFrame){};
-    defer stack.deinit(alloc);
-
-    var result: ConstValue = .void;
-    var result_initialized = false;
-    errdefer if (result_initialized) deinitConstValue(alloc, result);
-    try stack.push(alloc, .{ .value = .{ .dest = &result, .depth = 1, .is_root = true } });
-
-    while (stack.pop()) |frame| {
-        switch (frame) {
-            .value => |value_frame| {
-                try budget.visit(value_frame.depth);
-                try ensureDeserializeAvailable(data, pos.*, 1);
-                const tag = data[pos.*];
-                pos.* += 1;
-
-                switch (tag) {
-                    CONST_TAG_INT => {
-                        try ensureDeserializeAvailable(data, pos.*, 8);
-                        const value = std.mem.readInt(i64, data[pos.*..][0..8], .little);
-                        pos.* += 8;
-                        value_frame.dest.* = .{ .int = value };
-                        if (value_frame.is_root) result_initialized = true;
-                    },
-                    CONST_TAG_WIDE_INT => {
-                        try ensureDeserializeAvailable(data, pos.*, 1);
-                        const signedness: std.builtin.Signedness = @enumFromInt(data[pos.*]);
-                        pos.* += 1;
-                        try ensureDeserializeAvailable(data, pos.*, 1);
-                        const positive = data[pos.*] != 0;
-                        pos.* += 1;
-                        try ensureDeserializeAvailable(data, pos.*, 2);
-                        const bits = std.mem.readInt(u16, data[pos.*..][0..2], .little);
-                        pos.* += 2;
-                        const limb_count: usize = try readSerializedU32(data, pos);
-                        const limbs = try alloc.alloc(Limb, limb_count);
-                        errdefer alloc.free(limbs);
-                        for (limbs) |*limb| {
-                            try ensureDeserializeAvailable(data, pos.*, 8);
-                            limb.* = @intCast(std.mem.readInt(u64, data[pos.*..][0..8], .little));
-                            pos.* += 8;
-                        }
-                        value_frame.dest.* = .{ .wide_int = .{
-                            .limbs = limbs,
-                            .positive = positive,
-                            .signedness = signedness,
-                            .bits = bits,
-                        } };
-                        if (value_frame.is_root) result_initialized = true;
-                    },
-                    CONST_TAG_FLOAT => {
-                        try ensureDeserializeAvailable(data, pos.*, 8);
-                        const value: f64 = @bitCast(std.mem.readInt(u64, data[pos.*..][0..8], .little));
-                        pos.* += 8;
-                        value_frame.dest.* = .{ .float = value };
-                        if (value_frame.is_root) result_initialized = true;
-                    },
-                    CONST_TAG_STRING => {
-                        const len: usize = try readSerializedU32(data, pos);
-                        value_frame.dest.* = .{ .string = try readSerializedBytes(alloc, data, pos, len) };
-                        if (value_frame.is_root) result_initialized = true;
-                    },
-                    CONST_TAG_BOOL => {
-                        try ensureDeserializeAvailable(data, pos.*, 1);
-                        const value = data[pos.*] != 0;
-                        pos.* += 1;
-                        value_frame.dest.* = .{ .bool_val = value };
-                        if (value_frame.is_root) result_initialized = true;
-                    },
-                    CONST_TAG_ATOM => {
-                        const len: usize = try readSerializedU32(data, pos);
-                        value_frame.dest.* = .{ .atom = try readSerializedBytes(alloc, data, pos, len) };
-                        if (value_frame.is_root) result_initialized = true;
-                    },
-                    CONST_TAG_NIL => {
-                        value_frame.dest.* = .nil;
-                        if (value_frame.is_root) result_initialized = true;
-                    },
-                    CONST_TAG_VOID => {
-                        value_frame.dest.* = .void;
-                        if (value_frame.is_root) result_initialized = true;
-                    },
-                    CONST_TAG_TUPLE => {
-                        const len: usize = try readSerializedU32(data, pos);
-                        try budget.ensureChildren(value_frame.depth, len);
-                        const elems = try alloc.alloc(ConstValue, len);
-                        initConstValueSlots(elems);
-                        value_frame.dest.* = .{ .tuple = elems };
-                        if (value_frame.is_root) result_initialized = true;
-                        var index = len;
-                        while (index > 0) {
-                            index -= 1;
-                            try stack.push(alloc, .{ .value = .{
-                                .dest = &elems[index],
-                                .depth = value_frame.depth + 1,
-                            } });
-                        }
-                    },
-                    CONST_TAG_LIST => {
-                        const len: usize = try readSerializedU32(data, pos);
-                        try budget.ensureChildren(value_frame.depth, len);
-                        const elems = try alloc.alloc(ConstValue, len);
-                        initConstValueSlots(elems);
-                        value_frame.dest.* = .{ .list = elems };
-                        if (value_frame.is_root) result_initialized = true;
-                        var index = len;
-                        while (index > 0) {
-                            index -= 1;
-                            try stack.push(alloc, .{ .value = .{
-                                .dest = &elems[index],
-                                .depth = value_frame.depth + 1,
-                            } });
-                        }
-                    },
-                    CONST_TAG_MAP => {
-                        const entry_count: usize = try readSerializedU32(data, pos);
-                        try budget.ensureChildren(value_frame.depth, try checkedChildCount(entry_count, 2));
-                        const entries = try alloc.alloc(ConstValue.ConstMapEntry, entry_count);
-                        initConstMapEntries(entries);
-                        value_frame.dest.* = .{ .map = entries };
-                        if (value_frame.is_root) result_initialized = true;
-                        var index = entry_count;
-                        while (index > 0) {
-                            index -= 1;
-                            try stack.push(alloc, .{ .value = .{
-                                .dest = &entries[index].value,
-                                .depth = value_frame.depth + 1,
-                            } });
-                            try stack.push(alloc, .{ .value = .{
-                                .dest = &entries[index].key,
-                                .depth = value_frame.depth + 1,
-                            } });
-                        }
-                    },
-                    CONST_TAG_STRUCT => {
-                        const name_len: usize = try readSerializedU32(data, pos);
-                        const type_name = try readSerializedBytes(alloc, data, pos, name_len);
-                        var type_name_transferred = false;
-                        errdefer if (!type_name_transferred) alloc.free(type_name);
-                        const field_count: usize = try readSerializedU32(data, pos);
-                        try budget.ensureChildren(value_frame.depth, field_count);
-                        const fields = try alloc.alloc(ConstValue.ConstFieldValue, field_count);
-                        var fields_transferred = false;
-                        errdefer if (!fields_transferred) alloc.free(fields);
-                        initConstFieldValues(fields);
-                        value_frame.dest.* = .{ .struct_val = .{ .type_name = type_name, .fields = fields } };
-                        type_name_transferred = true;
-                        fields_transferred = true;
-                        if (value_frame.is_root) result_initialized = true;
-                        if (field_count > 0) {
-                            try stack.push(alloc, .{ .struct_field = .{
-                                .fields = fields,
-                                .index = 0,
-                                .depth = value_frame.depth,
-                            } });
-                        }
-                    },
-                    else => return error.UnexpectedEndOfData,
-                }
-            },
-            .struct_field => |field_frame| {
-                const name_len: usize = try readSerializedU32(data, pos);
-                const field_name = try readSerializedBytes(alloc, data, pos, name_len);
-                field_frame.fields[field_frame.index].name = field_name;
-                if (field_frame.index + 1 < field_frame.fields.len) {
-                    try stack.push(alloc, .{ .struct_field = .{
-                        .fields = field_frame.fields,
-                        .index = field_frame.index + 1,
-                        .depth = field_frame.depth,
-                    } });
-                }
-                try stack.push(alloc, .{ .value = .{
-                    .dest = &field_frame.fields[field_frame.index].value,
-                    .depth = field_frame.depth + 1,
-                } });
-            },
-        }
-    }
-
-    return result;
-}
-
-const SerializeError = error{
-    UnexpectedEndOfData,
-    ValueTraversalDepthExceeded,
-    ValueTraversalBudgetExceeded,
-    OutOfMemory,
-};
-
-const DeserializeError = SerializeError || error{
-    TrailingData,
-};
-
-fn serializeResult(alloc: std.mem.Allocator, result: CtEvalResult) SerializeError![]const u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(alloc);
-    // Magic + version
-    try buf.appendSlice(alloc, "CTFE");
-    try buf.append(alloc, 3); // version 3: dependencies as `writeDependencies` writes them
-    // Value
-    try serializeConstValueInto(alloc, &buf, result.value);
-    // Result hash
-    try buf.appendSlice(alloc, std.mem.asBytes(&result.result_hash));
-    // Dependencies
-    var writer: std.Io.Writer.Allocating = .fromArrayList(alloc, &buf);
-    errdefer writer.deinit();
-    build_inputs.writeDependencies(result.dependencies, &writer.writer) catch return error.OutOfMemory;
-    return writer.toOwnedSlice();
-}
-
-fn deserializeResult(alloc: std.mem.Allocator, data: []const u8) DeserializeError!CtEvalResult {
-    if (data.len < 5) return error.UnexpectedEndOfData;
-    if (!std.mem.eql(u8, data[0..4], "CTFE")) return error.UnexpectedEndOfData;
-    if (data[4] != 3) return error.UnexpectedEndOfData; // version 3
-    var pos: usize = 5;
-    const value = try deserializeConstValue(alloc, data, &pos);
-    errdefer deinitConstValue(alloc, value);
-    if (pos + 8 > data.len) return error.UnexpectedEndOfData;
-    const result_hash = std.mem.readInt(u64, data[pos..][0..8], .little);
-    pos += 8;
-    // Dependencies
-    var reader: std.Io.Reader = .fixed(data[pos..]);
-    const dependencies = build_inputs.readDependencies(alloc, &reader) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidDependency => return error.UnexpectedEndOfData,
-    };
-    errdefer build_inputs.deinitDependencies(alloc, dependencies);
-    if (reader.seek != reader.end) return error.TrailingData;
-    return .{
-        .value = value,
-        .dependencies = dependencies,
-        .result_hash = result_hash,
-    };
-}
 
 /// Create an arena-backed allocator for interpreter tests.
 /// The interpreter makes many small allocations (collectLocals, struct fields,
@@ -8553,14 +7067,6 @@ fn deserializeResult(alloc: std.mem.Allocator, data: []const u8) DeserializeErro
 /// arena mirrors production behavior (GPA+ArenaAllocator freed at process exit).
 fn testArena() std.heap.ArenaAllocator {
     return std.heap.ArenaAllocator.init(std.heap.page_allocator);
-}
-
-fn expectComputedAttributeCacheSetupHostIoFailure(result: EvalAttrResult) !void {
-    try testing.expectEqual(@as(u32, 0), result.evaluated);
-    try testing.expectEqual(@as(u32, 0), result.failed);
-    try testing.expectEqual(@as(usize, 1), result.errors.len);
-    try testing.expectEqual(CtfeErrorKind.host_io_failure, result.errors[0].kind);
-    try testing.expect(std.mem.indexOf(u8, result.errors[0].message, "persistent CTFE cache setup failed") != null);
 }
 
 test "CtValue.isTruthy" {
@@ -8917,20 +7423,6 @@ fn nestedConstListForTraversalTest(alloc: std.mem.Allocator, list_depth: usize) 
     return nodes[0];
 }
 
-fn appendNestedConstListSerializationForTraversalTest(
-    alloc: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    list_depth: usize,
-) !void {
-    for (0..list_depth) |_| {
-        try buf.append(alloc, CONST_TAG_LIST);
-        try appendSerializedLength(alloc, buf, 1);
-    }
-    try buf.append(alloc, CONST_TAG_INT);
-    const value: i64 = 1;
-    try buf.appendSlice(alloc, std.mem.asBytes(&value));
-}
-
 test "exportValue rejects CtValue nesting beyond traversal depth" {
     var arena = testArena();
     defer arena.deinit();
@@ -9009,28 +7501,6 @@ test "importConstValue rejects nesting beyond traversal depth" {
 
     const root = try nestedConstListForTraversalTest(alloc, MAX_VALUE_TRAVERSAL_DEPTH);
     try testing.expectError(error.ValueTraversalDepthExceeded, Interpreter.importConstValue(alloc, root));
-}
-
-test "serializeConstValue rejects nesting beyond traversal depth" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const root = try nestedConstListForTraversalTest(alloc, MAX_VALUE_TRAVERSAL_DEPTH);
-    try testing.expectError(error.ValueTraversalDepthExceeded, serializeConstValue(alloc, root));
-}
-
-test "deserializeConstValue rejects nesting beyond traversal depth" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var data: std.ArrayListUnmanaged(u8) = .empty;
-    defer data.deinit(alloc);
-    try appendNestedConstListSerializationForTraversalTest(alloc, &data, MAX_VALUE_TRAVERSAL_DEPTH);
-
-    var pos: usize = 0;
-    try testing.expectError(error.ValueTraversalDepthExceeded, deserializeConstValue(alloc, data.items, &pos));
 }
 
 test "formatCtValue preserves aggregate inspect output" {
@@ -10158,79 +8628,6 @@ test "P4J2: reflection source path matching propagates canonicalization failure"
     );
 }
 
-test "reflection: source reflection hash filters paths and propagates matching OOM" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var interner = ast.StringInterner.init(alloc);
-    const app_id = try interner.intern("App");
-    const other_id = try interner.intern("Other");
-    const canonical_id = try interner.intern("Canonical");
-
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "app.zap", .data = "pub struct App {\n}\n" });
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "other.zap", .data = "pub struct Other {\n}\n" });
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "canonical.zap", .data = "pub struct Canonical {\n}\n" });
-    try tmp_dir.dir.createDirPath(std.Options.debug_io, "nested");
-
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", testing.allocator);
-    defer testing.allocator.free(tmp_path);
-    const app_path = try std.fs.path.join(alloc, &.{ tmp_path, "app.zap" });
-    const app_path_with_dot = try std.fmt.allocPrint(alloc, "{s}/./app.zap", .{tmp_path});
-    const other_path = try std.fs.path.join(alloc, &.{ tmp_path, "other.zap" });
-    const canonical_path = try std.fs.path.join(alloc, &.{ tmp_path, "canonical.zap" });
-    const canonical_surface_path = try std.fmt.allocPrint(alloc, "{s}/nested/../canonical.zap", .{tmp_path});
-
-    var graph = try scope.ScopeGraph.init(alloc);
-    try graph.registerSourceFile(0, app_path);
-    try graph.registerSourceFile(1, other_path);
-    try graph.registerSourceFile(2, canonical_surface_path);
-
-    const app_scope = try graph.createScope(0, .struct_scope);
-    const app_decl = try alloc.create(ast.StructDecl);
-    app_decl.* = .{
-        .meta = .{ .span = .{ .start = 0, .end = 3, .source_id = 0 } },
-        .name = .{ .parts = &.{app_id}, .span = .{ .start = 0, .end = 3, .source_id = 0 } },
-        .items = &.{},
-    };
-    try graph.registerStruct(app_decl.name, app_scope, app_decl);
-
-    const other_scope = try graph.createScope(0, .struct_scope);
-    const other_decl = try alloc.create(ast.StructDecl);
-    other_decl.* = .{
-        .meta = .{ .span = .{ .start = 0, .end = 5, .source_id = 1 } },
-        .name = .{ .parts = &.{other_id}, .span = .{ .start = 0, .end = 5, .source_id = 1 } },
-        .items = &.{},
-    };
-    try graph.registerStruct(other_decl.name, other_scope, other_decl);
-
-    const canonical_scope = try graph.createScope(0, .struct_scope);
-    const canonical_decl = try alloc.create(ast.StructDecl);
-    canonical_decl.* = .{
-        .meta = .{ .span = .{ .start = 0, .end = 3, .source_id = 2 } },
-        .name = .{ .parts = &.{canonical_id}, .span = .{ .start = 0, .end = 3, .source_id = 2 } },
-        .items = &.{},
-    };
-    try graph.registerStruct(canonical_decl.name, canonical_scope, canonical_decl);
-
-    const app_hash = try computeSourceReflectionHash(alloc, &graph, &interner, &.{app_path});
-    const normalized_app_hash = try computeSourceReflectionHash(alloc, &graph, &interner, &.{app_path_with_dot});
-    const other_hash = try computeSourceReflectionHash(alloc, &graph, &interner, &.{other_path});
-    const canonical_hash = try computeSourceReflectionHash(alloc, &graph, &interner, &.{canonical_path});
-    try testing.expectEqual(app_hash, normalized_app_hash);
-    try testing.expect(app_hash != other_hash);
-    try testing.expect(canonical_hash != app_hash);
-
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(
-        error.OutOfMemory,
-        computeSourceReflectionHash(failing_allocator.allocator(), &graph, &interner, &.{canonical_path}),
-    );
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
 test "P4J2: extractPathFilter frees owned slice on invalid list element" {
     const alloc = testing.allocator;
 
@@ -10250,7 +8647,7 @@ test "P4J2: extractPathFilter frees owned slice on invalid list element" {
     try testing.expectEqual(CtfeErrorKind.type_error, interp.errors.items[0].kind);
 }
 
-test "P4J2: source_graph_structs frees path filter before dependency transfer on hash failure" {
+test "P4J2: source_graph_structs frees the path filter when a source cannot be found" {
     var graph_arena = testArena();
     defer graph_arena.deinit();
     const graph_alloc = graph_arena.allocator();
@@ -10278,47 +8675,8 @@ test "P4J2: source_graph_structs frees path filter before dependency transfer on
     interp.interner = &interner;
 
     try testing.expectError(error.CtfeFailure, interp.builtinSourceGraphStructs(&.{.{ .string = "missing/p4j2/filter.zap" }}));
-    try testing.expectEqual(@as(usize, 0), interp.dependencies.items.len);
     try testing.expectEqual(@as(usize, 1), interp.errors.items.len);
     try testing.expectEqual(CtfeErrorKind.host_io_failure, interp.errors.items[0].kind);
-}
-
-test "P4J2: source_graph_structs frees path filter when dependency append fails" {
-    var graph_arena = testArena();
-    defer graph_arena.deinit();
-    const graph_alloc = graph_arena.allocator();
-
-    var interner = ast.StringInterner.init(graph_alloc);
-    var graph = try scope.ScopeGraph.init(graph_alloc);
-
-    const functions = [_]ir.Function{};
-    const program = makeTestProgram(&functions);
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
-    var interp = try Interpreter.init(failing_allocator.allocator(), &program);
-    defer interp.deinit();
-    interp.capabilities = CapabilitySet.pure_only.with(.reflect_source);
-    interp.scope_graph = &graph;
-    interp.interner = &interner;
-
-    try testing.expectError(error.OutOfMemory, interp.builtinSourceGraphStructs(&.{.{ .string = "app.zap" }}));
-    try testing.expect(failing_allocator.has_induced_failure);
-    try testing.expectEqual(@as(usize, 0), interp.dependencies.items.len);
-}
-
-test "P4J2: the interpreter keeps a copy of a reflected-source dependency, and frees it" {
-    const functions = [_]ir.Function{};
-    const program = makeTestProgram(&functions);
-    var interp = try Interpreter.init(testing.allocator, &program);
-    defer interp.deinit();
-
-    {
-        const paths = try testing.allocator.dupe([]const u8, &.{ "lib/config.zap", "lib/runtime.zap" });
-        defer testing.allocator.free(paths);
-        try interp.recordDependency(.{ .reflected_source = .{ .paths = paths, .graph_hash = 0x1234 } });
-    }
-    try testing.expectEqualDeep(&[_]CtDependency{
-        .{ .reflected_source = .{ .paths = &.{ "lib/config.zap", "lib/runtime.zap" }, .graph_hash = 0x1234 } },
-    }, interp.dependencies.items);
 }
 
 test "P4J2: CTFE extractStructRefName returns owned alias names" {
@@ -10370,28 +8728,6 @@ test "P4J2: CTFE extractStructRefName frees partial alias buffer on malformed tu
 
     const extracted = try interp.extractStructRefName(malformed_alias_ref);
     try testing.expect(extracted == null);
-}
-
-test "P4J2: CTFE reflected-struct live dependencies own struct names" {
-    const alloc = testing.allocator;
-
-    const functions = [_]ir.Function{};
-    const program = makeTestProgram(&functions);
-    var interp = try Interpreter.init(alloc, &program);
-    var interp_initialized = true;
-    defer if (interp_initialized) interp.deinit();
-
-    const owned_input_name = try alloc.dupe(u8, "Outer.Inner");
-    defer alloc.free(owned_input_name);
-
-    try interp.recordReflectedStructDependency(owned_input_name, 0x1234);
-    try testing.expectEqual(@as(usize, 1), interp.dependencies.items.len);
-    try testing.expect(interp.dependencies.items[0] == .reflected_struct);
-    try testing.expectEqualStrings("Outer.Inner", interp.dependencies.items[0].reflected_struct.struct_name);
-    try testing.expect(interp.dependencies.items[0].reflected_struct.struct_name.ptr != owned_input_name.ptr);
-
-    interp.deinit();
-    interp_initialized = false;
 }
 
 fn exerciseBuiltinStructTypesAllocationFailures(
@@ -10702,8 +9038,6 @@ test "reflection: SourceGraph.structs filters by source path" {
     try testing.expectEqual(@as(usize, 1), struct_ref.elems[2].list.elems.len);
     try testing.expect(struct_ref.elems[2].list.elems[0] == .atom);
     try testing.expectEqualStrings("App", struct_ref.elems[2].list.elems[0].atom);
-    try testing.expectEqual(@as(usize, 1), interp.dependencies.items.len);
-    try testing.expect(interp.dependencies.items[0] == .reflected_source);
 }
 
 test "reflection: Struct.functions returns public function refs" {
@@ -11141,65 +9475,6 @@ test "interpreter: make_closure and call_closure" {
     try testing.expectEqual(@as(i64, 15), result.int); // 10 + 5
 }
 
-test "computed attribute cache setup reports mkdir host I/O failure" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "blocked",
-        .data = "not a directory",
-    });
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", testing.allocator);
-    defer testing.allocator.free(tmp_path);
-    const blocked_cache_dir = try std.fs.path.join(alloc, &.{ tmp_path, "blocked", "ctfe" });
-
-    const functions = [_]ir.Function{};
-    const program = makeTestProgram(&functions);
-    var graph = try scope.ScopeGraph.init(alloc);
-    var interner = ast.StringInterner.init(alloc);
-
-    const all_result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, blocked_cache_dir, 0, null);
-    try expectComputedAttributeCacheSetupHostIoFailure(all_result);
-
-    const struct_order = [_][]const u8{};
-    const ordered_result = try evaluateStructAttributesInOrder(alloc, &program, &graph, &interner, &struct_order, blocked_cache_dir, 0, null);
-    try expectComputedAttributeCacheSetupHostIoFailure(ordered_result);
-
-    const struct_result = try evaluateComputedAttributesForStruct(alloc, &program, &graph, &interner, "Foo", blocked_cache_dir, 0, null);
-    try expectComputedAttributeCacheSetupHostIoFailure(struct_result);
-}
-
-test "computed attribute cache setup propagates OOM while recording mkdir failure" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "blocked",
-        .data = "not a directory",
-    });
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", testing.allocator);
-    defer testing.allocator.free(tmp_path);
-    const blocked_cache_dir = try std.fs.path.join(alloc, &.{ tmp_path, "blocked", "ctfe" });
-
-    const functions = [_]ir.Function{};
-    const program = makeTestProgram(&functions);
-    var graph = try scope.ScopeGraph.init(alloc);
-    var interner = ast.StringInterner.init(alloc);
-
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(
-        error.OutOfMemory,
-        evaluateComputedAttributes(failing_allocator.allocator(), &program, &graph, &interner, blocked_cache_dir, 0, null),
-    );
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
 test "evaluateComputedAttributes: call expression" {
     var arena = testArena();
     defer arena.deinit();
@@ -11274,7 +9549,7 @@ test "evaluateComputedAttributes: call expression" {
     }) catch {};
 
     // Run CTFE evaluation
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
     try testing.expectEqual(@as(u32, 0), result.failed);
 
@@ -11349,7 +9624,7 @@ test "evaluateComputedAttributes: failing attribute records attribute context" {
         .value = call_expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null);
     try testing.expectEqual(@as(u32, 0), result.evaluated);
     try testing.expectEqual(@as(u32, 1), result.failed);
     try testing.expectEqual(@as(usize, 1), result.errors.len);
@@ -11402,7 +9677,7 @@ test "evaluateComputedAttributes: binary expression value" {
         .value = expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
     try testing.expectEqual(@as(u32, 0), result.failed);
     try testing.expectEqual(@as(i64, 42), graph.structs.items[0].attributes.items[0].computed_value.?.int);
@@ -11483,7 +9758,7 @@ test "evaluateComputedAttributes: call expression with computed args" {
         .value = call_expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
     try testing.expectEqual(@as(u32, 0), result.failed);
     try testing.expectEqual(@as(i64, 42), graph.structs.items[0].attributes.items[0].computed_value.?.int);
@@ -11538,7 +9813,7 @@ test "evaluateComputedAttributes: attr_ref can use earlier computed attribute" {
     graph.structs.items[0].attributes.append(alloc, .{ .name = base_id, .value = base_expr }) catch {};
     graph.structs.items[0].attributes.append(alloc, .{ .name = config_id, .value = config_expr }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null);
     try testing.expectEqual(@as(u32, 2), result.evaluated);
     try testing.expectEqual(@as(u32, 0), result.failed);
     try testing.expectEqual(@as(i64, 42), graph.structs.items[0].attributes.items[1].computed_value.?.int);
@@ -11580,7 +9855,7 @@ test "tryEvalAttribute: literal int value" {
         .value = lit_expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
 
     const attr = &graph.structs.items[0].attributes.items[0];
@@ -11624,7 +9899,7 @@ test "tryEvalAttribute: literal string value" {
         .value = lit_expr,
     }) catch {};
 
-    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null, 0, null);
+    const result = try evaluateComputedAttributes(alloc, &program, &graph, &interner, null);
     try testing.expectEqual(@as(u32, 1), result.evaluated);
 
     const attr = &graph.structs.items[0].attributes.items[0];
@@ -12808,10 +11083,8 @@ test "memoization: insertion OOM propagates" {
 fn memoOwnershipTestKey() CacheKey {
     return .{
         .function_id = 0,
-        .function_hash = 0x1111,
         .args_hash = 0x2222,
         .capability_flags = CapabilitySet.pure_only.flags,
-        .options_hash = 0x3333,
     };
 }
 
@@ -12906,598 +11179,18 @@ test "CtValue.hash consistency" {
     try testing.expect(try s1.hash(testing.allocator) != try s3.hash(testing.allocator));
 }
 
-test "persistent cache: serialize/deserialize round-trip" {
-    const alloc = testing.allocator;
-
-    // Test integer
-    {
-        const result = CtEvalResult{
-            .value = .{ .int = 42 },
-            .dependencies = &.{},
-            .result_hash = 12345,
-        };
-        const data = try serializeResult(alloc, result);
-        defer alloc.free(data);
-        const restored = try deserializeResult(alloc, data);
-        try testing.expectEqual(@as(i64, 42), restored.value.int);
-        try testing.expectEqual(@as(u64, 12345), restored.result_hash);
-    }
-
-    // Test string
-    {
-        const result = CtEvalResult{
-            .value = .{ .string = "hello" },
-            .dependencies = &.{},
-            .result_hash = 67890,
-        };
-        const data = try serializeResult(alloc, result);
-        defer alloc.free(data);
-        const restored = try deserializeResult(alloc, data);
-        try testing.expectEqualStrings("hello", restored.value.string);
-        alloc.free(restored.value.string);
-    }
-
-    // Test bool
-    {
-        const result = CtEvalResult{
-            .value = .{ .bool_val = true },
-            .dependencies = &.{},
-            .result_hash = 0,
-        };
-        const data = try serializeResult(alloc, result);
-        defer alloc.free(data);
-        const restored = try deserializeResult(alloc, data);
-        try testing.expect(restored.value.bool_val);
-    }
-
-    // Test nil
-    {
-        const result = CtEvalResult{
-            .value = .nil,
-            .dependencies = &.{},
-            .result_hash = 0,
-        };
-        const data = try serializeResult(alloc, result);
-        defer alloc.free(data);
-        const restored = try deserializeResult(alloc, data);
-        try testing.expect(restored.value == .nil);
-    }
-}
-
-test "persistent cache load returns null for absent entry only" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(cache_dir);
-
-    const cache = PersistentCache.init(cache_dir);
-    const loaded = try cache.load(alloc, 0xabc);
-    try testing.expect(loaded == null);
-}
-
-test "persistent cache load propagates allocation failure" {
-    const cache = PersistentCache.init(".zap-cache/ctfe");
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-
-    try testing.expectError(error.OutOfMemory, cache.load(failing_allocator.allocator(), 0xabc));
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "persistent cache load classifies oversized reads" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(cache_dir);
-    const cache = PersistentCache.init(cache_dir);
-    const key: u64 = 0x1234;
-    const cache_path = try cache.entryPath(alloc, key);
-    defer alloc.free(cache_path);
-
-    const large_data = try alloc.alloc(u8, 1024 * 1024 + 1);
-    defer alloc.free(large_data);
-    @memset(large_data, 'x');
-    try std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{
-        .sub_path = cache_path,
-        .data = large_data,
-    });
-
-    try testing.expectError(error.ReadFailure, cache.load(alloc, key));
-}
-
-test "persistent cache load classifies corrupt serialized entries" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(cache_dir);
-    const cache = PersistentCache.init(cache_dir);
-    const key: u64 = 0x5678;
-    const cache_path = try cache.entryPath(alloc, key);
-    defer alloc.free(cache_path);
-
-    try std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{
-        .sub_path = cache_path,
-        .data = "not a ctfe cache entry",
-    });
-
-    try testing.expectError(error.CorruptEntry, cache.load(alloc, key));
-}
-
-test "persistent cache load classifies trailing garbage as corrupt entry" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(cache_dir);
-    const cache = PersistentCache.init(cache_dir);
-    const key: u64 = 0x9abc;
-    const cache_path = try cache.entryPath(alloc, key);
-    defer alloc.free(cache_path);
-
-    const result = CtEvalResult{
-        .value = .{ .string = "cached" },
-        .dependencies = &.{},
-        .result_hash = 0xfeed_beef,
-    };
-    const data = try serializeResult(alloc, result);
-    defer alloc.free(data);
-
-    const corrupt_data = try alloc.alloc(u8, data.len + 4);
-    defer alloc.free(corrupt_data);
-    @memcpy(corrupt_data[0..data.len], data);
-    @memcpy(corrupt_data[data.len..], "junk");
-
-    try std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{
-        .sub_path = cache_path,
-        .data = corrupt_data,
-    });
-
-    const loaded = cache.load(alloc, key) catch |err| {
-        try testing.expectEqual(error.CorruptEntry, err);
-        return;
-    };
-    if (loaded) |cached_result| {
-        deinitCachedEvalResult(alloc, cached_result);
-    }
-    try testing.expect(false);
-}
-
-test "deserializeConstValue frees partial aggregate on truncated data" {
-    const alloc = testing.allocator;
-    const values = [_]ConstValue{
-        .{ .string = "first" },
-        .{ .string = "second" },
-    };
-    const value = ConstValue{ .list = &values };
-    const data = try serializeConstValue(alloc, value);
-    defer alloc.free(data);
-
-    var pos: usize = 0;
-    try testing.expectError(
-        error.UnexpectedEndOfData,
-        deserializeConstValue(alloc, data[0 .. data.len - 1], &pos),
-    );
-}
-
-test "deserializeConstValue frees struct type name when field count is truncated" {
-    const alloc = testing.allocator;
-    var data: std.ArrayListUnmanaged(u8) = .empty;
-    defer data.deinit(alloc);
-
-    try data.append(alloc, CONST_TAG_STRUCT);
-    try appendLengthPrefixedBytes(alloc, &data, "CacheEntry");
-
-    var pos: usize = 0;
-    try testing.expectError(error.UnexpectedEndOfData, deserializeConstValue(alloc, data.items, &pos));
-}
-
-test "deserializeResult frees value and dependencies when dependency payload is truncated" {
-    const alloc = testing.allocator;
-    const deps = [_]CtDependency{
-        .{ .file = .{ .path = "lib/config.zap", .content_digest = @splat(0x12) } },
-        .{ .env_var = .{ .name = "DATABASE_URL", .value_hash = 0x5678, .present = true } },
-    };
-    const result = CtEvalResult{
-        .value = .{ .string = "cached" },
-        .dependencies = &deps,
-        .result_hash = 0x9999,
-    };
-    const data = try serializeResult(alloc, result);
-    defer alloc.free(data);
-
-    try testing.expectError(error.UnexpectedEndOfData, deserializeResult(alloc, data[0 .. data.len - 1]));
-}
-
-test "deserializeResult rejects trailing garbage" {
-    const alloc = testing.allocator;
-    const result = CtEvalResult{
-        .value = .{ .string = "cached" },
-        .dependencies = &.{},
-        .result_hash = 0x1234,
-    };
-    const data = try serializeResult(alloc, result);
-    defer alloc.free(data);
-
-    const corrupt_data = try alloc.alloc(u8, data.len + 4);
-    defer alloc.free(corrupt_data);
-    @memcpy(corrupt_data[0..data.len], data);
-    @memcpy(corrupt_data[data.len..], "junk");
-
-    const restored = deserializeResult(alloc, corrupt_data) catch |err| {
-        try testing.expectEqual(error.TrailingData, err);
-        return;
-    };
-    deinitCachedEvalResult(alloc, restored);
-    try testing.expect(false);
-}
-
-test "cloneDependencies frees partial dependency array on allocation failure" {
-    const reflected_paths = [_][]const u8{ "lib/config.zap", "lib/runtime.zap" };
-    const deps = [_]CtDependency{
-        .{ .file = .{ .path = "build.zap", .content_digest = @splat(0x11) } },
-        .{ .reflected_source = .{ .paths = &reflected_paths, .graph_hash = 0x2222 } },
-    };
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 4 });
-
-    try testing.expectError(error.OutOfMemory, build_inputs.cloneDependencies(failing_allocator.allocator(), &deps));
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "persistent cache store propagates serialization allocation failure" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(cache_dir);
-    const cache = PersistentCache.init(cache_dir);
-    const result = CtEvalResult{
-        .value = .{ .int = 42 },
-        .dependencies = &.{},
-        .result_hash = 42,
-    };
-
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
-    try testing.expectError(error.OutOfMemory, cache.store(failing_allocator.allocator(), 0x42, result));
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "persistent cache store preserves existing entry when atomic publish fails" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(cache_dir);
-    const cache = PersistentCache.init(cache_dir);
-    const key: u64 = 0x5151;
-    const existing_result = CtEvalResult{
-        .value = .{ .int = 1 },
-        .dependencies = &.{},
-        .result_hash = 1,
-    };
-    const replacement_result = CtEvalResult{
-        .value = .{ .int = 2 },
-        .dependencies = &.{},
-        .result_hash = 2,
-    };
-    try cache.store(alloc, key, existing_result);
-
-    const replacement_bytes = try serializeResult(alloc, replacement_result);
-    defer alloc.free(replacement_bytes);
-
-    const FailingAtomicWriter = struct {
-        calls: usize = 0,
-        bytes_len: usize = 0,
-
-        fn writeFileAtomic(
-            self: *@This(),
-            file_allocator: std.mem.Allocator,
-            path: []const u8,
-            contents: []const u8,
-        ) !void {
-            _ = file_allocator;
-            _ = path;
-            self.calls += 1;
-            self.bytes_len = contents.len;
-            return error.AccessDenied;
-        }
-    };
-
-    var writer = FailingAtomicWriter{};
-    try testing.expectError(
-        error.HostIoFailure,
-        cache.storeWithFileWriter(alloc, key, replacement_result, &writer),
-    );
-    try testing.expectEqual(@as(usize, 1), writer.calls);
-    try testing.expectEqual(replacement_bytes.len, writer.bytes_len);
-
-    const loaded_result = (try cache.load(alloc, key)).?;
-    defer deinitCachedEvalResult(alloc, loaded_result);
-    try testing.expectEqual(@as(i64, 1), loaded_result.value.int);
-    try testing.expectEqual(@as(u64, 1), loaded_result.result_hash);
-}
-
-test "persistent cache store propagates directory creation failure" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "blocked",
-        .data = "not a directory",
-    });
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const blocked_cache_dir = try std.fs.path.join(alloc, &.{ tmp_path, "blocked", "ctfe" });
-    defer alloc.free(blocked_cache_dir);
-
-    const cache = PersistentCache.init(blocked_cache_dir);
-    const result = CtEvalResult{
-        .value = .{ .int = 42 },
-        .dependencies = &.{},
-        .result_hash = 42,
-    };
-
-    try testing.expectError(error.HostIoFailure, cache.store(alloc, 0x42, result));
-}
-
-test "persistent cache store propagates entry create failure" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(cache_dir);
-    const cache = PersistentCache.init(cache_dir);
-    const key: u64 = 0;
-    const cache_path = try cache.entryPath(alloc, key);
-    defer alloc.free(cache_path);
-    try std.Io.Dir.cwd().createDirPath(std.Options.debug_io, cache_path);
-
-    const result = CtEvalResult{
-        .value = .{ .int = 42 },
-        .dependencies = &.{},
-        .result_hash = 42,
-    };
-
-    try testing.expectError(error.HostIoFailure, cache.store(alloc, key, result));
-}
-
-test "persistent cache key includes option hash" {
-    const key_a = PersistentCache.cacheKeyFor("manifest", 999, 123, CapabilitySet.build.flags, 111);
-    const key_b = PersistentCache.cacheKeyFor("manifest", 999, 123, CapabilitySet.build.flags, 222);
-
-    try testing.expect(key_a != key_b);
-}
-
-test "function identity hash changes when function body changes" {
-    const func_a = ir.Function{
+test "two calls do not share a result when only the ends of their arguments' parts differ" {
+    const first_argument = ir.Function{
         .id = 0,
-        .name = "f",
+        .name = "first_argument",
         .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .i64,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{ .{ .const_int = .{ .dest = 0, .value = 1 } }, .{ .ret = .{ .value = 0 } } },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
-    };
-    const func_b = ir.Function{
-        .id = 0,
-        .name = "f",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .i64,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{ .{ .const_int = .{ .dest = 0, .value = 2 } }, .{ .ret = .{ .value = 0 } } },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
-    };
-
-    try testing.expect(hashFunctionIdentity(&func_a) != hashFunctionIdentity(&func_b));
-}
-
-test "persistent cache key includes function identity hash" {
-    const key_a = PersistentCache.cacheKeyFor("manifest", 111, 123, CapabilitySet.build.flags, 999);
-    const key_b = PersistentCache.cacheKeyFor("manifest", 222, 123, CapabilitySet.build.flags, 999);
-
-    try testing.expect(key_a != key_b);
-}
-
-fn persistentCacheKeyForEvalTest(interp: *Interpreter, func: *const ir.Function, args: []const CtValue) !u64 {
-    const args_hash = try interp.hashArgs(args);
-    return PersistentCache.cacheKeyFor(
-        func.name,
-        hashFunctionIdentity(func),
-        args_hash,
-        interp.capabilities.flags,
-        hashEvaluationOptions(interp.compile_options_hash, interp.build_opts),
-    );
-}
-
-const FreedAllocationTracker = struct {
-    const FreedRange = struct {
-        start: usize,
-        len: usize,
-    };
-
-    backing_allocator: std.mem.Allocator,
-    freed_ranges: [4096]FreedRange = undefined,
-    freed_range_count: usize = 0,
-    overflowed: bool = false,
-
-    fn init(backing_allocator: std.mem.Allocator) FreedAllocationTracker {
-        return .{ .backing_allocator = backing_allocator };
-    }
-
-    fn allocator(self: *FreedAllocationTracker) std.mem.Allocator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .alloc = alloc,
-                .resize = resize,
-                .remap = remap,
-                .free = free,
-            },
-        };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
-        const self: *FreedAllocationTracker = @ptrCast(@alignCast(ctx));
-        const memory = self.backing_allocator.rawAlloc(len, alignment, return_address) orelse return null;
-        self.forgetReallocatedRange(@intFromPtr(memory), len);
-        return memory;
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
-        const self: *FreedAllocationTracker = @ptrCast(@alignCast(ctx));
-        const resized = self.backing_allocator.rawResize(memory, alignment, new_len, return_address);
-        if (resized) self.forgetReallocatedRange(@intFromPtr(memory.ptr), new_len);
-        return resized;
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
-        const self: *FreedAllocationTracker = @ptrCast(@alignCast(ctx));
-        const remapped = self.backing_allocator.rawRemap(memory, alignment, new_len, return_address) orelse return null;
-        self.forgetReallocatedRange(@intFromPtr(remapped), new_len);
-        return remapped;
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
-        const self: *FreedAllocationTracker = @ptrCast(@alignCast(ctx));
-        self.rememberFreedRange(memory);
-        self.backing_allocator.rawFree(memory, alignment, return_address);
-    }
-
-    fn rememberFreedRange(self: *FreedAllocationTracker, memory: []u8) void {
-        if (memory.len == 0) return;
-        if (self.freed_range_count == self.freed_ranges.len) {
-            self.overflowed = true;
-            return;
-        }
-        self.freed_ranges[self.freed_range_count] = .{
-            .start = @intFromPtr(memory.ptr),
-            .len = memory.len,
-        };
-        self.freed_range_count += 1;
-    }
-
-    fn forgetReallocatedRange(self: *FreedAllocationTracker, start: usize, len: usize) void {
-        if (len == 0) return;
-        var index: usize = 0;
-        while (index < self.freed_range_count) {
-            const range = self.freed_ranges[index];
-            if (rangesOverlap(start, len, range.start, range.len)) {
-                self.freed_range_count -= 1;
-                self.freed_ranges[index] = self.freed_ranges[self.freed_range_count];
-            } else {
-                index += 1;
-            }
-        }
-    }
-
-    fn wasFreed(self: *const FreedAllocationTracker, bytes: []const u8) bool {
-        if (bytes.len == 0) return false;
-        const start = @intFromPtr(bytes.ptr);
-        for (self.freed_ranges[0..self.freed_range_count]) |range| {
-            if (rangeContains(range.start, range.len, start, bytes.len)) return true;
-        }
-        return false;
-    }
-
-    fn rangesOverlap(left_start: usize, left_len: usize, right_start: usize, right_len: usize) bool {
-        const left_end = left_start + left_len;
-        const right_end = right_start + right_len;
-        return left_start < right_end and right_start < left_end;
-    }
-
-    fn rangeContains(range_start: usize, range_len: usize, value_start: usize, value_len: usize) bool {
-        const range_end = range_start + range_len;
-        const value_end = value_start + value_len;
-        return range_start <= value_start and value_end <= range_end;
-    }
-};
-
-test "persistent cache: top-level eval stores result" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    const cache = PersistentCache.init(cache_dir);
-    const func = ir.Function{
-        .id = 0,
-        .name = "top_level_store",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .i64,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{
-                .{ .const_int = .{ .dest = 0, .value = 42 } },
-                .{ .ret = .{ .value = 0 } },
-            },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
-    };
-    const program = makeTestProgram(&.{func});
-    var interp = try Interpreter.init(alloc, &program);
-    defer interp.deinit();
-    interp.persistent_cache = cache;
-
-    const cache_key = try persistentCacheKeyForEvalTest(&interp, &func, &.{});
-    const result = try interp.evalFunction(0, &.{});
-    try testing.expectEqual(@as(i64, 42), result.int);
-
-    const cached_result = (try cache.load(alloc, cache_key)).?;
-    defer deinitCachedEvalResult(alloc, cached_result);
-    try testing.expectEqual(@as(i64, 42), cached_result.value.int);
-    try testing.expectEqual(@as(usize, 0), cached_result.dependencies.len);
-    try testing.expect(cached_result.result_hash != 0);
-}
-
-test "persistent cache: hit memoizes owned value independent of loaded result" {
-    var tracker = FreedAllocationTracker.init(testing.allocator);
-    const alloc = tracker.allocator();
-
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(cache_dir);
-    const cache = PersistentCache.init(cache_dir);
-    const func = ir.Function{
-        .id = 0,
-        .name = "persistent_hit_lifetime",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
+        .arity = 2,
+        .params = &.{ .{ .name = "first", .type_expr = .any }, .{ .name = "second", .type_expr = .any } },
         .return_type = .any,
         .body = &.{ir.Block{
             .label = 0,
             .instructions = &.{
-                .{ .const_string = .{ .dest = 0, .value = "body-result" } },
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
                 .{ .ret = .{ .value = 0 } },
             },
         }},
@@ -13505,160 +11198,111 @@ test "persistent cache: hit memoizes owned value independent of loaded result" {
         .captures = &.{},
         .local_count = 1,
     };
-    const program = makeTestProgram(&.{func});
-    var interp = try Interpreter.init(alloc, &program);
-    defer interp.deinit();
-    interp.persistent_cache = cache;
-
-    const cache_key = try persistentCacheKeyForEvalTest(&interp, &func, &.{});
-    const cached_fields = [_]ConstValue.ConstFieldValue{
-        .{ .name = "label", .value = .{ .string = "cached-result" } },
-        .{ .name = "state", .value = .{ .atom = "ready" } },
-    };
-    const cached_result = CtEvalResult{
-        .value = .{ .struct_val = .{
-            .type_name = "CachedPersistentValue",
-            .fields = &cached_fields,
-        } },
-        .dependencies = &.{},
-        .result_hash = 0xfeed_beef,
-    };
-    try cache.store(alloc, cache_key, cached_result);
-
-    const result = try interp.evalFunction(0, &.{});
-    try testing.expect(result == .struct_val);
-    try testing.expectEqualStrings("CachedPersistentValue", result.struct_val.type_name);
-    try testing.expectEqualStrings("label", result.struct_val.fields[0].name);
-    try testing.expectEqualStrings("cached-result", result.struct_val.fields[0].value.string);
-    try testing.expectEqualStrings("state", result.struct_val.fields[1].name);
-    try testing.expectEqualStrings("ready", result.struct_val.fields[1].value.atom);
-
-    try testing.expectEqual(@as(u32, 1), interp.memo_cache.count());
-    try testing.expect(!tracker.wasFreed(result.struct_val.type_name));
-    try testing.expect(!tracker.wasFreed(result.struct_val.fields[0].name));
-    try testing.expect(!tracker.wasFreed(result.struct_val.fields[0].value.string));
-    try testing.expect(!tracker.wasFreed(result.struct_val.fields[1].name));
-    try testing.expect(!tracker.wasFreed(result.struct_val.fields[1].value.atom));
-    try testing.expect(!tracker.overflowed);
-}
-
-test "persistent cache: nested eval does not store nested result" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    const cache = PersistentCache.init(cache_dir);
-    const inner = ir.Function{
-        .id = 0,
-        .name = "nested_store_inner",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .i64,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{
-                .{ .const_int = .{ .dest = 0, .value = 7 } },
-                .{ .ret = .{ .value = 0 } },
-            },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
-    };
-    const outer = ir.Function{
-        .id = 1,
-        .name = "nested_store_outer",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .i64,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{
-                .{ .call_direct = .{ .dest = 0, .function = 0, .args = &.{}, .arg_modes = &.{} } },
-                .{ .ret = .{ .value = 0 } },
-            },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
-    };
-    const functions = [_]ir.Function{ inner, outer };
+    const functions = [_]ir.Function{first_argument};
     const program = makeTestProgram(&functions);
-    var interp = try Interpreter.init(alloc, &program);
+    var interp = try Interpreter.init(testing.allocator, &program);
     defer interp.deinit();
-    interp.persistent_cache = cache;
 
-    const outer_cache_key = try persistentCacheKeyForEvalTest(&interp, &outer, &.{});
-    const inner_cache_key = try persistentCacheKeyForEvalTest(&interp, &inner, &.{});
-    const result = try interp.evalFunction(1, &.{});
-    try testing.expectEqual(@as(i64, 7), result.int);
-
-    const cached_outer = (try cache.load(alloc, outer_cache_key)).?;
-    defer deinitCachedEvalResult(alloc, cached_outer);
-    try testing.expectEqual(@as(i64, 7), cached_outer.value.int);
-    try testing.expect(try cache.load(alloc, inner_cache_key) == null);
+    const one = CtValue{ .int = 1 };
+    const two = CtValue{ .int = 2 };
+    const no_items = CtValue{ .list = .{ .alloc_id = 0, .elems = &.{} } };
+    const one_item = CtValue{ .list = .{ .alloc_id = 0, .elems = &.{one} } };
+    const no_parts = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &.{} } };
+    const one_part = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &.{one} } };
+    const no_entries = CtValue{ .map = .{ .alloc_id = 0, .entries = &.{} } };
+    const one_entry = CtValue{ .map = .{ .alloc_id = 0, .entries = &.{.{ .key = two, .value = one }} } };
+    const captured_nothing = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 0, .captures = &.{} } };
+    const captured_one = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 0, .captures = &.{one} } };
+    const none = CtValue{ .optional = .{ .value = null } };
+    const no_fields = CtValue{ .struct_val = .{ .alloc_id = 0, .type_name = "S", .fields = &.{} } };
+    const one_field = CtValue{ .struct_val = .{ .alloc_id = 0, .type_name = "S", .fields = &.{.{ .name = "b", .value = one }} } };
+    const string_tag = [_]u8{@intFromEnum(std.meta.Tag(CtValue).string)};
+    const atom_tag = [_]u8{@intFromEnum(std.meta.Tag(CtValue).atom)};
+    const Calls = [2][2]CtValue;
+    var wrong_results: usize = 0;
+    for ([_]Calls{
+        .{
+            .{ .{ .list = .{ .alloc_id = 0, .elems = &.{no_items} } }, .{ .list = .{ .alloc_id = 0, .elems = &.{one_item} } } },
+            .{ no_items, .{ .list = .{ .alloc_id = 0, .elems = &.{ no_items, one_item } } } },
+        },
+        .{
+            .{ .{ .tuple = .{ .alloc_id = 0, .elems = &.{ one, one_part } } }, no_parts },
+            .{ one_part, .{ .tuple = .{ .alloc_id = 0, .elems = &.{ one, no_parts } } } },
+        },
+        .{
+            .{ .{ .map = .{ .alloc_id = 0, .entries = &.{.{ .key = one, .value = one_entry }} } }, no_entries },
+            .{ .{ .map = .{ .alloc_id = 0, .entries = &.{ .{ .key = one, .value = no_entries }, .{ .key = two, .value = one } } } }, no_entries },
+        },
+        .{
+            .{ .{ .optional = .{ .value = &none } }, one },
+            .{ none, .{ .optional = .{ .value = &one } } },
+        },
+        .{
+            .{ .{ .string = "a" ++ string_tag ++ "b" }, .{ .string = "c" } },
+            .{ .{ .string = "a" }, .{ .string = "b" ++ string_tag ++ "c" } },
+        },
+        .{
+            .{ .{ .atom = "a" ++ atom_tag ++ "b" }, .{ .atom = "c" } },
+            .{ .{ .atom = "a" }, .{ .atom = "b" ++ atom_tag ++ "c" } },
+        },
+        .{
+            .{ .{ .enum_val = .{ .type_name = "Color", .variant = "DarkRed" } }, one },
+            .{ .{ .enum_val = .{ .type_name = "ColorDark", .variant = "Red" } }, one },
+        },
+        .{
+            .{ .{ .struct_val = .{ .alloc_id = 0, .type_name = "S", .fields = &.{ .{ .name = "a", .value = no_fields }, .{ .name = "b", .value = one } } } }, one },
+            .{ .{ .struct_val = .{ .alloc_id = 0, .type_name = "S", .fields = &.{.{ .name = "a", .value = one_field }} } }, one },
+        },
+    }) |calls| {
+        for (calls) |arguments| {
+            const result = try interp.evalFunction(0, &arguments);
+            if (!try result.eql(arguments[0])) wrong_results += 1;
+        }
+    }
+    // A closure is equal to nothing, so here its captures have to tell.
+    const captured_closure = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 0, .captures = &.{captured_nothing} } };
+    const another_closure = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 1, .captures = &.{} } };
+    for ([_][2]CtValue{ .{ captured_closure, one }, .{ captured_nothing, captured_one }, .{ another_closure, captured_one } }) |arguments| {
+        const result = try interp.evalFunction(0, &arguments);
+        const expected = arguments[0].closure;
+        if (result.closure.captures.len != expected.captures.len or result.closure.function_id != expected.function_id) wrong_results += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), wrong_results);
 }
 
-test "persistent cache: top-level store failure propagates from evalFunction" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const func = ir.Function{
-        .id = 0,
-        .name = "top_level_store_failure",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .i64,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{
-                .{ .const_int = .{ .dest = 0, .value = 99 } },
-                .{ .ret = .{ .value = 0 } },
-            },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
+test "the hash of a manifest's result holds where each of its parts ends" {
+    var hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer hashes.deinit(testing.allocator);
+    const string_tag = [_]u8{@intFromEnum(std.meta.Tag(ConstValue).string)};
+    const atom_tag = [_]u8{@intFromEnum(std.meta.Tag(ConstValue).atom)};
+    const values = [_]ConstValue{
+        .{ .string = "ab" },
+        .{ .atom = "ab" },
+        .{ .list = &.{.{ .string = "ab" }} },
+        .{ .list = &.{ .{ .string = "a" }, .{ .string = "b" } } },
+        .{ .tuple = &.{ .{ .string = "a" }, .{ .string = "b" } } },
+        .{ .list = &.{ .{ .list = &.{.{ .string = "a" }} }, .{ .string = "b" } } },
+        .{ .list = &.{.{ .list = &.{ .{ .string = "a" }, .{ .string = "b" } } }} },
+        .{ .tuple = &.{ .{ .tuple = &.{.{ .string = "a" }} }, .{ .string = "b" } } },
+        .{ .tuple = &.{.{ .tuple = &.{ .{ .string = "a" }, .{ .string = "b" } } }} },
+        .{ .map = &.{ .{ .key = .{ .string = "a" }, .value = .{ .map = &.{} } }, .{ .key = .{ .string = "b" }, .value = .nil } } },
+        .{ .map = &.{.{ .key = .{ .string = "a" }, .value = .{ .map = &.{.{ .key = .{ .string = "b" }, .value = .nil }} } }} },
+        .{ .struct_val = .{ .type_name = "S", .fields = &.{ .{ .name = "a", .value = .{ .struct_val = .{ .type_name = "S", .fields = &.{} } } }, .{ .name = "b", .value = .nil } } } },
+        .{ .struct_val = .{ .type_name = "S", .fields = &.{.{ .name = "a", .value = .{ .struct_val = .{ .type_name = "S", .fields = &.{.{ .name = "b", .value = .nil }} } } }} } },
+        .{ .list = &.{ .{ .string = "a" ++ string_tag ++ "b" }, .{ .string = "c" } } },
+        .{ .list = &.{ .{ .string = "a" }, .{ .string = "b" ++ string_tag ++ "c" } } },
+        .{ .list = &.{ .{ .atom = "a" ++ atom_tag ++ "b" }, .{ .atom = "c" } } },
+        .{ .list = &.{ .{ .atom = "a" }, .{ .atom = "b" ++ atom_tag ++ "c" } } },
+        .{ .map = &.{.{ .key = .{ .string = "a" }, .value = .{ .string = "b" } }} },
+        .{ .struct_val = .{ .type_name = "a", .fields = &.{.{ .name = "b", .value = .nil }} } },
+        .{ .struct_val = .{ .type_name = "a", .fields = &.{.{ .name = "", .value = .{ .string = "b" } }} } },
+        .{ .list = &.{} },
+        .{ .string = "" },
+        .nil,
+        .void,
     };
-    const program = makeTestProgram(&.{func});
-    var interp = try Interpreter.init(alloc, &program);
-    defer interp.deinit();
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    const cache_dir = try std.fs.path.join(alloc, &.{ tmp_path, "ctfe-cache" });
-    const cache = PersistentCache.init(cache_dir);
-    interp.persistent_cache = cache;
-
-    const stale_dependency = CtDependency{ .file = .{ .path = "ctfe-store-failure-missing-dependency", .content_digest = @splat(0) } };
-    const stale_result = CtEvalResult{
-        .value = .{ .int = 1 },
-        .dependencies = &.{stale_dependency},
-        .result_hash = 1,
-    };
-    const cache_key = try persistentCacheKeyForEvalTest(&interp, &func, &.{});
-    try cache.store(alloc, cache_key, stale_result);
-    try std.Io.Dir.cwd().setFilePermissions(std.Options.debug_io, cache_dir, std.Io.File.Permissions.fromMode(0o555), .{});
-    defer std.Io.Dir.cwd().setFilePermissions(std.Options.debug_io, cache_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
-
-    try testing.expectError(error.CtfeFailure, interp.evalFunction(0, &.{}));
-    try testing.expectEqual(@as(usize, 1), interp.errors.items.len);
-    try testing.expectEqual(CtfeErrorKind.host_io_failure, interp.errors.items[0].kind);
-    try testing.expect(std.mem.indexOf(u8, interp.errors.items[0].message, "persistent CTFE cache store host I/O failed") != null);
-
-    const preserved_result = (try cache.load(alloc, cache_key)).?;
-    defer deinitCachedEvalResult(alloc, preserved_result);
-    try testing.expectEqual(@as(i64, 1), preserved_result.value.int);
-    try testing.expectEqual(@as(u64, 1), preserved_result.result_hash);
+    for (values) |value| try hashes.put(testing.allocator, try Interpreter.hashConstValue(testing.allocator, value), {});
+    try testing.expectEqual(values.len, hashes.count());
 }
 
 test "capability enforcement: File.read without read_file" {
@@ -13731,7 +11375,7 @@ test "capability enforcement: System.get_env without read_env" {
     try testing.expectEqual(CtfeErrorKind.capability_violation, interp.errors.items[0].kind);
 }
 
-test "dependency tracking: env read records dependency" {
+test "a build depends on the variable that an evaluation reads" {
     var arena = testArena();
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -13761,12 +11405,12 @@ test "dependency tracking: env read records dependency" {
     interp.capabilities = CapabilitySet.build; // has read_env
 
     _ = try interp.evalFunction(0, &.{});
-    // Should have recorded an env_var dependency
-    try testing.expect(interp.dependencies.items.len > 0);
-    try testing.expect(interp.dependencies.items[0] == .env_var);
+    const variables = interp.inputs().compile_time.items;
+    try testing.expectEqual(@as(usize, 1), variables.len);
+    try testing.expectEqualStrings("CTFE_TEST_VAR", variables[0].env_var.name);
 }
 
-test "File.read returns nil and records dependency for missing file" {
+test "File.read returns nil for a missing file, and the build depends on that" {
     var arena = testArena();
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -13781,10 +11425,10 @@ test "File.read returns nil and records dependency for missing file" {
     const result = try interp.builtinFileRead(&.{.{ .string = missing_path }});
 
     try testing.expect(result == .nil);
-    try testing.expectEqual(@as(usize, 1), interp.dependencies.items.len);
-    try testing.expect(interp.dependencies.items[0] == .file);
-    try testing.expectEqualStrings(missing_path, interp.dependencies.items[0].file.path);
-    try testing.expectEqual(null, interp.dependencies.items[0].file.content_digest);
+    const files = interp.inputs().compile_time.items;
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqualStrings(missing_path, files[0].file.path);
+    try testing.expectEqual(null, files[0].file.content_digest);
 }
 
 test "File.read is given what the build has read" {
@@ -13809,59 +11453,7 @@ test "File.read is given what the build has read" {
     try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "note.txt", .data = "new" });
     const content = try interp.builtinFileRead(&.{.{ .string = path }});
     try testing.expectEqualStrings("old", content.string);
-    try testing.expectEqualDeep((try reader.fileDependency(path)).?, interp.dependencies.items[0]);
-    try testing.expectEqualDeep(interp.dependencies.items, reader.compile_time.items);
-}
-
-test "a result from the persistent cache brings along what it depends on" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(testing.io, ".", alloc);
-    const note_path = try std.fs.path.join(alloc, &.{ tmp_path, "note.txt" });
-    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "note.txt", .data = "text" });
-
-    const func = ir.Function{
-        .id = 0,
-        .name = "read_note",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .string,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{
-                .{ .const_string = .{ .dest = 0, .value = note_path } },
-                .{ .call_builtin = .{ .dest = 1, .name = "File.read", .args = &.{0}, .arg_modes = &.{.share} } },
-                .{ .ret = .{ .value = 1 } },
-            },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 2,
-    };
-    const program = makeTestProgram(&.{func});
-    const cache_dir = try std.fs.path.join(alloc, &.{ tmp_path, "ctfe" });
-    try std.Io.Dir.cwd().createDirPath(testing.io, cache_dir);
-
-    for ([_][]const u8{ "evaluated", "from the cache" }) |origin| {
-        errdefer std.debug.print("the result was {s}\n", .{origin});
-        var reader: build_inputs.Reader = .initUnkept(testing.allocator, testing.io);
-        defer reader.deinit();
-        var interp = try Interpreter.init(alloc, &program);
-        defer interp.deinit();
-        interp.persistent_cache = PersistentCache.init(cache_dir);
-        interp.build_reader = &reader;
-
-        const result = try interp.evalAndExport(0, &.{}, CapabilitySet.build);
-        try testing.expectEqualStrings("text", result.value.string);
-        for ([_][]const CtDependency{ result.dependencies, reader.compile_time.items, reader.dependencies.items }) |dependencies| {
-            try testing.expectEqual(@as(usize, 1), dependencies.len);
-            try testing.expectEqualStrings(note_path, dependencies[0].file.path);
-        }
-    }
+    try testing.expectEqualDeep(reader.dependencies.items, reader.compile_time.items);
 }
 
 test "File.read propagates read allocation OOM" {
@@ -13882,7 +11474,6 @@ test "File.read propagates read allocation OOM" {
 
     try testing.expectError(error.OutOfMemory, interp.builtinFileRead(&.{.{ .string = "src/ctfe.zig" }}));
     try testing.expect(failing_allocator.has_induced_failure);
-    try testing.expectEqual(@as(usize, 0), interp.dependencies.items.len);
 }
 
 test "P4J2: Prim.glob propagates collection OutOfMemory" {
@@ -13903,7 +11494,6 @@ test "P4J2: Prim.glob propagates collection OutOfMemory" {
 
     try testing.expectError(error.OutOfMemory, interp.builtinPrimitiveGlob(&.{.{ .string = "src/ctfe.zig" }}));
     try testing.expect(failing_allocator.has_induced_failure);
-    try testing.expectEqual(@as(usize, 0), interp.dependencies.items.len);
 }
 
 test "P4J2: Prim.glob reports filesystem failures as host IO failure" {
@@ -13929,10 +11519,9 @@ test "P4J2: Prim.glob reports filesystem failures as host IO failure" {
     try testing.expectError(error.CtfeFailure, interp.builtinPrimitiveGlob(&.{.{ .string = loop_path }}));
     try testing.expectEqual(@as(usize, 1), interp.errors.items.len);
     try testing.expectEqual(CtfeErrorKind.host_io_failure, interp.errors.items[0].kind);
-    try testing.expectEqual(@as(usize, 0), interp.dependencies.items.len);
 }
 
-test "dependency tracking propagates append OOM" {
+test "System.get_env propagates OOM while the build records the variable" {
     var arena = testArena();
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -13947,13 +11536,12 @@ test "dependency tracking propagates append OOM" {
     if (env.getenvRuntime(env_name) != null) return error.SkipZigTest;
 
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const original_allocator = interp.allocator;
-    interp.allocator = failing_allocator.allocator();
-    defer interp.allocator = original_allocator;
+    var reader: build_inputs.Reader = .initUnkept(failing_allocator.allocator(), testing.io);
+    defer reader.deinit();
+    interp.build_reader = &reader;
 
     try testing.expectError(error.OutOfMemory, interp.builtinGetEnv(&.{.{ .string = env_name }}));
     try testing.expect(failing_allocator.has_induced_failure);
-    try testing.expectEqual(@as(usize, 0), interp.dependencies.items.len);
 }
 
 test "ownership: use after move fails" {
@@ -14304,14 +11892,12 @@ fn exerciseEvalAndExportAggregateArgAllocationFailures(
         &.{ .{ .string = env_name }, aggregate_arg },
         CapabilitySet.build,
     );
-    defer deinitCachedEvalResult(allocator, result);
+    defer result.deinit(allocator);
 
     try testing.expect(result.value == .tuple);
     try testing.expectEqual(@as(usize, 2), result.value.tuple.len);
     try testing.expectEqual(@as(i64, 41), result.value.tuple[0].int);
     try testing.expect(result.value.tuple[1] == .list);
-    try testing.expectEqual(@as(usize, 1), result.dependencies.len);
-    try testing.expect(result.dependencies[0] == .env_var);
 }
 
 test "evalAndExport frees imported aggregate args on allocation failure" {
@@ -14365,41 +11951,6 @@ test "evalAndExport returns CtEvalResult" {
     const result = try interp.evalAndExport(0, &.{.{ .int = 99 }}, CapabilitySet.pure_only);
     try testing.expectEqual(@as(i64, 99), result.value.int);
     try testing.expect(result.result_hash != 0);
-}
-
-test "evalAndExport copies dependency slice out of interpreter storage" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const func = ir.Function{
-        .id = 0,
-        .name = "export_dep_fn",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .string,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{
-                .{ .const_string = .{ .dest = 0, .value = "CTFE_TEST_VAR" } },
-                .{ .call_builtin = .{ .dest = 1, .name = ":zig.get_env", .args = &.{0}, .arg_modes = &.{.share} } },
-                .{ .ret = .{ .value = 1 } },
-            },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 2,
-    };
-    const functions = [_]ir.Function{func};
-    const program = makeTestProgram(&functions);
-    var interp = try Interpreter.init(alloc, &program);
-    defer interp.deinit();
-
-    const result = try interp.evalAndExport(0, &.{}, CapabilitySet.build);
-    try testing.expect(result.dependencies.len > 0);
-    try testing.expect(result.dependencies[0] == .env_var);
-    try testing.expect(result.dependencies.ptr != interp.dependencies.items.ptr);
 }
 
 test "rich diagnostics: formatCtfeError" {
@@ -14457,229 +12008,6 @@ test "cloneCtfeErrors frees partial clones on allocation failure" {
         exerciseCloneCtfeErrorsAllocationFailures,
         .{},
     );
-}
-
-test "cache key includes explicit compile options hash" {
-    var build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer build_opts.deinit(testing.allocator);
-
-    const native_debug = hashEvaluationOptions(hashCompileOptions("native", "debug"), build_opts);
-    const wasm_debug = hashEvaluationOptions(hashCompileOptions("wasm32", "debug"), build_opts);
-
-    try testing.expect(native_debug != wasm_debug);
-}
-
-/// `PersistentCache.validateDependencies` for a build that has read nothing.
-fn validateDependenciesForTest(
-    alloc: std.mem.Allocator,
-    deps: []const CtDependency,
-    graph: ?*const scope.ScopeGraph,
-    interner: ?*const ast.StringInterner,
-) !bool {
-    var inputs: build_inputs.Reader = .initUnkept(alloc, testing.io);
-    defer inputs.deinit();
-    return PersistentCache.validateDependencies(alloc, &inputs, deps, graph, interner);
-}
-
-test "validateDependencies: no deps returns true" {
-    const alloc = testing.allocator;
-    try testing.expect(try validateDependenciesForTest(alloc, &.{}, null, null));
-}
-
-test "validateDependencies: env_var absent stays absent" {
-    const alloc = testing.allocator;
-    // A dependency on an env var that was absent — should validate if still absent
-    const deps = [_]CtDependency{
-        .{ .env_var = .{ .name = "CTFE_TEST_NONEXISTENT_VAR_12345", .value_hash = 0, .present = false } },
-    };
-    try testing.expect(try validateDependenciesForTest(alloc, &deps, null, null));
-}
-
-test "validateDependencies: file read OOM propagates" {
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(
-        error.OutOfMemory,
-        validateDependenciesForTest(failing_allocator.allocator(), &.{
-            .{ .file = .{ .path = "src/ctfe.zig", .content_digest = @splat(0) } },
-        }, null, null),
-    );
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "validateDependencies: a file has to be as the evaluation found it" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const dependency_path = try std.fs.path.join(alloc, &.{ tmp_path, "dependency.txt" });
-    defer alloc.free(dependency_path);
-
-    const present = [_]CtDependency{
-        .{ .file = .{ .path = dependency_path, .content_digest = build_inputs.contentDigest("current") } },
-    };
-    const absent = [_]CtDependency{
-        .{ .file = .{ .path = dependency_path, .content_digest = null } },
-    };
-    try testing.expect(!try validateDependenciesForTest(alloc, &present, null, null));
-    try testing.expect(try validateDependenciesForTest(alloc, &absent, null, null));
-
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "dependency.txt", .data = "current" });
-    try testing.expect(try validateDependenciesForTest(alloc, &present, null, null));
-    try testing.expect(!try validateDependenciesForTest(alloc, &absent, null, null));
-
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "dependency.txt", .data = "changed" });
-    try testing.expect(!try validateDependenciesForTest(alloc, &present, null, null));
-
-    try tmp_dir.dir.deleteFile(std.Options.debug_io, "dependency.txt");
-    try tmp_dir.dir.createDirPath(std.Options.debug_io, "dependency.txt");
-    try testing.expect(!try validateDependenciesForTest(alloc, &present, null, null));
-}
-
-test "validateDependencies: glob collection OOM propagates" {
-    const deps = [_]CtDependency{
-        .{ .glob = .{ .pattern = "build.zig", .result_hash = 0 } },
-    };
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(
-        error.OutOfMemory,
-        validateDependenciesForTest(failing_allocator.allocator(), &deps, null, null),
-    );
-    try testing.expect(failing_allocator.has_induced_failure);
-}
-
-test "validateDependencies: a pattern that nobody can look up any more does not hold" {
-    const alloc = testing.allocator;
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
-    defer alloc.free(tmp_path);
-    const pattern = try std.fs.path.join(alloc, &.{ tmp_path, "note.txt" });
-    defer alloc.free(pattern);
-
-    const deps = [_]CtDependency{.ofMatches(pattern, &.{pattern})};
-    try tmp_dir.dir.writeFile(std.Options.debug_io, .{ .sub_path = "note.txt", .data = "" });
-    try testing.expect(try validateDependenciesForTest(alloc, &deps, null, null));
-
-    try tmp_dir.dir.deleteFile(std.Options.debug_io, "note.txt");
-    try tmp_dir.dir.symLink(std.Options.debug_io, "note.txt", "note.txt", .{});
-    try testing.expect(!try validateDependenciesForTest(alloc, &deps, null, null));
-}
-
-test "validateDependencies: reflected_struct invalidates without graph" {
-    const alloc = testing.allocator;
-    const deps = [_]CtDependency{
-        .{ .reflected_struct = .{ .struct_name = "Test", .interface_hash = 0 } },
-    };
-    try testing.expect(!try validateDependenciesForTest(alloc, &deps, null, null));
-}
-
-test "validateDependencies: reflected_struct validates against matching graph" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var graph = try scope.ScopeGraph.init(alloc);
-    const mod_scope = try graph.createScope(0, .struct_scope);
-    var interner = ast.StringInterner.init(alloc);
-    const test_id = try interner.intern("Test");
-
-    const mod_decl = try alloc.create(ast.StructDecl);
-    mod_decl.* = .{
-        .meta = .{ .span = .{ .start = 0, .end = 0 } },
-        .name = .{ .parts = &.{test_id}, .span = .{ .start = 0, .end = 0 } },
-        .items = &.{},
-    };
-    try graph.structs.append(alloc, .{
-        .name = .{ .parts = &.{test_id}, .span = .{ .start = 0, .end = 0 } },
-        .scope_id = mod_scope,
-        .decl = mod_decl,
-    });
-
-    const iface_hash = try computeStructInterfaceHash(alloc, &graph, mod_scope, &interner, "Test");
-    const deps = [_]CtDependency{
-        .{ .reflected_struct = .{ .struct_name = "Test", .interface_hash = iface_hash } },
-    };
-    try testing.expect(try validateDependenciesForTest(alloc, &deps, &graph, &interner));
-}
-
-test "validateDependencies: reflected_struct invalidates on interface change" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var graph = try scope.ScopeGraph.init(alloc);
-    const mod_scope = try graph.createScope(0, .struct_scope);
-    var interner = ast.StringInterner.init(alloc);
-    const test_id = try interner.intern("Test");
-    const config_id = try interner.intern("config");
-
-    const mod_decl = try alloc.create(ast.StructDecl);
-    mod_decl.* = .{
-        .meta = .{ .span = .{ .start = 0, .end = 0 } },
-        .name = .{ .parts = &.{test_id}, .span = .{ .start = 0, .end = 0 } },
-        .items = &.{},
-    };
-    try graph.structs.append(alloc, .{
-        .name = .{ .parts = &.{test_id}, .span = .{ .start = 0, .end = 0 } },
-        .scope_id = mod_scope,
-        .decl = mod_decl,
-    });
-    graph.structs.items[0].attributes.append(alloc, .{
-        .name = config_id,
-        .computed_value = .{ .int = 1 },
-    }) catch {};
-
-    const iface_hash = try computeStructInterfaceHash(alloc, &graph, mod_scope, &interner, "Test");
-    const deps = [_]CtDependency{
-        .{ .reflected_struct = .{ .struct_name = "Test", .interface_hash = iface_hash } },
-    };
-
-    graph.structs.items[0].attributes.items[0].computed_value = .{ .int = 2 };
-    try testing.expect(!try validateDependenciesForTest(alloc, &deps, &graph, &interner));
-}
-
-test "validateDependencies: reflected_struct hash OOM propagates" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var graph = try scope.ScopeGraph.init(alloc);
-    const mod_scope = try graph.createScope(0, .struct_scope);
-    var interner = ast.StringInterner.init(alloc);
-    const test_id = try interner.intern("Test");
-    const attr_id = try interner.intern("large");
-
-    const mod_decl = try alloc.create(ast.StructDecl);
-    mod_decl.* = .{
-        .meta = .{ .span = .{ .start = 0, .end = 0 } },
-        .name = .{ .parts = &.{test_id}, .span = .{ .start = 0, .end = 0 } },
-        .items = &.{},
-    };
-    try graph.structs.append(alloc, .{
-        .name = .{ .parts = &.{test_id}, .span = .{ .start = 0, .end = 0 } },
-        .scope_id = mod_scope,
-        .decl = mod_decl,
-    });
-
-    const tuple_values = try alloc.alloc(ConstValue, VALUE_TRAVERSAL_INLINE_STACK_CAPACITY + 1);
-    for (tuple_values) |*value| {
-        value.* = .{ .int = 1 };
-    }
-    try graph.structs.items[0].attributes.append(alloc, .{
-        .name = attr_id,
-        .computed_value = .{ .tuple = tuple_values },
-    });
-
-    const deps = [_]CtDependency{
-        .{ .reflected_struct = .{ .struct_name = "Test", .interface_hash = 0 } },
-    };
-    var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(
-        error.OutOfMemory,
-        validateDependenciesForTest(failing_allocator.allocator(), &deps, &graph, &interner),
-    );
-    try testing.expect(failing_allocator.has_induced_failure);
 }
 
 test "builtin: string concat" {
@@ -14879,207 +12207,6 @@ test "builtin: println is no-op" {
 
     const result = try interp.evalFunction(0, &.{});
     try testing.expectEqualStrings("hello", result.string);
-}
-
-test "serialize/deserialize map round-trip" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const entries = [_]ConstValue.ConstMapEntry{
-        .{ .key = .{ .atom = "name" }, .value = .{ .string = "zap" } },
-        .{ .key = .{ .atom = "version" }, .value = .{ .int = 1 } },
-    };
-    const original = ConstValue{ .map = &entries };
-    const data = try serializeConstValue(alloc, original);
-    var pos: usize = 0;
-    const restored = try deserializeConstValue(alloc, data, &pos);
-    try testing.expect(restored == .map);
-    try testing.expectEqual(@as(usize, 2), restored.map.len);
-    try testing.expectEqualStrings("name", restored.map[0].key.atom);
-    try testing.expectEqualStrings("zap", restored.map[0].value.string);
-    try testing.expectEqualStrings("version", restored.map[1].key.atom);
-    try testing.expectEqual(@as(i64, 1), restored.map[1].value.int);
-}
-
-test "serialize/deserialize struct round-trip" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const fields = [_]ConstValue.ConstFieldValue{
-        .{ .name = "host", .value = .{ .string = "localhost" } },
-        .{ .name = "port", .value = .{ .int = 8080 } },
-        .{ .name = "debug", .value = .{ .bool_val = true } },
-    };
-    const original = ConstValue{ .struct_val = .{
-        .type_name = "Config",
-        .fields = &fields,
-    } };
-    const data = try serializeConstValue(alloc, original);
-    var pos: usize = 0;
-    const restored = try deserializeConstValue(alloc, data, &pos);
-    try testing.expect(restored == .struct_val);
-    try testing.expectEqualStrings("Config", restored.struct_val.type_name);
-    try testing.expectEqual(@as(usize, 3), restored.struct_val.fields.len);
-    try testing.expectEqualStrings("host", restored.struct_val.fields[0].name);
-    try testing.expectEqualStrings("localhost", restored.struct_val.fields[0].value.string);
-    try testing.expectEqualStrings("port", restored.struct_val.fields[1].name);
-    try testing.expectEqual(@as(i64, 8080), restored.struct_val.fields[1].value.int);
-    try testing.expectEqualStrings("debug", restored.struct_val.fields[2].name);
-    try testing.expect(restored.struct_val.fields[2].value.bool_val);
-}
-
-test "serialize/deserialize nested struct with list" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const paths = [_]ConstValue{ .{ .string = "lib/**/*.zap" }, .{ .string = "test/**/*.zap" } };
-    const fields = [_]ConstValue.ConstFieldValue{
-        .{ .name = "name", .value = .{ .string = "my_app" } },
-        .{ .name = "version", .value = .{ .string = "0.1.0" } },
-        .{ .name = "kind", .value = .{ .atom = "bin" } },
-        .{ .name = "paths", .value = .{ .list = &paths } },
-    };
-    const original = ConstValue{ .struct_val = .{
-        .type_name = "Zap_Manifest",
-        .fields = &fields,
-    } };
-    const data = try serializeConstValue(alloc, original);
-    var pos: usize = 0;
-    const restored = try deserializeConstValue(alloc, data, &pos);
-    try testing.expect(restored == .struct_val);
-    try testing.expectEqualStrings("Zap_Manifest", restored.struct_val.type_name);
-    try testing.expectEqual(@as(usize, 4), restored.struct_val.fields.len);
-    const restored_paths = restored.struct_val.fields[3].value;
-    try testing.expect(restored_paths == .list);
-    try testing.expectEqual(@as(usize, 2), restored_paths.list.len);
-    try testing.expectEqualStrings("lib/**/*.zap", restored_paths.list[0].string);
-    try testing.expectEqualStrings("test/**/*.zap", restored_paths.list[1].string);
-}
-
-test "serializeResult/deserializeResult struct round-trip" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const fields = [_]ConstValue.ConstFieldValue{
-        .{ .name = "name", .value = .{ .string = "my_app" } },
-        .{ .name = "port", .value = .{ .int = 3000 } },
-    };
-    const eval_result = CtEvalResult{
-        .value = .{ .struct_val = .{
-            .type_name = "AppConfig",
-            .fields = &fields,
-        } },
-        .dependencies = &.{},
-        .result_hash = 99999,
-    };
-    const data = try serializeResult(alloc, eval_result);
-    const restored = try deserializeResult(alloc, data);
-    try testing.expect(restored.value == .struct_val);
-    try testing.expectEqualStrings("AppConfig", restored.value.struct_val.type_name);
-    try testing.expectEqual(@as(usize, 2), restored.value.struct_val.fields.len);
-    try testing.expectEqualStrings("my_app", restored.value.struct_val.fields[0].value.string);
-    try testing.expectEqual(@as(i64, 3000), restored.value.struct_val.fields[1].value.int);
-    try testing.expectEqual(@as(u64, 99999), restored.result_hash);
-}
-
-test "dependency serialization: file dep round-trip" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const deps = [_]CtDependency{
-        .{ .file = .{ .path = "lib/config.zap", .content_digest = @splat(0xDE) } },
-    };
-    const eval_result = CtEvalResult{
-        .value = .{ .int = 42 },
-        .dependencies = &deps,
-        .result_hash = 100,
-    };
-    const data = try serializeResult(alloc, eval_result);
-    const restored = try deserializeResult(alloc, data);
-    try testing.expectEqual(@as(usize, 1), restored.dependencies.len);
-    try testing.expect(restored.dependencies[0] == .file);
-    try testing.expectEqualStrings("lib/config.zap", restored.dependencies[0].file.path);
-    try testing.expectEqual(deps[0].file.content_digest, restored.dependencies[0].file.content_digest);
-}
-
-test "dependency serialization: env_var dep round-trip" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const deps = [_]CtDependency{
-        .{ .env_var = .{ .name = "DATABASE_URL", .value_hash = 0x12345678, .present = true } },
-    };
-    const eval_result = CtEvalResult{
-        .value = .nil,
-        .dependencies = &deps,
-        .result_hash = 0,
-    };
-    const data = try serializeResult(alloc, eval_result);
-    const restored = try deserializeResult(alloc, data);
-    try testing.expectEqual(@as(usize, 1), restored.dependencies.len);
-    try testing.expect(restored.dependencies[0] == .env_var);
-    try testing.expectEqualStrings("DATABASE_URL", restored.dependencies[0].env_var.name);
-    try testing.expectEqual(@as(u64, 0x12345678), restored.dependencies[0].env_var.value_hash);
-    try testing.expect(restored.dependencies[0].env_var.present);
-}
-
-test "dependency serialization: reflected_struct dep round-trip" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const deps = [_]CtDependency{
-        .{ .reflected_struct = .{ .struct_name = "Config", .interface_hash = 0xABCD } },
-    };
-    const eval_result = CtEvalResult{
-        .value = .{ .bool_val = true },
-        .dependencies = &deps,
-        .result_hash = 1,
-    };
-    const data = try serializeResult(alloc, eval_result);
-    const restored = try deserializeResult(alloc, data);
-    try testing.expectEqual(@as(usize, 1), restored.dependencies.len);
-    try testing.expect(restored.dependencies[0] == .reflected_struct);
-    try testing.expectEqualStrings("Config", restored.dependencies[0].reflected_struct.struct_name);
-    try testing.expectEqual(@as(u64, 0xABCD), restored.dependencies[0].reflected_struct.interface_hash);
-}
-
-test "dependency serialization: multiple mixed deps" {
-    var arena = testArena();
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const deps = [_]CtDependency{
-        .{ .file = .{ .path = "build.zap", .content_digest = @splat(111) } },
-        .{ .env_var = .{ .name = "MIX_ENV", .value_hash = 222, .present = false } },
-        .{ .reflected_struct = .{ .struct_name = "App.Config", .interface_hash = 333 } },
-    };
-    const eval_result = CtEvalResult{
-        .value = .{ .string = "ok" },
-        .dependencies = &deps,
-        .result_hash = 999,
-    };
-    const data = try serializeResult(alloc, eval_result);
-    const restored = try deserializeResult(alloc, data);
-    try testing.expectEqual(@as(usize, 3), restored.dependencies.len);
-    // file
-    try testing.expect(restored.dependencies[0] == .file);
-    try testing.expectEqualStrings("build.zap", restored.dependencies[0].file.path);
-    try testing.expectEqual(deps[0].file.content_digest, restored.dependencies[0].file.content_digest);
-    // env_var
-    try testing.expect(restored.dependencies[1] == .env_var);
-    try testing.expectEqualStrings("MIX_ENV", restored.dependencies[1].env_var.name);
-    try testing.expect(!restored.dependencies[1].env_var.present);
-    // reflected_struct
-    try testing.expect(restored.dependencies[2] == .reflected_struct);
-    try testing.expectEqualStrings("App.Config", restored.dependencies[2].reflected_struct.struct_name);
-    try testing.expectEqual(@as(u64, 333), restored.dependencies[2].reflected_struct.interface_hash);
 }
 
 test "builtin: get_build_opt returns value" {
@@ -19097,540 +16224,4 @@ test "P0-07 task 474 CTFE u65535 semantics are allocation free and memo stable" 
         maximum_width_semantics_ctfe_child_name,
         .{},
     );
-}
-
-const WideIntegerPersistentCacheKeys = struct {
-    dense: u64,
-    interior_difference: u64,
-};
-
-fn produceWideBinaryIntegerCacheEntriesForTest(
-    cache_dir: []const u8,
-    dense_source: []const u8,
-    interior_difference_source: []const u8,
-) !WideIntegerPersistentCacheKeys {
-    var producer_arena = testArena();
-    defer producer_arena.deinit();
-    const allocator = producer_arena.allocator();
-
-    const dense_value = try evaluateBinaryIntegerReadForTest(
-        allocator,
-        dense_source,
-        0,
-        0,
-        65535,
-        false,
-        .big,
-    );
-    const interior_difference_value = try evaluateBinaryIntegerReadForTest(
-        allocator,
-        interior_difference_source,
-        0,
-        0,
-        65535,
-        false,
-        .big,
-    );
-    try expectCtIntegerLessThan(interior_difference_value, dense_value);
-
-    const dense_argument = try exportValue(allocator, dense_value);
-    defer deinitConstValue(allocator, dense_argument);
-    const interior_difference_argument = try exportValue(
-        allocator,
-        interior_difference_value,
-    );
-    defer deinitConstValue(allocator, interior_difference_argument);
-
-    const functions = [_]ir.Function{wide_integer_identity_function};
-    const program = makeTestProgram(&functions);
-    var interpreter = try Interpreter.init(allocator, &program);
-    defer interpreter.deinit();
-    interpreter.persistent_cache = PersistentCache.init(cache_dir);
-
-    const cache_keys = WideIntegerPersistentCacheKeys{
-        .dense = try persistentCacheKeyForEvalTest(
-            &interpreter,
-            &functions[0],
-            &.{dense_value},
-        ),
-        .interior_difference = try persistentCacheKeyForEvalTest(
-            &interpreter,
-            &functions[0],
-            &.{interior_difference_value},
-        ),
-    };
-
-    const cold_dense = try interpreter.evalAndExport(
-        0,
-        &.{dense_argument},
-        CapabilitySet.pure_only,
-    );
-    defer cold_dense.deinit(allocator);
-    const cold_interior = try interpreter.evalAndExport(
-        0,
-        &.{interior_difference_argument},
-        CapabilitySet.pure_only,
-    );
-    defer cold_interior.deinit(allocator);
-    try testing.expectEqual(@as(usize, 2), interpreter.memo_cache.count());
-    try testing.expectEqual(
-        try Interpreter.hashConstValue(allocator, cold_dense.value),
-        cold_dense.result_hash,
-    );
-    try testing.expectEqual(
-        try Interpreter.hashConstValue(allocator, cold_interior.value),
-        cold_interior.result_hash,
-    );
-
-    interpreter.step_budget = 0;
-    const memoized_dense = try interpreter.evalAndExport(
-        0,
-        &.{dense_argument},
-        CapabilitySet.pure_only,
-    );
-    defer memoized_dense.deinit(allocator);
-    const memoized_interior = try interpreter.evalAndExport(
-        0,
-        &.{interior_difference_argument},
-        CapabilitySet.pure_only,
-    );
-    defer memoized_interior.deinit(allocator);
-    try testing.expectEqual(cold_dense.result_hash, memoized_dense.result_hash);
-    try testing.expectEqual(cold_interior.result_hash, memoized_interior.result_hash);
-
-    return cache_keys;
-}
-
-fn exerciseWideIntegerPersistentCacheForTest(
-    allocator: std.mem.Allocator,
-) !void {
-    var temporary_directory = testing.tmpDir(.{});
-    defer temporary_directory.cleanup();
-    const cache_dir = try temporary_directory.dir.realPathFileAlloc(
-        std.Options.debug_io,
-        ".",
-        allocator,
-    );
-    defer allocator.free(cache_dir);
-
-    const byte_count = (@as(usize, 65535) + 7) / 8;
-    const dense_source = try allocator.alloc(u8, byte_count);
-    defer allocator.free(dense_source);
-    @memset(dense_source, 0xFF);
-    dense_source[byte_count - 1] = 0xFE;
-    const interior_difference_source = try allocator.dupe(u8, dense_source);
-    defer allocator.free(interior_difference_source);
-    interior_difference_source[byte_count / 2] = 0xBF;
-
-    const cache_keys = try produceWideBinaryIntegerCacheEntriesForTest(
-        cache_dir,
-        dense_source,
-        interior_difference_source,
-    );
-
-    const cache = PersistentCache.init(cache_dir);
-    const loaded_dense = (try cache.load(allocator, cache_keys.dense)) orelse
-        return error.ExpectedCachedWideInteger;
-    defer loaded_dense.deinit(allocator);
-    const loaded_interior = (try cache.load(
-        allocator,
-        cache_keys.interior_difference,
-    )) orelse return error.ExpectedCachedWideInteger;
-    defer loaded_interior.deinit(allocator);
-    try testing.expectEqual(
-        try Interpreter.hashConstValue(allocator, loaded_dense.value),
-        loaded_dense.result_hash,
-    );
-    try testing.expectEqual(
-        try Interpreter.hashConstValue(allocator, loaded_interior.value),
-        loaded_interior.result_hash,
-    );
-
-    const imported_dense = try Interpreter.importConstValue(
-        allocator,
-        loaded_dense.value,
-    );
-    defer deinitOwnedCtValue(allocator, imported_dense);
-    const imported_interior = try Interpreter.importConstValue(
-        allocator,
-        loaded_interior.value,
-    );
-    defer deinitOwnedCtValue(allocator, imported_interior);
-    try expectCtIntegerLessThan(imported_interior, imported_dense);
-
-    const functions = [_]ir.Function{wide_integer_identity_function};
-    const program = makeTestProgram(&functions);
-    var warm_interpreter = try Interpreter.init(allocator, &program);
-    defer warm_interpreter.deinit();
-    warm_interpreter.persistent_cache = PersistentCache.init(cache_dir);
-    warm_interpreter.step_budget = 0;
-
-    const warm_dense = try warm_interpreter.evalAndExport(
-        0,
-        &.{loaded_dense.value},
-        CapabilitySet.pure_only,
-    );
-    defer warm_dense.deinit(allocator);
-    const warm_interior = try warm_interpreter.evalAndExport(
-        0,
-        &.{loaded_interior.value},
-        CapabilitySet.pure_only,
-    );
-    defer warm_interior.deinit(allocator);
-    try testing.expectEqual(@as(usize, 2), warm_interpreter.memo_cache.count());
-    try testing.expectEqual(loaded_dense.result_hash, warm_dense.result_hash);
-    try testing.expectEqual(loaded_interior.result_hash, warm_interior.result_hash);
-}
-
-const persistent_cache_ctfe_child_label =
-    "P0-07 task 474 CTFE wide persistent cache ownership exact child";
-const persistent_cache_ctfe_child_name = test_child_process.exactTestName(
-    @This(),
-    persistent_cache_ctfe_child_label,
-);
-
-test "P0-07 task 474 CTFE wide persistent cache ownership exact child" {
-    try test_child_process.requireExactChild(persistent_cache_ctfe_child_name);
-
-    var debug_allocator: CtfeChildDebugAllocator = .init;
-    defer deinitCtfeChildDebugAllocator(&debug_allocator);
-    try exerciseWideIntegerPersistentCacheForTest(debug_allocator.allocator());
-}
-
-test "P0-07 task 474 CTFE wide integers survive persistent cache ownership" {
-    try test_child_process.expectCompletedPass(
-        testing.allocator,
-        persistent_cache_ctfe_child_name,
-        .{},
-    );
-}
-
-fn hashOneInstruction(instr: ir.Instruction) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    hashInstruction(&hasher, instr);
-    return hasher.final();
-}
-
-test "P0-07 R4-F3 CTFE bin_read_int hash distinguishes offsets" {
-    const at_zero = ir.Instruction{ .bin_read_int = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 0 },
-        .bits = 16,
-        .signed = false,
-        .endianness = .big,
-    } };
-    const at_eight = ir.Instruction{ .bin_read_int = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 8 },
-        .bits = 16,
-        .signed = false,
-        .endianness = .big,
-    } };
-
-    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_eight));
-}
-
-test "P0-07 R4-F3 CTFE bin_read_int hash distinguishes identity fields and offset tags" {
-    const baseline = ir.Instruction{ .bin_read_int = .{
-        .dest = 10,
-        .source = 20,
-        .offset = .{ .static = 7 },
-        .bits = 129,
-        .signed = false,
-        .endianness = .big,
-        .bit_offset = 3,
-    } };
-    const different_dest = ir.Instruction{ .bin_read_int = .{
-        .dest = 11,
-        .source = 20,
-        .offset = .{ .static = 7 },
-        .bits = 129,
-        .signed = false,
-        .endianness = .big,
-        .bit_offset = 3,
-    } };
-    const different_source = ir.Instruction{ .bin_read_int = .{
-        .dest = 10,
-        .source = 21,
-        .offset = .{ .static = 7 },
-        .bits = 129,
-        .signed = false,
-        .endianness = .big,
-        .bit_offset = 3,
-    } };
-    const dynamic_offset = ir.Instruction{ .bin_read_int = .{
-        .dest = 10,
-        .source = 20,
-        .offset = .{ .dynamic = 7 },
-        .bits = 129,
-        .signed = false,
-        .endianness = .big,
-        .bit_offset = 3,
-    } };
-
-    const baseline_hash = hashOneInstruction(baseline);
-    try testing.expect(baseline_hash != hashOneInstruction(different_dest));
-    try testing.expect(baseline_hash != hashOneInstruction(different_source));
-    try testing.expect(baseline_hash != hashOneInstruction(dynamic_offset));
-}
-
-test "P0-07 R4-F3 CTFE bin_read_int hash distinguishes bit offsets" {
-    const bit_zero = ir.Instruction{ .bin_read_int = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 2 },
-        .bits = 4,
-        .signed = false,
-        .endianness = .big,
-        .bit_offset = 0,
-    } };
-    const bit_four = ir.Instruction{ .bin_read_int = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 2 },
-        .bits = 4,
-        .signed = false,
-        .endianness = .big,
-        .bit_offset = 4,
-    } };
-
-    try testing.expect(hashOneInstruction(bit_zero) != hashOneInstruction(bit_four));
-}
-
-test "P0-07 R4-F3 CTFE bin_read_float hash distinguishes offsets" {
-    const at_zero = ir.Instruction{ .bin_read_float = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 0 },
-        .bits = 64,
-        .endianness = .little,
-    } };
-    const at_eight = ir.Instruction{ .bin_read_float = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 8 },
-        .bits = 64,
-        .endianness = .little,
-    } };
-
-    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_eight));
-}
-
-test "P0-07 R4-F3 CTFE bin_slice hash distinguishes offsets" {
-    const at_zero = ir.Instruction{ .bin_slice = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 0 },
-        .length = .{ .static = 4 },
-    } };
-    const at_eight = ir.Instruction{ .bin_slice = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 8 },
-        .length = .{ .static = 4 },
-    } };
-
-    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_eight));
-}
-
-test "P0-07 R4-F3 CTFE bin_slice hash distinguishes length presence" {
-    const rest = ir.Instruction{ .bin_slice = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 3 },
-        .length = null,
-    } };
-    const empty = ir.Instruction{ .bin_slice = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 3 },
-        .length = .{ .static = 0 },
-    } };
-
-    try testing.expect(hashOneInstruction(rest) != hashOneInstruction(empty));
-}
-
-test "P0-07 R4-F3 CTFE bin_slice hash distinguishes length tags" {
-    const static_length = ir.Instruction{ .bin_slice = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 3 },
-        .length = .{ .static = 7 },
-    } };
-    const dynamic_length = ir.Instruction{ .bin_slice = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 3 },
-        .length = .{ .dynamic = 7 },
-    } };
-
-    try testing.expect(hashOneInstruction(static_length) != hashOneInstruction(dynamic_length));
-}
-
-test "P0-07 R4-F3 CTFE bin_read_utf8 hash distinguishes offsets" {
-    const at_zero = ir.Instruction{ .bin_read_utf8 = .{
-        .dest_valid = 0,
-        .dest_codepoint = 1,
-        .dest_len = 2,
-        .source = 3,
-        .offset = .{ .static = 0 },
-    } };
-    const at_four = ir.Instruction{ .bin_read_utf8 = .{
-        .dest_valid = 0,
-        .dest_codepoint = 1,
-        .dest_len = 2,
-        .source = 3,
-        .offset = .{ .static = 4 },
-    } };
-
-    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_four));
-}
-
-test "P0-07 R4-F3 CTFE bin_match_prefix hash distinguishes offsets" {
-    const at_zero = ir.Instruction{ .bin_match_prefix = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 0 },
-        .expected = "ok",
-    } };
-    const at_four = ir.Instruction{ .bin_match_prefix = .{
-        .dest = 0,
-        .source = 1,
-        .offset = .{ .static = 4 },
-        .expected = "ok",
-    } };
-
-    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_four));
-}
-
-test "P0-07 R4-F3 CTFE binary_op hash distinguishes result types" {
-    const integer_result = ir.Instruction{ .binary_op = .{
-        .dest = 0,
-        .op = .add,
-        .lhs = 1,
-        .rhs = 2,
-        .result_type = .i64,
-    } };
-    const boolean_result = ir.Instruction{ .binary_op = .{
-        .dest = 0,
-        .op = .add,
-        .lhs = 1,
-        .rhs = 2,
-        .result_type = .bool_type,
-    } };
-
-    try testing.expect(hashOneInstruction(integer_result) != hashOneInstruction(boolean_result));
-}
-
-test "P0-07 R4-F3 CTFE call_builtin hash distinguishes result types" {
-    const integer_result = ir.Instruction{ .call_builtin = .{
-        .dest = 0,
-        .name = "Runtime.value",
-        .args = &.{},
-        .arg_modes = &.{},
-        .result_type = .i64,
-    } };
-    const boolean_result = ir.Instruction{ .call_builtin = .{
-        .dest = 0,
-        .name = "Runtime.value",
-        .args = &.{},
-        .arg_modes = &.{},
-        .result_type = .bool_type,
-    } };
-
-    try testing.expect(hashOneInstruction(integer_result) != hashOneInstruction(boolean_result));
-}
-
-test "P0-07 R4-F3 CTFE call_builtin hash distinguishes runtime bridge origin" {
-    const user_dispatch = ir.Instruction{ .call_builtin = .{
-        .dest = 0,
-        .name = "Runtime.value",
-        .args = &.{},
-        .arg_modes = &.{},
-        .result_type = .i64,
-    } };
-    const runtime_bridge = ir.Instruction{ .call_builtin = .{
-        .dest = 0,
-        .name = "Runtime.value",
-        .args = &.{},
-        .arg_modes = &.{},
-        .result_type = .i64,
-        .runtime_bridge = true,
-    } };
-
-    try testing.expect(hashOneInstruction(user_dispatch) != hashOneInstruction(runtime_bridge));
-}
-
-// GAP-P1-06: two `union_switch` instructions that differ ONLY in their
-// catch-all `_` prong (`else_instrs`) must hash to distinct values, or a
-// CTFE memoization cache keyed on this hash returns the wrong cached
-// comptime result. Pre-fix `hashInstruction` omitted the else prong
-// entirely, so these collided.
-test "GAP-P1-06: union_switch hash distinguishes else_instrs" {
-    const shared_case = [_]ir.UnionCase{.{
-        .variant_name = "SomeVariant",
-        .field_bindings = &.{},
-        .body_instrs = &.{ .{ .const_int = .{ .dest = 5, .value = 1 } }, .{ .case_break = .{ .value = 5 } } },
-    }};
-
-    const else_a = [_]ir.Instruction{ .{ .const_int = .{ .dest = 6, .value = 100 } }, .{ .case_break = .{ .value = 6 } } };
-    const else_b = [_]ir.Instruction{ .{ .const_int = .{ .dest = 6, .value = 200 } }, .{ .case_break = .{ .value = 6 } } };
-
-    const switch_a = ir.Instruction{ .union_switch = .{
-        .dest = 0,
-        .scrutinee = 1,
-        .cases = &shared_case,
-        .else_instrs = &else_a,
-        .has_else = true,
-    } };
-    const switch_b = ir.Instruction{ .union_switch = .{
-        .dest = 0,
-        .scrutinee = 1,
-        .cases = &shared_case,
-        .else_instrs = &else_b,
-        .has_else = true,
-    } };
-
-    try testing.expect(hashOneInstruction(switch_a) != hashOneInstruction(switch_b));
-
-    // A union_switch with no catch-all must also differ from one that has
-    // one, even when the explicit cases are identical.
-    const switch_no_else = ir.Instruction{ .union_switch = .{
-        .dest = 0,
-        .scrutinee = 1,
-        .cases = &shared_case,
-    } };
-    try testing.expect(hashOneInstruction(switch_a) != hashOneInstruction(switch_no_else));
-}
-
-// GAP-P1-06 (try-body coverage): two `try_call_named` instructions that
-// differ ONLY in their handler/success continuation bodies must hash to
-// distinct values. Pre-fix `hashInstruction` hashed only the call shape
-// (dest/name/args/modes), so differing bodies collided.
-test "GAP-P1-06: try_call_named hash distinguishes handler/success bodies" {
-    const handler_a = [_]ir.Instruction{.{ .const_int = .{ .dest = 2, .value = 1 } }};
-    const handler_b = [_]ir.Instruction{.{ .const_int = .{ .dest = 2, .value = 9 } }};
-
-    const try_a = ir.Instruction{ .try_call_named = .{
-        .dest = 0,
-        .name = "step__try",
-        .args = &.{1},
-        .arg_modes = &.{.move},
-        .input_local = 1,
-        .handler_instrs = &handler_a,
-        .handler_result = 2,
-    } };
-    const try_b = ir.Instruction{ .try_call_named = .{
-        .dest = 0,
-        .name = "step__try",
-        .args = &.{1},
-        .arg_modes = &.{.move},
-        .input_local = 1,
-        .handler_instrs = &handler_b,
-        .handler_result = 2,
-    } };
-
-    try testing.expect(hashOneInstruction(try_a) != hashOneInstruction(try_b));
 }

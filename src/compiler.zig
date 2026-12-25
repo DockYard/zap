@@ -915,13 +915,10 @@ pub const CompileOptions = struct {
     /// Structs within the same level have no dependencies on each other
     /// and can be compiled in parallel. Populated by import-driven discovery.
     level_boundaries: ?[]const u32 = null,
-    /// Directory for persistent CTFE cache. When set, computed attribute
-    /// results are cached to disk and reused across builds.
-    cache_dir: ?[]const u8 = null,
-    /// Target name used when hashing CTFE cache keys.
+    /// The target that the program is compiled for, which is what `@target` and
+    /// `@available_on` are about. Null for this machine. The name of a
+    /// manifest's target is something else, and so are `script` and `test`.
     ctfe_target: ?[]const u8 = null,
-    /// Optimize mode used when hashing CTFE cache keys.
-    ctfe_optimize: ?[]const u8 = null,
     /// Reads for the compile-time code of the program, so that the build knows
     /// what the program depends on. Without one, nobody keeps that.
     build_reader: ?*build_inputs.Reader = null,
@@ -953,15 +950,6 @@ pub const CompileOptions = struct {
     /// silent miss. See `docs/memory-manager-abi.md` §10.5.
     spawn_manager_resolver: ?zap.monomorphize.SpawnManagerResolver = null,
 };
-
-fn ctfeCompileOptionsHash(options: CompileOptions) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    const base_hash = zap.ctfe.hashCompileOptions(options.ctfe_target orelse "", options.ctfe_optimize orelse "");
-    const frontend_policy_tag = options.frontend_optimize_mode.cacheTag();
-    hasher.update(std.mem.asBytes(&base_hash));
-    hasher.update(std.mem.asBytes(&frontend_policy_tag));
-    return hasher.final();
-}
 
 fn progressHeader(options: CompileOptions) void {
     if (!options.show_progress) return;
@@ -5532,8 +5520,6 @@ const Pipeline = struct {
         ir_program: *ir.Program,
         struct_order: ?[]const []const u8,
     ) CompileError!void {
-        const cache_dir = self.options.cache_dir;
-        const opts_hash = ctfeCompileOptionsHash(self.options);
         // NOTE: the `@available_on` target gate is applied EARLIER, directly
         // from the AST in `applyTargetCapabilityGate` (after collection, before
         // type-checking) — it must precede name resolution. This pass only
@@ -5545,8 +5531,6 @@ const Pipeline = struct {
                 &self.ctx.collector.graph,
                 self.ctx.interner,
                 order,
-                cache_dir,
-                opts_hash,
                 self.options.build_reader,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -5557,8 +5541,6 @@ const Pipeline = struct {
                 ir_program,
                 &self.ctx.collector.graph,
                 self.ctx.interner,
-                cache_dir,
-                opts_hash,
                 self.options.build_reader,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -5580,8 +5562,6 @@ const Pipeline = struct {
             &self.ctx.collector.graph,
             self.ctx.interner,
             mod_name,
-            self.options.cache_dir,
-            ctfeCompileOptionsHash(self.options),
             self.options.build_reader,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -12441,17 +12421,6 @@ test "frontend optimize policy cache tags are stable and mode-specific" {
     try testing.expect(FrontendOptimizeMode.debug.cacheTag() != FrontendOptimizeMode.release_safe.cacheTag());
     try testing.expect(FrontendOptimizeMode.release_safe.cacheTag() != FrontendOptimizeMode.release_fast.cacheTag());
     try testing.expect(FrontendOptimizeMode.release_fast.cacheTag() != FrontendOptimizeMode.release_small.cacheTag());
-}
-
-test "CTFE compile options hash includes frontend policy identity" {
-    const debug_hash = ctfeCompileOptionsHash(.{
-        .frontend_optimize_mode = .debug,
-    });
-    const release_hash = ctfeCompileOptionsHash(.{
-        .frontend_optimize_mode = .release_fast,
-    });
-
-    try testing.expect(debug_hash != release_hash);
 }
 
 test "incremental frontend invalidates cached state when policy identity changes" {

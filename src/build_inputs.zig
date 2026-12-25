@@ -93,9 +93,6 @@ pub const Change = enum {
     path_leads_elsewhere,
     /// Something is there, and nobody can look at it.
     unreadable,
-    /// What a program has seen of itself can only be compared while it is
-    /// compiled.
-    reflection_unavailable,
 };
 
 /// What it took to look at dependencies again.
@@ -136,14 +133,6 @@ pub const Dependency = union(enum) {
         pattern: []const u8,
         result_hash: u64,
     },
-    reflected_struct: struct {
-        struct_name: []const u8,
-        interface_hash: u64,
-    },
-    reflected_source: struct {
-        paths: []const []const u8,
-        graph_hash: u64,
-    },
 
     fn ofRealPath(path: []const u8, target: []const u8) Dependency {
         return .{ .real_path = .{ .path = path, .target_hash = std.hash.Wyhash.hash(0, target) } };
@@ -169,8 +158,6 @@ pub const Dependency = union(enum) {
             .real_path => |real| real.path,
             .env_var => |variable| variable.name,
             .glob => |matches| matches.pattern,
-            .reflected_struct => |reflected| reflected.struct_name,
-            .reflected_source => |reflected| if (reflected.paths.len > 0) reflected.paths[0] else "",
         };
     }
 
@@ -245,7 +232,6 @@ pub const Dependency = union(enum) {
                 defer glob.freeMatches(allocator, matches);
                 return if (hashNames(matches) == expected.result_hash) null else .glob_result_changed;
             },
-            .reflected_struct, .reflected_source => return .reflection_unavailable,
         }
     }
 
@@ -255,13 +241,6 @@ pub const Dependency = union(enum) {
         return switch (dependency) {
             .source_files => |source_files| source_files.extent == other.source_files.extent and
                 std.mem.eql(u8, source_files.path, other.source_files.path),
-            .reflected_source => |reflected| {
-                if (reflected.paths.len != other.reflected_source.paths.len) return false;
-                for (reflected.paths, other.reflected_source.paths) |path, other_path| {
-                    if (!std.mem.eql(u8, path, other_path)) return false;
-                }
-                return true;
-            },
             else => std.mem.eql(u8, dependency.subject(), other.subject()),
         };
     }
@@ -275,8 +254,6 @@ pub const Dependency = union(enum) {
             .env_var => |variable| variable.present == other.env_var.present and
                 variable.value_hash == other.env_var.value_hash,
             .glob => |matches| matches.result_hash == other.glob.result_hash,
-            .reflected_struct => |reflected| reflected.interface_hash == other.reflected_struct.interface_hash,
-            .reflected_source => |reflected| reflected.graph_hash == other.reflected_source.graph_hash,
         };
     }
 
@@ -289,32 +266,12 @@ pub const Dependency = union(enum) {
             .real_path => |*real| real.path = try allocator.dupe(u8, real.path),
             .env_var => |*variable| variable.name = try allocator.dupe(u8, variable.name),
             .glob => |*matches| matches.pattern = try allocator.dupe(u8, matches.pattern),
-            .reflected_struct => |*reflected| reflected.struct_name = try allocator.dupe(u8, reflected.struct_name),
-            .reflected_source => |*reflected| {
-                const paths = try allocator.alloc([]const u8, reflected.paths.len);
-                var path_count: usize = 0;
-                errdefer {
-                    for (paths[0..path_count]) |path| allocator.free(path);
-                    allocator.free(paths);
-                }
-                for (reflected.paths) |path| {
-                    paths[path_count] = try allocator.dupe(u8, path);
-                    path_count += 1;
-                }
-                reflected.paths = paths;
-            },
         }
         return clone;
     }
 
     pub fn deinitOwned(dependency: Dependency, allocator: std.mem.Allocator) void {
-        switch (dependency) {
-            .reflected_source => |reflected| {
-                for (reflected.paths) |path| allocator.free(path);
-                allocator.free(reflected.paths);
-            },
-            else => allocator.free(dependency.subject()),
-        }
+        allocator.free(dependency.subject());
     }
 
     const Tag = std.meta.Tag(Dependency);
@@ -354,15 +311,6 @@ pub const Dependency = union(enum) {
             .glob => |matches| {
                 try writeString(writer, matches.pattern);
                 try writer.writeInt(u64, matches.result_hash, .little);
-            },
-            .reflected_struct => |reflected| {
-                try writeString(writer, reflected.struct_name);
-                try writer.writeInt(u64, reflected.interface_hash, .little);
-            },
-            .reflected_source => |reflected| {
-                try writer.writeInt(u32, @intCast(reflected.paths.len), .little);
-                for (reflected.paths) |path| try writeString(writer, path);
-                try writer.writeInt(u64, reflected.graph_hash, .little);
             },
         }
     }
@@ -414,25 +362,6 @@ pub const Dependency = union(enum) {
                 const pattern = try takeString(allocator, reader);
                 errdefer allocator.free(pattern);
                 return .{ .glob = .{ .pattern = pattern, .result_hash = try takeInt(u64, reader) } };
-            },
-            .reflected_struct => {
-                const struct_name = try takeString(allocator, reader);
-                errdefer allocator.free(struct_name);
-                return .{ .reflected_struct = .{ .struct_name = struct_name, .interface_hash = try takeInt(u64, reader) } };
-            },
-            .reflected_source => {
-                var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-                errdefer {
-                    for (paths.items) |path| allocator.free(path);
-                    paths.deinit(allocator);
-                }
-                for (0..try takeInt(u32, reader)) |_| {
-                    const path = try takeString(allocator, reader);
-                    errdefer allocator.free(path);
-                    try paths.append(allocator, path);
-                }
-                const graph_hash = try takeInt(u64, reader);
-                return .{ .reflected_source = .{ .paths = try paths.toOwnedSlice(allocator), .graph_hash = graph_hash } };
             },
         }
     }
@@ -911,7 +840,7 @@ pub const Reader = struct {
     /// evaluation. If one of them does not, the build most likely needs the
     /// others for its own evaluation, and `ZigReport.findings` needs to have
     /// them read before that. One at which this build cannot look does not
-    /// hold (`Dependency.change`). Reflected ones are left to the caller.
+    /// hold (`Dependency.change`).
     pub fn takeOver(reader: *Reader, dependencies: []const Dependency) std.mem.Allocator.Error!bool {
         var all_hold = true;
         for (dependencies) |dependency| {
@@ -927,10 +856,9 @@ pub const Reader = struct {
     /// `takeOver` for the result of compile-time code.
     pub fn takeOverAtCompileTime(reader: *Reader, dependencies: []const Dependency) std.mem.Allocator.Error!bool {
         if (!try reader.takeOver(dependencies)) return false;
-        for (dependencies) |dependency| switch (dependency) {
-            .reflected_struct, .reflected_source => {},
-            else => try reader.recordAtCompileTime(try dependency.cloneOwned(reader.arena.allocator())),
-        };
+        for (dependencies) |dependency| {
+            try reader.recordAtCompileTime(try dependency.cloneOwned(reader.arena.allocator()));
+        }
         return true;
     }
 
@@ -952,7 +880,6 @@ pub const Reader = struct {
             },
             .env_var => |expected| return dependency.sameFinding(.ofVariable(expected.name, try reader.variable(expected.name))),
             .glob => |expected| return dependency.sameFinding(.ofMatches(expected.pattern, try reader.match(expected.pattern))),
-            .reflected_struct, .reflected_source => return true,
         }
     }
 
@@ -1157,21 +1084,23 @@ fn hashEntries(entries: []const Io.Dir.Entry) u64 {
     var hasher = std.hash.Wyhash.init(0);
     for (entries) |entry| {
         hasher.update(&.{@intFromEnum(entry.kind)});
-        hashName(&hasher, entry.name);
+        hashBytes(&hasher, entry.name);
     }
     return hasher.final();
 }
 
 fn hashNames(names: []const []const u8) u64 {
     var hasher = std.hash.Wyhash.init(0);
-    for (names) |name| hashName(&hasher, name);
+    for (names) |name| hashBytes(&hasher, name);
     return hasher.final();
 }
 
-fn hashName(hasher: *std.hash.Wyhash, name: []const u8) void {
-    const length: u64 = name.len;
+/// Adds `bytes` to a hash, and before them their number: without it, the hash
+/// would not hold where they end.
+pub fn hashBytes(hasher: *std.hash.Wyhash, bytes: []const u8) void {
+    const length: u64 = bytes.len;
     hasher.update(std.mem.asBytes(&length));
-    hasher.update(name);
+    hasher.update(bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -2065,8 +1994,6 @@ const dependencies_for_test = [_]Dependency{
     .{ .real_path = .{ .path = "deps/pool", .target_hash = 77 } },
     .{ .env_var = .{ .name = "PATH", .value_hash = 33, .present = true } },
     .{ .glob = .{ .pattern = "lib/**/*.zap", .result_hash = 44 } },
-    .{ .reflected_struct = .{ .struct_name = "App", .interface_hash = 55 } },
-    .{ .reflected_source = .{ .paths = &.{ "lib/a.zap", "lib/b.zap" }, .graph_hash = 66 } },
 };
 
 fn exerciseReadAndCloneAllocationFailures(allocator: std.mem.Allocator, bytes: []const u8) !void {

@@ -47,10 +47,9 @@ pub const TargetAtoms = struct {
     abi: []const u8,
 };
 
-/// True when `triple` is the native sentinel — i.e. no explicit
-/// `-Dtarget=` was passed. The frontend uses `"default"` (and historically
-/// `""`) and `null` for "build for the host"; all three resolve to the
-/// host triple's atoms.
+/// True when `triple` is the native sentinel: no target was requested (`null`
+/// or `""`), or the request says `native` or `default`. All of them resolve to
+/// the host triple's atoms.
 pub fn isNativeSentinel(triple: ?[]const u8) bool {
     const t = triple orelse return true;
     return t.len == 0 or std.mem.eql(u8, t, "default") or std.mem.eql(u8, t, "native");

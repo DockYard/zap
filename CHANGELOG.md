@@ -94,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   map changes in place because the compiler said that nothing else refers to it.
   If something does, the program stops and reports a compiler bug, instead of
   going on with a changed value. ReleaseFast and ReleaseSmall do not look. (#543)
+- zap no longer keeps evaluated functions in `.zap-cache/ctfe`. Nothing reads
+  or deletes that directory any more, so an old one can be deleted by hand.
 
 ### Fixed
 
