@@ -2775,6 +2775,28 @@ pub const ZirDriver = struct {
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
 
+    /// Calls the `drop` or `retain` helper of the vtables of `family_name` for
+    /// the box `local`. A function may be in no box there (`emitParams`), so the
+    /// runtime takes any value for it, and does nothing if it is in none.
+    fn emitBoxHelperCall(
+        self: *ZirDriver,
+        helper: enum { drop, retain },
+        family_name: []const u8,
+        local: ir.LocalId,
+    ) BuildError!void {
+        const box_ref = try self.refForLocal(local);
+        if (!ir.isFunctionBox(family_name)) {
+            const vtable_import = try self.emitProtocolVTableModuleImport(family_name);
+            _ = try self.emitCallRefOf(try self.emitFieldValOf(vtable_import, @tagName(helper)), &.{box_ref});
+            return;
+        }
+        const arc_runtime = try self.emitZapRuntimeField("ArcRuntime");
+        _ = switch (helper) {
+            .drop => try self.emitCallRefOf(try self.emitFieldValOf(arc_runtime, "releaseAny"), &.{ try self.emitAllocatorRef(), box_ref }),
+            .retain => try self.emitCallRefOf(try self.emitFieldValOf(arc_runtime, "retainAny"), &.{box_ref}),
+        };
+    }
+
     /// `dispatch_<method>(box, args...)` — one consumption-site helper
     /// per protocol method: recover the typed vtable and invoke the
     /// indirect slot with `box.data_ptr` as the implicit receiver.
@@ -5084,7 +5106,8 @@ pub const ZirDriver = struct {
         }
         for (func.params, self.param_refs.items) |param, *param_ref| {
             if (!self.takesFunctionInAnyForm(func, param)) continue;
-            param_ref.* = try self.emitCallRefOf(try self.emitZapRuntimeField("functionOrNil"), &.{param_ref.*});
+            const function_or_nil = try self.emitFieldValOf(try self.emitZapRuntimeField("Kernel"), "functionOrNil");
+            param_ref.* = try self.emitCallRefOf(function_or_nil, &.{param_ref.*});
         }
     }
 
@@ -10251,22 +10274,7 @@ pub const ZirDriver = struct {
                 // `share_value(retain)` + post-call `release` pair around a
                 // dispatch site). (G-box, round 2.)
                 if (ret.kind == .protocol_box_retain) {
-                    const protocol_name = ret.protocol_name orelse return error.EmitFailed;
-                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
-
-                    const retain_helper = zir_builder_emit_field_val(
-                        self.handle,
-                        vtable_import,
-                        "retain",
-                        6,
-                    );
-                    if (retain_helper == error_ref) return error.EmitFailed;
-
-                    const box_ref = try self.refForLocal(ret.value);
-                    const retain_args = [_]u32{box_ref};
-                    const retain_ref = zir_builder_emit_call_ref(self.handle, retain_helper, &retain_args, 1);
-                    if (retain_ref == error_ref) return error.EmitFailed;
-                    return;
+                    return self.emitBoxHelperCall(.retain, ret.protocol_name orelse return error.EmitFailed, ret.value);
                 }
 
                 // A PERSISTENT box retain creates a second owner with its own
@@ -10383,22 +10391,7 @@ pub const ZirDriver = struct {
                 // dropped — the construction-site `allocAny` inner leaks
                 // for every box passed by value. (G-box, round 2.)
                 if (rel.kind == .protocol_box_drop) {
-                    const protocol_name = rel.protocol_name orelse return error.EmitFailed;
-                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
-
-                    const drop_fn = zir_builder_emit_field_val(
-                        self.handle,
-                        vtable_import,
-                        "drop",
-                        4,
-                    );
-                    if (drop_fn == error_ref) return error.EmitFailed;
-
-                    const box_ref = try self.refForLocal(rel.value);
-                    const drop_args = [_]u32{box_ref};
-                    const drop_ref = zir_builder_emit_call_ref(self.handle, drop_fn, &drop_args, 1);
-                    if (drop_ref == error_ref) return error.EmitFailed;
-                    return;
+                    return self.emitBoxHelperCall(.drop, rel.protocol_name orelse return error.EmitFailed, rel.value);
                 }
 
                 // Phase 4.c box-in-struct fix: under INDIVIDUAL_NO_REFCOUNT

@@ -803,8 +803,12 @@ pub fn isFunctionOrNil(zig_type: ZigType) bool {
 }
 
 fn zigTypeIsBoxedCallable(zig_type: ZigType) bool {
-    if (zig_type != .protocol_box) return false;
-    return std.mem.eql(u8, protocolOfVTableFamily(zig_type.protocol_box), "Callable");
+    return zig_type == .protocol_box and isFunctionBox(zig_type.protocol_box);
+}
+
+/// Whether the boxes with the vtables of `family_name` hold functions.
+pub fn isFunctionBox(family_name: []const u8) bool {
+    return std.mem.eql(u8, protocolOfVTableFamily(family_name), "Callable");
 }
 
 /// Optional-payload counterpart of `zigTypeEql` (`null` = unit variant).
@@ -8158,8 +8162,9 @@ pub const IrBuilder = struct {
 
     /// The value of the type `parameter_type` that a call makes of `arg_local`:
     /// a protocol value of a struct, or for nil the nil of a type whose values
-    /// may be nil, which goes into a slot like any other of them. Null if the
-    /// argument is passed as it is.
+    /// may be nil, which goes into a slot like any other of them. The same for a
+    /// function in no box where one in a box is counted. Null if the argument is
+    /// passed as it is.
     fn argumentAsParameterType(
         self: *IrBuilder,
         parameter_type: types_mod.TypeId,
@@ -8176,15 +8181,46 @@ pub const IrBuilder = struct {
                 return if (box_local == value_local) null else box_local;
             },
             .optional => |payload_type| {
-                if (payload_type.* == .any or self.local_hir_types.get(arg_local) != types_mod.TypeStore.NIL) return null;
-                const nil_local = self.newLocal();
-                try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = nil_local, .optional_type = typeOfNil(zig_type) } });
-                try self.local_hir_types.put(nil_local, parameter_type);
-                try self.known_local_types.put(nil_local, zig_type);
-                return nil_local;
+                const converted = self.next_local;
+                if (payload_type.* != .any and self.local_hir_types.get(arg_local) == types_mod.TypeStore.NIL) {
+                    try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = converted, .optional_type = typeOfNil(zig_type) } });
+                } else if (zigTypeIsBoxedCallable(payload_type.*) and try self.isFunctionInNoBox(arg_local)) {
+                    try self.current_instrs.append(self.allocator, .{ .call_builtin = .{
+                        .dest = converted,
+                        .name = "Kernel.ownFunctionOrNil",
+                        .args = try self.allocator.dupe(LocalId, &.{arg_local}),
+                        .arg_modes = try self.allocator.dupe(ValueMode, &.{.borrow}),
+                        .result_type = zig_type,
+                        .runtime_bridge = true,
+                    } });
+                } else return null;
+                self.next_local += 1;
+                try self.local_hir_types.put(converted, parameter_type);
+                try self.known_local_types.put(converted, zig_type);
+                return converted;
             },
             else => return null,
         }
+    }
+
+    /// The type of `local` in the backend, `.any` if nothing is known about it.
+    fn zigTypeOfLocal(self: *const IrBuilder, local: LocalId) TypeWalkError!ZigType {
+        if (self.known_local_types.get(local)) |zig_type| return zig_type;
+        return typeIdToZigTypeWithStore(self.local_hir_types.get(local) orelse return .any, self.type_store);
+    }
+
+    /// Whether `local` is a function in no box, or one that may be nil.
+    fn isFunctionInNoBox(self: *const IrBuilder, local: LocalId) TypeWalkError!bool {
+        const zig_type = try self.zigTypeOfLocal(local);
+        return zig_type == .function or (zig_type == .optional and zig_type.optional.* == .function);
+    }
+
+    /// Whether `function` is a function, which never is nil, and `other` is nil. The
+    /// backend compares nil only with a value that may be nil.
+    fn areFunctionAndNil(self: *const IrBuilder, function: LocalId, other: LocalId) TypeWalkError!bool {
+        if (self.local_hir_types.get(other) != types_mod.TypeStore.NIL) return false;
+        const zig_type = try self.zigTypeOfLocal(function);
+        return zig_type == .function or zigTypeIsBoxedCallable(zig_type);
     }
 
     /// The argument as a value of the caller's own, which something that takes
@@ -16874,6 +16910,40 @@ pub const IrBuilder = struct {
                 &emitted_boxed_instances,
             );
         }
+
+        // ── 3.7.e: instantiations that no impl supplies ───────────
+        // No box has such a vtable, but a function that would call through it
+        // has to compile: a program may only pass nil for its callback.
+        const CalledFamily = struct {
+            name: []const u8,
+            protocol: *const scope_mod.ProtocolEntry,
+            type_args: []const hir_mod.TypeId,
+
+            fn lessThan(_: void, left: @This(), right: @This()) bool {
+                return std.mem.lessThan(u8, left.name, right.name);
+            }
+        };
+        var called_families: std.ArrayListUnmanaged(CalledFamily) = .empty;
+        defer {
+            for (called_families.items) |family| self.allocator.free(family.name);
+            called_families.deinit(self.allocator);
+        }
+        var instantiations = self.protocol_vtables.method_types.keyIterator();
+        while (instantiations.next()) |instantiation| {
+            if (instantiation.type_args.len == 0 or try typeArgsAreGeneric(self.type_store.?, instantiation.type_args)) continue;
+            const proto_entry = for (graph.protocols.items) |*entry| {
+                if (entry.decl == instantiation.protocol) break entry;
+            } else continue;
+            const family_name = try self.protocolInstantiationName(proto_entry, instantiation.type_args, self.type_store.?);
+            errdefer self.allocator.free(family_name);
+            try called_families.append(self.allocator, .{ .name = family_name, .protocol = proto_entry, .type_args = instantiation.type_args });
+        }
+        // The table has no order of its own.
+        std.mem.sort(CalledFamily, called_families.items, {}, CalledFamily.lessThan);
+        for (called_families.items) |family| {
+            if (emitted_parametric_vtables.contains(family.name)) continue;
+            try self.emitProtocolVTableDef(type_defs, family.protocol, family.name, family.type_args);
+        }
     }
 
     /// Emit the `protocol_vtable_instance_def` for one `BoxedImplSpec`
@@ -19420,6 +19490,12 @@ pub const IrBuilder = struct {
                 const lhs = try self.lowerExpr(bin.lhs);
                 const rhs = try self.lowerExpr(bin.rhs);
                 try self.local_hir_types.put(dest, try self.binaryResultHirType(expr.type_id, lhs, rhs));
+                if ((bin.op == .equal or bin.op == .not_equal) and
+                    (try self.areFunctionAndNil(lhs, rhs) or try self.areFunctionAndNil(rhs, lhs)))
+                {
+                    try self.current_instrs.append(self.allocator, .{ .const_bool = .{ .dest = dest, .value = bin.op == .not_equal } });
+                    return dest;
+                }
                 // Detect string comparison — Zig needs std.mem.eql, not ==
                 const lhs_is_string = if (self.known_local_types.get(lhs)) |t| t == .string else (bin.lhs.type_id == types_mod.TypeStore.STRING);
                 const rhs_is_string = if (self.known_local_types.get(rhs)) |t| t == .string else (bin.rhs.type_id == types_mod.TypeStore.STRING);

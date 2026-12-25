@@ -12813,7 +12813,10 @@ pub const ArcRuntime = struct {
     fn isByValueAggregate(comptime T: type) bool {
         return switch (@typeInfo(T)) {
             .@"struct", .@"union" => true,
-            .optional => |optional_info| @typeInfo(optional_info.child) != .pointer,
+            .optional => |optional_info| switch (@typeInfo(optional_info.child)) {
+                .pointer, .@"fn" => false,
+                else => true,
+            },
             else => false,
         };
     }
@@ -20853,6 +20856,26 @@ test "Simd runtime shuffle delegates to Zig @shuffle" {
 }
 
 pub const Kernel = struct {
+    /// What a parameter that is a function or nil gets, as a value that may be nil.
+    /// The function is in a box or in none, and a closure in no box has a type of
+    /// its own, so such a parameter takes any type.
+    pub inline fn functionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
+        return argument;
+    }
+
+    /// `functionOrNil` for a caller that hands the value over.
+    pub inline fn ownFunctionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
+        return ArcRuntime.shareAnyPersistent(functionOrNil(argument));
+    }
+
+    fn FunctionOrNil(comptime Argument: type) type {
+        return switch (@typeInfo(Argument)) {
+            .optional => Argument,
+            .null => ?ProtocolBox,
+            else => ?Argument,
+        };
+    }
+
     // ---------------------------------------------------------------------
     // P2-J6 — three-layer cooperative safepoints (plan item 2.5)
     //
@@ -24318,21 +24341,6 @@ pub inline fn expectUncounted(value: anytype) void {
     if (comptime ArcRuntime.compilerCountsType(Value)) @compileError(
         "the compiler does not count the references in a value of type " ++ @typeName(Value),
     );
-}
-
-/// What a parameter that is a function or nil gets, as a value that may be nil. The
-/// function is in a box or in none, and a closure in no box has a type of its own,
-/// so such a parameter takes any type.
-pub inline fn functionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
-    return argument;
-}
-
-fn FunctionOrNil(comptime Argument: type) type {
-    return switch (@typeInfo(Argument)) {
-        .optional => Argument,
-        .null => ?ProtocolBox,
-        else => ?Argument,
-    };
 }
 
 /// Coerce a value of any type back to the type produced by
@@ -30595,10 +30603,10 @@ test "a closure in no box owns nothing, and a struct with fields of its names do
 }
 
 test "a parameter that is a function or nil can be compared with nil" {
-    try std.testing.expect(functionOrNil(null) == null);
-    try std.testing.expectEqual(?ProtocolBox, @TypeOf(functionOrNil(null)));
-    try std.testing.expectEqual(?ProtocolBox, @TypeOf(functionOrNil(@as(?ProtocolBox, null))));
-    try std.testing.expectEqual(?ProtocolBox, @TypeOf(functionOrNil(@as(ProtocolBox, undefined))));
+    try std.testing.expect(Kernel.functionOrNil(null) == null);
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(null)));
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(@as(?ProtocolBox, null))));
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(@as(ProtocolBox, undefined))));
 }
 
 test "a string literal beside a list in a tuple is no counted part of it" {
