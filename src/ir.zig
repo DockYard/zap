@@ -19694,6 +19694,9 @@ pub const IrBuilder = struct {
         // gets no scope-exit drop). A FRESH box (call result, literal) already
         // owns its inner and moves in unchanged.
         if (!is_callable_box) {
+            // The read of a name that owns its box has given this local a
+            // reference of its own.
+            if (self.isArcManagedLocal(boxed_local)) return boxed_local;
             return switch (value_expr.kind) {
                 // A struct-FIELD read (`%S{f: x.field}`) borrows a field the
                 // parent `x` still owns and re-releases at its whole-struct
