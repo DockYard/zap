@@ -2246,6 +2246,24 @@ const known_programs = [_]ProgramMaker.Unit{
     \\  }
     \\}
     },
+    .{ .name = "BoxAsAccumulator", .source =
+    \\pub struct BoxAsAccumulator {
+    \\  pub fn reduce(items :: [i64], start :: total, callback :: fn(total, i64) -> total) -> total {
+    \\    case items {
+    \\      [] -> start
+    \\      [first | rest] -> BoxAsAccumulator.reduce(rest, callback(start, first), callback)
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    step = fn(state :: Source(i64), _number :: i64) -> Source(i64) { B.through(state) }
+    \\    made = BoxAsAccumulator.reduce([1, 2], B.items([seed, 2]), step)
+    \\    named = B.items([seed, 3])
+    \\    again = BoxAsAccumulator.reduce([4], named, step)
+    \\    S.source(made) + S.source(again) * 10 + S.source(named) * 100
+    \\  }
+    \\}
+    },
     .{ .name = "BoxInABox", .source =
     \\pub struct BoxInABox {
     \\  pub fn sum(source :: unique Source(i64), total :: i64) -> i64 {

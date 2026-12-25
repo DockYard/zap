@@ -6246,6 +6246,69 @@ test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[1].local_ownership[1]);
 }
 
+test "arc_ownership: a protocol value goes into an owned slot, or a second reference to it" {
+    // A call gets a protocol value as it is, without a `share_value`.
+    for ([_]struct { arguments: []const ir.LocalId, owner: ir.OwnershipClass, is_read_later: bool, goes_over: bool }{
+        .{ .arguments = &.{0}, .owner = .owned, .is_read_later = false, .goes_over = true },
+        .{ .arguments = &.{0}, .owner = .owned, .is_read_later = true, .goes_over = false },
+        .{ .arguments = &.{0}, .owner = .borrowed, .is_read_later = false, .goes_over = false },
+        .{ .arguments = &.{ 0, 0 }, .owner = .owned, .is_read_later = false, .goes_over = false },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const callee_blocks = [_]ir.Block{.{ .label = 0, .instructions = &.{.{ .ret = .{ .value = null } }} }};
+        const caller_blocks = [_]ir.Block{.{ .label = 0, .instructions = try arena.dupe(ir.Instruction, &.{
+            .{ .call_named = .{ .dest = 0, .name = "Probe__make__0", .args = &.{}, .arg_modes = &.{} } },
+            .{ .call_named = .{ .dest = 1, .name = "Probe__take__2", .args = case.arguments, .arg_modes = &.{ .share, .share } } },
+            .{ .ret = .{ .value = null } },
+        }) }};
+        const functions = try arena.alloc(ir.Function, 2);
+        for (functions, [_][]const u8{ "Probe__take__2", "Probe__use__0" }, [_][]const ir.Block{ &callee_blocks, &caller_blocks }, 0..) |*function, name, blocks, id| {
+            function.* = .{
+                .id = @intCast(id),
+                .name = name,
+                .scope_id = 0,
+                .arity = 0,
+                .params = &.{},
+                .return_type = .void,
+                .body = blocks,
+                .is_closure = false,
+                .captures = &.{},
+                .local_count = 2,
+                .local_ownership = try arena.dupe(ir.OwnershipClass, &.{ case.owner, .trivial }),
+                .param_conventions = if (id == 0) &.{ .owned, .owned } else &.{},
+            };
+        }
+        const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
+        var ownership: arc_liveness.ArcOwnership = .{};
+        try ownership.last_use_map.put(arena, 0, if (case.is_read_later) 2 else 1);
+        try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+
+        var arguments: []const ir.LocalId = &.{};
+        var moves: usize = 0;
+        var copies: usize = 0;
+        for (functions[1].body[0].instructions) |instruction| switch (instruction) {
+            .call_named => |call| arguments = call.args,
+            .copy_value => |copy| {
+                try std.testing.expectEqual(0, copy.source);
+                copies += 1;
+            },
+            .move_value => |move| {
+                try std.testing.expectEqual(ir.OwnershipClass.owned, functions[1].local_ownership[move.dest]);
+                if (case.goes_over) try std.testing.expectEqual(0, move.source);
+                moves += 1;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(case.arguments.len, moves);
+        try std.testing.expectEqual(if (case.goes_over) 0 else case.arguments.len, copies);
+        for (arguments) |argument| try std.testing.expect(argument != 0);
+    }
+}
+
 test "arc_ownership: rewriteOwnedConsumeSites clones owned sources that are not at last-use (FU-38)" {
     // FU-38 regression: an owned-mutating Zap function call can have an
     // `.owned` parameter slot while the caller still uses the receiver
