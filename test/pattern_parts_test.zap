@@ -215,7 +215,7 @@ pub struct PatternPartsTest {
     }
 
     test("in a loop") {
-      assert(names_in_a_loop([1], 4) == 2345)
+      assert(names_in_a_loop([1], 4) == 5432)
     }
 
     test("behind a guard") {
@@ -579,20 +579,11 @@ pub struct PatternPartsTest {
       same -> {
         longer = List.push(items, times)
         if times > 1 {
-          names_in_a_loop(longer, times - 1) + power(times) * List.length(longer)
+          names_in_a_loop(longer, times - 1) * 10 + List.length(longer)
         } else {
           List.length(longer) + List.length(same) - List.length(same)
         }
       }
-    }
-  }
-
-  # 1000, 100 and 10 for 4, 3 and 2.
-  fn power(times :: i64) -> i64 {
-    case times {
-      4 -> 1000
-      3 -> 100
-      _ -> 10
     }
   }
 
