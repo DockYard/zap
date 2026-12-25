@@ -21828,6 +21828,7 @@ test "resolveZapLibDir: a link in the path of the library is not followed" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     try tmp_dir.dir.createDirPath(global_io, "first/lib/zap");
+    try tmp_dir.dir.createDirPath(global_io, "first/bin");
     try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "first/lib/kernel.zap", .data = "" });
     try tmp_dir.dir.createDirPath(global_io, "tree");
     tmp_dir.dir.symLink(global_io, "first", "current", .{ .is_directory = true }) catch return error.SkipZigTest;
@@ -21840,9 +21841,11 @@ test "resolveZapLibDir: a link in the path of the library is not followed" {
         .{ .name = "current/lib", .expected = "current/lib" },
         .{ .name = "tree/lib", .expected = "tree/lib" },
         .{ .name = "first/../tree/./lib", .expected = "tree/lib" },
-        // `..` goes up from where the link leads.
+        .{ .name = "current/bin/../lib", .expected = "current/lib" },
+        .{ .name = "tree/lib/zap/..", .expected = "tree/lib" },
+        // `..` goes up from where a link leads.
         .{ .name = "tree/lib/../lib", .expected = "first/lib" },
-        .{ .name = "tree/lib/zap/..", .expected = "first/lib" },
+        .{ .name = "current/../first/lib", .expected = "first/lib" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
         const name = try std.fs.path.join(allocator, &.{ tmp_path, case.name });

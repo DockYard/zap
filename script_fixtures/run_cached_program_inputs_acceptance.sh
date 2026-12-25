@@ -1032,11 +1032,13 @@ another_library_under_a_watch_session() {
   cat "$section_dir/edited" >"$project/lib/cached_inputs/source.zap"
   copy_library
   name_library first
+  mkdir "$library/bin"
   cp -R "$library" "$section_dir/other"
   ln -s "$library" "$installed"
   library="$section_dir/other"
   name_library second
-  export ZAP_LIB_DIR="$installed/lib"
+  # As a script in the version's `bin` finds its library.
+  export ZAP_LIB_DIR="$installed/bin/../lib"
   start_watch_session
   expect_watch_line "a watch session builds with the library that a link leads to" "source: first"
   ln -sfn "$library" "$installed"
