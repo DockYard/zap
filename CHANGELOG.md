@@ -119,5 +119,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A union without payloads can be a field, the element of a tuple, and a value
   that may be nil, and a protocol can have a method with a tuple in its
   signature. (#481, #73)
+- A function inside a function that uses a list from around it takes its own
+  arguments like any other function. A list that was passed to it could be
+  released twice, a `unique` parameter did not compile, and neither did a call of
+  the function to itself. (#619, #127)
 
 [Unreleased]: https://github.com/DockYard/zap/commits/main
