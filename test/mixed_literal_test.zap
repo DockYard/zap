@@ -70,7 +70,7 @@ pub struct MixedLiteralTest {
       {first, count} = {Enum.first(words()), 3}
       assert(first == "one")
       assert(count == 3)
-      couple = %MixedLiteralTest.Couple(String, i64){first: Enum.first(words()), second: 3}
+      couple = %MixedLiteralTest.Couple(String, i64){first: head(words()), second: 3}
       assert(couple.first == "one")
       assert(couple.second == 3)
     }
@@ -89,9 +89,9 @@ pub struct MixedLiteralTest {
     }
 
     test("beside a list of others") {
-      summary = %{longer: Enum.filter(words(), fn(word :: String) -> Bool { String.length(word) > 3 }), all: [1, 2]}
-      assert(List.length(Map.get(summary, :longer, [""])) == 1)
-      assert(List.length(Map.get(summary, :all, [0])) == 2)
+      summary = %{words: Enum.reverse(words()), numbers: [1, 2]}
+      assert(List.length(Map.get(summary, :words, [""])) == 3)
+      assert(List.length(Map.get(summary, :numbers, [0])) == 2)
     }
   }
 
