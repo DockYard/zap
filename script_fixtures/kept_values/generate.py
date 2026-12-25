@@ -20,6 +20,7 @@ Not generated, because they are wrong for other reasons:
 - a closure that is made in a branch and called after it (#565),
 - a local function that captures something else than a parameter (#475),
 - a callback that takes a list (#532),
+- `<>` on lists (#96),
 - a library function that gets a list or map from an `if` or `case` whose type
   nothing declares (#626).
 `Enum` and `List.pop` are called in functions that declare their result, and an empty
@@ -663,9 +664,7 @@ list_whole = on_list(
 
 def list_joined(body, depth):
     first, second = kept(body, "list", depth), kept(body, "list", depth)
-    form = rng.choice(["List.append({}, {})", "List.concat({}, {})", "({} <> {})"])
-    if not (first.text + second.text).replace("_", "").isalnum():
-        form = "List.append({}, {})"  # `[first | rest]` is lost in the operand of a macro (#458)
+    form = rng.choice(["List.append({}, {})", "List.concat({}, {})"])
     return Expression(form.format(first.text, second.text),
                       lambda env: checked_length(first.run(env) + second.run(env)), first.least + second.least)
 
