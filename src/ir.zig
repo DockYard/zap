@@ -19550,12 +19550,12 @@ pub const IrBuilder = struct {
                         if (nc.struct_name) |mod| dispatch_blk: {
                             if (args.items.len == 0) break :dispatch_blk;
                             const receiver_local = args.items[0];
+                            // The checker does not know yet what a generic
+                            // function gives, which may be the receiver.
+                            const receiver_type = try self.typeOfPart(call.args[0].expr);
                             const receiver_zig_type =
                                 self.known_local_types.get(receiver_local) orelse
-                                try typeIdToZigTypeWithStore(
-                                    call.args[0].expr.type_id,
-                                    self.type_store,
-                                );
+                                try typeIdToZigTypeWithStore(receiver_type, self.type_store);
                             if (receiver_zig_type != .protocol_box) break :dispatch_blk;
                             const box_name = receiver_zig_type.protocol_box;
                             // The box name is either the bare protocol name
@@ -19583,7 +19583,7 @@ pub const IrBuilder = struct {
                             const slot = (try self.findProtocolMethodSlotForReceiver(
                                 protocol_type_name,
                                 nc.name,
-                                call.args[0].expr.type_id,
+                                receiver_type,
                             )) orelse break :dispatch_blk;
 
                             // The receiver flows in as the implicit
