@@ -11675,7 +11675,7 @@ pub const HirBuilder = struct {
     ///     (a float literal carries no width, so it fits any float type).
     ///   * `list_init` into a `.list` type: restamp the list's own `type_id`
     ///     to the expected list type and recurse into every element against
-    ///     the expected element type.
+    ///     the expected element type. `list_cons` likewise for its head and tail.
     ///   * `tuple_init` into a `.tuple` type of equal arity: recurse
     ///     position-wise into each component against the expected element type.
     ///   * `map_init` into a `.map` type: restamp the map's own `type_id` and
@@ -11737,6 +11737,7 @@ pub const HirBuilder = struct {
             },
             .list_init => |elements| {
                 if (expected_kind != .list) return false;
+                if (elements.len == 0) return adoptEmptyLiteralType(expr, literal_type);
                 const element_expected = expected_kind.list.element;
                 var adopted_any = false;
                 var all_qualify = true;
@@ -11765,6 +11766,25 @@ pub const HirBuilder = struct {
                 }
                 return false;
             },
+            .list_cons => |cons| {
+                if (expected_kind != .list) return false;
+                const parts = [_]struct { *const Expr, TypeId }{ .{ cons.head, expected_kind.list.element }, .{ cons.tail, literal_type } };
+                var adopted_any = false;
+                var all_qualify = true;
+                for (parts) |part| {
+                    const part_expr, const part_expected = part;
+                    if (try self.adoptNumericLiteralType(@constCast(part_expr), part_expected)) {
+                        adopted_any = true;
+                    } else if (!(try self.nonAdoptingElementSatisfies(part_expr, part_expected))) {
+                        all_qualify = false;
+                    }
+                }
+                if (adopted_any and all_qualify) {
+                    expr.type_id = literal_type;
+                    return true;
+                }
+                return false;
+            },
             .tuple_init => |elements| {
                 if (expected_kind != .tuple) return false;
                 if (elements.len != expected_kind.tuple.elements.len) return false;
@@ -11785,6 +11805,7 @@ pub const HirBuilder = struct {
             },
             .map_init => |entries| {
                 if (expected_kind != .map) return false;
+                if (entries.len == 0) return adoptEmptyLiteralType(expr, literal_type);
                 const key_expected = expected_kind.map.key;
                 const value_expected = expected_kind.map.value;
                 var adopted_any = false;
@@ -11850,6 +11871,14 @@ pub const HirBuilder = struct {
             },
             else => return false,
         }
+    }
+
+    /// An empty list or map stands beside a literal whose type it has got, like the
+    /// `[]` of `case n { 0 -> []  _ -> [1, 2] }`, and takes another one with it.
+    fn adoptEmptyLiteralType(expr: *Expr, literal_type: types_mod.TypeId) bool {
+        if (expr.type_id == literal_type) return false;
+        expr.type_id = literal_type;
+        return true;
     }
 
     /// Recurse `adoptNumericLiteralType` into the tail (value-producing)

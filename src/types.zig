@@ -3687,21 +3687,102 @@ pub const TypeChecker = struct {
     };
 
     /// Adds a way that goes through `body` and gives a value of the type `way`.
-    /// The first way whose type is known speaks for all, but for nil: beside a
-    /// list it says that there may be none.
+    /// The first way whose type is known speaks for all, but for nil, which says
+    /// beside a list that there may be none, and but for what an empty list or map
+    /// leaves open.
     fn addWay(self: *TypeChecker, branch: *BranchType, body: []const ast.Stmt, way: TypeId) TypeGraphError!void {
         if (way == TypeStore.NEVER) return;
         if (self.blockHidesNil(body)) branch.hides_nil = true;
         const type_id = branch.type_id;
-        if (type_id == TypeStore.UNKNOWN) {
-            branch.type_id = way;
-        } else if (try self.store.commonType(type_id, way)) |common_type| {
+        if (try self.store.commonType(type_id, way) orelse try self.typeOfBoth(type_id, way)) |common_type| {
             branch.type_id = common_type;
+            if (branch.hides_nil) if (try self.store.orNil(common_type)) |may_be_nil| {
+                branch.* = .{ .type_id = may_be_nil };
+            };
         } else if (type_id == TypeStore.NIL and try self.store.containsTypeVars(way)) {
             branch.* = .{ .type_id = way, .hides_nil = true };
-        } else if (self.store.mayBeNil(way) and try self.store.containsTypeVars(type_id)) {
-            branch.hides_nil = true;
+        } else {
+            if (self.store.mayBeNil(way) and try self.store.containsTypeVars(type_id)) branch.hides_nil = true;
+            if (way != TypeStore.NIL and way != TypeStore.ERROR) branch.type_id = try self.closedType(type_id);
         }
+    }
+
+    /// The type that `one` and `other` are if they differ only where one of them
+    /// says nothing, like the parts of an empty list or map: a `{[i64], %{Atom =>
+    /// i64}}` for `{[], %{a: 1}}` and `{[2], %{}}`. Null if they are two types.
+    fn typeOfBoth(self: *TypeChecker, one: TypeId, other: TypeId) TypeGraphError!?TypeId {
+        var budget = TypeGraphBudget.init(default_type_graph_limits);
+        return self.typeOfBothBudgeted(one, other, 0, &budget);
+    }
+
+    fn typeOfBothBudgeted(self: *TypeChecker, one: TypeId, other: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!?TypeId {
+        try budget.enter(depth);
+        if (one == other or self.isOpenPart(other)) return one;
+        if (self.isOpenPart(one)) return other;
+        const payload_of_one = self.store.optionalPayload(one);
+        const payload_of_other = self.store.optionalPayload(other);
+        if (payload_of_one != null or payload_of_other != null) {
+            const payload = try self.typeOfBothBudgeted(payload_of_one orelse one, payload_of_other orelse other, try budget.childDepth(depth), budget);
+            return if (payload) |type_id| self.store.orNil(type_id) else null;
+        }
+        const type_of_other = self.store.getType(other);
+        switch (self.store.getType(one)) {
+            .list => |list| {
+                if (type_of_other != .list) return null;
+                const element = try self.typeOfBothBudgeted(list.element, type_of_other.list.element, try budget.childDepth(depth), budget) orelse return null;
+                return try self.store.addType(.{ .list = .{ .element = element } });
+            },
+            .map => |map| {
+                if (type_of_other != .map) return null;
+                const key = try self.typeOfBothBudgeted(map.key, type_of_other.map.key, try budget.childDepth(depth), budget) orelse return null;
+                const value = try self.typeOfBothBudgeted(map.value, type_of_other.map.value, try budget.childDepth(depth), budget) orelse return null;
+                return try self.store.addType(.{ .map = .{ .key = key, .value = value } });
+            },
+            .tuple => |tuple| {
+                if (type_of_other != .tuple or type_of_other.tuple.tag != tuple.tag) return null;
+                const elements = try self.partsOfBothBudgeted(tuple.elements, type_of_other.tuple.elements, depth, budget) orelse return null;
+                return try self.store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = elements, .tag = tuple.tag } }, elements);
+            },
+            .applied => |applied| {
+                if (type_of_other != .applied or type_of_other.applied.base != applied.base) return null;
+                const args = try self.partsOfBothBudgeted(applied.args, type_of_other.applied.args, depth, budget) orelse return null;
+                return try self.store.addTypeWithOwnedTypeIds(.{ .applied = .{ .base = applied.base, .args = args } }, args);
+            },
+            else => return null,
+        }
+    }
+
+    /// `typeOfBoth` for each part. The caller owns the result.
+    fn partsOfBothBudgeted(self: *TypeChecker, ones: []const TypeId, others: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!?[]TypeId {
+        if (ones.len != others.len) return null;
+        const parts = try self.store.allocator.alloc(TypeId, ones.len);
+        errdefer self.store.allocator.free(parts);
+        for (parts, ones, others) |*part, one, other| {
+            part.* = try self.typeOfBothBudgeted(one, other, try budget.childDepth(depth), budget) orelse {
+                self.store.allocator.free(parts);
+                return null;
+            };
+        }
+        return parts;
+    }
+
+    /// Whether `type_id` says nothing yet: it stands for what an empty list or map
+    /// does not have.
+    fn isOpenPart(self: *const TypeChecker, type_id: TypeId) bool {
+        const typ = self.store.getType(type_id);
+        return typ == .unknown or (typ == .type_var and self.empty_map_parts.bindings.contains(typ.type_var));
+    }
+
+    /// The type `type_id` of a branch that gives a value of another type on a later
+    /// way. What an empty map left open in it fits nowhere any more, so that the
+    /// ways are judged one by one.
+    fn closedType(self: *TypeChecker, type_id: TypeId) TypeGraphError!TypeId {
+        if (try self.typeForPlace(type_id) == type_id) return type_id;
+        var closed_parts = SubstitutionMap.init(self.allocator);
+        defer closed_parts.deinit();
+        var open_parts = self.empty_map_parts.bindings.keyIterator();
+        while (open_parts.next()) |part| try closed_parts.bind(part.*, try self.store.freshVar());
+        return closed_parts.applyToType(self.store, type_id);
     }
 
     /// The type of the branch `expr`, once all of its ways are in `branch`.
@@ -4114,7 +4195,8 @@ pub const TypeChecker = struct {
     ///   * a `list` literal whose every element classifies as `adopts`/`not`
     ///     against the expected list's element type — adopts when at least one
     ///     element adopts and none overflow (so `[5, 9, 200]` into `[u8]`
-    ///     adopts, `[5, 9999]` into `[u8]` overflows);
+    ///     adopts, `[5, 9999]` into `[u8]` overflows), and `[5 | rest]` whose
+    ///     head and tail do;
     ///   * a `tuple` literal of equal arity, classified position-wise against
     ///     the expected tuple's element types (`{5, 200}` into `{u8, u8}`);
     ///   * a `map` literal whose every key AND value classifies likewise
@@ -4163,6 +4245,20 @@ pub const TypeChecker = struct {
                 if (expected_type != .list) return .not_a_literal;
                 const element_expected = expected_type.list.element;
                 return try self.classifyElementLiteralAdoption(list_expr.elements, element_expected);
+            },
+            .list_cons_expr => |cons| {
+                if (expected_type != .list) return .not_a_literal;
+                const parts = [_]struct { *const ast.Expr, TypeId }{ .{ cons.head, expected_type.list.element }, .{ cons.tail, literal_type } };
+                var any_adopts = false;
+                for (parts) |part| {
+                    const part_expr, const part_expected = part;
+                    switch (try self.classifyArgLiteralAdoption(part_expr, part_expected)) {
+                        .adopts => any_adopts = true,
+                        .overflow => |o| return .{ .overflow = o },
+                        .not_a_literal => if (!(try self.nonLiteralSiblingSatisfies(part_expr, part_expected))) return .not_a_literal,
+                    }
+                }
+                return if (any_adopts) .adopts else .not_a_literal;
             },
             .tuple => |tuple_expr| {
                 if (expected_type != .tuple) return .not_a_literal;
@@ -10575,7 +10671,7 @@ pub const TypeChecker = struct {
                 var collection_budget = CollectionTypeBudget{};
                 for (l.elements[1..]) |e| {
                     const t = try self.inferExpr(e);
-                    elem_type = self.unifyForCollection(elem_type, t, &collection_budget) catch |err| {
+                    elem_type = self.unifyForCollection(try self.typeForPlace(elem_type), try self.typeForPlace(t), &collection_budget) catch |err| {
                         try self.reportCollectionTypeError(err, l.meta.span);
                         return err;
                     };
@@ -11065,11 +11161,11 @@ pub const TypeChecker = struct {
                     for (m.fields[1..]) |field| {
                         const k = try self.inferExpr(field.key);
                         const v = try self.inferExpr(field.value);
-                        key_t = self.unifyForCollection(key_t, k, &collection_budget) catch |err| {
+                        key_t = self.unifyForCollection(try self.typeForPlace(key_t), try self.typeForPlace(k), &collection_budget) catch |err| {
                             try self.reportCollectionTypeError(err, m.meta.span);
                             return err;
                         };
-                        value_t = self.unifyForCollection(value_t, v, &collection_budget) catch |err| {
+                        value_t = self.unifyForCollection(try self.typeForPlace(value_t), try self.typeForPlace(v), &collection_budget) catch |err| {
                             try self.reportCollectionTypeError(err, m.meta.span);
                             return err;
                         };
@@ -17858,6 +17954,56 @@ test "a branch that yields nil on one way has a type that may be nil" {
     try std.testing.expectEqual(@as(?TypeId, null), try store.commonType(list, TypeStore.I64));
 }
 
+test "two types that say nothing in different places have a type with all of their parts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var interner = ast.StringInterner.init(arena.allocator());
+    var store = try TypeStore.init(arena.allocator(), &interner);
+    var graph = try scope_mod.ScopeGraph.init(arena.allocator());
+    var checker = TypeChecker.initWithSharedStore(arena.allocator(), &store, &interner, &graph);
+    const pair = struct {
+        fn of(type_store: *TypeStore, first: TypeId, second: TypeId) !TypeId {
+            return type_store.addType(.{ .tuple = .{ .elements = try type_store.allocator.dupe(TypeId, &.{ first, second }) } });
+        }
+    }.of;
+    const unknown = TypeStore.UNKNOWN;
+    const no_words = try checker.inferExpr(&.{ .map = .{ .meta = testNodeMeta(), .update_source = null, .fields = &.{} } });
+    const words = try store.addType(.{ .map = .{ .key = TypeStore.ATOM, .value = TypeStore.STRING } });
+    const words_or_nil = (try store.commonType(words, TypeStore.NIL)).?;
+    const numbers = try store.addType(.{ .list = .{ .element = TypeStore.I64 } });
+    const both = try pair(&store, numbers, words);
+    const words_list = try store.addType(.{ .list = .{ .element = words } });
+    const no_words_list = try store.addType(.{ .list = .{ .element = no_words } });
+    for ([_][3]TypeId{
+        .{ unknown, words, words },
+        .{ no_words, words, words },
+        .{ no_words, no_words, no_words },
+        .{ no_words, words_or_nil, words_or_nil },
+        .{ words, words_or_nil, words_or_nil },
+        .{ no_words_list, words_list, words_list },
+        .{ try pair(&store, unknown, words), try pair(&store, numbers, no_words), both },
+        .{ try pair(&store, unknown, no_words), both, both },
+    }) |types| {
+        try std.testing.expectEqual(types[2], (try checker.typeOfBoth(types[0], types[1])).?);
+        try std.testing.expectEqual(types[2], (try checker.typeOfBoth(types[1], types[0])).?);
+    }
+    for ([_][2]TypeId{
+        .{ no_words, numbers },
+        .{ words, numbers },
+        .{ no_words, TypeStore.I64 },
+        .{ no_words, TypeStore.NIL },
+        .{ try pair(&store, TypeStore.I64, no_words), try pair(&store, TypeStore.STRING, words) },
+    }) |types| {
+        try std.testing.expectEqual(@as(?TypeId, null), try checker.typeOfBoth(types[0], types[1]));
+        try std.testing.expectEqual(@as(?TypeId, null), try checker.typeOfBoth(types[1], types[0]));
+    }
+
+    // A map that is open fits every map, and none once it is closed.
+    try std.testing.expect(try checker.fitsWhereWanted(no_words, words));
+    try std.testing.expect(!try checker.fitsWhereWanted(try checker.closedType(no_words), words));
+    try std.testing.expectEqual(both, try checker.closedType(both));
+}
+
 test "typeIdMangledName includes anonymous union member identities" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -20011,7 +20157,7 @@ test "a literal takes the type of its place, wherever it stands" {
         .{ "{[i64], %{Atom => i64}}", "{[], %{}}" },
         .{ "[%{Atom => i64}]", "[%{}]" },
     };
-    const numbers = .{ .{ "u8", "7" }, .{ "u8 | nil", "7" }, .{ "i8", "-7" }, .{ "f32", "2.5" }, .{ "{u8, [i8]}", "{7, [1]}" } };
+    const numbers = .{ .{ "u8", "7" }, .{ "u8 | nil", "7" }, .{ "i8", "-7" }, .{ "f32", "2.5" }, .{ "{u8, [i8]}", "{7, [1]}" }, .{ "[u8]", "[1 | [2]]" }, .{ "[u8]", "[1 | [byte()]]" } };
     // What no way gives a value for says nothing about the others.
     const ways = .{
         .{ "", "" },
@@ -20110,6 +20256,8 @@ test "a literal takes the type of its place, wherever it stands" {
         .{ "u8", "nil" },
         .{ "[i64]", "%{}" },
         .{ "[i64]", "[\"five\"]" },
+        .{ "[u8]", "[seed | [2]]" },
+        .{ "[u8]", "[1 | [\"five\"]]" },
         .{ "%{Atom => i64}", "nil" },
         .{ "%{Atom => i64}", "%{a: \"five\"}" },
         .{ "{%{Atom => i64}, i64}", "{%{}, \"five\"}" },
