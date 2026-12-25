@@ -88,7 +88,9 @@ pub const PipelineRunStep = struct {
 
 pub const InvocationInputs = struct {
     build_source: []const u8,
-    project_root: []const u8,
+    /// The full path of the project, however the command names it. A copy of
+    /// the project has another one.
+    project_path: []const u8,
     target_name: []const u8,
     build_opts: []const BuildOpt = &.{},
     overrides: OverrideIdentity = .{},
@@ -296,76 +298,74 @@ pub fn artifactsDirectory(allocator: std.mem.Allocator, cache_dir: []const u8) !
 }
 
 // ---------------------------------------------------------------------------
-// The key of a program
+// The key of a program or an object
 //
-// The compile-time code of a program can read files, directories and
-// variables. Which ones is only known once the program has been compiled. So
-// the key that is computed before the compile, the known key, leaves them out.
-// A build records them under its known key, and they go into the key of the
-// program itself. A program without such inputs has the known key.
+// Some of what a compile reads is only known when it has ended: what
+// compile-time code asks for, and the files that the Zig compiler finds by
+// itself. Hence the key that is computed before the compile, the known key,
+// leaves them out. A build records them under its known key, and they go into
+// the key of what it has compiled. Without such inputs, that has the known key.
 // ---------------------------------------------------------------------------
 
-const COMPILE_TIME_INPUTS_FILENAME = "compile-time-inputs";
+const FOUND_INPUTS_FILENAME = "found-inputs";
 
-fn compileTimeInputsPath(allocator: std.mem.Allocator, artifacts_dir: []const u8, known_key_hex: []const u8) ![]const u8 {
-    return std.fs.path.join(allocator, &.{ artifacts_dir, known_key_hex, COMPILE_TIME_INPUTS_FILENAME });
+fn foundInputsPath(allocator: std.mem.Allocator, directory: []const u8, known_key_hex: []const u8) ![]const u8 {
+    return std.fs.path.join(allocator, &.{ directory, known_key_hex, FOUND_INPUTS_FILENAME });
 }
 
-/// The key of the program that this build would compile. Null when nobody can
-/// tell: no build with this known key has ended yet, or its compile-time code
-/// would read something else now. Otherwise the build depends on what that
-/// code has read.
-pub fn recordedProgramKeyHex(
+/// The key of what this build would compile. Null when nobody can tell: no
+/// build with this known key has recorded its inputs in `directory` yet, or one
+/// of them is not as it was. Otherwise this build depends on them now.
+pub fn recordedKeyHex(
     allocator: std.mem.Allocator,
     build_reader: *build_inputs.Reader,
-    artifacts_dir: []const u8,
+    directory: []const u8,
     known_key_hex: []const u8,
 ) !?[]const u8 {
-    const record_path = try compileTimeInputsPath(allocator, artifacts_dir, known_key_hex);
+    const record_path = try foundInputsPath(allocator, directory, known_key_hex);
     defer allocator.free(record_path);
-    const compile_time_inputs = readCompileTimeInputs(allocator, record_path) catch |err|
+    const found_inputs = readFoundInputs(allocator, record_path) catch |err|
         return if (whyCacheFileIsUnusable(err) != null) null else err;
-    defer build_inputs.deinitDependencies(allocator, compile_time_inputs);
-    if (!try build_reader.takeOverAtCompileTime(compile_time_inputs)) return null;
-    return try programKeyHex(allocator, known_key_hex, compile_time_inputs);
+    defer build_inputs.deinitDependencies(allocator, found_inputs);
+    if (!try build_reader.takeOverAtCompileTime(found_inputs)) return null;
+    return try keyHex(allocator, known_key_hex, found_inputs);
 }
 
-fn readCompileTimeInputs(allocator: std.mem.Allocator, record_path: []const u8) ![]const build_inputs.Dependency {
+fn readFoundInputs(allocator: std.mem.Allocator, record_path: []const u8) ![]const build_inputs.Dependency {
     const record = try readCacheFile(allocator, record_path, MAX_SNAPSHOT_BYTES);
     defer allocator.free(record);
     return decodeDependencies(allocator, record);
 }
 
-/// Records what the compile-time code of the program that this build has
-/// compiled has read, and returns the key of the program.
-pub fn recordProgramKeyHex(
+/// Records in `directory` which inputs the compile has found, and returns the
+/// key of what it has compiled.
+pub fn recordKeyHex(
     allocator: std.mem.Allocator,
-    build_reader: *const build_inputs.Reader,
-    artifacts_dir: []const u8,
+    directory: []const u8,
     known_key_hex: []const u8,
+    found_inputs: []const build_inputs.Dependency,
 ) ![]const u8 {
-    const compile_time_inputs = build_reader.compile_time.items;
     var record: std.Io.Writer.Allocating = .init(allocator);
     defer record.deinit();
-    build_inputs.writeDependencies(compile_time_inputs, &record.writer) catch return error.OutOfMemory;
-    const record_path = try compileTimeInputsPath(allocator, artifacts_dir, known_key_hex);
+    build_inputs.writeDependencies(found_inputs, &record.writer) catch return error.OutOfMemory;
+    const record_path = try foundInputsPath(allocator, directory, known_key_hex);
     defer allocator.free(record_path);
     try writeFileAtomic(allocator, record_path, record.written());
-    return programKeyHex(allocator, known_key_hex, compile_time_inputs);
+    return keyHex(allocator, known_key_hex, found_inputs);
 }
 
-fn programKeyHex(
+fn keyHex(
     allocator: std.mem.Allocator,
     known_key_hex: []const u8,
-    compile_time_inputs: []const build_inputs.Dependency,
+    found_inputs: []const build_inputs.Dependency,
 ) ![]const u8 {
-    if (compile_time_inputs.len == 0) return allocator.dupe(u8, known_key_hex);
+    if (found_inputs.len == 0) return allocator.dupe(u8, known_key_hex);
 
     // In which order they were read does not matter.
-    const input_digests = try allocator.alloc(CacheDigest, compile_time_inputs.len);
+    const input_digests = try allocator.alloc(CacheDigest, found_inputs.len);
     defer allocator.free(input_digests);
-    for (input_digests, compile_time_inputs) |*input_digest, compile_time_input| {
-        var finding = compile_time_input;
+    for (input_digests, found_inputs) |*input_digest, found_input| {
+        var finding = found_input;
         // When the file was saved does not matter either.
         if (finding == .file) finding.file.state = null;
         var serialized: std.Io.Writer.Allocating = .init(allocator);
@@ -535,7 +535,7 @@ pub fn hashInvocationIdentity(allocator: std.mem.Allocator, inputs: InvocationIn
     hashBytes(&hasher, std.mem.asBytes(&identity_magic));
     hashBytes(&hasher, std.mem.asBytes(&identity_version));
     hashBytes(&hasher, inputs.build_source);
-    hashBytes(&hasher, inputs.project_root);
+    hashBytes(&hasher, inputs.project_path);
     hashBytes(&hasher, inputs.target_name);
 
     const sorted_opts = try allocator.dupe(BuildOpt, inputs.build_opts);
@@ -1541,7 +1541,7 @@ test "manifest invocation identity sorts build opts deterministically" {
     };
     const base: InvocationInputs = .{
         .build_source = "pub struct App.Builder {}",
-        .project_root = "/tmp/project",
+        .project_path = "/tmp/project",
         .target_name = "test",
         .build_opts = &left_opts,
         .zig_lib_dir = "/tmp/zig/lib",
@@ -1560,7 +1560,7 @@ test "manifest invocation identity includes required build controls and tool ide
     const allocator = std.testing.allocator;
     const base: InvocationInputs = .{
         .build_source = "pub struct App.Builder {}",
-        .project_root = "/tmp/project",
+        .project_path = "/tmp/project",
         .target_name = "test",
         .overrides = .{
             .memory = "Memory.ARC",
@@ -1669,16 +1669,16 @@ test "a snapshot of another version is told from a damaged one" {
     try std.testing.expectError(error.SnapshotVersionMismatch, deserialize(allocator, bytes.items));
 }
 
-fn programKeyHexForTest(artifacts_dir: []const u8, reads: enum { nothing, note, note_and_variable, variable_and_note }, note_path: []const u8) ![]const u8 {
+fn keyHexForTest(directory: []const u8, reads: enum { nothing, note, note_and_variable, variable_and_note }, note_path: []const u8) ![]const u8 {
     var build_reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
     defer build_reader.deinit();
     if (reads == .variable_and_note) _ = try build_reader.variableAtCompileTime("ZAP_TEST_NO_SUCH_VARIABLE");
     if (reads != .nothing) _ = try build_reader.readFileAtCompileTime(note_path, .unlimited);
     if (reads == .note_and_variable) _ = try build_reader.variableAtCompileTime("ZAP_TEST_NO_SUCH_VARIABLE");
-    return recordProgramKeyHex(std.testing.allocator, &build_reader, artifacts_dir, "abcd");
+    return recordKeyHex(std.testing.allocator, directory, "abcd", build_reader.compile_time.items);
 }
 
-test "a program's key covers what its compile-time code has read" {
+test "the key of a program covers what its compile has found" {
     const allocator = std.testing.allocator;
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -1691,17 +1691,17 @@ test "a program's key covers what its compile-time code has read" {
     {
         var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
         defer build_reader.deinit();
-        try std.testing.expectEqual(null, try recordedProgramKeyHex(allocator, &build_reader, root, "abcd"));
+        try std.testing.expectEqual(null, try recordedKeyHex(allocator, &build_reader, root, "abcd"));
     }
-    const without_inputs = try programKeyHexForTest(root, .nothing, note_path);
+    const without_inputs = try keyHexForTest(root, .nothing, note_path);
     defer allocator.free(without_inputs);
     try std.testing.expectEqualStrings("abcd", without_inputs);
-    const with_both = try programKeyHexForTest(root, .note_and_variable, note_path);
+    const with_both = try keyHexForTest(root, .note_and_variable, note_path);
     defer allocator.free(with_both);
-    const in_other_order = try programKeyHexForTest(root, .variable_and_note, note_path);
+    const in_other_order = try keyHexForTest(root, .variable_and_note, note_path);
     defer allocator.free(in_other_order);
     try std.testing.expectEqualStrings(with_both, in_other_order);
-    const with_note = try programKeyHexForTest(root, .note, note_path);
+    const with_note = try keyHexForTest(root, .note, note_path);
     defer allocator.free(with_note);
     try std.testing.expect(!std.mem.eql(u8, with_both, with_note));
     try std.testing.expect(!std.mem.eql(u8, without_inputs, with_note));
@@ -1710,7 +1710,7 @@ test "a program's key covers what its compile-time code has read" {
     {
         var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
         defer build_reader.deinit();
-        const recorded = (try recordedProgramKeyHex(allocator, &build_reader, root, "abcd")).?;
+        const recorded = (try recordedKeyHex(allocator, &build_reader, root, "abcd")).?;
         defer allocator.free(recorded);
         try std.testing.expectEqualStrings(with_note, recorded);
         try std.testing.expectEqual(@as(usize, 1), build_reader.compile_time.items.len);
@@ -1720,21 +1720,21 @@ test "a program's key covers what its compile-time code has read" {
     {
         var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
         defer build_reader.deinit();
-        try std.testing.expectEqual(null, try recordedProgramKeyHex(allocator, &build_reader, root, "abcd"));
+        try std.testing.expectEqual(null, try recordedKeyHex(allocator, &build_reader, root, "abcd"));
     }
-    const with_new_note = try programKeyHexForTest(root, .note, note_path);
+    const with_new_note = try keyHexForTest(root, .note, note_path);
     defer allocator.free(with_new_note);
     try std.testing.expect(!std.mem.eql(u8, with_note, with_new_note));
 
     // A record that is cut off is as good as none. The next build writes it anew.
-    const record_name = "abcd/" ++ COMPILE_TIME_INPUTS_FILENAME;
+    const record_name = "abcd/" ++ FOUND_INPUTS_FILENAME;
     const record = try tmp_dir.dir.readFileAlloc(std.testing.io, record_name, allocator, .unlimited);
     defer allocator.free(record);
     for (0..record.len) |length| {
         try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = record_name, .data = record[0..length] });
         var build_reader: build_inputs.Reader = .initUnkept(allocator, std.testing.io);
         defer build_reader.deinit();
-        try std.testing.expectEqual(null, try recordedProgramKeyHex(allocator, &build_reader, root, "abcd"));
+        try std.testing.expectEqual(null, try recordedKeyHex(allocator, &build_reader, root, "abcd"));
     }
 }
 
@@ -2357,7 +2357,7 @@ test "snapshot validation propagates allocation failures" {
     defer allocator.free(cached_artifact_path);
 
     for ([_]build_inputs.Dependency{
-        .{ .directory = .{ .path = tmp_path, .listing_hash = 0 } },
+        .{ .source_files = .{ .path = tmp_path, .extent = .tree, .names_hash = 0 } },
         .{ .glob = .{ .pattern = cached_artifact_path, .result_hash = 0 } },
     }) |dependency| {
         const snapshot: Snapshot = .{
@@ -2454,7 +2454,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
     const alloc = std.testing.allocator;
     const base: InvocationInputs = .{
         .build_source = "pub struct B {}",
-        .project_root = "/tmp/proj",
+        .project_path = "/tmp/proj",
         .target_name = "app",
         .build_opts = &.{ .{ .key = "zeta", .value = "1" }, .{ .key = "alpha", .value = "2" } },
         .zig_lib_dir = "/lib/zig",
@@ -2477,7 +2477,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
     // each must produce a DISTINCT key from the base.
     const deltas = [_]struct {
         build_source: ?[]const u8 = null,
-        project_root: ?[]const u8 = null,
+        project_path: ?[]const u8 = null,
         target_name: ?[]const u8 = null,
         opts: ?[]const BuildOpt = null,
         optimize: ?u8 = null,
@@ -2489,7 +2489,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
     }{
         .{ .build_source = "pub struct C {}" },
         .{ .build_source = "pub struct B { }" },
-        .{ .project_root = "/tmp/proj2" },
+        .{ .project_path = "/tmp/proj2" },
         .{ .target_name = "app2" },
         .{ .opts = &.{.{ .key = "zeta", .value = "1" }} },
         .{ .opts = &.{ .{ .key = "zeta", .value = "2" }, .{ .key = "alpha", .value = "2" } } },
@@ -2505,7 +2505,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
     for (deltas, 0..) |delta, i| {
         var variant = base;
         if (delta.build_source) |v| variant.build_source = v;
-        if (delta.project_root) |v| variant.project_root = v;
+        if (delta.project_path) |v| variant.project_path = v;
         if (delta.target_name) |v| variant.target_name = v;
         if (delta.opts) |v| variant.build_opts = v;
         if (delta.optimize) |v| variant.overrides.optimize = v;
