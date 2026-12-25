@@ -2446,13 +2446,14 @@ pub fn liveAllocationStats() LiveAllocationStats {
 /// `.rodata` string the leak record can borrow for the process lifetime.
 ///
 /// The name flows from the type the compiler actually instantiated, never from
-/// a table of types. For a type declared in Zap it is the source name
-/// (`Net.Error_Case`). For any other it is the Zig name (`zap_runtime.List(i64)`)
-/// without what the type is declared in (`List(i64)`), and the Zap types among
-/// its arguments keep their source names (`List(Net.Error_Case)`). A pointer
-/// (the heap slot is named `*T`), an optional and one `ProtocolBox(<Inner>)`
-/// are named by what they hold: a leaked `cause: Option(Error)` box should read
-/// as the concrete error it carries, not as the transport shape.
+/// a table of types. For a type declared in Zap, and for an instance of one, it
+/// is the source name (`Net.Error_Case`, `Option(Net.Error_Case)`). For any other
+/// it is the Zig name (`zap_runtime.List(i64)`) without what the type is declared
+/// in (`List(i64)`), and the Zap types among its arguments keep their source names
+/// (`List(Net.Error_Case)`). A pointer (the heap slot is named `*T`), an optional
+/// and one `ProtocolBox(<Inner>)` are named by what they hold: a leaked
+/// `cause: Option(Error)` box should read as the concrete error it carries, not
+/// as the transport shape.
 ///
 /// The renderer wraps the result as `` `%Name{}` `` (Zap struct-literal
 /// notation) so the report reads "Leaked 1 `%Inner{}` (40 B), …".
@@ -2502,8 +2503,13 @@ fn displayNameOfZigName(comptime zig_name: []const u8) []const u8 {
             },
             else => {},
         };
-        var display_name: []const u8 = "";
+        // What is declared in something else is not declared in Zap, so its name
+        // is not an encoded one.
         var position = name_start;
+        if (name_start > 0) {
+            while (position < zig_name.len and isQualifiedNameByte(zig_name[position])) position += 1;
+        }
+        var display_name: []const u8 = zig_name[name_start..position];
         while (position < zig_name.len) {
             const start = position;
             while (position < zig_name.len and isQualifiedNameByte(zig_name[position])) position += 1;
@@ -2511,6 +2517,7 @@ fn displayNameOfZigName(comptime zig_name: []const u8) []const u8 {
                 position += 1;
                 display_name = display_name ++ zig_name[start..position];
             } else {
+                position += lengthOfTypeArguments(zig_name[start..position], zig_name[position..]);
                 const argument_name = zig_name[start..position];
                 display_name = display_name ++ (declaredTypeSourceName(argument_name) orelse
                     argument_name[if (std.mem.lastIndexOfScalar(u8, argument_name, '.')) |dot| dot + 1 else 0..]);
@@ -2525,11 +2532,32 @@ fn isQualifiedNameByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '.';
 }
 
+/// How much of `rest`, the text after `base_name` in a Zig name, belongs to an
+/// instance of a parametric type that is declared in Zap as `base_name`: its
+/// arguments, and for a union the module's name again (see
+/// `declaredTypeSourceName`). 0 when no such instance is named here.
+fn lengthOfTypeArguments(comptime base_name: []const u8, comptime rest: []const u8) usize {
+    comptime {
+        if (rest.len == 0 or rest[0] != '(' or sourceNameOfModule(base_name) == null) return 0;
+        var depth: usize = 0;
+        const arguments_len = for (rest, 1..) |byte, length| switch (byte) {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) break length;
+            },
+            else => {},
+        } else return 0;
+        const again = "." ++ base_name ++ rest[0..arguments_len];
+        return if (std.mem.startsWith(u8, rest[arguments_len..], again)) arguments_len + again.len else arguments_len;
+    }
+}
+
 /// The source name of the type declared in Zap whose Zig name is `zig_name`,
 /// or null when that names no such type. The compiler gives each declared type
-/// a module (`ast.nativeModuleName`): a struct is the module's root type and has
-/// the module's name (`Net.Error__Case`), a union is a declaration of the
-/// module's name inside it (`Net.Recv.Net.Recv`).
+/// and each instance of one a module (`ast.nativeModuleName`): a struct is the
+/// module's root type and has the module's name (`Net.Error__Case`), a union is a
+/// declaration of the module's name inside it (`Net.Recv.Net.Recv`).
 fn declaredTypeSourceName(comptime zig_name: []const u8) ?[]const u8 {
     comptime {
         const half = zig_name.len / 2;
@@ -2539,24 +2567,31 @@ fn declaredTypeSourceName(comptime zig_name: []const u8) ?[]const u8 {
     }
 }
 
-/// The source name (`Net.Error_Case`) that the compiler encodes to the module
-/// name `module_name` (`Net.Error__Case`), or null when it encodes none to it:
-/// it doubles every `_` (`ast.nativeModuleName`), and each part of a declared
-/// type's name starts with a capital letter or an underscore.
+/// The source name (`Net.Error_Case`, `Option(Net.Error_Case)`) that the compiler
+/// encodes to the module name `module_name` (`Net.Error__Case`,
+/// `Option(Net.Error__Case)`), or null when it encodes none to it: it doubles
+/// every `_` (`ast.nativeModuleName`), and each part of a declared type's name
+/// starts with a capital letter or an underscore. The arguments of an instance
+/// are types as a program writes them.
 fn sourceNameOfModule(comptime module_name: []const u8) ?[]const u8 {
     comptime {
         var source_name: []const u8 = "";
         var at_part_start = true;
+        var in_arguments = false;
         var position: usize = 0;
         while (position < module_name.len) : (position += 1) {
             const byte = module_name[position];
-            if (at_part_start and byte != '_' and !std.ascii.isUpper(byte)) return null;
-            if (!isQualifiedNameByte(byte)) return null;
+            if (!in_arguments) {
+                if (at_part_start and byte != '_' and !std.ascii.isUpper(byte)) return null;
+                if (byte == '(') {
+                    in_arguments = true;
+                } else if (!isQualifiedNameByte(byte)) return null;
+            }
             if (byte == '_') {
                 position += 1;
                 if (position == module_name.len or module_name[position] != '_') return null;
             }
-            at_part_start = byte == '.';
+            at_part_start = byte == '.' and !in_arguments;
             source_name = source_name ++ module_name[position .. position + 1];
         }
         return if (at_part_start) null else source_name;
@@ -6317,7 +6352,7 @@ fn walkerStructType(comptime T: type) ?type {
 
 /// If `T` is a runtime TAGGED UNION — the shape a Zap payload-bearing
 /// `union` value takes after monomorphization (`union(enum)`, e.g.
-/// `Socket_Recv.Socket_Recv` or a `Result_i64_String` instantiation) —
+/// `Socket_Recv.Socket_Recv` or a `Result(i64,String)` instantiation) —
 /// return `T`, else null. Untagged (`extern`/bare) unions have no
 /// discriminant to serialize and are never a Zap surface value, so they
 /// stay unsendable.
@@ -14798,6 +14833,20 @@ pub const ArcRuntime = struct {
         incrementRuntimeStatCounter(&arc_releases_total);
     }
 
+    /// Stops a binary with safety checks when a list or map that is about to
+    /// change in place without a look at its count (`*_owned_unchecked`) has a
+    /// second owner, who would see the change. The compiler has proven that it
+    /// has none, and its verifier repeats the same proof, so only the count can
+    /// show that the proof is wrong. A process without refcounts reads 1 from
+    /// every cell, so nothing is checked there. The cell of an iterator does not
+    /// change: what is left of its collection is copied first.
+    pub inline fn expectSoleOwner(cell: anytype) void {
+        if (comptime !std.debug.runtime_safety or !refcount_v1_active) return;
+        const owned = cell orelse return;
+        if (!owned.isIterCell() and owned.header.count() != 1)
+            @panic("zap: internal error — a list or map that something else refers to was about to change in place (compiler bug)");
+    }
+
     /// Get the refcount of an Arc-managed value. Phase 4.x: inline-
     /// header types read directly from their offset-0 header; Arc(T)
     /// side-table types route through the active manager's
@@ -16556,11 +16605,12 @@ pub fn List(comptime T: type) type {
         //   * `vec` must be non-null.
         //   * `vec.header.ref_count` must be exactly 1.
         //
-        // Violating either condition is undefined behavior (UB). The
-        // uniqueness verifier in `arc_verifier.zig` enforces both at every
-        // call site by construction. The runtime's own loops call `push`
-        // and `append` on a list that they build and have not handed out
-        // yet: nobody else can hold it, and a process without refcounts
+        // Violating either condition is undefined behavior (UB); a binary
+        // with safety checks stops instead (`ArcRuntime.expectSoleOwner`).
+        // The uniqueness verifier in `arc_verifier.zig` enforces both at
+        // every call site by construction. The runtime's own loops call
+        // `push` and `append` on a list that they build and have not handed
+        // out yet: nobody else can hold it, and a process without refcounts
         // could not tell. Tests may invoke these directly for behavioural
         // validation; every other caller must route through uniqueness.
         //
@@ -16600,6 +16650,7 @@ pub fn List(comptime T: type) type {
         /// an in-process unit test on the uniqueness-rewritten path too.
         /// On the error path `value` remains the caller's owner.
         fn setOwnedUncheckedValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             const slot = try checkedSlotIndex(index, view.len);
             // Past the proof the receiver is non-null: the empty list has
@@ -16656,6 +16707,7 @@ pub fn List(comptime T: type) type {
         /// Uniqueness decides only WHERE the valid slice lands, never
         /// WHETHER validation runs.
         pub fn slice_owned_unchecked(vec: ?*const Self, start: i64) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             const first = saturatingSliceStart(start, view.len) catch
                 Kernel.raise_with_kind("argument_error", "List.slice_owned_unchecked: negative start");
@@ -16707,6 +16759,7 @@ pub fn List(comptime T: type) type {
         /// (the old buffer's children move to the new buffer; old
         /// buffer is freed shallowly). See safety contract above.
         pub fn push_owned_unchecked(vec: ?*const Self, value: T) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
             if (vec == null) {
@@ -16754,6 +16807,7 @@ pub fn List(comptime T: type) type {
         /// observationally invisible — the same discipline
         /// `set_owned_unchecked` follows.
         pub fn pop_owned_unchecked(vec: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
                 Kernel.raise_with_kind("index_error", "List.pop: empty list");
@@ -16784,6 +16838,7 @@ pub fn List(comptime T: type) type {
         /// deep-retained as they're copied (B's observers retain
         /// their references). See safety contract above.
         pub fn append_owned_unchecked(a: ?*const Self, b: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(a);
             if (a == null and b == null) return null;
             if (b == null) {
                 // The caller proved uniqueness on `a`; we keep the
@@ -25973,9 +26028,10 @@ pub fn Map(comptime K: type, comptime V: type) type {
         //   * `map` (or `map_a` for merge) must be non-null.
         //   * The receiver's `header.ref_count` must be exactly 1.
         //
-        // Violating either condition is undefined behavior. The uniqueness
-        // verifier in `arc_verifier.zig` enforces both at every call
-        // site. Tests may invoke these directly; production callers
+        // Violating either condition is undefined behavior; a binary with
+        // safety checks stops instead (`ArcRuntime.expectSoleOwner`). The
+        // uniqueness verifier in `arc_verifier.zig` enforces both at every
+        // call site. Tests may invoke these directly; production callers
         // must always route through uniqueness.
         //
         // Refcount semantics: the receiver enters with rc=1 and
@@ -25990,6 +26046,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Like `put`, but skips the rc==1 check. Caller must have
         /// proven uniqueness via uniqueness. See safety contract above.
         pub fn put_owned_unchecked(map: ?*const Self, key: K, value: V) ?*const Self {
+            ArcRuntime.expectSoleOwner(map);
             const callsite = @returnAddress();
             incrementRuntimeStatCounter(&dense_map_mut_calls_total);
             incrementRuntimeStatCounter(&dense_map_unchecked_total);
@@ -26019,6 +26076,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Like `delete`, but skips the rc==1 check. Caller must
         /// have proven uniqueness via uniqueness. See safety contract above.
         pub fn delete_owned_unchecked(map: ?*const Self, key: K) ?*const Self {
+            ArcRuntime.expectSoleOwner(map);
             incrementRuntimeStatCounter(&dense_map_mut_calls_total);
             incrementRuntimeStatCounter(&dense_map_unchecked_total);
             const self = map orelse return null;
@@ -26055,6 +26113,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Under REFCOUNTED the clone folds to a refcount bump and
         /// `release(map_b)` to the matching decrement.
         pub fn merge_owned_unchecked(map_a: ?*const Self, map_b: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(map_a);
             if (map_a == null and map_b == null) return null;
             if (map_b == null) {
                 if (map_a) |a_only| {
@@ -35924,16 +35983,23 @@ test "module-naming: a type declared in Zap is shown by its source name" {
         .{ "Disk.Error__Case", "Disk.Error_Case" },
         .{ "Double____Underscore", "Double__Underscore" },
         .{ "____closure__0", "__closure_0" },
-        .{ "Option__Net.Error__Case", "Option_Net.Error_Case" },
         .{ "Recv.Recv", "Recv" },
         .{ "Net.Recv.Net.Recv", "Net.Recv" },
         .{ "Net.Recv__Closed.Net.Recv__Closed", "Net.Recv_Closed" },
+        // Instances of parametric types: a struct and a union.
+        .{ "Net.Pair(i64,Net.Error__Case)", "Net.Pair(i64,Net.Error_Case)" },
+        .{ "Option(Net.Error__Case).Option(Net.Error__Case)", "Option(Net.Error_Case)" },
+        .{ "Net.Reply(%{Atom=>[String]}).Net.Reply(%{Atom=>[String]})", "Net.Reply(%{Atom=>[String]})" },
+        .{ "Option(({:not__found,String}|{:ok,i64})).Option(({:not__found,String}|{:ok,i64}))", "Option(({:not_found,String}|{:ok,i64}))" },
         // Zap types among the arguments of a runtime type, in a tuple and
         // behind a pointer.
         .{ "zap_runtime.List(Net.Error__Case)", "List(Net.Error_Case)" },
         .{ "zap_runtime.Map([]const u8,Net.Recv.Net.Recv)", "Map([]const u8,Net.Recv)" },
         .{ "zap_runtime.List(?*const Room__Message)", "List(?*const Room_Message)" },
         .{ "struct { u32, Room.Message__Kind }", "struct { u32, Room.Message_Kind }" },
+        .{ "zap_runtime.List(Net.Pair(i64,Net.Error__Case))", "List(Net.Pair(i64,Net.Error_Case))" },
+        .{ "zap_runtime.Map(u32,Net.Reply(i64).Net.Reply(i64))", "Map(u32,Net.Reply(i64))" },
+        .{ "struct { Option(i64).Option(i64), Net.Pair(i64,i64) }", "struct { Option(i64), Net.Pair(i64,i64) }" },
         // Types that Zap does not declare.
         .{ "zap_runtime.ProtocolBox", "ProtocolBox" },
         .{ "zap_runtime.List(i64)", "List(i64)" },

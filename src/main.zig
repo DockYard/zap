@@ -3769,12 +3769,14 @@ fn resolveExeRelativeZapLibDir(allocator: std.mem.Allocator) ZapLibDirError!?[]c
 /// or null when no source resolves and no override was given. The
 /// returned path is always the `lib/` directory itself (never its
 /// parent), so `dirname(resolved)` remains a valid source-tree-root
-/// derivation. It is the real path: the caches keep programs under it, and
-/// another build with the same cache can have another working directory.
+/// derivation. It is the full path: the caches keep programs under it, and
+/// another build with the same cache can have another working directory. A link
+/// in it stays (`fullPathAlloc`): a watch session has to notice when it leads to
+/// another version, and a tree with a link for `lib` has a kernel of its own.
 fn resolveZapLibDir(allocator: std.mem.Allocator, flag: ?[]const u8, project_root: ?[]const u8) ZapLibDirError!?[]const u8 {
     const lib_dir = (try findZapLibDir(allocator, flag, project_root)) orelse return null;
     defer allocator.free(lib_dir);
-    return canonicalPathAlloc(allocator, lib_dir) catch |err| zapLibDirAccessError(err);
+    return fullPathAlloc(allocator, lib_dir) catch |err| zapLibDirAccessError(err);
 }
 
 /// `resolveZapLibDir` with the path as it was given or found.
@@ -7081,6 +7083,31 @@ fn canonicalPathAlloc(alloc: std.mem.Allocator, file_path: []const u8) std.Io.Di
     return try alloc.dupe(u8, canonical_path_z[0..canonical_path_z.len]);
 }
 
+/// The full path of `path`, with the links in it. They can be made to lead
+/// elsewhere, and what lies beside a link does not lie beside what it leads to.
+/// Only a link right before a `..` is followed, because that goes up from there.
+fn fullPathAlloc(alloc: std.mem.Allocator, path: []const u8) (std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError)![]const u8 {
+    var components = std.fs.path.componentIterator(path);
+    var full_path = try canonicalPathAlloc(alloc, components.root() orelse ".");
+    errdefer alloc.free(full_path);
+    while (components.next()) |component| {
+        if (std.mem.eql(u8, component.name, ".")) continue;
+        const next_path = if (std.mem.eql(u8, component.name, "..")) try directoryAroundAlloc(alloc, full_path) else try std.fs.path.join(alloc, &.{ full_path, component.name });
+        alloc.free(full_path);
+        full_path = next_path;
+    }
+    return full_path;
+}
+
+/// The directory around `path`, or around what it leads to if it is a link.
+fn directoryAroundAlloc(alloc: std.mem.Allocator, path: []const u8) (std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError)![]const u8 {
+    const stat = try std.Io.Dir.cwd().statFile(global_io, path, .{ .follow_symlinks = false });
+    if (stat.kind != .sym_link) return alloc.dupe(u8, std.fs.path.dirname(path) orelse path);
+    const target = try canonicalPathAlloc(alloc, path);
+    defer alloc.free(target);
+    return alloc.dupe(u8, std.fs.path.dirname(target) orelse target);
+}
+
 fn cloneStringSliceDeep(alloc: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
     const cloned = try alloc.alloc([]const u8, values.len);
     var cloned_count: usize = 0;
@@ -7384,13 +7411,15 @@ fn discoverManifestSources(
     var source_units_transferred = false;
     errdefer if (!source_units_transferred) source_units.deinit(alloc);
 
-    // Dependencies and the library have rules of their own for their files. The
-    // project can have such a file under another name, so real paths tell.
+    // Dependencies and the library have rules of their own for their files. Such
+    // a file can be a link that leads out of their directory, and the project can
+    // have it under another name, so its path and its real path both tell.
     var foreign_directories: std.ArrayListUnmanaged([]const u8) = .empty;
     defer deinitOwnedPathList(alloc, &foreign_directories);
     for (source_roots) |root| {
         if (!std.mem.startsWith(u8, root.name, "dep:") and !std.mem.eql(u8, root.name, "zap_stdlib")) continue;
-        try foreign_directories.ensureUnusedCapacity(alloc, 1);
+        try foreign_directories.ensureUnusedCapacity(alloc, 2);
+        foreign_directories.appendAssumeCapacity(try fullPathAlloc(alloc, root.path));
         foreign_directories.appendAssumeCapacity(try canonicalPathAlloc(alloc, root.path));
     }
 
@@ -7405,7 +7434,10 @@ fn discoverManifestSources(
             .primary_struct_name = source_file_to_struct.get(source_file),
         });
 
+        const full_path = try fullPathAlloc(alloc, source_file);
+        defer alloc.free(full_path);
         const is_foreign = for (foreign_directories.items) |directory| {
+            if (build_inputs.pathInDirectory(directory, full_path) != null) break true;
             if (build_inputs.pathInDirectory(directory, real_path) != null) break true;
         } else false;
         if (is_foreign) continue;
@@ -16709,6 +16741,58 @@ test "discoverManifestSources owns graph-derived paths and metadata" {
     try testing.expectEqualStrings(expected_app_path, canonical);
 }
 
+test "discoverManifestSources: a file of a dependency may be a link" {
+    // `square.zap` has two structs, which is wrong only for a file of the project.
+    const Layout = struct { file: []const u8, link: []const u8, target: []const u8, is_directory: bool = false };
+    for ([_]Layout{
+        .{ .file = "geometry/core/square.zap", .link = "geometry/lib/shapes/square.zap", .target = "../../core/square.zap" },
+        .{ .file = "elsewhere/square.zap", .link = "geometry/lib/shapes/square.zap", .target = "../../../elsewhere/square.zap" },
+        .{ .file = "elsewhere/square.zap", .link = "geometry/lib/shapes", .target = "../../elsewhere", .is_directory = true },
+    }) |layout| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ layout.link, layout.target });
+        const allocator = testing.allocator;
+        var tmp_dir = std.testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+        for ([_][]const u8{ "lib/app.zap", layout.file, layout.link }) |path| {
+            try tmp_dir.dir.createDirPath(global_io, std.fs.path.dirname(path).?);
+        }
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "lib/app.zap", .data =
+            \\pub struct App {
+            \\  pub fn main() -> i64 { Shapes.Square.area() }
+            \\}
+        });
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = layout.file, .data =
+            \\pub struct Shapes.Square {
+            \\  pub fn area() -> i64 { 9 }
+            \\}
+            \\
+            \\pub struct Shapes.Circle {
+            \\  pub fn area() -> i64 { 28 }
+            \\}
+        });
+        tmp_dir.dir.symLink(global_io, layout.target, layout.link, .{ .is_directory = layout.is_directory }) catch return error.SkipZigTest;
+
+        const project_root = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+        defer allocator.free(project_root);
+        const project_lib = try std.fs.path.join(allocator, &.{ project_root, "lib" });
+        defer allocator.free(project_lib);
+        const dependency_lib = try std.fs.path.join(allocator, &.{ project_root, "geometry/lib" });
+        defer allocator.free(dependency_lib);
+        var reader: build_inputs.Reader = .initUnkept(allocator, global_io);
+        defer reader.deinit();
+        var manifest_sources = try discoverManifestSources(
+            allocator,
+            &reader,
+            project_root,
+            .{ .name = "app", .version = "0.1.0", .kind = .bin, .root = "App.main/0", .paths = &.{"lib/**/*.zap"} },
+            &.{ .{ .name = "project", .path = project_lib }, .{ .name = "dep:geometry", .path = dependency_lib } },
+            null,
+        );
+        defer manifest_sources.deinit();
+        try testing.expectEqual(@as(usize, 2), manifest_sources.source_units.len);
+    }
+}
+
 test "canonical path propagation preserves OutOfMemory" {
     var temporary_directory = std.testing.tmpDir(.{});
     defer temporary_directory.cleanup();
@@ -17195,9 +17279,9 @@ test "incremental module hashes change with the source identity a module's symbo
     // or its row keeps printing the old declaration.
     const baseline_function = ir.Function{
         .id = 1,
-        .name = "UseSite__Mapper__pick__first__i64__2",
+        .name = "UseSite__Mapper_colonpick__first(i64)__2",
         .struct_name = "UseSite",
-        .local_name = "Mapper__pick__first__i64__2",
+        .local_name = "Mapper_colonpick__first(i64)__2",
         .source_name = "pick_first",
         .declaring_struct_name = "A.Mapper",
         .scope_id = 0,
@@ -21778,13 +21862,56 @@ test "resolveZapLibDir: the library has its full path, however it was named" {
     // The tests run in the project, which has the library in it.
     const expected = try std.Io.Dir.cwd().realPathFileAlloc(global_io, "lib", testing.allocator);
     defer testing.allocator.free(expected);
-    for ([_][]const u8{ "lib", "./lib", "src/../lib/" }) |name| {
+    for ([_][]const u8{ "lib", "./lib", "src/../lib/", "lib/zap/..", "lib/." }) |name| {
         const resolved = (try resolveZapLibDir(testing.allocator, name, null)).?;
         defer testing.allocator.free(resolved);
         try testing.expectEqualStrings(expected, resolved);
     }
     const resolved = (try resolveZapLibDir(testing.allocator, null, ".")).?;
     defer testing.allocator.free(resolved);
+    try testing.expectEqualStrings(expected, resolved);
+}
+
+test "resolveZapLibDir: a link in the path of the library is not followed" {
+    const allocator = testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(global_io, "first/lib/zap");
+    try tmp_dir.dir.createDirPath(global_io, "first/bin");
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "first/lib/kernel.zap", .data = "" });
+    try tmp_dir.dir.createDirPath(global_io, "tree");
+    tmp_dir.dir.symLink(global_io, "first", "current", .{ .is_directory = true }) catch return error.SkipZigTest;
+    try tmp_dir.dir.symLink(global_io, "../first/lib", "tree/lib", .{ .is_directory = true });
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const Case = struct { name: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .name = "current/lib", .expected = "current/lib" },
+        .{ .name = "tree/lib", .expected = "tree/lib" },
+        .{ .name = "first/../tree/./lib", .expected = "tree/lib" },
+        .{ .name = "current/bin/../lib", .expected = "current/lib" },
+        .{ .name = "tree/lib/zap/..", .expected = "tree/lib" },
+        // `..` goes up from where a link leads.
+        .{ .name = "tree/lib/../lib", .expected = "first/lib" },
+        .{ .name = "current/../first/lib", .expected = "first/lib" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const name = try std.fs.path.join(allocator, &.{ tmp_path, case.name });
+        defer allocator.free(name);
+        const expected = try std.fs.path.join(allocator, &.{ tmp_path, case.expected });
+        defer allocator.free(expected);
+        const resolved = (try resolveZapLibDir(allocator, name, null)).?;
+        defer allocator.free(resolved);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+
+    const project_root = try std.fs.path.join(allocator, &.{ tmp_path, "tree" });
+    defer allocator.free(project_root);
+    const expected = try std.fs.path.join(allocator, &.{ project_root, "lib" });
+    defer allocator.free(expected);
+    const resolved = (try resolveZapLibDir(allocator, null, project_root)).?;
+    defer allocator.free(resolved);
     try testing.expectEqualStrings(expected, resolved);
 }
 

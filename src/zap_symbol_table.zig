@@ -564,7 +564,7 @@ test "Builder.encode + Reader.init round-trip a small table" {
 
 test "Builder round-trips monomorphized parametric function names" {
     // The monomorphizer produces specialization names like
-    // `Demo_unbox__i64` and `Demo_unbox__String` (one per concrete
+    // `Demo:unbox(i64)` and `Demo:unbox(String)` (one per concrete
     // parametric instantiation). Each lands in the symbol-table as a
     // distinct entry whose mangled name carries the per-instantiation
     // suffix and whose Zap-local name reconstructs the source
@@ -576,8 +576,8 @@ test "Builder round-trips monomorphized parametric function names" {
     var builder = Builder.init(std.testing.allocator);
     defer builder.deinit();
 
-    try builder.record(.{ .mangled = "Demo.unbox__i64", .zap_module = "Demo", .zap_struct = "Demo", .zap_local = "unbox", .zap_arity = 1 });
-    try builder.record(.{ .mangled = "Demo.unbox__String", .zap_module = "Demo", .zap_struct = "Demo", .zap_local = "unbox", .zap_arity = 1 });
+    try builder.record(.{ .mangled = "Demo.unbox(i64)", .zap_module = "Demo", .zap_struct = "Demo", .zap_local = "unbox", .zap_arity = 1 });
+    try builder.record(.{ .mangled = "Demo.unbox(String)", .zap_module = "Demo", .zap_struct = "Demo", .zap_local = "unbox", .zap_arity = 1 });
     try builder.record(.{ .mangled = "Demo.use_int__0", .zap_module = "Demo", .zap_struct = "Demo", .zap_local = "use_int", .zap_arity = 0 });
     try builder.record(.{ .mangled = "Demo.use_str__0", .zap_module = "Demo", .zap_struct = "Demo", .zap_local = "use_str", .zap_arity = 0 });
 
@@ -589,13 +589,13 @@ test "Builder round-trips monomorphized parametric function names" {
 
     // Both specializations of `unbox` are independently recoverable
     // by their mangled per-instantiation name.
-    const i64_view = reader.findByMangled("Demo.unbox__i64") orelse
+    const i64_view = reader.findByMangled("Demo.unbox(i64)") orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("Demo", i64_view.zap_struct.?);
     try std.testing.expectEqualStrings("unbox", i64_view.zap_local);
     try std.testing.expectEqual(@as(u32, 1), i64_view.zap_arity);
 
-    const str_view = reader.findByMangled("Demo.unbox__String") orelse
+    const str_view = reader.findByMangled("Demo.unbox(String)") orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("Demo", str_view.zap_struct.?);
     try std.testing.expectEqualStrings("unbox", str_view.zap_local);
@@ -608,8 +608,8 @@ test "Builder round-trips monomorphized parametric function names" {
     const first = reader.findByZap("Demo", "unbox", 1) orelse
         return error.TestUnexpectedResult;
     try std.testing.expect(
-        std.mem.eql(u8, first.mangled, "Demo.unbox__i64") or
-            std.mem.eql(u8, first.mangled, "Demo.unbox__String"),
+        std.mem.eql(u8, first.mangled, "Demo.unbox(i64)") or
+            std.mem.eql(u8, first.mangled, "Demo.unbox(String)"),
     );
 }
 
@@ -961,7 +961,7 @@ test "an entry round-trips the module it is emitted in apart from the struct tha
     // its calling struct is emitted in `UseSite` but declared by `Mapper`.
     var builder = Builder.init(std.testing.allocator);
     defer builder.deinit();
-    try builder.record(.{ .mangled = "UseSite.Mapper__pick__first__i64__2", .zap_module = "UseSite", .zap_struct = "Mapper", .zap_local = "pick_first", .zap_arity = 2 });
+    try builder.record(.{ .mangled = "UseSite.Mapper_colonpick__first(i64)__2", .zap_module = "UseSite", .zap_struct = "Mapper", .zap_local = "pick_first", .zap_arity = 2 });
     try builder.record(.{ .mangled = "Tool.Entry__Point.run__all__2", .zap_module = "Tool.Entry__Point", .zap_struct = "Tool.Entry_Point", .zap_local = "run_all", .zap_arity = 2 });
     // The program's entry function: a struct declares it, the root module
     // emits it.
@@ -972,7 +972,7 @@ test "an entry round-trips the module it is emitted in apart from the struct tha
     defer std.testing.allocator.free(blob);
     const reader = try Reader.init(blob);
 
-    const specialization = reader.findByMangled("UseSite.Mapper__pick__first__i64__2") orelse return error.TestUnexpectedResult;
+    const specialization = reader.findByMangled("UseSite.Mapper_colonpick__first(i64)__2") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("UseSite", specialization.zap_module orelse return error.TestUnexpectedResult);
     try std.testing.expectEqualStrings("Mapper", specialization.zap_struct orelse return error.TestUnexpectedResult);
     try std.testing.expectEqualStrings("pick_first", specialization.zap_local);
@@ -998,7 +998,7 @@ test "Builder.adoptFromSidecar decides by the module an entry is emitted in, not
     // copy beside the rebuilt one, or keep one the rebuild dropped.
     var baseline = Builder.init(std.testing.allocator);
     defer baseline.deinit();
-    try baseline.record(.{ .mangled = "UseSite.Mapper__pick__first__i64__2", .zap_module = "UseSite", .zap_struct = "Mapper", .zap_local = "pick_first", .zap_arity = 2 });
+    try baseline.record(.{ .mangled = "UseSite.Mapper_colonpick__first(i64)__2", .zap_module = "UseSite", .zap_struct = "Mapper", .zap_local = "pick_first", .zap_arity = 2 });
     try baseline.record(.{ .mangled = "UseSite.use__int__0", .zap_module = "UseSite", .zap_struct = "UseSite", .zap_local = "use_int", .zap_arity = 0 });
     try baseline.record(.{ .mangled = "Foo__Bar.stale__0", .zap_module = "Foo__Bar", .zap_struct = "Foo_Bar", .zap_local = "stale", .zap_arity = 0 });
     try baseline.record(.{ .mangled = "Mapper.keep__0", .zap_module = "Mapper", .zap_struct = "Mapper", .zap_local = "keep", .zap_arity = 0 });
@@ -1007,7 +1007,7 @@ test "Builder.adoptFromSidecar decides by the module an entry is emitted in, not
 
     var rebuilt = Builder.init(std.testing.allocator);
     defer rebuilt.deinit();
-    try rebuilt.record(.{ .mangled = "UseSite.Mapper__pick__first__i64__2", .zap_module = "UseSite", .zap_struct = "Mapper", .zap_local = "pick_first", .zap_arity = 2 });
+    try rebuilt.record(.{ .mangled = "UseSite.Mapper_colonpick__first(i64)__2", .zap_module = "UseSite", .zap_struct = "Mapper", .zap_local = "pick_first", .zap_arity = 2 });
     try rebuilt.record(.{ .mangled = "UseSite.use__int__0", .zap_module = "UseSite", .zap_struct = "UseSite", .zap_local = "use_int", .zap_arity = 0 });
 
     const selected_modules = [_][]const u8{ "UseSite", "Foo__Bar" };
@@ -1017,7 +1017,7 @@ test "Builder.adoptFromSidecar decides by the module an entry is emitted in, not
     defer std.testing.allocator.free(merged_blob);
     const reader = try Reader.init(merged_blob);
     try std.testing.expectEqual(@as(u32, 3), reader.entry_count);
-    try std.testing.expect(reader.findByMangled("UseSite.Mapper__pick__first__i64__2") != null);
+    try std.testing.expect(reader.findByMangled("UseSite.Mapper_colonpick__first(i64)__2") != null);
     try std.testing.expect(reader.findByMangled("UseSite.use__int__0") != null);
     try std.testing.expect(reader.findByMangled("Mapper.keep__0") != null);
     try std.testing.expect(reader.findByMangled("Foo__Bar.stale__0") == null);

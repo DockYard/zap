@@ -90,6 +90,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.cache/zap/zig-lib` and `~/.cache/zap/embedded-zig-lib`, about 290 MB
   each. zap does not delete those, because an older zap may still compile from
   them. Delete them by hand once no such zap is left.
+- A program built with ReleaseSafe looks at the reference count before a list or
+  map changes in place because the compiler said that nothing else refers to it.
+  If something does, the program stops and reports a compiler bug, instead of
+  going on with a changed value. ReleaseFast and ReleaseSmall do not look. (#543)
 - zap no longer keeps evaluated functions in `.zap-cache/ctfe`. Nothing reads
   or deletes that directory any more, so an old one can be deleted by hand.
 
@@ -98,5 +102,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Option(user-struct)` values miscompiled (or crashed the compiler) in
   gate-on builds; option specialization payloads are now importable across
   struct boundaries.
+- A function inside a function that uses a list from around it takes its own
+  arguments like any other function. A list that was passed to it could be
+  released twice. A `unique` parameter, a call of the function to itself, and a
+  list as an argument beside a `unique` one from around it did not compile. When
+  such a function changes a list from around it and nothing uses that list
+  afterwards, the list may now change in place; it was copied. (#619, #127)
+- A function inside a function that uses a value from around it cannot be used yet
+  in a function that is written before it, in one inside of it or as a step before
+  `~>`. The compiler says so and names the place. That was an internal error,
+  except in two cases that are refused now as well: in a function that nothing
+  calls, and as a step before `~>` with a default for the argument that the pipe
+  passes. That step took the piped value and the value from around it for each
+  other, which is right only where it makes no difference, as in
+  `number + limit`. (#619, #127)
+- In the release modes a list or map stays as it is when a copy of it changes.
+  When a function had returned, stored or captured a list, a later `List.set` on
+  the original could change that one too, and the same with maps. (#543)
+- In the release modes a call does all that the called function does when that
+  function calls the runtime to change a list or map. In
+  `:zig.List.set(values, index, value + 1)` the `+ 1` could be lost. (#571)
+- Types that differ only in the elements of a list or a map, in how their parts
+  are joined, in `usize` and `u64`, or in the tag of a tuple could count as one
+  type. A struct that called a generic function for two of them did not compile
+  (`List.push` for `[[i64]]` and for `[[String]]`), or both calls ran the
+  function of one. Leak reports now name an instance of a parametric type as it
+  is written, `Option(String)`.
 
 [Unreleased]: https://github.com/DockYard/zap/commits/main

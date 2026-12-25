@@ -512,6 +512,11 @@ fn compilerIdentityDigestForFile(
 pub fn hashInvocationIdentity(allocator: std.mem.Allocator, inputs: InvocationInputs) !InvocationIdentity {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     const identity_magic: u32 = 0x5a_49_44_32; // "ZID2"
+    // v9 (type names): the name of a composed type says everything about the
+    // type and is spelled as a program writes it (`Option([i64])`,
+    // `types.type_name_spelling`), and with it the names of specializations and
+    // vtables. The names before left out the elements of lists and maps and
+    // joined the other parts with `_`.
     // v8 (module naming): every native module — a struct's type and
     // functions, a vtable, a vtable instance, a specialization — is named by
     // one injective encoding (`ast.nativeModuleName`: `_` doubles, `.`
@@ -526,7 +531,7 @@ pub fn hashInvocationIdentity(allocator: std.mem.Allocator, inputs: InvocationIn
     // v5 (P0-08): the synthetic-source boundary was removed. v4
     // (P2-R1/D6) folded the `-Ddebug-info=` and `-Dframe-pointers=`
     // tags; v3 (P2-J1) added the `-Druntime-concurrency=` tri-state.
-    const identity_version: u16 = 8;
+    const identity_version: u16 = 9;
     hashBytes(&hasher, std.mem.asBytes(&identity_magic));
     hashBytes(&hasher, std.mem.asBytes(&identity_version));
     hashBytes(&hasher, inputs.build_source);
