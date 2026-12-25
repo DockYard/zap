@@ -533,6 +533,10 @@ const MonomorphContext = struct {
     /// its own (`HirBuilder.next_local`), so what an arm of a `case` or a
     /// `rescue` records needs no undoing when the arm ends.
     local_types: std.AutoHashMap(u32, TypeId),
+    /// The types of those locals whose value leaves something open, like that of
+    /// `[[]]`, with what it is lowered with in place of that (`settledExprType`).
+    /// They are no type that a local has told: `local_types` has the open one.
+    settled_local_types: std.AutoHashMapUnmanaged(u32, TypeId) = .empty,
     /// Active substitution map during cloning. Set by cloneGroupWithSubs,
     /// used by cloneExpr/cloneDecision to substitute type_ids.
     current_subs: ?*const SubstitutionMap = null,
@@ -2206,6 +2210,7 @@ const MonomorphContext = struct {
         pub fn typeOfPart(self: WithEmptyLiterals, expr: *const hir.Expr) TypeWalkError!TypeId {
             const type_id = try self.context.effectiveExprType(expr);
             if (!try self.context.store.hasUnknownPart(type_id)) return type_id;
+            if (expr.kind == .local_get) return self.context.settled_local_types.get(expr.kind.local_get) orelse type_id;
             if (try hir.typeOfEmptyLiteral(self.context.store, expr)) |empty_type| return empty_type;
             return try hir.typeFromParts(TypeWalkError, self.context.store, expr, self) orelse type_id;
         }
@@ -2240,8 +2245,13 @@ const MonomorphContext = struct {
         return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
     }
 
+    /// The two types that are recorded for a name in a pattern: `local_types` and
+    /// `settled_local_types`.
+    const LocalTypeKind = enum { told, settled };
+
     fn recordCaseBindingType(
         self: *MonomorphContext,
+        kind: LocalTypeKind,
         bindings: []const hir.CaseBinding,
         binding_index: *usize,
         type_id: TypeId,
@@ -2257,11 +2267,16 @@ const MonomorphContext = struct {
         // `typeArgIsMonomorphizationReady` accepts it while rejecting genuine
         // free type variables (a generic-context binding stays untracked).
         if (!(try self.typeArgIsMonomorphizationReady(type_id))) return;
-        try self.local_types.put(bindings[binding_index.*].local_index, type_id);
+        const local = bindings[binding_index.*].local_index;
+        switch (kind) {
+            .told => try self.local_types.put(local, type_id),
+            .settled => try self.settled_local_types.put(self.allocator, local, type_id),
+        }
     }
 
     fn recordCasePatternLocalTypesBudgeted(
         self: *MonomorphContext,
+        kind: LocalTypeKind,
         pattern: *const hir.MatchPattern,
         parent_type: TypeId,
         bindings: []const hir.CaseBinding,
@@ -2277,7 +2292,7 @@ const MonomorphContext = struct {
             // before this walk, so no spelling check is needed here.
             .wildcard, .literal, .repeated_bind, .lexical_pin => {},
             .fresh_bind => {
-                try self.recordCaseBindingType(bindings, binding_index, parent_type);
+                try self.recordCaseBindingType(kind, bindings, binding_index, parent_type);
             },
             .tuple => |elements| {
                 const parent_typ = self.store.getType(parent_type);
@@ -2286,23 +2301,23 @@ const MonomorphContext = struct {
                         parent_typ.tuple.elements[element_index]
                     else
                         types_mod.TypeStore.UNKNOWN;
-                    try self.recordCasePatternLocalTypesBudgeted(element, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, element, element_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .list => |elements| {
                 const parent_typ = self.store.getType(parent_type);
                 const element_type = if (parent_typ == .list) parent_typ.list.element else types_mod.TypeStore.UNKNOWN;
                 for (elements) |element| {
-                    try self.recordCasePatternLocalTypesBudgeted(element, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, element, element_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .list_cons => |list_cons| {
                 const parent_typ = self.store.getType(parent_type);
                 const element_type = if (parent_typ == .list) parent_typ.list.element else types_mod.TypeStore.UNKNOWN;
                 for (list_cons.heads) |head| {
-                    try self.recordCasePatternLocalTypesBudgeted(head, element_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, head, element_type, bindings, binding_index, budget, depth + 1);
                 }
-                try self.recordCasePatternLocalTypesBudgeted(list_cons.tail, parent_type, bindings, binding_index, budget, depth + 1);
+                try self.recordCasePatternLocalTypesBudgeted(kind, list_cons.tail, parent_type, bindings, binding_index, budget, depth + 1);
             },
             .struct_match => |struct_match| {
                 const parent_typ = self.store.getType(parent_type);
@@ -2349,14 +2364,14 @@ const MonomorphContext = struct {
                             field_type = try subs.applyToType(self.store, field_type);
                         }
                     }
-                    try self.recordCasePatternLocalTypesBudgeted(field.pattern, field_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, field.pattern, field_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .map_match => |map_match| {
                 const parent_typ = self.store.getType(parent_type);
                 const value_type = if (parent_typ == .map) parent_typ.map.value else types_mod.TypeStore.UNKNOWN;
                 for (map_match.field_bindings) |field| {
-                    try self.recordCasePatternLocalTypesBudgeted(field.pattern, value_type, bindings, binding_index, budget, depth + 1);
+                    try self.recordCasePatternLocalTypesBudgeted(kind, field.pattern, value_type, bindings, binding_index, budget, depth + 1);
                 }
             },
             .binary_match => |binary_match| {
@@ -2367,7 +2382,7 @@ const MonomorphContext = struct {
                     // before this walk.
                     const segment_pattern = segment.pattern orelse continue;
                     if (segment_pattern.* != .fresh_bind) continue;
-                    try self.recordCaseBindingType(bindings, binding_index, types_mod.TypeStore.UNKNOWN);
+                    try self.recordCaseBindingType(kind, bindings, binding_index, types_mod.TypeStore.UNKNOWN);
                 }
             },
             .tagged_variant_match => |tvm| {
@@ -2419,7 +2434,7 @@ const MonomorphContext = struct {
                         payload_type = try subs.applyToType(self.store, payload_type);
                     }
                 }
-                try self.recordCasePatternLocalTypesBudgeted(payload_pat, payload_type, bindings, binding_index, budget, depth + 1);
+                try self.recordCasePatternLocalTypesBudgeted(kind, payload_pat, payload_type, bindings, binding_index, budget, depth + 1);
             },
         }
     }
@@ -2637,12 +2652,16 @@ const MonomorphContext = struct {
         const params_around = self.current_scan_params;
         const is_generic_around = self.current_scan_is_generic;
         const local_types_around = self.local_types;
+        const settled_local_types_around = self.settled_local_types;
         self.local_types = std.AutoHashMap(u32, TypeId).init(self.allocator);
+        self.settled_local_types = .empty;
         defer {
             self.current_scan_params = params_around;
             self.current_scan_is_generic = is_generic_around;
             self.local_types.deinit();
             self.local_types = local_types_around;
+            self.settled_local_types.deinit(self.allocator);
+            self.settled_local_types = settled_local_types_around;
         }
 
         self.current_scan_params = clause.params;
@@ -2674,7 +2693,7 @@ const MonomorphContext = struct {
                 .expr => |e| try self.scanExprBudgeted(e, budget, depth + 1),
                 .local_set => |ls| {
                     try self.scanExprBudgeted(ls.value, budget, depth + 1);
-                    const val_type = try self.settledExprType(ls.value);
+                    const val_type = try self.effectiveExprType(ls.value);
                     if (!(try self.store.containsTypeVars(val_type)) and val_type != types_mod.TypeStore.UNKNOWN) {
                         try self.local_types.put(ls.index, val_type);
                     }
@@ -2686,6 +2705,8 @@ const MonomorphContext = struct {
                             try self.local_types.put(ls.index, inferred);
                         }
                     }
+                    const settled_type = try self.settledExprType(ls.value);
+                    if (settled_type != val_type) try self.settled_local_types.put(self.allocator, ls.index, settled_type);
                 },
                 .function_group => |group| {
                     for (group.clauses) |clause| try self.scanClauseBudgeted(clause, budget, depth + 1);
@@ -3171,15 +3192,17 @@ const MonomorphContext = struct {
             },
             .case => |cd| {
                 try self.scanExprBudgeted(cd.scrutinee, budget, depth + 1);
-                const scrutinee_type = try self.settledExprType(cd.scrutinee);
+                const scrutinee_type = try self.effectiveExprType(cd.scrutinee);
+                const settled_type = try self.settledExprType(cd.scrutinee);
                 for (cd.arms) |arm| {
-                    if (arm.pattern) |pattern| {
+                    if (arm.pattern) |pattern| for ([_]LocalTypeKind{ .told, .settled }, [_]TypeId{ scrutinee_type, settled_type }) |kind, type_id| {
+                        if (kind == .settled and type_id == scrutinee_type) continue;
                         var binding_index: usize = 0;
-                        self.recordCasePatternLocalTypesBudgeted(pattern, scrutinee_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
+                        self.recordCasePatternLocalTypesBudgeted(kind, pattern, type_id, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
                             try self.appendWalkBudgetError(expr.span, "case pattern local type recording", err);
                             return;
                         };
-                    }
+                    };
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
                 }
@@ -3192,7 +3215,7 @@ const MonomorphContext = struct {
                 for (tr.arms) |arm| {
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
-                        self.recordCasePatternLocalTypesBudgeted(pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
+                        self.recordCasePatternLocalTypesBudgeted(.told, pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
                             try self.appendWalkBudgetError(expr.span, "rescue pattern local type recording", err);
                             return;
                         };

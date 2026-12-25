@@ -12,6 +12,8 @@ pub struct LiteralPlaceTest.Same {
 
   pub fn first_of(pair :: {item, other}) -> item { pair.0 }
 
+  pub fn second(_one :: item, other :: item) -> item { other }
+
   pub fn pick(first? :: Bool, one :: item, other :: item) -> item {
     if first? { one } else { other }
   }
@@ -177,6 +179,16 @@ pub struct LiteralPlaceTest {
     test("and which gets the result of another one") {
       assert(List.length(List.last(List.reverse([[], []]))) == 0)
       assert(List.contains?([[]], []))
+    }
+
+    test("under a name, beside an argument that tells the type") {
+      open = []
+      texts = LiteralPlaceTest.Same.second(open, ["a"])
+      assert(List.last(texts) == "a")
+      {lines, _} = {[], 1}
+      assert(List.last(LiteralPlaceTest.Same.second(lines, ["b"])) == "b")
+      words = %{}
+      assert(Map.get(LiteralPlaceTest.Same.second(words, %{"a" => "b"}), "a", "") == "b")
     }
 
     test("that adds to an empty list or map with a name") {
