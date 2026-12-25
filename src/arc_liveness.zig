@@ -222,9 +222,9 @@ pub const ArcOwnership = struct {
     /// paths (e.g., a binding read in every arm of an `if_expr`/
     /// `case_block`), only the last-visited site is recorded here.
     /// Use `last_use_sites` instead when path-sensitive last-use
-    /// detection is needed (the uniqueness borrow→consume classifier in
-    /// `arc_ownership.shouldMoveIntoOwnedConsume`, the chain-consistency
-    /// audit in `arc_param_convention.siteConsumesSlot`, etc.).
+    /// detection is needed (the classifier of names in `arc_ownership`,
+    /// the chain-consistency audit in
+    /// `arc_param_convention.siteConsumesSlot`, etc.).
     last_use_map: std.AutoHashMapUnmanaged(ir.LocalId, InstructionId) = .empty,
 
     /// Path-sensitive last-use record. For every ARC-managed local L
@@ -234,10 +234,9 @@ pub const ArcOwnership = struct {
     /// branched control flow, where a binding read in arm A and arm B
     /// of an `if_expr` is at last-use along both paths.
     ///
-    /// Used by the uniqueness borrow→consume classifier
-    /// (`arc_ownership.shouldMoveIntoOwnedConsume`) to decide whether
-    /// a `local_get` is at a last-use of its source on its execution
-    /// path — the binding-read-in-every-arm pattern fails the flat
+    /// Used by the classifier of names (`arc_ownership`) to decide
+    /// whether a `local_get` is at a last-use of its source on its
+    /// execution path — the binding-read-in-every-arm pattern fails the flat
     /// `total_use_count == 1` check (count is 2: one per arm) but
     /// passes this path-sensitive predicate.
     ///
@@ -297,8 +296,12 @@ pub const ArcOwnership = struct {
     /// retains nor its release are needed.
     handed_over: std.AutoHashMapUnmanaged(InstructionId, void) = .empty,
 
-    /// The names without a reference of their own whose value is given away
-    /// before they are read for the last time. Each needs one
+    /// The names without a reference of their own, each with the local that has
+    /// the value. That one is no such name itself.
+    owners_of_names: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
+
+    /// The names in `owners_of_names` whose value is given away before they are
+    /// read for the last time. Each needs a reference of its own
     /// (`arc_ownership.classifyFunction`).
     names_of_a_lost_value: ArcLocalSet = .empty,
 
@@ -320,6 +323,7 @@ pub const ArcOwnership = struct {
     pub fn deinit(self: *ArcOwnership, allocator: std.mem.Allocator) void {
         self.consume_share_sites.deinit(allocator);
         self.return_source_locals.deinit(allocator);
+        self.owners_of_names.deinit(allocator);
         self.names_of_a_lost_value.deinit(allocator);
         self.arc_managed_locals.deinit(allocator);
         self.last_use_map.deinit(allocator);
@@ -351,7 +355,7 @@ pub const ArcOwnership = struct {
     /// `last_use_sites` lookups. `local` occupies the high 32 bits;
     /// `id` the low 32. Mirrors the packing helpers in
     /// `arc_param_convention` (`liftKey`).
-    fn lastUseKey(local: ir.LocalId, id: InstructionId) u64 {
+    pub fn lastUseKey(local: ir.LocalId, id: InstructionId) u64 {
         return (@as(u64, @intCast(local)) << 32) | @as(u64, @intCast(id));
     }
 
@@ -610,6 +614,8 @@ pub fn computeArcOwnershipWithProgram(
         try analyzer.checkSoundness(&ownership);
     }
 
+    ownership.owners_of_names = analyzer.values_of_borrows;
+    analyzer.values_of_borrows = .empty;
     return ownership;
 }
 
@@ -652,8 +658,7 @@ const Analyzer = struct {
     /// position used in a `LocalSet`).
     local_to_arc_index: std.AutoHashMapUnmanaged(ir.LocalId, u32),
 
-    /// The names without a reference of their own, each with the local whose
-    /// value it is another name for. That one is no such name itself.
+    /// `ArcOwnership.owners_of_names`.
     values_of_borrows: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
 
     /// The index of each ARC-managed local, but for a name in

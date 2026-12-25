@@ -12923,52 +12923,31 @@ pub const IrBuilder = struct {
     /// destructured String elements.
     fn emitTupleBindings(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         for (clause.tuple_bindings) |binding| {
-            // Get the param (the tuple)
-            const tuple_local = self.next_local;
-            self.next_local += 1;
-            try self.current_instrs.append(self.allocator, .{
-                .param_get = .{ .dest = tuple_local, .index = binding.param_index },
-            });
             // The clause's declared parameter types are authoritative after
             // monomorphization (mirrors the `param_get` lowering at
             // `lowerExpr`).
             if (binding.param_index >= clause.params.len) return error.MalformedDecisionTree;
             const tuple_hir = clause.params[binding.param_index].type_id;
-            const tuple_type = try typeIdToZigTypeWithStore(tuple_hir, self.type_store);
-            if (tuple_type != .any) try self.known_local_types.put(tuple_local, tuple_type);
             // Extract the element into the binding's local index
-            try self.takeOutTupleElement(binding.local_index, tuple_local, tuple_hir, binding.element_index);
+            try self.takeOutTupleElement(binding.local_index, try self.parameterLocal(binding.param_index), tuple_hir, binding.element_index);
         }
     }
 
     /// Emit field_get instructions to populate struct binding locals.
     fn emitStructBindings(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         for (clause.struct_bindings) |binding| {
-            const struct_local = self.next_local;
-            self.next_local += 1;
-            try self.current_instrs.append(self.allocator, .{
-                .param_get = .{ .dest = struct_local, .index = binding.param_index },
-            });
-            // Track the param's struct type so the field_get lookup
-            // resolves the nominal type and can attach storage info. The
-            // pattern only names the struct, `Box`. The parameter's type names
+            // The pattern only names the struct, `Box`. The parameter's type names
             // the instantiation, `Box([i64])`, and so the types of its fields.
             if (binding.param_index >= clause.params.len) return error.MalformedDecisionTree;
             const param_type = try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store);
             const struct_name = if (param_type == .struct_ref) param_type.struct_ref else self.interner.get(binding.struct_type);
-            try self.known_local_types.put(struct_local, .{ .struct_ref = struct_name });
-            try self.takeOutStructField(binding.local_index, struct_local, struct_name, self.interner.get(binding.field_name));
+            try self.takeOutStructField(binding.local_index, try self.parameterLocal(binding.param_index), struct_name, self.interner.get(binding.field_name));
         }
     }
 
     fn emitMapBindings(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         for (clause.map_bindings) |binding| {
-            // Get the param (the map)
-            const map_local = self.next_local;
-            self.next_local += 1;
-            try self.current_instrs.append(self.allocator, .{
-                .param_get = .{ .dest = map_local, .index = binding.param_index },
-            });
+            const map_local = try self.parameterLocal(binding.param_index);
             // Resolve the map's key/value types from the clause's
             // declared parameter type so the ZIR emitter instantiates
             // the right `Map(K, V)` cell for the runtime call. Without
@@ -12977,12 +12956,6 @@ pub const IrBuilder = struct {
                 try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store)
             else
                 ZigType.any;
-            // Track the param's map type so subsequent `map_get` locals
-            // resolved through this same param_get path see the right
-            // K/V (e.g. for `Map.get` calls in the body).
-            if (param_type != .any) {
-                try self.known_local_types.put(map_local, param_type);
-            }
             const map_type_id = if (binding.param_index < clause.params.len) clause.params[binding.param_index].type_id else null;
             // Lower the key expression to get the key local
             const key_local = try self.lowerExpr(binding.key_expr);
@@ -18214,11 +18187,15 @@ pub const IrBuilder = struct {
         errdefer scrutinee_map.deinit();
         for (0..arity) |i| {
             const param_index: u32 = @intCast(i);
-            const param_local = self.current_param_locals.get(param_index) orelse
-                return error.MissingPatternBindingStorage;
-            try scrutinee_map.put(param_index, param_local);
+            try scrutinee_map.put(param_index, try self.parameterLocal(param_index));
         }
         return scrutinee_map;
+    }
+
+    /// The canonical entry-local of a parameter whose pattern is taken apart
+    /// (`emitCanonicalParamLocals`).
+    fn parameterLocal(self: *const IrBuilder, param_index: u32) !LocalId {
+        return self.current_param_locals.get(param_index) orelse error.MissingPatternBindingStorage;
     }
 
     /// Emit one entry-local for each function parameter.

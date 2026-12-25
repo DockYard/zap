@@ -4814,7 +4814,7 @@ const ReturnedLocalProbe = struct {
 ///     `consumeHonoringOwnedMutatingBuiltinSlot`), so the moved-in
 ///     owner is consumed exactly once.
 ///   * Caller side: `arc_ownership`'s owned-consume rewriter
-///     (`rewriteOwnedConsumeSites` / `shouldMoveIntoOwnedConsume`)
+///     (`rewriteOwnedConsumeSites`)
 ///     moves the argument at last use, or manufactures an
 ///     independently retained owner when the caller keeps its
 ///     source, and drops the post-call release either way — the
