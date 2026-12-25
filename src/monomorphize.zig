@@ -2183,18 +2183,20 @@ const MonomorphContext = struct {
         return type_id;
     }
 
-    /// Makes the literal of a generic struct the instance that its fields tell, now that
-    /// the functions that they call are made. If the fields do not tell it, the literal is
-    /// one of the struct as it is declared.
-    fn settleInstance(self: *const MonomorphContext, literal: *const hir.Expr) TypeWalkError!void {
+    /// Makes a literal that its fields have left open (`hir.StructInit.is_open`) the
+    /// instance that they tell now that the functions that they call are made. If they
+    /// still do not tell it, the literal is one of the struct as it is declared.
+    fn settleInstance(self: *const MonomorphContext, expr: *const hir.Expr) TypeWalkError!void {
         // The body of a generic function is walked before it is made for any type.
-        if (self.current_scan_is_generic) return;
-        const struct_type = self.store.getType(literal.kind.struct_init.type_id);
-        if (struct_type != .applied or try self.isResolvedType(literal.kind.struct_init.type_id)) return;
-        const instance = try hir.typeFromParts(TypeWalkError, self.store, literal, self) orelse struct_type.applied.base;
-        const settled = @constCast(literal);
-        settled.type_id = instance;
-        settled.kind.struct_init.type_id = instance;
+        if (!expr.kind.struct_init.is_open or self.current_scan_is_generic) return;
+        const settled = @constCast(expr);
+        const literal = &settled.kind.struct_init;
+        literal.is_open = false;
+        const open_type = literal.type_id;
+        if (try self.isResolvedType(open_type)) return;
+        literal.type_id = try hir.typeFromParts(TypeWalkError, self.store, expr, self) orelse self.store.getType(open_type).applied.base;
+        // An annotation gives the expression a type of its own.
+        if (settled.type_id == open_type) settled.type_id = literal.type_id;
     }
 
     /// What `hir.typeFromParts` asks about a part of an expression.
@@ -2613,11 +2615,10 @@ const MonomorphContext = struct {
 
         self.current_scan_params = clause.params;
         // Only the outermost function is scanned again, for each of its
-        // specializations. A nested one can have a type variable as well, that
-        // of a parameter for a function, but it waits for nothing.
-        if (params_around == null) for (clause.params) |param| {
-            if (try containsTypeVar(self.store, param.type_id, self.allocator)) self.current_scan_is_generic = true;
-        };
+        // specializations, also if just its result has a type variable. A nested
+        // one can have a type variable as well, that of a parameter for a
+        // function, but it waits for nothing.
+        if (params_around == null and try clauseContainsTypeVar(self.store, &clause, self.allocator)) self.current_scan_is_generic = true;
         if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth);
         try self.scanBlockBudgeted(clause.body, budget, depth);
     }
@@ -3664,7 +3665,7 @@ const MonomorphContext = struct {
                     try self.applyActiveProtocolParamTypes(try subs.applyToType(self.store, si.type_id))
                 else
                     try self.applyActiveProtocolParamTypes(si.type_id);
-                break :blk .{ .struct_init = .{ .type_id = substituted_struct_type, .fields = new_fields } };
+                break :blk .{ .struct_init = .{ .type_id = substituted_struct_type, .fields = new_fields, .is_open = si.is_open } };
             },
             .field_get => |fg| .{ .field_get = .{
                 .object = try self.cloneExprBudgeted(fg.object, budget, depth + 1),
