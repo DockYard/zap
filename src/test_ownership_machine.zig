@@ -311,6 +311,14 @@ pub const Machine = struct {
         self.depth += 1;
         defer self.depth -= 1;
         var frame = Frame{ .function = function, .args = args, .captures = captures };
+        // A slot that the function adopts is lent by its caller.
+        if (std.mem.indexOfScalar(ir.ParamConvention, function.param_conventions, .adopted) != null) {
+            const own = try self.arena.dupe(Value, args);
+            for (own, function.param_conventions) |*arg, convention| {
+                if (convention == .adopted) arg.* = try self.share(arg.*);
+            }
+            frame.args = own;
+        }
         again: while (true) {
             frame.locals = .empty;
             frame.lent = .empty;
@@ -2322,6 +2330,81 @@ const known_programs = [_]ProgramMaker.Unit{
     \\}
     },
 };
+
+test "ownership machine: a slot of a loop belongs to whoever can give its value back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const compiled = try compilePrograms(arena_state.allocator(), &.{.{ .name = "Slots", .source =
+        \\pub struct Slots {
+        \\  count :: i64
+        \\
+        \\  pub fn passed_on(items :: [i64], times :: i64) -> i64 {
+        \\    case times {
+        \\      0 -> L.length(items)
+        \\      _ -> Slots.passed_on(items, times - 1)
+        \\    }
+        \\  }
+        \\
+        \\  pub fn filled(items :: [i64], other :: [i64], times :: i64) -> i64 {
+        \\    case times {
+        \\      0 -> L.length(items) + L.length(other)
+        \\      _ -> Slots.filled(L.push(items, times), other, times - 1)
+        \\    }
+        \\  }
+        \\
+        \\  pub fn declared(items :: borrowed [i64], times :: i64) -> i64 {
+        \\    case times {
+        \\      0 -> L.length(items)
+        \\      _ -> Slots.declared(L.push(items, times), times - 1)
+        \\    }
+        \\  }
+        \\
+        \\  pub fn boxed(count :: i64) -> Growing {
+        \\    %Slots{count: count}
+        \\  }
+        \\
+        \\  pub fn run(seed :: i64) -> i64 {
+        \\    first = [seed]
+        \\    second = [seed, 2]
+        \\    sum = Slots.passed_on(first, 2) + Slots.filled(first, second, 2) + Slots.declared(first, 2)
+        \\    more = Growing.grown(Slots.boxed(3), first)
+        \\    sum + L.length(more) + L.length(first) + L.length(second)
+        \\  }
+        \\}
+        \\
+        \\pub impl Growing for Slots {
+        \\  pub fn amount(value :: Slots) -> i64 {
+        \\    value.count
+        \\  }
+        \\
+        \\  pub fn grown(value :: Slots, items :: [i64]) -> [i64] {
+        \\    case L.length(items) {
+        \\      4 -> items
+        \\      _ -> Growing.grown(value, L.push(items, value.count))
+        \\    }
+        \\  }
+        \\}
+    }}, .{});
+    var machine = Machine{ .arena = arena_state.allocator(), .program = &compiled };
+    for ([_]struct { function: []const u8, conventions: []const ir.ParamConvention }{
+        // It gets nothing but what its caller has.
+        .{ .function = "Slots__passed__on__2", .conventions = &.{ .borrowed, .trivial } },
+        .{ .function = "Slots__filled__3", .conventions = &.{ .owned, .borrowed, .trivial } },
+        // These callers cannot hand anything over.
+        .{ .function = "Slots__declared__2", .conventions = &.{ .adopted, .trivial } },
+        .{ .function = "Slots__grown__2", .conventions = &.{ .trivial, .adopted } },
+    }) |expected| {
+        const function = machine.functionByName(expected.function) orelse return error.MissingFunction;
+        try std.testing.expectEqualSlices(ir.ParamConvention, expected.conventions, function.param_conventions);
+        // A tail call of the backend has no place for the first reference.
+        if (std.mem.indexOfScalar(ir.ParamConvention, expected.conventions, .adopted) != null) try std.testing.expect(function.loopify);
+    }
+    const sum = machine.run("Slots__run__1", &.{.{ .int = 7 }}) catch |err| {
+        std.debug.print("{s}\n", .{machine.fault});
+        return err;
+    };
+    try std.testing.expectEqual(1 + 5 + 3 + 4 + 1 + 2, sum.int);
+}
 
 test "ownership machine: programs that went wrong once" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

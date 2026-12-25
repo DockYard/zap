@@ -232,10 +232,10 @@ const SelfTailBorrowThroughCollector = struct {
 
 fn collectSelfTailBorrowThroughInfo(
     allocator: std.mem.Allocator,
-    function: *ir.Function,
+    function: *const ir.Function,
     summary: *const UseSummary,
     info: *SelfTailBorrowThroughInfo,
-) !void {
+) error{OutOfMemory}!void {
     var collector = SelfTailBorrowThroughCollector{
         .allocator = allocator,
         .function = function,
@@ -244,7 +244,62 @@ fn collectSelfTailBorrowThroughInfo(
     try ir.forEachInstruction(allocator, function, &collector, SelfTailBorrowThroughCollector.visit);
     if (collector.oom) return error.OutOfMemory;
     try resolveSelfTailBorrowedProjections(allocator, summary, info);
-    markSelfTailBorrowedChainsBorrowed(function, info);
+}
+
+/// The first slot whose value the callers of `function` keep (`.borrowed`)
+/// although one of the function's own tail calls fills it with a value that
+/// the function owns: one that it made, took out of a value of its own, or got
+/// in a slot that it owns. The next round would only borrow that value, and
+/// behind a tail call there is no place for a release, so nobody would ever
+/// give it back. Null when there is no such slot.
+pub fn lentSlotFilledWithAnOwnValue(
+    allocator: std.mem.Allocator,
+    function: *const ir.Function,
+) error{OutOfMemory}!?usize {
+    if (std.mem.indexOfScalar(ir.ParamConvention, function.param_conventions, .borrowed) == null) return null;
+    if (!ir.bodyContainsTailCall(function.body)) return null;
+    var summary: UseSummary = .{};
+    defer summary.deinit(allocator);
+    try collectUseSummary(allocator, function, &summary);
+    var info: SelfTailBorrowThroughInfo = .{};
+    defer info.deinit(allocator);
+    try collectSelfTailBorrowThroughInfo(allocator, function, &summary, &info);
+
+    const Search = struct {
+        function: *const ir.Function,
+        summary: *const UseSummary,
+        info: *const SelfTailBorrowThroughInfo,
+        found: ?usize = null,
+
+        fn visit(self: *@This(), instr: *const ir.Instruction) void {
+            if (self.found != null or instr.* != .tail_call) return;
+            const call = instr.tail_call;
+            if (!std.mem.eql(u8, call.name, self.function.name)) return;
+            for (call.args, 0..) |arg, slot| {
+                if (slot >= self.function.param_conventions.len or self.function.param_conventions[slot] != .borrowed) continue;
+                if (lendsThroughSelfTailCall(self.summary, self.info, arg)) continue;
+                self.found = slot;
+                return;
+            }
+        }
+    };
+    var search: Search = .{ .function = function, .summary = &summary, .info = &info };
+    try ir.forEachInstruction(allocator, function, &search, Search.visit);
+    return search.found;
+}
+
+/// Whether the self-tail-call argument `arg` only hands on what a caller or
+/// the closure's environment owns.
+fn lendsThroughSelfTailCall(
+    summary: *const UseSummary,
+    info: *const SelfTailBorrowThroughInfo,
+    arg: ir.LocalId,
+) bool {
+    if (info.outer_value_locals.contains(arg)) return true;
+    if (info.borrowed_projections.contains(arg)) return true;
+    if (info.borrowed_unions.contains(arg)) return true;
+    const source = info.alias_sources.get(arg) orelse return false;
+    return shouldBorrowThroughSelfTailArg(summary, info, arg, source);
 }
 
 /// Classify every local on a resolved self-tail borrow chain -- its
@@ -442,6 +497,7 @@ pub fn classifyAndNormalizeWithProgram(
     var self_tail_info: SelfTailBorrowThroughInfo = .{};
     defer self_tail_info.deinit(allocator);
     try collectSelfTailBorrowThroughInfo(allocator, function, &use_summary, &self_tail_info);
+    markSelfTailBorrowedChainsBorrowed(function, &self_tail_info);
 
     var rewriter = StreamRewriter{
         .allocator = allocator,
@@ -518,7 +574,7 @@ fn refineParamGetOwnership(
             self.function.local_ownership[param_get.dest] = switch (self.function.param_conventions[param_get.index]) {
                 .trivial => .trivial,
                 .borrowed => .borrowed,
-                .owned => .owned,
+                .owned, .adopted => .owned,
             };
         }
     };
@@ -1302,7 +1358,7 @@ const UseSummary = struct {
         allocator: std.mem.Allocator,
         local: ir.LocalId,
         is_borrow_position: bool,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1314,7 +1370,7 @@ const UseSummary = struct {
         allocator: std.mem.Allocator,
         source: ir.LocalId,
         dest: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, source);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1331,7 +1387,7 @@ const UseSummary = struct {
         self: *UseSummary,
         allocator: std.mem.Allocator,
         local: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1342,7 +1398,7 @@ const UseSummary = struct {
         self: *UseSummary,
         allocator: std.mem.Allocator,
         local: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1361,7 +1417,7 @@ const UseSummary = struct {
         self: *UseSummary,
         allocator: std.mem.Allocator,
         local: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1381,7 +1437,7 @@ const UseSummary = struct {
         self: *UseSummary,
         allocator: std.mem.Allocator,
         local: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1397,7 +1453,7 @@ const UseSummary = struct {
         self: *UseSummary,
         allocator: std.mem.Allocator,
         local: ir.LocalId,
-    ) !void {
+    ) error{OutOfMemory}!void {
         const gop = try self.counts.getOrPut(allocator, local);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.total_use_count += 1;
@@ -1413,7 +1469,7 @@ fn collectUseSummary(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     summary: *UseSummary,
-) !void {
+) error{OutOfMemory}!void {
     return collectUseSummaryWithProgram(allocator, function, summary, null);
 }
 
@@ -1422,7 +1478,7 @@ fn collectUseSummaryWithProgram(
     function: *const ir.Function,
     summary: *UseSummary,
     program: ?*const ir.Program,
-) !void {
+) error{OutOfMemory}!void {
     // Phase H.5: pre-collect the set of share_value dests whose
     // matching call's callee param convention is `.owned`. Those
     // shares will be rewritten to `move_value` by
@@ -1443,7 +1499,7 @@ fn collectUseSummaryWithProgram(
         allocator: std.mem.Allocator,
         summary: *UseSummary,
         consume_share_dests: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-        err: ?anyerror = null,
+        err: ?error{OutOfMemory} = null,
         fn visit(self: *@This(), instr: *const ir.Instruction) void {
             if (self.err != null) return;
             recordInstructionUses(self.allocator, self.summary, instr, self.consume_share_dests) catch |e| {
@@ -1469,7 +1525,7 @@ fn collectConsumeShareDests(
     function: *const ir.Function,
     program: *const ir.Program,
     consume_share_dests: *std.AutoHashMapUnmanaged(ir.LocalId, void),
-) !void {
+) error{OutOfMemory}!void {
     var index = try ConventionIndex.build(allocator, program);
     defer index.deinit();
 
@@ -1719,7 +1775,7 @@ fn recordInstructionUses(
     summary: *UseSummary,
     instr: *const ir.Instruction,
     consume_share_dests: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-) !void {
+) error{OutOfMemory}!void {
     switch (instr.*) {
         .share_value => |sv| {
             // Caller-side share is the canonical borrow-shape: the
@@ -2748,7 +2804,7 @@ const ConventionIndex = struct {
     fn build(
         allocator: std.mem.Allocator,
         program: *const ir.Program,
-    ) !ConventionIndex {
+    ) error{OutOfMemory}!ConventionIndex {
         var idx = ConventionIndex{
             .by_name = .empty,
             .by_id = .empty,
@@ -3785,7 +3841,7 @@ fn sourceOwnsForConsumeRewrite(
 ) error{OutOfMemory}!bool {
     if (try paramIndexForLocal(allocator, function, source)) |index| {
         if (index >= function.param_conventions.len) return false;
-        return function.param_conventions[index] == .owned;
+        return function.param_conventions[index].calleeOwns();
     }
     if (source >= function.local_ownership.len) return false;
     return function.local_ownership[source] == .owned;
@@ -4599,7 +4655,7 @@ const BorrowedPassThroughRewriter = struct {
                         // were already rewritten by
                         // rewriteOwnedConsumeSites; .trivial slots
                         // have non-ARC args (no share emitted at all).
-                        if (conv[slot] != .borrowed) continue;
+                        if (!conv[slot].callerLends()) continue;
                     } else {
                         // No convention info for this slot — skip.
                         continue;

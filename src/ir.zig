@@ -899,7 +899,7 @@ pub const OwnershipClass = enum {
 /// Per-parameter calling convention recorded on every
 /// `Function.params` slot.
 ///
-/// Three variants cover every parameter shape, which is cleaner than
+/// Four variants cover every parameter shape, which is cleaner than
 /// pairing a binary `borrowed|owned` enum with a separate
 /// `is_arc_managed` predicate: the dense form lets a single look-up
 /// answer "what should drop insertion do at scope exit for this
@@ -916,14 +916,37 @@ pub const OwnershipClass = enum {
 ///   must NOT emit a destroy on the parameter local at scope exit.
 /// - `owned`: The callee takes ownership of the value. The caller
 ///   does NOT release after the call, and the callee is responsible
-///   for emitting a `destroy_value` on every CFG path. Reserved for
-///   explicitly-annotated consuming functions; today's stdlib
-///   surface uses no `owned` parameters, so this variant exists for
-///   forward compatibility with Phase H's consume-mode work.
+///   for emitting a `destroy_value` on every CFG path. A `unique`
+///   parameter is owned, and so is one that
+///   `arc_param_convention.inferConventions` promotes.
+/// - `adopted`: The caller lends the value, as for `borrowed`. The
+///   callee takes a reference of its own before its loop starts, and
+///   from there on it owns the parameter, as for `owned`. This is for
+///   a function that has to own the parameter although some of its
+///   callers go through a value: such a call can only lend. A function
+///   with an adopted parameter is always lowered as a loop
+///   (`Function.loopify`).
 pub const ParamConvention = enum {
     trivial,
     borrowed,
     owned,
+    adopted,
+
+    /// Whether the caller keeps the value and only lends it.
+    pub fn callerLends(convention: ParamConvention) bool {
+        return switch (convention) {
+            .borrowed, .adopted => true,
+            .trivial, .owned => false,
+        };
+    }
+
+    /// Whether the callee has to give the value back.
+    pub fn calleeOwns(convention: ParamConvention) bool {
+        return switch (convention) {
+            .owned, .adopted => true,
+            .trivial, .borrowed => false,
+        };
+    }
 };
 
 /// Calling convention for the function's result value.

@@ -929,7 +929,7 @@ const Analyzer = struct {
                         }
                     }
                     // Collect this dest into the slot's alias group when
-                    // the convention is `.owned` and the IR builder
+                    // the function owns the slot and the IR builder
                     // classified the dest local `.owned`. The dest-local
                     // classification is the authoritative signal — a
                     // boxed protocol-existential param of a type-only
@@ -941,7 +941,7 @@ const Analyzer = struct {
                     // drop insertion emits a second release on a
                     // consumed box (use-after-free).
                     if (pg.index < param_conventions.len and
-                        param_conventions[pg.index] == .owned and
+                        param_conventions[pg.index].calleeOwns() and
                         pg.dest < record_local_ownership.len and
                         record_local_ownership[pg.dest] == .owned)
                     {

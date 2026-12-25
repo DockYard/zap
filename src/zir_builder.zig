@@ -5882,7 +5882,8 @@ pub const ZirDriver = struct {
     }
 
     /// Allocate one mutable stack slot per parameter and seed each
-    /// slot with the corresponding entry-param value. Stores the slot
+    /// slot with the corresponding entry-param value, or with a reference
+    /// of its own where the function adopts the parameter. Stores the slot
     /// pointer Refs in `loopify_slots` so the body's `param_get` and
     /// `tail_call` lowerings can read/write them. Slot type comes from
     /// `@TypeOf(param_ref)`, because the ZIR param can be `anytype`.
@@ -5913,7 +5914,9 @@ pub const ZirDriver = struct {
             const type_ref = zir_builder_emit_typeof(self.handle, param_ref);
             if (type_ref == error_ref) return error.EmitFailed;
             const slot_ref = try self.emitAllocMut(type_ref);
-            if (zir_builder_emit_store(self.handle, slot_ref, param_ref) != 0)
+            const adopts = i < func.param_conventions.len and func.param_conventions[i] == .adopted;
+            const first_value = if (adopts) try self.emitSecondOwner(param_ref) else param_ref;
+            if (zir_builder_emit_store(self.handle, slot_ref, first_value) != 0)
                 return error.EmitFailed;
             slots[i] = slot_ref;
             direct[i] = false;

@@ -92,6 +92,11 @@ const uniqueness_signature = @import("uniqueness_signature.zig");
 //   V12. `.capture_get`'s local MUST NOT be `.owned`. The value belongs to
 //       the closure's environment, which outlives every call; a call that
 //       owned it would release it when it returns.
+//   V13. A `.tail_call` MUST fill a slot that the function owns with an
+//       `.owned` local, and a `.borrowed` slot with anything but one.
+//       Behind a tail call there is no place for a release: the next round
+//       gives back what it owns, and nobody gives back an owned value that
+//       it only borrows.
 //
 // On any violation, `verify` emits a Swift-OSSA-style diagnostic
 // via `std.log.err` and returns `error.ArcInvariantViolation`. The
@@ -500,7 +505,7 @@ fn verifyCallSiteConventions(
                         return error.ArcInvariantViolation;
                     }
                 },
-                .borrowed => {
+                .borrowed, .adopted => {
                     if (producer_kind == .move) {
                         emitV7Diagnostic(ctx.function, index, slot, conv, producer_kind);
                         return error.ArcInvariantViolation;
@@ -1037,6 +1042,23 @@ fn verifyInstruction(
                     cg.dest,
                     "capture_get",
                 );
+                return error.ArcInvariantViolation;
+            }
+        },
+
+        // V13: the next round gives back exactly the slots that the function
+        // owns.
+        .tail_call => |tc| {
+            const conventions = lookupConventionByName(ctx.program, tc.name) orelse function.param_conventions;
+            for (tc.args, 0..) |arg, slot| {
+                if (slot >= conventions.len) break;
+                const class = ownershipOf(function, arg);
+                const message: []const u8 = switch (conventions[slot]) {
+                    .trivial => continue,
+                    .borrowed => if (class == .owned) "the next round only borrows this slot, so nobody would give back the owned value in it" else continue,
+                    .owned, .adopted => if (class == .borrowed) "the next round gives back what is in this slot, so it must not be a borrowed value" else continue,
+                };
+                emitDiagnostic(function, "V13", message, arg, "tail_call");
                 return error.ArcInvariantViolation;
             }
         },
@@ -1721,6 +1743,37 @@ test "arc_verifier: rejects a captured value that the call owns (V12)" {
         } else {
             try testing.expectError(error.ArcInvariantViolation, result);
         }
+    }
+}
+
+test "arc_verifier: a tail call fills each slot for whoever gives it back (V13)" {
+    // V13: behind a tail call nothing can be released any more. An owned value
+    // in a slot that the next round only borrows is lost, and a borrowed one in
+    // a slot that the next round gives back is given back twice.
+    const allocator = testing.allocator;
+    const instrs = [_]ir.Instruction{
+        .{ .tail_call = .{ .name = "test_v13", .args = &.{0} } },
+    };
+    const cases = [_]struct { convention: ir.ParamConvention, class: ir.OwnershipClass, accepted: bool }{
+        .{ .convention = .borrowed, .class = .borrowed, .accepted = true },
+        .{ .convention = .borrowed, .class = .owned, .accepted = false },
+        .{ .convention = .owned, .class = .owned, .accepted = true },
+        .{ .convention = .owned, .class = .borrowed, .accepted = false },
+        .{ .convention = .adopted, .class = .owned, .accepted = true },
+        .{ .convention = .adopted, .class = .borrowed, .accepted = false },
+        .{ .convention = .trivial, .class = .trivial, .accepted = true },
+        // Nothing but a value without references is of no class: nil, say.
+        .{ .convention = .borrowed, .class = .trivial, .accepted = true },
+        .{ .convention = .owned, .class = .trivial, .accepted = true },
+    };
+    for (cases) |case| {
+        var guard = SuppressDiagnostics.init();
+        defer guard.deinit();
+        var function = try buildTestFunction(allocator, "test_v13", &instrs, &.{case.class}, &.{case.convention}, .trivial);
+        defer freeTestFunction(allocator, &function);
+
+        const result = verifyFunctionStandalone(allocator, &function);
+        if (case.accepted) try result else try testing.expectError(error.ArcInvariantViolation, result);
     }
 }
 
@@ -2472,7 +2525,7 @@ fn buildV7Program(
     };
     const target_local_ownership = try allocator.dupe(ir.OwnershipClass, &[_]ir.OwnershipClass{
         switch (target_conv) {
-            .owned, .borrowed => .owned,
+            .owned, .borrowed, .adopted => .owned,
             .trivial => .trivial,
         },
     });
@@ -3501,7 +3554,7 @@ fn v8SeedOwnedParams(state: *V8State, function: *const ir.Function) error{OutOfM
         try v8SeedFromStream(state.allocator, block.instructions, &resolved);
     }
     for (function.param_conventions, 0..) |conv, i| {
-        if (conv != .owned) continue;
+        if (!conv.calleeOwns()) continue;
         const param_index: u32 = @intCast(i);
         if (resolved.get(param_index)) |dest_local| {
             try state.retain(dest_local);
@@ -4082,7 +4135,7 @@ fn v9IsOwnedParamLocal(
         if (entry.value_ptr.* != target) continue;
         const param_index = entry.key_ptr.*;
         if (param_index >= function.param_conventions.len) continue;
-        if (function.param_conventions[param_index] == .owned) return true;
+        if (function.param_conventions[param_index].calleeOwns()) return true;
     }
     return false;
 }
@@ -4327,7 +4380,10 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///
 ///     1. `.retain` IR handler `retainAny` branch (kind=.normal):
 ///        1 × "retainAny"
-///     2. `emitSecondOwner`: 1 × "shareAnyPersistent". The `.retain` IR
+///     2. `emitSecondOwner`: 1 × "shareAnyPersistent". `beginLoopification`
+///        calls it for each parameter that the function adopts
+///        (`ir.ParamConvention.adopted`), once, in front of the loop, where
+///        the IR has no place for an instruction. The `.retain` IR
 ///        handler calls it for the kinds `.persistent` and
 ///        `.protocol_box_share`, which create a genuine second owner, and
 ///        REBINDS the new-owner local to the result — under REFCOUNTED a
