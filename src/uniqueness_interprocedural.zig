@@ -60,15 +60,24 @@ pub const FunctionIndex = struct {
 
     /// What a call to `name` calls. Several functions can have a name; then
     /// the call can mean each of them.
+    ///
+    /// A function that still has captures is taken as a value somewhere
+    /// (`ir.passCapturesAsParameters`). A direct call passes what it captured
+    /// in front of the arguments, so they are not where its parameters are:
+    /// no more is known of such a call than of one through the closure.
     pub fn named(self: *const FunctionIndex, name: []const u8) Callee {
         for ([_]*const Names{ &self.by_name, &self.by_local_name, &self.by_source_name }) |names| {
-            if (names.getPtr(name)) |functions| return .{ .program = functions.items };
+            const functions = names.getPtr(name) orelse continue;
+            for (functions.items) |function| {
+                if (function.captures.len != 0) return .unknown;
+            }
+            return .{ .program = functions.items };
         }
         return .{ .runtime = name };
     }
 
     pub fn withId(self: *const FunctionIndex, id: ir.FunctionId) Callee {
-        const function = self.by_id.get(id) orelse return .{ .program = &.{} };
+        const function = self.by_id.get(id) orelse return .unknown;
         return self.named(function.name);
     }
 };
@@ -77,8 +86,11 @@ pub const FunctionIndex = struct {
 pub const Callee = union(enum) {
     /// A function of the runtime, or a name that means nothing here.
     runtime: []const u8,
-    /// One of these functions. Empty if the function is not in the program.
+    /// One of these functions.
     program: []const *const ir.Function,
+
+    /// Any function.
+    pub const unknown: Callee = .{ .program = &.{} };
 
     /// The functions of the program that the call can mean.
     pub fn functions(self: Callee) []const *const ir.Function {
@@ -260,7 +272,7 @@ const Search = struct {
         for (self.program.functions) |*function| {
             const unique = try self.allocator.alloc(bool, function.param_conventions.len);
             for (unique, function.param_conventions) |*is_unique, convention| {
-                is_unique.* = convention == .owned and !called_from_elsewhere.contains(function.id);
+                is_unique.* = convention == .owned and function.captures.len == 0 and !called_from_elsewhere.contains(function.id);
             }
             errdefer self.allocator.free(unique);
             try self.facts.by_function.put(self.allocator, function.id, unique);
@@ -601,6 +613,51 @@ test "uniqueness: a function that captured something may keep everything" {
     try functions.add("caller", &.{}, &.{ newList(0), newList(1), copyOf(2, 1), callTo(3, "callee", &.{ 0, 2 }) });
     const program = functions.program();
     try testing.expect(!try parameterIsUnique(&program));
+}
+
+test "uniqueness: what a local function does with each value that it captured, and with its argument" {
+    // The function `local` captures two values and takes a third one, and does
+    // something with one of the three. Its caller lends it three new lists and
+    // changes one of them afterwards.
+    const Use = enum { reads, returns, stores };
+    inline for ([_]Use{ .reads, .returns, .stores }) |use| for (0..3) |used| for (0..3) |changed| {
+        errdefer std.debug.print("local {t} value {d}, value {d} changes\n", .{ use, used, changed });
+        const value = [_]ir.LocalId{@intCast(used)};
+        const held = [_]ir.LocalId{3};
+        const values = [_]ir.Instruction{
+            .{ .capture_get = .{ .dest = 0, .index = 0 } },
+            .{ .capture_get = .{ .dest = 1, .index = 1 } },
+            readParameter(2, 0),
+        };
+        const use_and_return = switch (use) {
+            .reads => [_]ir.Instruction{ runtimeCall(3, "List.length", &value), returnOf(3) },
+            .returns => [_]ir.Instruction{ copyOf(3, value[0]), returnOf(3) },
+            .stores => [_]ir.Instruction{ copyOf(3, value[0]), listOf(4, &held), returnOf(4) },
+        };
+        var functions = TestProgram.init();
+        defer functions.deinit();
+        try functions.add("local", &.{.borrowed}, &(values ++ use_and_return));
+        const local = &functions.functions.items[0];
+        local.captures = &.{
+            .{ .name = "first", .type_expr = .any, .ownership = .borrowed },
+            .{ .name = "second", .type_expr = .any, .ownership = .borrowed },
+        };
+        @memset(local.local_ownership[0..values.len], .borrowed);
+        try functions.add("caller", &.{}, &.{
+            newList(0),
+            newList(1),
+            newList(2),
+            borrowFrom(3, 0),
+            borrowFrom(4, 1),
+            borrowFrom(5, 2),
+            callTo(6, "local", &.{ 3, 4, 5 }),
+            moveTo(7, @intCast(changed)),
+            changeList(8, &.{7}),
+        });
+        var program = functions.program();
+        try ir.passCapturesAsParameters(functions.arena.allocator(), &program);
+        try testing.expectEqual(use == .reads or used != changed, try functions.changesUniqueList());
+    };
 }
 
 test "uniqueness: a parameter of the entry point, or of a function in a vtable" {

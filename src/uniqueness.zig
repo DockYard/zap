@@ -140,7 +140,7 @@ fn calleeNamed(facts: ?*const ProgramUniqueness, name: []const u8) uniqueness_in
 
 fn calleeWithId(facts: ?*const ProgramUniqueness, id: ir.FunctionId) uniqueness_interprocedural.Callee {
     if (facts) |known| return known.functions.withId(id);
-    return .{ .program = &.{} };
+    return .unknown;
 }
 
 // ============================================================

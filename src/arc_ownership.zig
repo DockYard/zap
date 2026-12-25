@@ -10302,7 +10302,8 @@ test "arc_ownership: a call is replaced by a runtime function only if the callee
         defer facts.deinit(std.testing.allocator);
         var uniqueness = try uniqueness_analysis.analyzeUniqueness(std.testing.allocator, caller, &facts);
         defer uniqueness.deinit(std.testing.allocator);
-        try std.testing.expect(uniqueness.isUnique(4));
+        // Of a function that captured something the analysis knows nothing.
+        try std.testing.expectEqual(case.captures.len == 0, uniqueness.isUnique(4));
 
         try rewriteUncheckedUniquenessSitesWithProgram(functions.arena.allocator(), caller, &uniqueness, &program);
         const rewritten = caller.body[0].instructions[4];
