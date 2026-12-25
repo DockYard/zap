@@ -8088,7 +8088,8 @@ pub const IrBuilder = struct {
     /// (`prepareCallArgumentLocal`). The argument a union-dispatched callee
     /// (`callee_dispatch`) switches on is wrapped into the callee's union
     /// first (`wrapUnionDispatchArgument`), and the union -- a value of
-    /// its own, owning the wrapped payload -- is what is prepared.
+    /// its own, owning the wrapped payload -- is what is prepared. So is the
+    /// protocol value that a struct becomes (`argumentAsParameterType`).
     fn prepareCallArgument(
         self: *IrBuilder,
         target: hir_mod.CallTarget,
@@ -8099,16 +8100,68 @@ pub const IrBuilder = struct {
         facts: CallArgumentFacts,
         lowered: *LoweredCallArguments,
     ) !void {
-        const wrapped_local = (try self.wrapUnionDispatchArgument(callee_dispatch, arg_index, arg_local, facts)) orelse
+        if (try self.wrapUnionDispatchArgument(callee_dispatch, arg_index, arg_local, facts)) |wrapped_local| {
+            // The union has no HIR expression or type of its own: its tracked
+            // Zig type classifies it (`isArcManagedLocal`).
+            return self.prepareCallArgumentLocal(target, arity, arg_index, wrapped_local, .{
+                .mode = facts.mode,
+                .expr = null,
+                .expected_type = types_mod.TypeStore.UNKNOWN,
+                .ownership_type = types_mod.TypeStore.UNKNOWN,
+            }, lowered);
+        }
+        const parameter_type = self.callTargetExpectedType(target, arity, arg_index) orelse facts.expected_type;
+        const converted_local = (try self.argumentAsParameterType(parameter_type, arg_local, facts)) orelse
             return self.prepareCallArgumentLocal(target, arity, arg_index, arg_local, facts, lowered);
-        // The union has no HIR expression or type of its own: its tracked
-        // Zig type classifies it (`isArcManagedLocal`).
-        return self.prepareCallArgumentLocal(target, arity, arg_index, wrapped_local, .{
+        return self.prepareCallArgumentLocal(target, arity, arg_index, converted_local, .{
             .mode = facts.mode,
             .expr = null,
-            .expected_type = types_mod.TypeStore.UNKNOWN,
-            .ownership_type = types_mod.TypeStore.UNKNOWN,
+            .expected_type = facts.expected_type,
+            .ownership_type = parameter_type,
         }, lowered);
+    }
+
+    /// The value of the type `parameter_type` that a call makes of `arg_local`:
+    /// a protocol value of a struct, or for nil the nil of a type whose values
+    /// may be nil, which goes into a slot like any other of them. Null if the
+    /// argument is passed as it is.
+    fn argumentAsParameterType(
+        self: *IrBuilder,
+        parameter_type: types_mod.TypeId,
+        arg_local: LocalId,
+        facts: CallArgumentFacts,
+    ) !?LocalId {
+        if (parameter_type == types_mod.TypeStore.UNKNOWN or parameter_type == types_mod.TypeStore.ERROR) return null;
+        const zig_type = try typeIdToZigTypeWithStore(parameter_type, self.type_store);
+        switch (zig_type) {
+            .protocol_box => {
+                if (try self.typeToBox(arg_local, zig_type) == null) return null;
+                const value_local = try self.ownedCallArgument(arg_local, facts);
+                const box_local = try self.maybeBoxAsProtocol(value_local, zig_type);
+                return if (box_local == value_local) null else box_local;
+            },
+            .optional => |payload_type| {
+                if (payload_type.* == .any or self.local_hir_types.get(arg_local) != types_mod.TypeStore.NIL) return null;
+                const nil_local = self.newLocal();
+                try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = nil_local, .optional_type = zig_type } });
+                try self.local_hir_types.put(nil_local, parameter_type);
+                try self.known_local_types.put(nil_local, zig_type);
+                return nil_local;
+            },
+            else => return null,
+        }
+    }
+
+    /// The argument as a value of the caller's own, which something that takes
+    /// it over can have. The value of a freshly lowered argument is one. A local
+    /// that is read elsewhere too -- an argument lowered for borrowing, or a
+    /// `~>` step's piped value, which the catch basin receives -- is read
+    /// through a `local_get`: a copy, or a move at its last use.
+    fn ownedCallArgument(self: *IrBuilder, arg_local: LocalId, facts: CallArgumentFacts) !LocalId {
+        if (facts.expr != null and facts.mode != .borrow) return arg_local;
+        const read_local = self.newLocal();
+        try self.emitLocalGet(read_local, arg_local);
+        return read_local;
     }
 
     /// Append the local `arg_local` to `lowered` as argument `arg_index` of
@@ -8126,21 +8179,6 @@ pub const IrBuilder = struct {
     ) !void {
         const arg_ownership_type = facts.ownership_type;
         const arg_expr_type = if (facts.expr) |arg_expr| arg_expr.type_id else types_mod.TypeStore.UNKNOWN;
-        // A `.move` arg whose value will be auto-boxed into a
-        // `ProtocolBox` (the target slot is `.protocol_box`) must
-        // NOT move the pre-box concrete value here: that value is a
-        // stack struct (`.trivial`), and moving it produces a
-        // `.trivial` move dest that trips ARC verifier V11. The
-        // OWNING value is the box, constructed below by
-        // `maybeBoxAsProtocol`; the ownership transfer (`move_value`)
-        // is emitted there, over the box local. So pass the raw
-        // value through unchanged here and let the post-box move
-        // carry the `.move` semantics.
-        const arg_autoboxes = blk_box: {
-            const tgt = self.callTargetExpectedType(target, arity, arg_index) orelse facts.expected_type;
-            if (tgt == types_mod.TypeStore.UNKNOWN or tgt == types_mod.TypeStore.ERROR) break :blk_box false;
-            break :blk_box (try typeIdToZigTypeWithStore(tgt, self.type_store)) == .protocol_box;
-        };
         const lowered_arg = switch (facts.mode) {
             .move => blk: {
                 // Partial-move fix: a concrete-parametric protocol
@@ -8153,7 +8191,6 @@ pub const IrBuilder = struct {
                 // boxed-existential-field double-free). A no-op for
                 // every non-box / non-field-extracted `.move` arg.
                 const consume_local = if (facts.expr) |arg_expr| try self.cloneConsumedBoxFieldExtraction(arg_local, arg_expr) else arg_local;
-                if (arg_autoboxes) break :blk consume_local;
                 const should_move_arc = blk_move: {
                     if (self.owned_transfer_locals.contains(consume_local)) {
                         break :blk_move true;
@@ -8307,73 +8344,9 @@ pub const IrBuilder = struct {
         try lowered.slot_facts.append(self.allocator, facts);
     }
 
-    /// Finish a call's prepared arguments in place: box a concrete value
-    /// passed to a protocol-typed slot, and widen a numeric argument
-    /// narrower than its slot.
-    fn finishCallArguments(self: *IrBuilder, target: hir_mod.CallTarget, arity: usize, lowered: *LoweredCallArguments) !void {
-        // Phase 1.2.5 Gap 2 follow-up: call-site auto-boxing into
-        // a `runtime.ProtocolBox`. When the target parameter slot
-        // is typed as `.protocol_box(P)` (a `protocol_constraint`
-        // function parameter) and the supplied argument is a
-        // concrete struct value implementing `P`, wrap it via
-        // `maybeBoxAsProtocol`. The struct-literal and union-
-        // variant lowering paths already auto-box at construction
-        // sites; this extends the same coercion to ordinary call
-        // arguments. Without it, calling `Demo.walk(%Outer{})`
-        // against `pub fn walk(e :: Error)` passes the bare
-        // concrete value where a ProtocolBox is expected, and
-        // downstream lowering attempts to emit a
-        // `zap_runtime.Error` namespace member that does not
-        // exist.
-        if (self.type_store) |ts| {
-            for (lowered.slot_facts.items, 0..) |facts, i| {
-                const target_expected_type =
-                    self.callTargetExpectedType(target, arity, i) orelse
-                    facts.expected_type;
-                if (target_expected_type == types_mod.TypeStore.UNKNOWN) continue;
-                if (target_expected_type == types_mod.TypeStore.ERROR) continue;
-                const expected_zig_type = try typeIdToZigTypeWithStore(target_expected_type, ts);
-                if (expected_zig_type != .protocol_box) continue;
-                const boxed = try self.maybeBoxAsProtocol(lowered.args.items[i], expected_zig_type);
-                lowered.args.items[i] = boxed;
-                // Ownership transfer of a freshly-boxed `.move` argument.
-                // The `.move`/`.share`/`.borrow` arg-shape branch above
-                // ran on the PRE-box concrete value (a stack struct — no
-                // ARC handling); `maybeBoxAsProtocol` constructed the
-                // owning `ProtocolBox` HERE. A `.move` arg whose value
-                // is auto-boxed therefore never emitted the
-                // `move_value` that ownership transfer requires, so the
-                // box kept a scope-exit release in the caller. Emit the
-                // move now over the box local: its `+1` transfers into
-                // the call, the move clears the caller's scope-exit
-                // release, and V7 sees a `.move` producer for the
-                // callee's `.owned` slot. This closes the
-                // recoverable-raise side-channel double-free —
-                // `Kernel.recoverable_raise(box)` is a `.move` arg into
-                // the `.owned` wrapper slot, so the raising scope must
-                // NOT also drop the box (the recovered box is the sole
-                // owner). `moved_box` inherits the box's
-                // `known_local_types` AND `local_hir_types` so
-                // `computeLocalOwnership` classifies it `.owned` (the
-                // box's HIR type is the `protocol_constraint` stamped by
-                // `maybeBoxAsProtocol`); without the HIR type it would
-                // be `.trivial` and trip ARC verifier V11. Gated on the
-                // box carrying that HIR type so the move only fires for
-                // genuinely owned boxes.
-                if (i < lowered.arg_modes.items.len and lowered.arg_modes.items[i] == .move) {
-                    if (self.local_hir_types.get(boxed)) |_| {
-                        const moved_box = self.next_local;
-                        self.next_local += 1;
-                        try self.current_instrs.append(self.allocator, .{
-                            .move_value = .{ .dest = moved_box, .source = boxed },
-                        });
-                        try self.recordMoveValueMetadata(moved_box, boxed);
-                        lowered.args.items[i] = moved_box;
-                    }
-                }
-            }
-        }
-
+    /// Widen the prepared numeric arguments of a call that are narrower than
+    /// their slots.
+    fn widenCallArguments(self: *IrBuilder, lowered: *LoweredCallArguments) !void {
         // Implicit numeric widening: insert int_widen/float_widen
         // when an arg's type is narrower than the expected param type.
         if (self.type_store) |ts| {
@@ -8415,10 +8388,6 @@ pub const IrBuilder = struct {
     /// any aggregate owns what it is built from, and the caller prepares it
     /// as an ordinary argument: shared and released after the call, or
     /// moved -- a self tail call hands the payload to the next iteration.
-    /// The value of a freshly lowered argument is stored as is. A local
-    /// that is read elsewhere too -- an argument lowered for borrowing, or
-    /// a `~>` step's piped value, which the catch basin receives -- is
-    /// stored through a `local_get`: a copy, or a move at its last use.
     fn wrapUnionDispatchArgument(
         self: *IrBuilder,
         callee_dispatch: ?UnionDispatchInfo,
@@ -8441,12 +8410,7 @@ pub const IrBuilder = struct {
             }
             return null;
         };
-        const payload_local = if (facts.expr == null or facts.mode == .borrow) blk: {
-            const read_local = self.next_local;
-            self.next_local += 1;
-            try self.emitLocalGet(read_local, arg_local);
-            break :blk read_local;
-        } else arg_local;
+        const payload_local = try self.ownedCallArgument(arg_local, facts);
         const wrapped = self.next_local;
         self.next_local += 1;
         try self.current_instrs.append(self.allocator, .{
@@ -8486,7 +8450,7 @@ pub const IrBuilder = struct {
             const arg_local = try self.lowerCallArgumentExpr(call.target, arity, arg_index, arg);
             try self.prepareCallArgument(call.target, callee_dispatch, arity, arg_index, arg_local, try self.callArgumentFacts(arg), &lowered);
         }
-        try self.finishCallArguments(call.target, arity, &lowered);
+        try self.widenCallArguments(&lowered);
         return lowered;
     }
 
@@ -19216,6 +19180,69 @@ pub const IrBuilder = struct {
         return null;
     }
 
+    /// The type of the value in `value_local`, if it may have to go into a box
+    /// for a slot of the type `expected_zig_type`. Null if the slot takes no box,
+    /// if the value is one, or if nobody knows its type.
+    fn typeToBox(self: *IrBuilder, value_local: LocalId, expected_zig_type: ZigType) !?ZigType {
+        if (expected_zig_type != .protocol_box) return null;
+        const expected_protocol = expected_zig_type.protocol_box;
+
+        // Path 0 (HIR-authoritative already-boxed check): if the value's HIR
+        // type is the `protocol_constraint(<expected_protocol>)` existential,
+        // the value IS a `runtime.ProtocolBox` at runtime — no second wrap.
+        // The HIR type is the source of truth here; we must consult it BEFORE
+        // the ZigType because the ZigType can be a stale/failed resolution.
+        //
+        // This is the #186 fix: in the `zap test` whole-stdlib incremental
+        // build, a value typed `protocol_constraint(Error)` in HIR can carry a
+        // `known_local_types` ZigType of `struct_ref("UnknownType")` — the
+        // `resolveTypeName` fallback for a type the daemon's merged store
+        // couldn't name. Without this HIR check, the ZigType path below would
+        // see a non-`protocol_box`, non-impl `struct_ref`, pass the value
+        // through un-boxed, and emit a raw struct (the `do_raise`
+        // abort value at the raise call site) into an `Error` parameter —
+        // tripping Sema's `expected zap_runtime.ProtocolBox, found
+        // <abort-struct>`. The boxed existential needs
+        // no further boxing regardless of how its ZigType resolved.
+        if (self.type_store) |ts| {
+            if (self.local_hir_types.get(value_local)) |hir_type_id| {
+                const hir_type = ts.getType(hir_type_id);
+                if (hir_type == .protocol_constraint) {
+                    const value_protocol = ts.interner.get(hir_type.protocol_constraint.protocol_name);
+                    if (std.mem.eql(u8, value_protocol, expected_protocol)) {
+                        // Ensure downstream emission sees the box ZigType even
+                        // if a stale `struct_ref` was recorded.
+                        try self.known_local_types.put(value_local, expected_zig_type);
+                        return null;
+                    }
+                }
+            }
+        }
+
+        // Discover the value local's actual ZigType. When the value
+        // bypassed `known_local_types` (e.g. a cross-struct call argument
+        // whose local came from a `local_get`/`param_get` alias chain that
+        // tracked only the HIR type), recover the ZigType from the HIR-type
+        // map. This is what lets `Demo.walk(outer)` see that `outer`'s value
+        // is already a `protocol_box` (so no re-box) or a concrete struct
+        // (so it can be boxed) instead of silently bailing. The recovered
+        // ZigType is also recorded back so downstream emission sees a
+        // consistent box type for the local.
+        const value_zig_type = self.known_local_types.get(value_local) orelse blk: {
+            const hir_type = self.local_hir_types.get(value_local) orelse return null;
+            const recovered = try typeIdToZigTypeWithStore(hir_type, self.type_store);
+            if (recovered == .any) return null;
+            try self.known_local_types.put(value_local, recovered);
+            break :blk recovered;
+        };
+
+        // Path 2: already a protocol box (possibly from an upstream
+        // coercion or a parameter typed as `Foo` where Foo is a
+        // protocol). No second wrap. A box of another protocol is passed
+        // through; Sema rejects it at the type level.
+        return if (value_zig_type == .protocol_box) null else value_zig_type;
+    }
+
     /// Phase 1.2.5.c construction-site auto-boxing detector. Given a
     /// freshly-lowered value local and the ZigType the consuming
     /// slot expects, emit a `box_as_protocol` coercion if the slot
@@ -19250,71 +19277,9 @@ pub const IrBuilder = struct {
         value_local: LocalId,
         expected_zig_type: ZigType,
     ) anyerror!LocalId {
-        // Path 1: not a protocol-box slot.
-        if (expected_zig_type != .protocol_box) return value_local;
+        // Paths 1 and 2: not a protocol-box slot, or a box already.
+        const value_zig_type = (try self.typeToBox(value_local, expected_zig_type)) orelse return value_local;
         const expected_protocol = expected_zig_type.protocol_box;
-
-        // Path 0 (HIR-authoritative already-boxed check): if the value's HIR
-        // type is the `protocol_constraint(<expected_protocol>)` existential,
-        // the value IS a `runtime.ProtocolBox` at runtime — no second wrap.
-        // The HIR type is the source of truth here; we must consult it BEFORE
-        // the ZigType because the ZigType can be a stale/failed resolution.
-        //
-        // This is the #186 fix: in the `zap test` whole-stdlib incremental
-        // build, a value typed `protocol_constraint(Error)` in HIR can carry a
-        // `known_local_types` ZigType of `struct_ref("UnknownType")` — the
-        // `resolveTypeName` fallback for a type the daemon's merged store
-        // couldn't name. Without this HIR check, the ZigType path below would
-        // see a non-`protocol_box`, non-impl `struct_ref`, pass the value
-        // through un-boxed, and emit a raw struct (the `do_raise`
-        // abort value at the raise call site) into an `Error` parameter —
-        // tripping Sema's `expected zap_runtime.ProtocolBox, found
-        // <abort-struct>`. The boxed existential needs
-        // no further boxing regardless of how its ZigType resolved.
-        if (self.type_store) |ts| {
-            if (self.local_hir_types.get(value_local)) |hir_type_id| {
-                const hir_type = ts.getType(hir_type_id);
-                if (hir_type == .protocol_constraint) {
-                    const value_protocol = ts.interner.get(hir_type.protocol_constraint.protocol_name);
-                    if (std.mem.eql(u8, value_protocol, expected_protocol)) {
-                        // Ensure downstream emission sees the box ZigType even
-                        // if a stale `struct_ref` was recorded.
-                        try self.known_local_types.put(value_local, expected_zig_type);
-                        return value_local;
-                    }
-                }
-            }
-        }
-
-        // Discover the value local's actual ZigType. When the value
-        // bypassed `known_local_types` (e.g. a cross-struct call argument
-        // whose local came from a `local_get`/`param_get` alias chain that
-        // tracked only the HIR type), recover the ZigType from the HIR-type
-        // map. This is what lets `Demo.walk(outer)` see that `outer`'s value
-        // is already a `protocol_box` (so no re-box) or a concrete struct
-        // (so it can be boxed) instead of silently bailing. The recovered
-        // ZigType is also recorded back so downstream emission sees a
-        // consistent box type for the local.
-        const value_zig_type = self.known_local_types.get(value_local) orelse blk: {
-            const hir_type = self.local_hir_types.get(value_local) orelse return value_local;
-            const recovered = try typeIdToZigTypeWithStore(hir_type, self.type_store);
-            if (recovered == .any) return value_local;
-            try self.known_local_types.put(value_local, recovered);
-            break :blk recovered;
-        };
-
-        // Path 2: already a protocol box (possibly from an upstream
-        // coercion or a parameter typed as `Foo` where Foo is a
-        // protocol). No second wrap.
-        if (value_zig_type == .protocol_box) {
-            if (std.mem.eql(u8, value_zig_type.protocol_box, expected_protocol)) {
-                return value_local;
-            }
-            // Mismatched protocol box (Foo-typed value flowing into
-            // a Bar-typed slot). Pass through; Sema rejects at the
-            // type level.
-            return value_local;
-        }
 
         // Path 3: concrete value with a registered impl — either a
         // concrete `impl P for T` matched through the scope graph, or a
@@ -20099,7 +20064,7 @@ pub const IrBuilder = struct {
                     const arg_local = try self.lowerCallArgumentExpr(call.target, call.args.len, arg_index, arg);
                     try self.prepareCallArgument(call.target, callee_dispatch, call.args.len, arg_index, arg_local, try self.callArgumentFacts(arg), &lowered_arguments);
                 }
-                try self.finishCallArguments(call.target, call.args.len, &lowered_arguments);
+                try self.widenCallArguments(&lowered_arguments);
                 lowered_arguments.slot_facts.deinit(self.allocator);
                 var args = lowered_arguments.args;
                 var arg_modes = lowered_arguments.arg_modes;
