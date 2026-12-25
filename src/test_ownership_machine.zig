@@ -1069,6 +1069,14 @@ pub const ProgramMaker = struct {
         \\  pub fn both(left :: a, right :: b) -> {a, b} {
         \\    {left, right}
         \\  }
+        \\
+        \\  pub fn none() -> [item] {
+        \\    []
+        \\  }
+        \\
+        \\  pub fn crate(size :: i64) -> Crate([item]) {
+        \\    %Crate{value: [], size: size}
+        \\  }
         \\}
         },
         .{ .name = "Known", .source =
@@ -1590,6 +1598,9 @@ pub const ProgramMaker = struct {
             try self.genericArgument(kind, depth - 1);
             return self.write(")", .{});
         }
+        // Only the place tells the type of what these return.
+        if (kind == .list and self.below(12) == 0) return self.write("(G.none() :: [i64])", .{});
+        if (kind == .crate and self.below(4) == 0) return self.write("(G.crate({d}) :: Crate([i64]))", .{self.below(9)});
         if (self.below(4) == 0) return self.branch(kind, depth - 1);
         if (self.below(4) == 0) for (self.functions.items) |callee| {
             if (callee.result != kind or self.random.boolean()) continue;

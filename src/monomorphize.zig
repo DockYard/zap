@@ -2189,12 +2189,14 @@ const MonomorphContext = struct {
     fn settleInstance(self: *const MonomorphContext, literal: *const hir.Expr) TypeWalkError!void {
         // The body of a generic function is walked before it is made for any type.
         if (self.current_scan_is_generic) return;
-        const struct_type = self.store.getType(literal.kind.struct_init.type_id);
-        if (struct_type != .applied or try self.isResolvedType(literal.kind.struct_init.type_id)) return;
+        const open_type = literal.kind.struct_init.type_id;
+        const struct_type = self.store.getType(open_type);
+        if (struct_type != .applied or try self.isResolvedType(open_type)) return;
         const instance = try hir.typeFromParts(TypeWalkError, self.store, literal, self) orelse struct_type.applied.base;
         const settled = @constCast(literal);
-        settled.type_id = instance;
         settled.kind.struct_init.type_id = instance;
+        // An annotation gives the expression a type of its own.
+        if (settled.type_id == open_type) settled.type_id = instance;
     }
 
     /// What `hir.typeFromParts` asks about a part of an expression.
@@ -2613,11 +2615,10 @@ const MonomorphContext = struct {
 
         self.current_scan_params = clause.params;
         // Only the outermost function is scanned again, for each of its
-        // specializations. A nested one can have a type variable as well, that
-        // of a parameter for a function, but it waits for nothing.
-        if (params_around == null) for (clause.params) |param| {
-            if (try containsTypeVar(self.store, param.type_id, self.allocator)) self.current_scan_is_generic = true;
-        };
+        // specializations, also if just its result has a type variable. A nested
+        // one can have a type variable as well, that of a parameter for a
+        // function, but it waits for nothing.
+        if (params_around == null and try clauseContainsTypeVar(self.store, &clause, self.allocator)) self.current_scan_is_generic = true;
         if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth);
         try self.scanBlockBudgeted(clause.body, budget, depth);
     }
@@ -6101,6 +6102,42 @@ test "a call runs the generic function of the struct its qualifier names in full
         const declaring_struct = try specialization.source_struct.?.toDottedString(arena.allocator(), built.interner);
         try std.testing.expectEqualStrings(name, declaring_struct);
     }
+}
+
+test "a struct literal keeps the type that its place gives it" {
+    // Nothing in `%Handle{raw: raw}` tells its type argument. Only the result of `of`
+    // has a type variable, so `of` is generic, and each copy of it makes a handle of
+    // its own type.
+    const source =
+        \\pub struct Handle(message) {
+        \\  raw :: i64
+        \\}
+        \\
+        \\pub struct Desk {
+        \\  pub fn of(raw :: i64) -> Handle(message) {
+        \\    %Handle{raw: raw}
+        \\  }
+        \\
+        \\  pub fn numbered() -> Handle(i64) {
+        \\    (Desk.of(7) :: Handle(i64))
+        \\  }
+        \\}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var built = try buildHirForTest(arena.allocator(), source);
+    const result = try monomorphizeForTest(arena.allocator(), &built);
+    try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    const numbered = try lastCallOfGroupForTest(built.program, built.interner, "numbered");
+    const copy = for (result.program.structs[1].functions) |*group| {
+        if (group.id == numbered.kind.call.target.direct.function_group_id) break group;
+    } else return error.TestGroupNotFound;
+    const returned = copy.clauses[0].body.tail() orelse return error.TestLiteralNotFound;
+    const returned_type = built.store.getType(returned.kind.struct_init.type_id);
+    try std.testing.expect(returned_type == .applied);
+    try std.testing.expectEqualSlices(TypeId, &.{TypeStore.I64}, returned_type.applied.args);
 }
 
 test "specializations of two structs' generic functions never share a name" {
