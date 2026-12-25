@@ -3,6 +3,10 @@
 ## a part of another value, alone or on one way through a branch. A way that
 ## raises gives no value, so it says nothing about the others.
 
+pub struct LiteralPlaceTest.Holder(held) {
+  value :: held
+}
+
 pub struct LiteralPlaceTest {
   use Zest.Case
 
@@ -129,6 +133,31 @@ pub struct LiteralPlaceTest {
     }
   }
 
+  describe("a generic struct with an empty list or map that nothing tells a type") {
+    test("whose field is read") {
+      holder = %LiteralPlaceTest.Holder{value: %{}}
+      assert(words_of(holder.value) == 0)
+      assert(Map.size(holder.value) == 0)
+      pair = %LiteralPlaceTest.Holder{value: {[], "x"}}
+      assert(pair.value.1 == "x")
+      assert(List.length(pair.value.0) == 0)
+    }
+
+    test("that is updated") {
+      holder = %LiteralPlaceTest.Holder{value: %{"a" => "b"}}
+      emptied = %LiteralPlaceTest.Holder{holder | value: %{}}
+      assert(words_of(emptied.value) == 0)
+      assert(words_of(holder.value) == 1)
+    }
+
+    test("that a pattern takes apart") {
+      size = case %LiteralPlaceTest.Holder{value: %{}} {
+        %LiteralPlaceTest.Holder{value: words} -> words_of(words)
+      }
+      assert(size == 0)
+    }
+  }
+
   describe("beside a way that raises") {
     test("an empty map is the map that is wanted") {
       assert(Map.size(some_words(1)) == 0)
@@ -169,6 +198,19 @@ pub struct LiteralPlaceTest {
         _ -> 7
       })
       assert(text == "7")
+    }
+
+    test("a number with a name is a number like any other") {
+      found = case one() {
+        0 -> raise "none"
+        _ -> 7
+      }
+      assert(found == 7)
+      assert(found + 1 == 8)
+      other = if one() == 1 { 7 } else { 8 }
+      assert(other == 7)
+      half = if one() == 1 { 2.5 } else { 0.5 }
+      assert(half > 1.0)
     }
 
     test("the way that raises still raises") {
