@@ -223,6 +223,11 @@ pub struct NilBesideValueTest {
       assert(applied(always_adder(3)) == 8)
     }
 
+    test("has a name first") {
+      assert(named_before_the_branch(0) == 6)
+      assert(named_before_the_branch(3) == 17)
+    }
+
     test("stands in a field and in a list") {
       assert(applied(job(0).work) == 0)
       assert(applied(job(2).work) == 7)
@@ -355,6 +360,12 @@ pub struct NilBesideValueTest {
 
   fn twice(number :: i64) -> i64 {
     number * 2
+  }
+
+  fn named_before_the_branch(seed :: i64) -> i64 {
+    add = fn(number :: i64) -> i64 { number + seed }
+    work = if seed > 0 { add } else { nil }
+    applied(work) + applied(add) + add(1)
   }
 
   fn adder_or_nil(seed :: i64) -> (fn(i64) -> i64) | nil {
