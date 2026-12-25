@@ -2137,6 +2137,13 @@ const StreamRewriter = struct {
         return !self.owning_names.contains(name) and shouldBorrow(self.function, self.use_summary, name);
     }
 
+    /// Whether the value of `local` is one that is counted. A nil that goes where
+    /// a list may be is none, though the place is one for lists.
+    fn mayHaveReferences(self: *const StreamRewriter, local: ir.LocalId) bool {
+        const classes = self.function.local_ownership;
+        return local >= classes.len or classes[local] != .trivial;
+    }
+
     /// Whose reference the new name `dest` for the value of `source` takes over:
     /// that of the local which has the value, where the function owns the value
     /// and reads it under no other name behind the instruction `id`. Null if
@@ -2208,7 +2215,7 @@ const StreamRewriter = struct {
             switch (effective) {
                 .local_get => |lg| {
                     any_change = true;
-                    if (self.onlyLooks(lg.dest) or
+                    if (self.onlyLooks(lg.dest) or !self.mayHaveReferences(lg.source) or
                         shouldBorrowThroughSelfTailArg(self.use_summary, self.self_tail_info, lg.dest, lg.source))
                     {
                         try new_instrs.append(self.allocator, .{
