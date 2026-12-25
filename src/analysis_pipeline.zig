@@ -472,18 +472,6 @@ fn runClosureEnvironmentSemantics(
     // --------------------------------------------------------
     for (program.functions) |func| {
         if (func.is_closure or func.captures.len > 0) {
-            // If no `make_closure` instruction targets this function, the
-            // captures are forwarded as plain prepended arguments at every
-            // call site (HIR's direct-call lowering, see hir.zig
-            // `target == .direct` branch). Treat such a function as
-            // lambda-lifted: no `__closure_env` parameter, captures consumed
-            // as ordinary positional parameters. This keeps the call-site
-            // shape (call_direct with prepended capture args) and the
-            // callee's parameter list in agreement.
-            if (!try hasMakeClosureForFunction(context.allocator, program, func.id)) {
-                try context.closure_tiers.put(func.id, .lambda_lifted);
-                continue;
-            }
             // Find the escape state for this closure's creation site.
             // Look through all functions for a make_closure that references this function.
             const escape = try findClosureEscape(context, program, func.id);
@@ -829,40 +817,12 @@ const ClosureAliasResolver = struct {
     }
 };
 
-/// Does any `make_closure` instruction in the program target the given
-/// function? If not, the function is only ever direct-called and its
-/// captures are forwarded as ordinary arguments — i.e., it should be
-/// classified as lambda-lifted regardless of its `is_closure` flag.
-fn hasMakeClosureForFunction(
-    allocator: std.mem.Allocator,
-    program: *const ir.Program,
-    target_func_id: ir.FunctionId,
-) !bool {
-    var walker = InstructionStreamWalker.init(allocator);
-    defer walker.deinit();
-
-    for (program.functions) |func| {
-        for (func.body) |block| {
-            if (try instrsContainMakeClosureForWithWalker(&walker, block.instructions, target_func_id)) return true;
-        }
-    }
-    return false;
-}
-
 fn instrsContainMakeClosureFor(
     allocator: std.mem.Allocator,
     instrs: []const ir.Instruction,
     target_func_id: ir.FunctionId,
 ) !bool {
     return (try findMakeClosureForFunction(allocator, instrs, target_func_id)) != null;
-}
-
-fn instrsContainMakeClosureForWithWalker(
-    walker: *InstructionStreamWalker,
-    instrs: []const ir.Instruction,
-    target_func_id: ir.FunctionId,
-) !bool {
-    return (try findMakeClosureForFunctionWithWalker(walker, instrs, target_func_id)) != null;
 }
 
 fn findMakeClosureForFunction(
@@ -935,8 +895,8 @@ fn findClosureEscape(
         }
     }
     // No make_closure found: the closure value is never allocated as a
-    // first-class value (e.g., call-local where captures are forwarded
-    // as arguments). Classify as no_escape so it gets immediate_invocation tier.
+    // first-class value. Classify as no_escape so it gets immediate_invocation
+    // tier.
     return .no_escape;
 }
 

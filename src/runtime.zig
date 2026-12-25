@@ -14833,6 +14833,20 @@ pub const ArcRuntime = struct {
         incrementRuntimeStatCounter(&arc_releases_total);
     }
 
+    /// Stops a binary with safety checks when a list or map that is about to
+    /// change in place without a look at its count (`*_owned_unchecked`) has a
+    /// second owner, who would see the change. The compiler has proven that it
+    /// has none, and its verifier repeats the same proof, so only the count can
+    /// show that the proof is wrong. A process without refcounts reads 1 from
+    /// every cell, so nothing is checked there. The cell of an iterator does not
+    /// change: what is left of its collection is copied first.
+    pub inline fn expectSoleOwner(cell: anytype) void {
+        if (comptime !std.debug.runtime_safety or !refcount_v1_active) return;
+        const owned = cell orelse return;
+        if (!owned.isIterCell() and owned.header.count() != 1)
+            @panic("zap: internal error — a list or map that something else refers to was about to change in place (compiler bug)");
+    }
+
     /// Get the refcount of an Arc-managed value. Phase 4.x: inline-
     /// header types read directly from their offset-0 header; Arc(T)
     /// side-table types route through the active manager's
@@ -16591,11 +16605,12 @@ pub fn List(comptime T: type) type {
         //   * `vec` must be non-null.
         //   * `vec.header.ref_count` must be exactly 1.
         //
-        // Violating either condition is undefined behavior (UB). The
-        // uniqueness verifier in `arc_verifier.zig` enforces both at every
-        // call site by construction. The runtime's own loops call `push`
-        // and `append` on a list that they build and have not handed out
-        // yet: nobody else can hold it, and a process without refcounts
+        // Violating either condition is undefined behavior (UB); a binary
+        // with safety checks stops instead (`ArcRuntime.expectSoleOwner`).
+        // The uniqueness verifier in `arc_verifier.zig` enforces both at
+        // every call site by construction. The runtime's own loops call
+        // `push` and `append` on a list that they build and have not handed
+        // out yet: nobody else can hold it, and a process without refcounts
         // could not tell. Tests may invoke these directly for behavioural
         // validation; every other caller must route through uniqueness.
         //
@@ -16635,6 +16650,7 @@ pub fn List(comptime T: type) type {
         /// an in-process unit test on the uniqueness-rewritten path too.
         /// On the error path `value` remains the caller's owner.
         fn setOwnedUncheckedValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             const slot = try checkedSlotIndex(index, view.len);
             // Past the proof the receiver is non-null: the empty list has
@@ -16691,6 +16707,7 @@ pub fn List(comptime T: type) type {
         /// Uniqueness decides only WHERE the valid slice lands, never
         /// WHETHER validation runs.
         pub fn slice_owned_unchecked(vec: ?*const Self, start: i64) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             const first = saturatingSliceStart(start, view.len) catch
                 Kernel.raise_with_kind("argument_error", "List.slice_owned_unchecked: negative start");
@@ -16742,6 +16759,7 @@ pub fn List(comptime T: type) type {
         /// (the old buffer's children move to the new buffer; old
         /// buffer is freed shallowly). See safety contract above.
         pub fn push_owned_unchecked(vec: ?*const Self, value: T) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
             if (vec == null) {
@@ -16789,6 +16807,7 @@ pub fn List(comptime T: type) type {
         /// observationally invisible — the same discipline
         /// `set_owned_unchecked` follows.
         pub fn pop_owned_unchecked(vec: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
                 Kernel.raise_with_kind("index_error", "List.pop: empty list");
@@ -16819,6 +16838,7 @@ pub fn List(comptime T: type) type {
         /// deep-retained as they're copied (B's observers retain
         /// their references). See safety contract above.
         pub fn append_owned_unchecked(a: ?*const Self, b: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(a);
             if (a == null and b == null) return null;
             if (b == null) {
                 // The caller proved uniqueness on `a`; we keep the
@@ -26008,9 +26028,10 @@ pub fn Map(comptime K: type, comptime V: type) type {
         //   * `map` (or `map_a` for merge) must be non-null.
         //   * The receiver's `header.ref_count` must be exactly 1.
         //
-        // Violating either condition is undefined behavior. The uniqueness
-        // verifier in `arc_verifier.zig` enforces both at every call
-        // site. Tests may invoke these directly; production callers
+        // Violating either condition is undefined behavior; a binary with
+        // safety checks stops instead (`ArcRuntime.expectSoleOwner`). The
+        // uniqueness verifier in `arc_verifier.zig` enforces both at every
+        // call site. Tests may invoke these directly; production callers
         // must always route through uniqueness.
         //
         // Refcount semantics: the receiver enters with rc=1 and
@@ -26025,6 +26046,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Like `put`, but skips the rc==1 check. Caller must have
         /// proven uniqueness via uniqueness. See safety contract above.
         pub fn put_owned_unchecked(map: ?*const Self, key: K, value: V) ?*const Self {
+            ArcRuntime.expectSoleOwner(map);
             const callsite = @returnAddress();
             incrementRuntimeStatCounter(&dense_map_mut_calls_total);
             incrementRuntimeStatCounter(&dense_map_unchecked_total);
@@ -26054,6 +26076,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Like `delete`, but skips the rc==1 check. Caller must
         /// have proven uniqueness via uniqueness. See safety contract above.
         pub fn delete_owned_unchecked(map: ?*const Self, key: K) ?*const Self {
+            ArcRuntime.expectSoleOwner(map);
             incrementRuntimeStatCounter(&dense_map_mut_calls_total);
             incrementRuntimeStatCounter(&dense_map_unchecked_total);
             const self = map orelse return null;
@@ -26090,6 +26113,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Under REFCOUNTED the clone folds to a refcount bump and
         /// `release(map_b)` to the matching decrement.
         pub fn merge_owned_unchecked(map_a: ?*const Self, map_b: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(map_a);
             if (map_a == null and map_b == null) return null;
             if (map_b == null) {
                 if (map_a) |a_only| {

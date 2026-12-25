@@ -1,32 +1,18 @@
-//! Shared uniqueness decision authority.
+//! The decisions of `arc_param_convention.TentativeAnalyzer`, the uniqueness
+//! analysis that finds the parameters which are worth handing over: whether a
+//! call returns a fresh collection, and when its result is unique. They are free
+//! functions over explicit inputs (signatures table, program / function
+//! reference, callee name, slot, pre-call per-arg uniqueness).
 //!
-//! This module is the SINGLE source of truth for the pure, stateless
-//! decisions that the two copies of the uniqueness dataflow — the canonical
-//! `uniqueness.Analyzer` and the `arc_param_convention.TentativeAnalyzer`
-//! pre-flight — must agree on. Historically each analyzer carried its own
-//! private copy of these helpers (`signatureWholeReturnPreservesUniqueness`,
-//! `conventionPairResultUnique`, the fresh-allocator-wrapper scanner, the
-//! owned-receiver-slot lookup, the `try_call_named` success-payload contract).
-//! The copies drifted (audit follow-up FU-15): the scanners even diverged in
-//! their recursion strategy (one used `ir.forEachChildStream`, the other a
-//! hand-maintained variant list with an `else => {}` that silently dropped new
-//! child-stream-bearing instructions). Drift in any of these is a soundness
-//! hazard, because both analyzers gate refcount-sensitive rewrites and
-//! `.borrowed -> .owned` parameter promotions on the answers.
-//!
-//! Everything here is a free function over explicit inputs (signatures table,
-//! program / function reference, callee name, slot, pre-call per-arg
-//! uniqueness). There is no analyzer state, so neither analyzer can give a
-//! different answer than the other. The mechanical dataflow walk (snapshot /
-//! restore / meet-both-arms) necessarily stays in each analyzer because the
-//! concrete `unique` set type differs, but every classification DECISION the
-//! walk consumes routes through this module.
+//! `uniqueness_interprocedural`, which decides where a list or map may be
+//! changed in place, does not use them. It has the contracts of the functions
+//! (`uniqueness_contract`) and shares only `ownedReceiverSlot`.
 //!
 //! Import constraint: this is a leaf module relative to the
 //! `arc_param_convention -> uniqueness_interprocedural -> uniqueness ->
 //! uniqueness_interprocedural` cycle. It imports only `std`, `ir`,
 //! `arc_liveness`, and `uniqueness_signature` — all of which sit below that
-//! cycle — so both analyzers can depend on it without reintroducing a cycle.
+//! cycle — so all of them can depend on it without reintroducing a cycle.
 
 const std = @import("std");
 const ir = @import("ir.zig");

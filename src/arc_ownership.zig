@@ -4,6 +4,7 @@ const ir = @import("ir.zig");
 const arc_liveness = @import("arc_liveness.zig");
 const types_mod = @import("types.zig");
 const uniqueness_analysis = @import("uniqueness.zig");
+const uniqueness_interprocedural = @import("uniqueness_interprocedural.zig");
 const arc_verifier = @import("arc_verifier.zig");
 
 // ============================================================
@@ -4061,9 +4062,8 @@ const UncheckedUniquenessSiteRewriter = struct {
                 }
             }
 
-            // Zap-fn wrapper (call_named / call_direct / try_call_named):
-            // bypass the wrapper by lifting its body's runtime call
-            // and emitting the unchecked variant directly.
+            // A call of a function that only hands its parameters on to
+            // the runtime: call the unchecked variant there directly.
             if (try self.planCalleeBypass(effective)) |bypass| {
                 if (try self.planConsumedBorrowArgCopies(
                     stream,
@@ -4163,22 +4163,18 @@ const UncheckedUniquenessSiteRewriter = struct {
         return ir.Instruction{ .list_tail = copy };
     }
 
-    /// If `instr` is a call to a Zap thin wrapper that forwards to an
-    /// owned-mutating runtime call_builtin, return a `call_builtin`
-    /// instruction that bypasses the wrapper and invokes the
-    /// `*_owned_unchecked` runtime variant directly. Returns null
-    /// when the call is not a recognised wrapper shape, when the
-    /// program reference is absent, or when no uniqueness-eligible runtime
-    /// call is found inside the wrapper body.
+    /// If `instr` calls a Zap function that only hands its parameters on to
+    /// an owned-mutating runtime function, returns a `call_builtin` of the
+    /// `*_owned_unchecked` variant of that function with the same arguments.
+    /// Returns null when the call is of another kind or when the program
+    /// reference is absent.
     ///
-    /// The wrapper bypass is sound because:
-    ///   * uniqueness holds at this site (caller's gate, checked by caller).
-    ///   * The Zap wrapper has at least one `.owned` slot + `.owned`
-    ///     result (the convention pair), meaning it consumes the
-    ///     caller's +1 and returns a fresh +1. Bypassing forwards
-    ///     the +1 directly to the runtime, which has the same
-    ///     contract.
-    ///   * `arg_modes`, dest, and args are preserved verbatim.
+    /// The replacement does the same because:
+    ///   * uniqueness holds at this site (caller's gate, checked by caller),
+    ///     and it is about the parameter that the runtime function changes.
+    ///   * The callee does nothing else (`forwardedRuntimeCall`).
+    ///   * The callee consumes the caller's +1 and returns a fresh +1, which
+    ///     is what the runtime function does.
     fn planCalleeBypass(
         self: *UncheckedUniquenessSiteRewriter,
         instr: ir.Instruction,
@@ -4188,24 +4184,13 @@ const UncheckedUniquenessSiteRewriter = struct {
         const callee = lookupFunctionByName(program, callee_info.name) orelse
             (lookupFunctionById(program, callee_info.function_id) orelse return null);
 
-        // Soundness gate: the wrapper MUST have at least one `.owned`
-        // slot + `.owned` result convention. Without this, uniqueness wouldn't
-        // have classified the call as owned-mutating, so reaching
-        // here means it did, but we re-check defensively to avoid a
-        // mismatch between uniqueness's classifier and ours.
-        if (functionHasOwnedReceiverConvention(callee) == null) return null;
-
-        const runtime_name = (try findRuntimeOwnedMutatingCall(self.allocator, callee)) orelse return null;
-
-        // Only bypass when the wrapper's body is a thin 1:1 forward
-        // to the runtime intrinsic — same arity, args lined up, no
-        // intermediate reshaping. The signature compatibility check
-        // is structural: the bypass replacement passes the exact
-        // arg list to the unchecked builtin, so the wrapper must
-        // accept the same arity. Mismatched arity is a sign that the
-        // wrapper does extra work (e.g., default-arg expansion or a
-        // pre-call helper) that we cannot safely skip.
-        if (callee.arity != callee_info.args.len) return null;
+        // The analysis has classified the call by the first parameter that
+        // the callee owns.
+        const receiver = functionHasOwnedReceiverConvention(callee) orelse return null;
+        const runtime_name = (try forwardedRuntimeCall(self.allocator, callee)) orelse return null;
+        if (arc_liveness.ownedMutatingBuiltinSlot(runtime_name) != receiver) return null;
+        // A call can leave out parameters that have a default.
+        if (callee.params.len != callee_info.args.len) return null;
 
         const unchecked = (try allocUncheckedName(self.allocator, runtime_name)) orelse return null;
 
@@ -4259,8 +4244,9 @@ const CalleeInfo = struct {
 
 /// Extract the parts of a call instruction needed to build a
 /// `call_builtin` replacement. Returns null when the instruction is
-/// not a call shape we can rewrite (e.g., closure / dispatch calls
-/// don't have a stable runtime name and aren't covered).
+/// not a call shape we can rewrite: closure / dispatch calls don't have
+/// a stable runtime name, and a `try_call_named` holds the instructions
+/// for both of its outcomes.
 fn calleeInfoFromCall(instr: ir.Instruction) ?CalleeInfo {
     return switch (instr) {
         .call_named => |cn| .{
@@ -4276,13 +4262,6 @@ fn calleeInfoFromCall(instr: ir.Instruction) ?CalleeInfo {
             .dest = cd.dest,
             .args = cd.args,
             .arg_modes = cd.arg_modes,
-        },
-        .try_call_named => |tcn| .{
-            .name = tcn.name,
-            .function_id = null,
-            .dest = tcn.dest,
-            .args = tcn.args,
-            .arg_modes = tcn.arg_modes,
         },
         else => null,
     };
@@ -4318,52 +4297,59 @@ fn lookupFunctionById(program: *const ir.Program, id: ?ir.FunctionId) ?*const ir
     return null;
 }
 
-/// Walk `function`'s body for the FIRST owned-mutating runtime
-/// call_builtin and return its name. The Zap thin wrappers in
-/// `lib/list.zap` and `lib/map.zap` each contain a single
-/// forwarding `:zig.<Type>.<method>(...)` line, so the first hit is
-/// the runtime call. Returns null when no owned-mutating runtime
-/// call_builtin exists in the wrapper's body (the function is not a
-/// thin wrapper around an owned-mutating intrinsic).
-fn findRuntimeOwnedMutatingCall(
+/// The runtime function that `function` is another name for: all that
+/// `function` does is hand its parameters on, every one of them once and in
+/// their order, and return what comes back. Only then can a caller call the
+/// runtime function itself. Whatever else a function does, before the call,
+/// after it or instead of it, would be lost.
+fn forwardedRuntimeCall(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
 ) error{OutOfMemory}!?[]const u8 {
-    for (function.body) |block| {
-        if (try findRuntimeOwnedMutatingCallInStream(allocator, block.instructions)) |name| return name;
+    // A function that can raise returns an error union, and a closure gets
+    // what it captured besides its parameters.
+    if (function.raises or function.captures.len != 0) return null;
+    if (function.body.len != 1) return null;
+
+    // The parameters that locals stand for, and the local that holds the result.
+    var parameters: std.AutoHashMapUnmanaged(ir.LocalId, usize) = .empty;
+    defer parameters.deinit(allocator);
+    var runtime_name: ?[]const u8 = null;
+    var result: ir.LocalId = undefined;
+
+    for (function.body[0].instructions) |instruction| {
+        const alias: struct { dest: ir.LocalId, source: ir.LocalId } = switch (instruction) {
+            .param_get => |parameter| {
+                try parameters.put(allocator, parameter.dest, parameter.index);
+                continue;
+            },
+            .local_get => |copy| .{ .dest = copy.dest, .source = copy.source },
+            .move_value => |move| .{ .dest = move.dest, .source = move.source },
+            .borrow_value => |borrow| .{ .dest = borrow.dest, .source = borrow.source },
+            .share_value => |share| .{ .dest = share.dest, .source = share.source },
+            .copy_value => |copy| .{ .dest = copy.dest, .source = copy.source },
+            .call_builtin => |call| {
+                if (runtime_name != null or call.args.len != function.params.len) return null;
+                for (call.args, 0..) |argument, position| {
+                    if (parameters.get(argument) != position) return null;
+                }
+                runtime_name = call.name;
+                result = call.dest;
+                continue;
+            },
+            .ret => |returned| return if (runtime_name != null and returned.value == result) runtime_name else null,
+            // Who holds a reference to a parameter is decided anew where the
+            // runtime function is called.
+            .retain, .release, .dbg_stmt, .dbg_var => continue,
+            else => return null,
+        };
+        if (parameters.get(alias.source)) |index| {
+            try parameters.put(allocator, alias.dest, index);
+        } else if (runtime_name != null and alias.source == result) {
+            result = alias.dest;
+        } else return null;
     }
     return null;
-}
-
-/// Walk via the canonical child-stream enumerator (covers
-/// `union_switch.else_instrs`, previously skipped) to find the first
-/// non-unchecked owned-mutating builtin call in `stream` or any nested
-/// sub-stream.
-fn findRuntimeOwnedMutatingCallInStream(
-    allocator: std.mem.Allocator,
-    stream: []const ir.Instruction,
-) error{OutOfMemory}!?[]const u8 {
-    const Finder = struct {
-        found: ?[]const u8 = null,
-
-        fn visit(self: *@This(), instr: *const ir.Instruction) error{OutOfMemory}!ExplicitWalkControl {
-            if (instr.* != .call_builtin) return .keep_walking;
-            const call_builtin = instr.call_builtin;
-            if (arc_liveness.ownedMutatingBuiltinSlot(call_builtin.name) != null and
-                !arc_liveness.isUncheckedOwnedMutatingBuiltin(call_builtin.name))
-            {
-                self.found = call_builtin.name;
-                return .stop;
-            }
-            return .keep_walking;
-        }
-    };
-
-    var walker = ExplicitInstructionWalker.init(allocator);
-    defer walker.deinit();
-    var finder = Finder{};
-    _ = try walker.walkStream(stream, &finder, Finder.visit);
-    return finder.found;
 }
 
 /// Return a copy of `instr` with its callee name replaced by
@@ -4442,6 +4428,12 @@ fn withRenamedCall(instr: ir.Instruction, new_name: []const u8) ir.Instruction {
 //     `arc_drop_insertion`). Any call we make inside that scope sees
 //     the cell alive without any additional retain.
 //
+// Both hold only if nothing gives that reference away before the call
+// returns. `f(values, values)` can borrow its first argument and consume
+// its second one: without the retain the callee would hold the only
+// reference, and change or free the value that it is still reading through
+// the other parameter. `givesAwayDuringCall` rules that out.
+//
 //   * Source is `.trivial`: the local is non-ARC. There is no
 //     refcount, no retain/release, and `share_value` was never
 //     emitted for it in the first place. The IrBuilder's gating
@@ -4512,7 +4504,9 @@ pub fn elideBorrowedPassThroughShares(
         .allocator = allocator,
         .function = function,
         .index = &index,
+        .names_arena = std.heap.ArenaAllocator.init(allocator),
     };
+    defer rewriter.names_arena.deinit();
 
     for (function.body, 0..) |_, block_index| {
         const block_ptr: *ir.Block = @constCast(&function.body[block_index]);
@@ -4528,6 +4522,9 @@ const BorrowedPassThroughRewriter = struct {
     allocator: std.mem.Allocator,
     function: *ir.Function,
     index: *const ConventionIndex,
+    names_arena: std.heap.ArenaAllocator,
+    /// The names of each value of the function, once a share asks for them.
+    names: ?uniqueness_analysis.ValueNames = null,
 
     fn rewriteStream(
         self: *BorrowedPassThroughRewriter,
@@ -4649,6 +4646,7 @@ const BorrowedPassThroughRewriter = struct {
                     release_idx,
                     arg_local,
                 ))) continue;
+                if (try self.givesAwayDuringCall(stream, rebuilt_children.items, share_idx, retain_idx, i, arg_local)) continue;
 
                 // All four pieces matched: schedule the rewrite.
                 try rewrite_share_to_borrow.put(self.allocator, share_idx, {});
@@ -4684,6 +4682,125 @@ const BorrowedPassThroughRewriter = struct {
         }
 
         return try new_instrs.toOwnedSlice(self.allocator);
+    }
+
+    /// Locals that took a reference of their own while a call was prepared.
+    const TakenReferences = std.AutoHashMapUnmanaged(ir.LocalId, void);
+
+    /// Between the share of `arg_local` and the end of the call that borrows
+    /// it, does something give the source's own reference to the value away?
+    fn givesAwayDuringCall(
+        self: *BorrowedPassThroughRewriter,
+        stream: []const ir.Instruction,
+        rebuilt_children: []const ?ir.Instruction,
+        share_idx: usize,
+        retain_idx: usize,
+        call_idx: usize,
+        arg_local: ir.LocalId,
+    ) error{OutOfMemory}!bool {
+        if (self.names == null) self.names = try .build(self.names_arena.allocator(), self.function, null);
+        const names = &self.names.?;
+        var taken: TakenReferences = .empty;
+        defer taken.deinit(self.allocator);
+        for (share_idx + 1..call_idx + 1) |idx| {
+            if (idx == retain_idx) continue;
+            const instr = rebuilt_children[idx] orelse stream[idx];
+            switch (instr) {
+                .retain => |retained| try taken.put(self.allocator, retained.value, {}),
+                .move_value => |move| if (taken.remove(move.source)) try taken.put(self.allocator, move.dest, {}),
+                .local_set => |move| if (taken.remove(move.value)) try taken.put(self.allocator, move.dest, {}),
+                else => {},
+            }
+            if (try self.givesAway(names, instr, arg_local, &taken)) return true;
+
+            const Nested = struct {
+                rewriter: *BorrowedPassThroughRewriter,
+                names: *const uniqueness_analysis.ValueNames,
+                arg_local: ir.LocalId,
+                gives_away: bool = false,
+                failure: ?error{OutOfMemory} = null,
+
+                fn onStream(nested: *@This(), child: ir.ChildStream) void {
+                    if (nested.failure != null) return;
+                    ir.forEachInstructionInStream(nested.rewriter.allocator, child.stream, nested, onInstruction) catch |err| {
+                        nested.failure = err;
+                    };
+                }
+
+                fn onInstruction(nested: *@This(), inner: *const ir.Instruction) void {
+                    if (nested.gives_away or nested.failure != null) return;
+                    // An arm of a branch may not run, so what it takes and
+                    // gives away is not set off against each other.
+                    var nothing: TakenReferences = .empty;
+                    nested.gives_away = nested.rewriter.givesAway(nested.names, inner.*, nested.arg_local, &nothing) catch |err| {
+                        nested.failure = err;
+                        return;
+                    };
+                }
+            };
+            var nested = Nested{ .rewriter = self, .names = names, .arg_local = arg_local };
+            ir.forEachChildStream(&instr, &nested, Nested.onStream);
+            if (nested.failure) |err| return err;
+            if (nested.gives_away) return true;
+        }
+        return false;
+    }
+
+    /// Does `instr` give away a reference to the value of `arg_local`, other
+    /// than the one that `arg_local` holds and those in `taken`? A reference
+    /// that is given away is no longer in `taken`.
+    fn givesAway(
+        self: *BorrowedPassThroughRewriter,
+        names: *const uniqueness_analysis.ValueNames,
+        instr: ir.Instruction,
+        arg_local: ir.LocalId,
+        taken: *TakenReferences,
+    ) error{OutOfMemory}!bool {
+        switch (instr) {
+            // Other names for the value, and reads.
+            .local_get,
+            .local_set,
+            .move_value,
+            .share_value,
+            .copy_value,
+            .borrow_value,
+            .retain,
+            .field_get,
+            .index_get,
+            .list_get,
+            .list_head,
+            .list_len_check,
+            .list_is_not_empty,
+            .map_get,
+            .map_has_key,
+            .binary_op,
+            .dbg_var,
+            => return false,
+            else => {},
+        }
+        const args = callArgs(instr) orelse if (instr == .call_builtin) instr.call_builtin.args else null;
+        if (args) |call_arguments| {
+            const conventions = lookupCalleeConventionsForCall(self.index, &instr);
+            for (call_arguments, 0..) |argument, slot| {
+                const is_borrowed = if (instr == .call_builtin)
+                    builtinArgIsBorrowOnly(instr.call_builtin.name, slot)
+                else if (conventions) |known|
+                    slot < known.len and known[slot] != .owned
+                else
+                    false;
+                if (is_borrowed or argument == arg_local or taken.remove(argument)) continue;
+                if (names.sameValue(argument, arg_local)) return true;
+            }
+            return false;
+        }
+        var uses: arc_liveness.UseList = .{};
+        defer uses.deinit(self.allocator);
+        try arc_liveness.collectUses(self.allocator, instr, &uses);
+        for (uses.slice()) |used| {
+            if (used == arg_local or taken.remove(used)) continue;
+            if (names.sameValue(used, arg_local)) return true;
+        }
+        return false;
     }
 
     /// Rewrite every child stream via the canonical `ir.mapChildStreams`
@@ -5110,44 +5227,6 @@ test "arc_ownership: countStreamInstructionIds walks deep child streams without 
     try std.testing.expectEqual(@as(arc_liveness.InstructionId, @intCast(5 + depth + 1)), end_id);
 }
 
-test "arc_ownership: findRuntimeOwnedMutatingCallInStream preserves DFS early exit" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const nil_args = try arena.dupe(ir.LocalId, &[_]ir.LocalId{ 1, 2, 3 });
-    const nil_modes = try arena.dupe(ir.ValueMode, &[_]ir.ValueMode{ .share, .borrow, .borrow });
-    const struct_args = try arena.dupe(ir.LocalId, &[_]ir.LocalId{ 4, 5 });
-    const struct_modes = try arena.dupe(ir.ValueMode, &[_]ir.ValueMode{ .share, .borrow });
-    const nil_stream = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
-        .{ .call_builtin = .{
-            .dest = 6,
-            .name = "Map.put",
-            .args = nil_args,
-            .arg_modes = nil_modes,
-        } },
-    });
-    const struct_stream = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
-        .{ .call_builtin = .{
-            .dest = 7,
-            .name = "List.push",
-            .args = struct_args,
-            .arg_modes = struct_modes,
-        } },
-    });
-    const stream = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
-        .{ .optional_dispatch = .{
-            .scrutinee_param = 0,
-            .nil_instrs = nil_stream,
-            .struct_instrs = struct_stream,
-        } },
-    });
-
-    const found = try findRuntimeOwnedMutatingCallInStream(std.testing.allocator, stream);
-
-    try std.testing.expectEqualStrings("Map.put", found orelse return error.TestUnexpectedResult);
-}
-
 test "arc_ownership: local use and def counters include nested child streams" {
     var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_obj.deinit();
@@ -5189,15 +5268,6 @@ test "arc_ownership: explicit child-stream stacks propagate OutOfMemory" {
         try std.testing.expectError(
             error.OutOfMemory,
             collectConsumeShareDestsInStream(failing_allocator.allocator(), stream, &index, &consume_share_dests),
-        );
-        try std.testing.expect(failing_allocator.has_induced_failure);
-    }
-
-    {
-        var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-        try std.testing.expectError(
-            error.OutOfMemory,
-            findRuntimeOwnedMutatingCallInStream(failing_allocator.allocator(), stream),
         );
         try std.testing.expect(failing_allocator.has_induced_failure);
     }
@@ -9420,7 +9490,8 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     //   [8] move_value %8 <- %7
     //   [9] call_builtin "List.pop" args=[%8] dest=%9              -- uniqueness holds
     //   [10] move_value %10 <- %9
-    //   [11] call_builtin "List.append" args=[%10, %10] dest=%11   -- uniqueness holds
+    //   [11] list_init %12
+    //   [12] call_builtin "List.append" args=[%10, %12] dest=%11   -- uniqueness holds
     //
     // Phase 1.4: `List.new_filled` is recognised as a fresh allocator
     // (`isFreshAllocatorBuiltin` returns true for `List.new_filled`),
@@ -9448,7 +9519,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     pop_modes[0] = .move;
     const append_args = try arena.alloc(ir.LocalId, 2);
     append_args[0] = 10;
-    append_args[1] = 10;
+    append_args[1] = 12;
     const append_modes = try arena.alloc(ir.ValueMode, 2);
     append_modes[0] = .move;
     append_modes[1] = .borrow;
@@ -9484,6 +9555,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
             .arg_modes = pop_modes,
         } },
         .{ .move_value = .{ .dest = 10, .source = 9 } },
+        .{ .list_init = .{ .dest = 12, .elements = &.{} } },
         .{ .call_builtin = .{
             .dest = 11,
             .name = "List.append",
@@ -9494,7 +9566,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     const blocks = try arena.alloc(ir.Block, 1);
     blocks[0] = .{ .label = 0, .instructions = instrs };
     const local_ownership = try arena.dupe(ir.OwnershipClass, &[_]ir.OwnershipClass{
-        .owned, .owned, .trivial, .trivial, .owned, .owned, .trivial, .owned, .owned, .owned, .owned, .owned,
+        .owned, .owned, .trivial, .trivial, .owned, .owned, .trivial, .owned, .owned, .owned, .owned, .owned, .owned,
     });
     var function = ir.Function{
         .id = 302,
@@ -9506,7 +9578,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
         .body = blocks,
         .is_closure = false,
         .captures = &.{},
-        .local_count = 12,
+        .local_count = 13,
         .param_conventions = &.{},
         .local_ownership = local_ownership,
         .result_convention = .trivial,
@@ -9521,7 +9593,7 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     try std.testing.expect(uniqueness.isUnique(4));
     try std.testing.expect(uniqueness.isUnique(7));
     try std.testing.expect(uniqueness.isUnique(9));
-    try std.testing.expect(uniqueness.isUnique(11));
+    try std.testing.expect(uniqueness.isUnique(12));
 
     try rewriteUncheckedUniquenessSites(arena, &function, &uniqueness);
 
@@ -10101,7 +10173,9 @@ test "arc_ownership: rewriteUncheckedUniquenessSites materializes copied owner f
         .entry = null,
     };
 
-    var uniqueness = try uniqueness_analysis.analyzeUniqueness(arena, &caller, &program);
+    var facts = try uniqueness_interprocedural.analyzeProgram(arena, &program, null);
+    defer facts.deinit(arena);
+    var uniqueness = try uniqueness_analysis.analyzeUniqueness(arena, &caller, &facts);
     defer uniqueness.deinit(arena);
     try std.testing.expect(uniqueness.isUnique(4));
 
@@ -10144,6 +10218,102 @@ test "arc_ownership: rewriteUncheckedUniquenessSites materializes copied owner f
     try std.testing.expect(saw_source_release);
     try std.testing.expectEqual(ir.OwnershipClass.owned, caller.local_ownership[3]);
 }
+
+test "arc_ownership: a call is replaced by a runtime function only if the callee does nothing else" {
+    const testing_program = @import("test_uniqueness_program.zig");
+    const setList = testing_program.runtimeCall;
+    const returnOf = testing_program.returnOf;
+    const Case = struct {
+        replaced: bool,
+        callee: []const ir.Instruction,
+        raises: bool = false,
+        captures: []const ir.Capture = &.{},
+    };
+    // The callee has a list, an index and a value, in the locals 0, 1 and 2.
+    const parameters = [_]ir.Instruction{
+        testing_program.readParameter(0, 0),
+        testing_program.readParameter(1, 1),
+        testing_program.readParameter(2, 2),
+    };
+    const add: ir.Instruction = .{ .binary_op = .{ .dest = 6, .op = .add, .lhs = 2, .rhs = 2 } };
+    const in_a_branch: ir.Instruction = .{ .guard_block = .{
+        .condition = 1,
+        .body = &.{ setList(5, "List.set", &.{ 0, 1, 2 }), returnOf(5) },
+    } };
+    const cases = [_]Case{
+        .{ .replaced = true, .callee = &(parameters ++ .{ setList(5, "List.set", &.{ 0, 1, 2 }), returnOf(5) }) },
+        // Other names for the parameters and the result, and references to them.
+        .{ .replaced = true, .callee = &(parameters ++ .{
+            testing_program.moveTo(6, 0),
+            testing_program.borrowFrom(7, 1),
+            testing_program.copyOf(8, 2),
+            testing_program.retainOf(8),
+            setList(5, "List.set", &.{ 6, 7, 8 }),
+            testing_program.moveTo(9, 5),
+            returnOf(9),
+        }) },
+        // Another value, another order, a parameter twice, a parameter too few.
+        .{ .replaced = false, .callee = &(parameters ++ .{ add, setList(5, "List.set", &.{ 0, 1, 6 }), returnOf(5) }) },
+        .{ .replaced = false, .callee = &(parameters ++ .{ setList(5, "List.set", &.{ 0, 2, 1 }), returnOf(5) }) },
+        .{ .replaced = false, .callee = &(parameters ++ .{ setList(5, "List.set", &.{ 0, 1, 1 }), returnOf(5) }) },
+        .{ .replaced = false, .callee = &(parameters ++ .{ setList(5, "List.push", &.{ 0, 2 }), returnOf(5) }) },
+        // Something before the call, or after it.
+        .{ .replaced = false, .callee = &(parameters ++ .{
+            testing_program.callTo(6, "other", &.{1}),
+            setList(5, "List.set", &.{ 0, 1, 2 }),
+            returnOf(5),
+        }) },
+        .{ .replaced = false, .callee = &(parameters ++ .{
+            setList(5, "List.set", &.{ 0, 1, 2 }),
+            setList(6, "List.push", &.{ 5, 2 }),
+            returnOf(6),
+        }) },
+        // Another result.
+        .{ .replaced = false, .callee = &(parameters ++ .{ setList(5, "List.set", &.{ 0, 1, 2 }), returnOf(2) }) },
+        // One of several clauses.
+        .{ .replaced = false, .callee = &(parameters ++ .{ in_a_branch, returnOf(0) }) },
+        // These hand on the same and are called in another way.
+        .{ .replaced = false, .raises = true, .callee = &(parameters ++ .{ setList(5, "List.set", &.{ 0, 1, 2 }), returnOf(5) }) },
+        .{
+            .replaced = false,
+            .captures = &.{.{ .name = "captured", .type_expr = .i64, .ownership = .borrowed }},
+            .callee = &(parameters ++ .{ setList(5, "List.set", &.{ 0, 1, 2 }), returnOf(5) }),
+        },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var functions = testing_program.TestProgram.init();
+        defer functions.deinit();
+        try functions.add("other", &.{.trivial}, &.{});
+        try functions.add("callee", &.{ .owned, .trivial, .trivial }, case.callee);
+        try functions.add("caller", &.{ .trivial, .trivial }, &.{
+            testing_program.readParameter(1, 0),
+            testing_program.readParameter(2, 1),
+            testing_program.newList(0),
+            testing_program.moveTo(3, 0),
+            testing_program.callTo(4, "callee", &.{ 3, 1, 2 }),
+            returnOf(4),
+        });
+        functions.functions.items[1].raises = case.raises;
+        functions.functions.items[1].captures = case.captures;
+        const program = functions.program();
+        const caller = &functions.functions.items[2];
+        var facts = try uniqueness_interprocedural.analyzeProgram(std.testing.allocator, &program, null);
+        defer facts.deinit(std.testing.allocator);
+        var uniqueness = try uniqueness_analysis.analyzeUniqueness(std.testing.allocator, caller, &facts);
+        defer uniqueness.deinit(std.testing.allocator);
+        // Of a function that captured something the analysis knows nothing.
+        try std.testing.expectEqual(case.captures.len == 0, uniqueness.isUnique(4));
+
+        try rewriteUncheckedUniquenessSitesWithProgram(functions.arena.allocator(), caller, &uniqueness, &program);
+        const rewritten = caller.body[0].instructions[4];
+        try std.testing.expectEqual(case.replaced, rewritten == .call_builtin);
+        if (!case.replaced) continue;
+        try std.testing.expectEqualStrings("List.set_owned_unchecked", rewritten.call_builtin.name);
+        try std.testing.expectEqualSlices(ir.LocalId, &.{ 3, 1, 2 }, rewritten.call_builtin.args);
+    }
+}
+
 // ============================================================
 // Phase 7 tests — elideBorrowedPassThroughShares
 // ============================================================
@@ -10908,6 +11078,69 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses when share dest has 
     try std.testing.expect(saw_release_1);
     try std.testing.expect(!saw_borrow_dest_1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[1].local_ownership[1]);
+}
+
+test "arc_ownership: elideBorrowedPassThroughShares keeps the retain of a value that is given away before the call returns" {
+    const testing_program = @import("test_uniqueness_program.zig");
+    const newList = testing_program.newList;
+    const moveTo = testing_program.moveTo;
+    const callTo = testing_program.callTo;
+    const share = struct {
+        fn of(dest: ir.LocalId, source: ir.LocalId) [2]ir.Instruction {
+            return .{ .{ .share_value = .{ .dest = dest, .source = source } }, .{ .retain = .{ .value = dest } } };
+        }
+    }.of;
+    const release = struct {
+        fn of(local: ir.LocalId) ir.Instruction {
+            return .{ .release = .{ .value = local } };
+        }
+    }.of;
+    // The tested share makes local 2.
+    const Case = struct { elided: bool, instructions: []const ir.Instruction };
+    const consumed_in_a_branch: ir.Instruction = .{ .guard_block = .{
+        .condition = 9,
+        .body = &.{ moveTo(3, 0), callTo(4, "consumes", &.{3}) },
+    } };
+    const one_of_two = testing_program.eitherOf(6, &.{testing_program.borrowFrom(10, 0)}, 10, &.{testing_program.borrowFrom(11, 1)}, 11);
+    const cases = [_]Case{
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ callTo(5, "borrows", &.{ 2, 9 }), release(2) }) },
+        // The call borrows it twice.
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ callTo(5, "borrows", &.{ 2, 3 }), release(2), release(3) }) },
+        // Something else reads it, or consumes a reference of its own.
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ testing_program.runtimeCall(4, "List.length", &.{3}), release(3), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ callTo(4, "consumes", &.{3}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = true, .instructions = &(.{ newList(0), newList(1) } ++ share(2, 0) ++ .{ callTo(4, "consumes", &.{1}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        // The same call consumes it, or one before it does.
+        .{ .elided = false, .instructions = &(.{ newList(0), testing_program.borrowFrom(1, 0) } ++ share(2, 1) ++ .{ moveTo(3, 0), callTo(5, "consumes_second", &.{ 2, 3 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ moveTo(3, 0), callTo(4, "consumes", &.{3}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ moveTo(3, 0), testing_program.runtimeCall(4, "List.push", &.{ 3, 9 }), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ consumed_in_a_branch, callTo(5, "borrows", &.{ 2, 9 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ moveTo(3, 0), testing_program.listOf(4, &.{3}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ .{ moveTo(3, 0), callTo(4, "not_in_this_program", &.{3}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        // Another reference is taken in the meantime. It is given back before
+        // the value is given away, or it refers to another value: local 6 can
+        // stand for this one and for the list in local 1.
+        .{ .elided = false, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ testing_program.runtimeCall(4, "List.length", &.{3}), release(3), moveTo(7, 0), callTo(8, "consumes", &.{7}), callTo(5, "borrows", &.{ 2, 4 }), release(2) }) },
+        .{ .elided = false, .instructions = &(.{ newList(0), newList(1), one_of_two } ++ share(2, 0) ++ share(3, 6) ++ .{ moveTo(7, 0), callTo(8, "consumes", &.{7}), callTo(5, "borrows", &.{ 2, 3 }), release(2), release(3) }) },
+        // This reference moves on before it is given away.
+        .{ .elided = true, .instructions = &(.{newList(0)} ++ share(2, 0) ++ share(3, 0) ++ .{ moveTo(7, 3), callTo(8, "consumes", &.{7}), callTo(5, "borrows", &.{ 2, 9 }), release(2) }) },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var functions = testing_program.TestProgram.init();
+        defer functions.deinit();
+        try functions.add("borrows", &.{ .borrowed, .borrowed }, &.{});
+        try functions.add("consumes", &.{.owned}, &.{});
+        try functions.add("consumes_second", &.{ .borrowed, .owned }, &.{});
+        try functions.add("caller", &.{}, case.instructions);
+        const program = functions.program();
+        const caller = &functions.functions.items[3];
+        try elideBorrowedPassThroughShares(functions.arena.allocator(), caller, &program);
+        const elided = for (caller.body[0].instructions) |instr| {
+            if (instr == .borrow_value and instr.borrow_value.dest == 2) break true;
+        } else false;
+        try std.testing.expectEqual(case.elided, elided);
+    }
 }
 
 test "arc_ownership: elided borrowed pass-through does not receive stale scope-exit release" {
