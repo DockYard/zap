@@ -968,6 +968,41 @@ pub const TypeStore = struct {
         return try self.addTypeWithOwnedTypeIds(.{ .applied = .{ .base = declaration, .args = args } }, args);
     }
 
+    /// Whether the type of a place has a type of its own where `value_type` has only a
+    /// type variable: `[{i64, i64}]` has one for `[result]`, but not `[Term]`, whose
+    /// elements are any values, nor another variable.
+    pub fn saysMoreThan(self: *const TypeStore, place_type: TypeId, value_type: TypeId) TypeGraphError!bool {
+        var budget = TypeGraphBudget.init(default_type_graph_limits);
+        return self.saysMoreThanBudgeted(place_type, value_type, 0, &budget);
+    }
+
+    fn saysMoreThanBudgeted(self: *const TypeStore, place_type: TypeId, value_type: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        try budget.enter(depth);
+        if (place_type == value_type) return false;
+        const place = self.getType(self.optionalPayload(place_type) orelse place_type);
+        const value = self.getType(value_type);
+        if (value == .type_var) return switch (place) {
+            .type_var, .term_type, .unknown, .error_type, .never, .protocol_constraint => false,
+            else => true,
+        };
+        if (std.meta.activeTag(place) != std.meta.activeTag(value)) return false;
+        return switch (value) {
+            .list => self.anySaysMore(&.{place.list.element}, &.{value.list.element}, depth, budget),
+            .map => self.anySaysMore(&.{ place.map.key, place.map.value }, &.{ value.map.key, value.map.value }, depth, budget),
+            .tuple => self.anySaysMore(place.tuple.elements, value.tuple.elements, depth, budget),
+            .applied => self.anySaysMore(place.applied.args, value.applied.args, depth, budget),
+            else => false,
+        };
+    }
+
+    fn anySaysMore(self: *const TypeStore, place_parts: []const TypeId, value_parts: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        if (place_parts.len != value_parts.len) return false;
+        for (place_parts, value_parts) |place_part, value_part| {
+            if (try self.saysMoreThanBudgeted(place_part, value_part, try budget.childDepth(depth), budget)) return true;
+        }
+        return false;
+    }
+
     /// Whether `type_id` is a generic struct or union without type arguments, or has
     /// one in it: nobody knows yet which instance that is.
     fn hasUntoldInstance(self: *const TypeStore, type_id: TypeId) TypeGraphError!bool {

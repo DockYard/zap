@@ -446,11 +446,13 @@ pub const Expr = struct {
     kind: ExprKind,
     type_id: TypeId,
     span: ast.SourceSpan,
-    /// For a list or a map literal with a part whose type is found only when the
-    /// functions that it calls are made for their arguments: the type of the
-    /// literal if its parts have different types then. `type_id` has the type
-    /// variable of a called function in it as long as that is open
-    /// (`typeFromParts`). `UNKNOWN` for every other expression.
+    /// The type of a list or a map literal with a part whose type is found only
+    /// when the functions that it calls are made for their arguments, and with
+    /// other parts beside it: a list of `Term`, because the parts may have
+    /// different types. `type_id` has the type variable of the called function in
+    /// it until then (`typeFromParts`). `UNKNOWN` for every other expression, and
+    /// for such a literal if somebody asks for the type of its parts
+    /// (`HirBuilder.tellByParts`).
     mixed_type: TypeId = types_mod.TypeStore.UNKNOWN,
     /// Macro-expansion provenance carried over from the AST node's
     /// `NodeMeta.expansion` (null for source-level nodes — the common
@@ -809,10 +811,10 @@ pub const AssignmentBinding = struct {
     /// Null for every binding whose RHS is not a bare untyped integer
     /// literal.
     int_lit_source: ?*const Expr = null,
-    /// The list or the map literal that the name stands for, if its type is
-    /// still open (`Expr.mixed_type`). The place where the name goes may settle
-    /// it (`HirBuilder.settleNamedLiteral`).
-    open_literal: ?*const Expr = null,
+    /// The value behind the name, if its type is still open. A literal may be in
+    /// it whose type hangs on what is done with the name
+    /// (`HirBuilder.tellByParts`).
+    open_value: ?*const Expr = null,
 };
 
 /// Compiler-generated local whose name is never a source lexical identity.
@@ -966,9 +968,9 @@ pub fn typeFromParts(
             return if (try context.isResolvedType(instance)) instance else null;
         },
         .list_init => |elements| {
-            var element_types: PartTypes = .{ .if_mixed = if (expr.mixed_type == types_mod.TypeStore.UNKNOWN) expr.mixed_type else store.getType(expr.mixed_type).list.element };
+            var element_types: PartTypes = .{ .mixed = if (expr.mixed_type == types_mod.TypeStore.UNKNOWN) expr.mixed_type else store.getType(expr.mixed_type).list.element };
             for (elements) |element| try element_types.add(store, element, context);
-            const element_type = (try element_types.common(store, context)) orelse return null;
+            const element_type = (try element_types.common(context)) orelse return null;
             return try store.addType(.{ .list = .{ .element = element_type } });
         },
         .list_cons => |cons| {
@@ -982,15 +984,15 @@ pub fn typeFromParts(
             var value_types: PartTypes = .{};
             if (expr.mixed_type != types_mod.TypeStore.UNKNOWN) {
                 const mixed = store.getType(expr.mixed_type).map;
-                key_types.if_mixed = mixed.key;
-                value_types.if_mixed = mixed.value;
+                key_types.mixed = mixed.key;
+                value_types.mixed = mixed.value;
             }
             for (entries) |entry| {
                 try key_types.add(store, entry.key, context);
                 try value_types.add(store, entry.value, context);
             }
-            const key_type = (try key_types.common(store, context)) orelse return null;
-            const value_type = (try value_types.common(store, context)) orelse return null;
+            const key_type = (try key_types.common(context)) orelse return null;
+            const value_type = (try value_types.common(context)) orelse return null;
             return try store.addType(.{ .map = .{ .key = key_type, .value = value_type } });
         },
         else => {},
@@ -1001,10 +1003,9 @@ pub fn typeFromParts(
 /// Finds the type that the elements of a list have together, or the keys or the
 /// values of a map.
 const PartTypes = struct {
-    /// Their type if they differ, as `Expr.mixed_type` says it.
-    if_mixed: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
-    found: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
-    differ: bool = false,
+    /// What `Expr.mixed_type` says for them.
+    mixed: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
+    joined: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
     /// Whether the type of some part will be found only later.
     is_open: bool = false,
     budget: HirCollectionTypeBudget = .{},
@@ -1017,24 +1018,16 @@ const PartTypes = struct {
             if (!context.callsAreMade()) self.is_open = true;
             return;
         }
-        if (self.found != types_mod.TypeStore.UNKNOWN and self.found != part_type) self.differ = true;
-        self.found = unifyForCollection(store, self.found, part_type, &self.budget) catch |err| switch (err) {
+        self.joined = unifyForCollection(store, self.joined, part_type, &self.budget) catch |err| switch (err) {
             error.OutOfMemory => |out_of_memory| return out_of_memory,
             error.HirCollectionTypeBudgetExceeded => return error.TypeGraphNodeLimitExceeded,
         };
     }
 
-    /// Parts of one type have that type together if it has parts itself, which only
-    /// the type tells apart. A number or a string is as good in a `Term`, and a list
-    /// with a name goes where a list of `Term` is declared.
-    fn common(self: *const PartTypes, store: *const types_mod.TypeStore, context: anytype) !?types_mod.TypeId {
+    fn common(self: *const PartTypes, context: anytype) !?types_mod.TypeId {
         if (self.is_open) return null;
-        const has_parts = switch (store.getType(self.found)) {
-            .int, .float, .bool_type, .string_type, .atom_type, .nil_type, .never, .term_type, .unknown, .error_type => false,
-            .tuple, .list, .map, .struct_type, .union_type, .function, .type_var, .applied, .tagged_union, .opaque_type, .protocol_constraint => true,
-        };
-        if ((self.differ or !has_parts) and try context.isResolvedType(self.if_mixed)) return self.if_mixed;
-        return if (self.found == types_mod.TypeStore.UNKNOWN) null else self.found;
+        if (try context.isResolvedType(self.mixed)) return self.mixed;
+        return if (self.joined == types_mod.TypeStore.UNKNOWN) null else self.joined;
     }
 };
 
@@ -5758,9 +5751,7 @@ pub const HirBuilder = struct {
             assignment_idx -= 1;
             const binding = self.current_assignment_bindings.items[assignment_idx];
             if (binding.binding_id == binding_id) {
-                const reference = try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
-                if (self.expected_type_stack.getLastOrNull()) |expected_type| try self.settleNamedLiteral(reference, expected_type);
-                return reference;
+                return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
         for (self.current_param_binding_ids, 0..) |maybe_binding_id, idx| {
@@ -7385,6 +7376,7 @@ pub const HirBuilder = struct {
                     // into a `-> f32` return lowers as `f32` instead of escaping
                     // a runtime branch as a bare `comptime_float`.
                     if (apply_expected) {
+                        try self.askForType(hir_expr, expected_tail_type);
                         const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
                         if (!(try store_ptr.containsTypeVars(expected_tail_type))) {
                             _ = try self.adoptNumericLiteralType(@constCast(hir_expr), expected_tail_type);
@@ -7465,7 +7457,7 @@ pub const HirBuilder = struct {
                                     .local_index = value_local,
                                     .type_id = value.type_id,
                                     .int_lit_source = int_lit_source,
-                                    .open_literal = self.openLiteral(value),
+                                    .open_value = if (try self.type_store.containsTypeVars(value.type_id)) value else null,
                                 });
                             },
                             .repeated_bind, .lexical_pin, .discard => {},
@@ -8366,10 +8358,10 @@ pub const HirBuilder = struct {
                 // container literal of such) adopt; a typed value is untouched.
                 for (args.items) |*arg| {
                     if (arg.expected_type == types_mod.TypeStore.UNKNOWN) continue;
+                    try self.askForType(arg.expr, arg.expected_type);
                     const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
                     if (try store_ptr.containsTypeVars(arg.expected_type)) continue;
                     _ = try self.adoptNumericLiteralType(@constCast(arg.expr), arg.expected_type);
-                    try self.settleNamedLiteral(arg.expr, arg.expected_type);
                 }
 
                 if (target == .direct) {
@@ -8599,6 +8591,12 @@ pub const HirBuilder = struct {
                 }
 
                 const arm_slice = try arms.toOwnedSlice(self.allocator);
+                for (arm_slice) |arm| {
+                    const pattern = arm.pattern orelse continue;
+                    if (!try self.takesOpenPartApart(pattern, scrutinee.type_id)) continue;
+                    try self.tellByParts(scrutinee);
+                    break;
+                }
                 // The case's result type is the unified type of its
                 // arms. If one arm has a concrete element type (e.g.
                 // the for-comp's cont arm produces `[String]`) and
@@ -8786,7 +8784,7 @@ pub const HirBuilder = struct {
                 return try self.create(Expr, .{
                     .kind = .{ .list_init = built_elems },
                     .type_id = list_type.type_id,
-                    .mixed_type = list_type.if_mixed,
+                    .mixed_type = list_type.mixed_type,
                     .span = l.meta.span,
                 });
             },
@@ -8863,7 +8861,7 @@ pub const HirBuilder = struct {
                 const key_type = try self.typeOfParts(keys, m.meta.span);
                 const value_type = try self.typeOfParts(values, m.meta.span);
                 const has_type = key_type.type_id != types_mod.TypeStore.UNKNOWN and value_type.type_id != types_mod.TypeStore.UNKNOWN;
-                const may_be_mixed = key_type.if_mixed != types_mod.TypeStore.UNKNOWN or value_type.if_mixed != types_mod.TypeStore.UNKNOWN;
+                const may_be_mixed = key_type.mixed_type != types_mod.TypeStore.UNKNOWN or value_type.mixed_type != types_mod.TypeStore.UNKNOWN;
                 const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
                 return try self.create(Expr, .{
                     .kind = .{ .map_init = built_entries },
@@ -8873,8 +8871,8 @@ pub const HirBuilder = struct {
                         types_mod.TypeStore.UNKNOWN,
                     .mixed_type = if (has_type and may_be_mixed)
                         try store_ptr.addType(.{ .map = .{
-                            .key = if (key_type.if_mixed != types_mod.TypeStore.UNKNOWN) key_type.if_mixed else key_type.type_id,
-                            .value = if (value_type.if_mixed != types_mod.TypeStore.UNKNOWN) value_type.if_mixed else value_type.type_id,
+                            .key = if (key_type.mixed_type != types_mod.TypeStore.UNKNOWN) key_type.mixed_type else key_type.type_id,
+                            .value = if (value_type.mixed_type != types_mod.TypeStore.UNKNOWN) value_type.mixed_type else value_type.type_id,
                         } })
                     else
                         types_mod.TypeStore.UNKNOWN,
@@ -8965,7 +8963,10 @@ pub const HirBuilder = struct {
                     const apply_expected = expected_field_type != types_mod.TypeStore.UNKNOWN;
                     if (apply_expected) try self.expected_type_stack.append(self.allocator, expected_field_type);
                     const value = try self.buildExpr(field.value);
-                    if (apply_expected) _ = self.expected_type_stack.pop();
+                    if (apply_expected) {
+                        _ = self.expected_type_stack.pop();
+                        try self.askForType(value, expected_field_type);
+                    }
                     try hir_fields.append(self.allocator, .{
                         .name = field.name,
                         .value = value,
@@ -9127,6 +9128,7 @@ pub const HirBuilder = struct {
                     try self.expected_type_stack.append(self.allocator, annotated_type);
                 }
                 const inner = try self.buildExpr(ta.expr);
+                try self.askForType(inner, annotated_type);
                 if (annotation_is_concrete) {
                     _ = self.expected_type_stack.pop();
                     _ = try self.adoptNumericLiteralType(@constCast(inner), annotated_type);
@@ -12106,17 +12108,16 @@ pub const HirBuilder = struct {
         const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
         return .{
             .type_id = try store_ptr.addType(.{ .list = .{ .element = element_type } }),
-            .if_mixed = if (elements.if_mixed == types_mod.TypeStore.UNKNOWN)
-                elements.if_mixed
+            .mixed_type = if (elements.mixed_type == types_mod.TypeStore.UNKNOWN)
+                elements.mixed_type
             else
-                try store_ptr.addType(.{ .list = .{ .element = elements.if_mixed } }),
+                try store_ptr.addType(.{ .list = .{ .element = elements.mixed_type } }),
         };
     }
 
     const LiteralType = struct {
         type_id: types_mod.TypeId,
-        /// `Expr.mixed_type`.
-        if_mixed: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
+        mixed_type: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
     };
 
     /// The type that `parts`, the elements of a list or the keys or the values of a
@@ -12146,7 +12147,7 @@ pub const HirBuilder = struct {
         }
         if (open_type) |type_id| return .{
             .type_id = type_id,
-            .if_mixed = if (joined == type_id) types_mod.TypeStore.UNKNOWN else joined,
+            .mixed_type = if (joined == type_id) types_mod.TypeStore.UNKNOWN else joined,
         };
         for (parts) |part| {
             if (part.type_id == types_mod.TypeStore.UNKNOWN) continue;
@@ -12158,29 +12159,94 @@ pub const HirBuilder = struct {
         return .{ .type_id = joined };
     }
 
-    /// The literal that `value` is or is a name for, if its type is still open.
-    fn openLiteral(self: *const HirBuilder, value: *const Expr) ?*const Expr {
-        if (value.mixed_type != types_mod.TypeStore.UNKNOWN) return value;
-        if (value.kind != .local_get) return null;
-        for (self.current_assignment_bindings.items) |binding| {
-            if (binding.local_index == value.kind.local_get) return binding.open_literal;
-        }
-        return null;
+    /// `value` goes where the type `place_type` is declared. If that says of what type a
+    /// part is that `value` has from a called function, the literals in it have the type
+    /// of their parts. A list of `Term` goes only where the elements may be anything.
+    fn askForType(self: *HirBuilder, value: *const Expr, place_type: types_mod.TypeId) types_mod.TypeGraphError!void {
+        if (try self.type_store.saysMoreThan(place_type, value.type_id)) try self.tellByParts(value);
     }
 
-    /// `reference` goes where a value of the type `place_type` is declared. If it is a
-    /// name for a literal whose type is still open, and the place takes what the
-    /// literal is for parts of different types, the literal is that: a list with a name
-    /// goes where a list of `Term` is declared, whatever its parts turn out to be.
-    fn settleNamedLiteral(self: *HirBuilder, reference: *const Expr, place_type: types_mod.TypeId) HirCollectionTypeError!void {
-        if (reference.kind != .local_get) return;
-        const literal = self.openLiteral(reference) orelse return;
-        if (literal.mixed_type != self.type_store.optionalPayload(place_type) orelse place_type) return;
-        settleLiteral(self.type_store, literal, literal.mixed_type) catch |err| {
-            try self.reportCollectionTypeError(err, literal.span);
-            return err;
-        };
-        @constCast(reference).type_id = literal.mixed_type;
+    /// Whether `pattern` takes a part of a value of the type `value_type` apart that a
+    /// called function returns. Its type is not known yet, and a `Term` has no parts.
+    fn takesOpenPartApart(self: *HirBuilder, pattern: *const MatchPattern, value_type: types_mod.TypeId) types_mod.TypeGraphError!bool {
+        const typ = self.type_store.getType(value_type);
+        switch (pattern.*) {
+            .wildcard, .fresh_bind, .repeated_bind, .lexical_pin, .literal => return false,
+            .tuple, .list, .list_cons, .struct_match, .map_match, .binary_match, .tagged_variant_match => if (typ == .type_var) return true,
+        }
+        switch (pattern.*) {
+            .tuple => |elements| if (typ == .tuple and typ.tuple.elements.len == elements.len) {
+                for (elements, typ.tuple.elements) |element, element_type| if (try self.takesOpenPartApart(element, element_type)) return true;
+            },
+            .list => |elements| if (typ == .list) {
+                for (elements) |element| if (try self.takesOpenPartApart(element, typ.list.element)) return true;
+            },
+            .list_cons => |cons| if (typ == .list) {
+                for (cons.heads) |head| if (try self.takesOpenPartApart(head, typ.list.element)) return true;
+                return self.takesOpenPartApart(cons.tail, value_type);
+            },
+            .map_match => |map| if (typ == .map) {
+                for (map.field_bindings) |binding| if (try self.takesOpenPartApart(binding.pattern, typ.map.value)) return true;
+            },
+            .struct_match => |match| for (match.field_bindings) |binding| {
+                const field_type = try self.type_store.structFieldType(value_type, binding.field_name) orelse continue;
+                if (try self.takesOpenPartApart(binding.pattern, field_type)) return true;
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    /// Lets the parts tell the type of each literal that `value` may come from, through
+    /// names, branches and the arguments of calls (`Expr.mixed_type`).
+    fn tellByParts(self: *HirBuilder, value: *const Expr) types_mod.TypeGraphError!void {
+        var pending: std.ArrayListUnmanaged(*const Expr) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, value);
+        while (pending.pop()) |expr| {
+            // Where the type is known, it does not come from such a literal.
+            if (!try self.type_store.containsTypeVars(expr.type_id)) continue;
+            switch (expr.kind) {
+                .list_init => |elements| {
+                    @constCast(expr).mixed_type = types_mod.TypeStore.UNKNOWN;
+                    try pending.appendSlice(self.allocator, elements);
+                },
+                .map_init => |entries| {
+                    @constCast(expr).mixed_type = types_mod.TypeStore.UNKNOWN;
+                    for (entries) |entry| try pending.appendSlice(self.allocator, &.{ entry.key, entry.value });
+                },
+                .local_get => |local| for (self.current_assignment_bindings.items) |*binding| {
+                    if (binding.local_index != local) continue;
+                    const named = binding.open_value orelse break;
+                    // Nobody has to ask it twice.
+                    binding.open_value = null;
+                    try pending.append(self.allocator, named);
+                    break;
+                },
+                .tuple_init => |elements| try pending.appendSlice(self.allocator, elements),
+                .list_cons => |cons| try pending.appendSlice(self.allocator, &.{ cons.head, cons.tail }),
+                .struct_init => |literal| for (literal.fields) |field| try pending.append(self.allocator, field.value),
+                .call => |call| for (call.args) |arg| try pending.append(self.allocator, arg.expr),
+                .tuple_index_get => |read| try pending.append(self.allocator, read.object),
+                .field_get => |read| try pending.append(self.allocator, read.object),
+                .list_index_get => |read| try pending.append(self.allocator, read.list),
+                .list_head_get => |read| try pending.append(self.allocator, read.list),
+                .list_tail_get => |read| try pending.append(self.allocator, read.list),
+                .map_value_get => |read| try pending.append(self.allocator, read.map),
+                .unwrap => |inner| try pending.append(self.allocator, inner),
+                .block => |block| if (block.tail()) |tail| try pending.append(self.allocator, tail),
+                .case => |case_data| for (case_data.arms) |arm| if (arm.body.tail()) |tail| try pending.append(self.allocator, tail),
+                .branch => |branch| {
+                    if (branch.then_block.tail()) |tail| try pending.append(self.allocator, tail);
+                    if (branch.else_block) |else_block| if (else_block.tail()) |tail| try pending.append(self.allocator, tail);
+                },
+                .try_rescue => |try_rescue| {
+                    if (try_rescue.body.tail()) |tail| try pending.append(self.allocator, tail);
+                    for (try_rescue.arms) |arm| if (arm.body.tail()) |tail| try pending.append(self.allocator, tail);
+                },
+                else => {},
+            }
+        }
     }
 
     /// The type of `expr` as far as it is known when a function is built. The
