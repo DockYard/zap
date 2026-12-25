@@ -7176,8 +7176,9 @@ test "values: a second owner of a value has its own list in it, whatever the mem
 }
 
 test "values: a protocol value stays what it was for each of its owners, whatever the memory manager" {
-    // A method with a `unique` receiver writes the next state into the box. The
-    // suite `box_owners_test` asks more of the default manager.
+    // A method with a `unique` receiver writes the next state into the box, and
+    // a box that comes out of a struct or a branch has one owner more. The suite
+    // `box_owners_test` asks more of the default manager.
     const source =
         \\pub protocol Ticker(value) {
         \\  fn advance(ticker :: unique Ticker(value)) -> Ticker(value)
@@ -7251,10 +7252,26 @@ test "values: a protocol value stays what it was for each of its owners, whateve
         \\    left * 100 + stepped(copy.ticker)
         \\  }
         \\
+        \\  fn inner(pocket :: Pocket) -> Ticker(i64) {
+        \\    pocket.ticker
+        \\  }
+        \\
+        \\  pub fn out_of_a_struct(first :: Ticker(i64)) -> i64 {
+        \\    pocket = %Pocket{ticker: first, count: 1}
+        \\    left = looked_at(inner(pocket))
+        \\    left * 100 + Ticker.reading(pocket.ticker)
+        \\  }
+        \\
+        \\  pub fn out_of_a_branch(first :: Ticker(i64), remaining :: i64) -> i64 {
+        \\    second = if remaining > 3 { first } else { ticker(remaining + 1) }
+        \\    Ticker.reading(second) * 100 + Ticker.reading(first)
+        \\  }
+        \\
         \\  pub fn run(remaining :: i64) -> String {
         \\    left = "names #{names(ticker(remaining))} returned #{returned(ticker(remaining))}"
-        \\    right = "passed #{passed(ticker(remaining))} list #{in_a_list(ticker(remaining))}"
-        \\    "#{left} #{right} struct #{in_a_struct(ticker(remaining))}"
+        \\    middle = "passed #{passed(ticker(remaining))} list #{in_a_list(ticker(remaining))}"
+        \\    right = "struct #{in_a_struct(ticker(remaining))} field #{out_of_a_struct(ticker(remaining))}"
+        \\    "#{left} #{middle} #{right} branch #{out_of_a_branch(ticker(remaining), remaining)}"
         \\  }
         \\}
         \\
@@ -7265,8 +7282,8 @@ test "values: a protocol value stays what it was for each of its owners, whateve
         \\}
     ;
     try expectOutputWithEveryManager("box_owners.zap", source,
-        \\names 2222 returned 2231 passed 3122 list 2222 struct 2222
-        \\names 4242 returned 4251 passed 5142 list 4242 struct 4242
+        \\names 2222 returned 2231 passed 3122 list 2222 struct 2222 field 3131 branch 4131
+        \\names 4242 returned 4251 passed 5142 list 4242 struct 4242 field 5151 branch 5151
         \\
     );
 }
@@ -7303,6 +7320,202 @@ fn expectOutputWithEveryManager(file_name: []const u8, source: []const u8, expec
             try std.testing.expect(std.mem.indexOf(u8, result.stderr, "USE-AFTER-FREE") == null);
             try std.testing.expect(std.mem.indexOf(u8, result.stderr, "memory leak:") == null);
         }
+    }
+}
+
+/// The most memory that `binary` has at one time with these arguments, in bytes.
+fn peakMemory(binary: []const u8, arguments: [2][]const u8) !usize {
+    var child = try std.process.spawn(getTestIo(), .{
+        .argv = &.{ binary, arguments[0], arguments[1] },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+        .request_resource_usage_statistics = true,
+    });
+    const term = try child.wait(getTestIo());
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    return child.resource_usage_statistics.getMaxRss() orelse error.SkipZigTest;
+}
+
+test "memory: a program gives back what each of its rounds makes" {
+    // `assert_no_leaks` sees nothing under a manager that counts references,
+    // and Memory.Tracking does not count the lists that a program loses. So
+    // every form here runs a few and many rounds, and must not need more memory
+    // for more of them.
+    const source =
+        \\pub protocol TestProg.Ticker(value) {
+        \\  fn reading(ticker :: TestProg.Ticker(value)) -> value
+        \\}
+        \\
+        \\pub struct TestProg.Countdown {
+        \\  remaining :: i64
+        \\  label :: i64
+        \\}
+        \\
+        \\pub impl TestProg.Ticker(i64) for TestProg.Countdown {
+        \\  pub fn reading(countdown :: TestProg.Countdown) -> i64 {
+        \\    countdown.remaining
+        \\  }
+        \\}
+        \\
+        \\pub struct TestProg.Pocket {
+        \\  ticker :: TestProg.Ticker(i64)
+        \\  count :: i64
+        \\}
+        \\
+        \\pub struct TestProg.Basket {
+        \\  items :: [i64]
+        \\  count :: i64
+        \\}
+        \\
+        \\pub struct TestProg {
+        \\  fn made_in_an_arm(seed :: i64) -> i64 {
+        \\    if seed == 0 {
+        \\      0
+        \\    } else {
+        \\      items = [seed, 2, 3]
+        \\      List.length(items)
+        \\    }
+        \\  }
+        \\
+        \\  fn in_a_tuple(seed :: i64) -> i64 {
+        \\    pair = {[seed, 2], seed}
+        \\    {items, _} = pair
+        \\    List.length(items) + List.length(pair.0)
+        \\  }
+        \\
+        \\  fn in_an_option(seed :: i64) -> i64 {
+        \\    case Option([i64]).Some([seed, 2]) {
+        \\      Option.Some(items) -> List.length(items)
+        \\      Option.None -> 0
+        \\    }
+        \\  }
+        \\
+        \\  fn amount(%TestProg.Basket{items: items, count: 3} :: TestProg.Basket) -> i64 {
+        \\    List.length(items)
+        \\  }
+        \\
+        \\  fn amount(%TestProg.Basket{items: _, count: count} :: TestProg.Basket) -> i64 {
+        \\    count
+        \\  }
+        \\
+        \\  fn in_a_struct(seed :: i64) -> i64 {
+        \\    amount(%TestProg.Basket{items: [seed, 2], count: 3})
+        \\  }
+        \\
+        \\  fn or_nil(seed :: i64) -> [i64] | nil {
+        \\    if seed == 0 { nil } else { [seed, 2] }
+        \\  }
+        \\
+        \\  fn beside_nil(seed :: i64) -> i64 {
+        \\    maybe = or_nil(seed)
+        \\    first = case maybe {
+        \\      nil -> 0
+        \\      items -> List.length(items)
+        \\    }
+        \\    case maybe {
+        \\      nil -> first
+        \\      items -> first + List.length(items)
+        \\    }
+        \\  }
+        \\
+        \\  fn from_a_closure(seed :: i64) -> i64 {
+        \\    make = fn(first :: i64) -> fn(i64) -> i64 {
+        \\      fn(second :: i64) -> i64 { first + second + seed }
+        \\    }
+        \\    add = make(1)
+        \\    add(2)
+        \\  }
+        \\
+        \\  fn ticker(remaining :: i64) -> TestProg.Ticker(i64) {
+        \\    %TestProg.Countdown{remaining: remaining, label: 7}
+        \\  }
+        \\
+        \\  fn protocol_value_out_of_an_arm(seed :: i64) -> i64 {
+        \\    first = if seed > 1 { ticker(seed) } else { ticker(1) }
+        \\    TestProg.Ticker.reading(first)
+        \\  }
+        \\
+        \\  fn inner(pocket :: TestProg.Pocket) -> TestProg.Ticker(i64) {
+        \\    pocket.ticker
+        \\  }
+        \\
+        \\  fn protocol_value_out_of_a_struct(seed :: i64) -> i64 {
+        \\    pocket = %TestProg.Pocket{ticker: ticker(seed), count: 1}
+        \\    TestProg.Ticker.reading(inner(pocket)) + TestProg.Ticker.reading(pocket.ticker)
+        \\  }
+        \\
+        \\  fn adder(items :: [i64]) -> fn(i64) -> i64 {
+        \\    fn(number :: i64) -> i64 { number + List.length(items) }
+        \\  }
+        \\
+        \\  fn closure_out_of_an_arm(seed :: i64) -> i64 {
+        \\    add = if seed > 1 { adder([seed]) } else { adder([1, 2]) }
+        \\    add(1)
+        \\  }
+        \\
+        \\  fn round(form :: String, seed :: i64) -> i64 {
+        \\    case form {
+        \\      "made_in_an_arm" -> made_in_an_arm(seed)
+        \\      "in_a_tuple" -> in_a_tuple(seed)
+        \\      "in_a_struct" -> in_a_struct(seed)
+        \\      "in_an_option" -> in_an_option(seed)
+        \\      "beside_nil" -> beside_nil(seed)
+        \\      "from_a_closure" -> from_a_closure(seed)
+        \\      "protocol_value_out_of_an_arm" -> protocol_value_out_of_an_arm(seed)
+        \\      "protocol_value_out_of_a_struct" -> protocol_value_out_of_a_struct(seed)
+        \\      "closure_out_of_an_arm" -> closure_out_of_an_arm(seed)
+        \\      _ -> panic("no such form")
+        \\    }
+        \\  }
+        \\
+        \\  fn rounds(form :: String, times :: i64, seen :: i64) -> i64 {
+        \\    case times {
+        \\      0 -> seen
+        \\      _ -> rounds(form, times - 1, seen + round(form, times))
+        \\    }
+        \\  }
+        \\
+        \\  pub fn main() -> u8 {
+        \\    times = case System.arg_at(1) {
+        \\      "many" -> 500000
+        \\      _ -> 5000
+        \\    }
+        \\    IO.puts(Integer.to_string(rounds(System.arg_at(0), times, 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    const forms = [_][]const u8{
+        "made_in_an_arm",               "in_a_tuple",                     "in_a_struct",
+        "in_an_option",                 "beside_nil",                     "from_a_closure",
+        "protocol_value_out_of_an_arm", "protocol_value_out_of_a_struct", "closure_out_of_an_arm",
+    };
+    const Memory = struct {
+        fn expectConstant(_: std.mem.Allocator, binary: []const u8, manager: []const u8) anyerror!void {
+            var growing: usize = 0;
+            for (forms) |form| {
+                const few = try peakMemory(binary, .{ form, "few" });
+                const many = try peakMemory(binary, .{ form, "many" });
+                // A lost list of two numbers is 16 bytes and a header each round.
+                if (many < few + 4 * 1024 * 1024) continue;
+                std.debug.print("{s}, {s}: {d} KB for a few rounds, {d} KB for many\n", .{ manager, form, few / 1024, many / 1024 });
+                growing += 1;
+            }
+            try std.testing.expectEqual(0, growing);
+        }
+    };
+    for ([_][]const u8{ "Memory.ARC", "Memory.ORC" }) |manager| {
+        const memory_flag = try std.fmt.allocPrint(std.testing.allocator, "-Dmemory={s}", .{manager});
+        defer std.testing.allocator.free(memory_flag);
+        var result = try compileWithBuildFlagsInspectingBinary(
+            source,
+            &.{ memory_flag, "-Doptimize=ReleaseSafe", "-Druntime-concurrency=off" },
+            []const u8,
+            Memory.expectConstant,
+            manager,
+        );
+        result.deinit();
     }
 }
 

@@ -803,7 +803,7 @@ pub const ProgramMaker = struct {
     /// The kinds of values that the program uses.
     kinds: []const Kind = std.enums.values(Kind),
 
-    pub const Kind = enum { number, list, rows, map, pair, nest, maybe, holder, cargo, boxed, source, closure };
+    pub const Kind = enum { number, list, rows, map, pair, nest, maybe, holder, cargo, boxed, source, pocket, closure };
     const Name = struct { text: []const u8, kind: Kind };
     /// A loop has the number of its rounds as one more parameter.
     const Function = struct { name: []const u8, params: []const Kind, result: Kind, is_loop: bool = false };
@@ -930,6 +930,10 @@ pub const ProgramMaker = struct {
         \\      {:cont, item, rest} -> item + Source.stop(rest)
         \\    }
         \\  }
+        \\
+        \\  pub fn pocket(value :: Pocket) -> i64 {
+        \\    S.source(value.source) + value.count
+        \\  }
         \\}
         },
         .{ .name = "B", .source =
@@ -959,6 +963,11 @@ pub const ProgramMaker = struct {
         \\pub protocol Growing {
         \\  fn amount(value) -> i64
         \\  fn grown(value, items :: [i64]) -> [i64]
+        \\}
+        },
+        .{ .name = "Callable", .source =
+        \\pub protocol Callable(args, result) {
+        \\  fn call(self, arguments :: args) -> result
         \\}
         },
         .{ .name = "Source", .source =
@@ -1057,6 +1066,7 @@ pub const ProgramMaker = struct {
             .cargo => "Cargo",
             .boxed => "Growing",
             .source => "Source(i64)",
+            .pocket => "Pocket",
             .closure => "fn(i64) -> i64",
         };
     }
@@ -1148,7 +1158,7 @@ pub const ProgramMaker = struct {
     /// the value apart, or a function gets it.
     fn look(self: *ProgramMaker, name: []const u8, kind: Kind) OutOfMemory!void {
         switch (kind) {
-            .pair, .nest, .maybe, .holder, .cargo, .boxed => if (self.random.boolean()) {
+            .pair, .nest, .maybe, .holder, .cargo, .boxed, .pocket => if (self.random.boolean()) {
                 return self.write("S.{t}({s})", .{ kind, name });
             },
             else => {},
@@ -1166,6 +1176,7 @@ pub const ProgramMaker = struct {
             .boxed => try self.write("Growing.amount({s})", .{name}),
             // Its methods use a box up. So they get one that holds a copy of it.
             .source => try self.write("S.source(B.through({s}))", .{name}),
+            .pocket => try self.write("S.source({s}.source) + {s}.count", .{ name, name }),
             .closure => try self.write("{s}(1)", .{name}),
         }
     }
@@ -1459,10 +1470,18 @@ pub const ProgramMaker = struct {
                 try self.write(")", .{});
             },
             .boxed => try self.write("B.boxed({s})", .{try self.expressionText(.holder, depth - 1)}),
-            .source => if (self.random.boolean())
-                try self.write("B.items({s})", .{try self.expressionText(.list, depth - 1)})
-            else
-                try self.write("B.through({s})", .{try self.expressionText(.source, depth - 1)}),
+            .source => switch (self.below(3)) {
+                0 => if (self.pick(.pocket)) |name| try self.write("{s}.source", .{name}) else try self.leaf(.source),
+                1 => try self.write("B.items({s})", .{try self.expressionText(.list, depth - 1)}),
+                else => try self.write("B.through({s})", .{try self.expressionText(.source, depth - 1)}),
+            },
+            .pocket => {
+                try self.write("%Pocket{{source: ", .{});
+                try self.expression(.source, depth - 1);
+                try self.write(", count: ", .{});
+                try self.expression(.number, depth - 1);
+                try self.write("}}", .{});
+            },
             .closure => unreachable,
         }
     }
@@ -1497,6 +1516,7 @@ pub const ProgramMaker = struct {
             .cargo => if (self.random.boolean()) try self.write("Cargo.Nothing", .{}) else try self.write("Cargo.Load([{d}])", .{self.below(9)}),
             .boxed => try self.write("B.boxed(%Holder{{items: [{d}], count: {d}}})", .{ self.below(9), self.below(9) }),
             .source => try self.write("B.items([{d}])", .{self.below(9)}),
+            .pocket => try self.write("%Pocket{{source: B.items([{d}]), count: {d}}}", .{ self.below(9), self.below(9) }),
             .closure => unreachable,
         }
     }
@@ -1695,7 +1715,10 @@ fn compilePrograms(arena: std.mem.Allocator, programs: []const ProgramMaker.Unit
     with_order.show_progress = false;
     with_order.struct_order = struct_order;
     var context = try compiler.collectAllFromUnits(arena, source_units, with_order);
-    const result = try compiler.compileStructByStruct(arena, &context, struct_order, with_order);
+    // The struct of a closure is there only now.
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    try compiler.appendStructCompileOrderNames(arena, &names, struct_order, context.struct_programs);
+    const result = try compiler.compileStructByStruct(arena, &context, names.items, with_order);
     return result.ir_program;
 }
 
@@ -2041,6 +2064,117 @@ const known_programs = [_]ProgramMaker.Unit{
     \\    first = BoxInALoop.walk(source, 2, 0)
     \\    second = BoxInALoop.walk(source, 1, 0)
     \\    first * 100 + second * 10 + Source.stop(source)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxFromABranch", .source =
+    \\pub struct BoxFromABranch {
+    \\  pub fn picked(seed :: i64, first :: Source(i64)) -> i64 {
+    \\    fresh = case seed {
+    \\      1 -> B.items([seed])
+    \\      _ -> B.items([seed, 2])
+    \\    }
+    \\    named = case seed {
+    \\      1 -> first
+    \\      _ -> B.items([seed, 2])
+    \\    }
+    \\    around = B.through(case seed {
+    \\      1 -> B.items([4])
+    \\      _ -> B.items([5, 6])
+    \\    })
+    \\    S.source(fresh) * 100 + S.source(named) * 10 + S.source(around)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    first = B.items([seed, 7])
+    \\    BoxFromABranch.picked(seed, first) * 100 + S.source(first)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxFromAField", .source =
+    \\pub struct BoxFromAField {
+    \\  pub fn inner(pocket :: Pocket) -> Source(i64) {
+    \\    pocket.source
+    \\  }
+    \\
+    \\  pub fn pocket(seed :: i64) -> Pocket {
+    \\    %Pocket{source: B.items([seed, 2]), count: 3}
+    \\  }
+    \\
+    \\  pub fn chosen(pocket :: Pocket, seed :: i64) -> Source(i64) {
+    \\    case seed {
+    \\      1 -> pocket.source
+    \\      _ -> B.items([seed])
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    pocket = BoxFromAField.pocket(seed)
+    \\    left = S.source(BoxFromAField.inner(pocket))
+    \\    right = S.source(BoxFromAField.chosen(pocket, seed))
+    \\    taken = BoxFromAField.pocket(seed + 1).source
+    \\    pair = {pocket.source, 1}
+    \\    third = case pair { {again, count} -> S.source(again) + count }
+    \\    named = pocket.source
+    \\    left * 1000 + right * 100 + third * 10 + S.source(taken) + S.source(named) + S.source(pocket.source)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxFromAPattern", .source =
+    \\pub struct BoxFromAPattern {
+    \\  pub fn head(%Pocket{source: source, count: count} :: Pocket) -> i64 {
+    \\    S.source(source) + count
+    \\  }
+    \\
+    \\  pub fn clause(%Pocket{source: source, count: 3} :: Pocket) -> Source(i64) {
+    \\    source
+    \\  }
+    \\
+    \\  pub fn clause(%Pocket{source: _, count: count} :: Pocket) -> Source(i64) {
+    \\    B.items([count])
+    \\  }
+    \\
+    \\  pub fn arm(pocket :: Pocket) -> Source(i64) {
+    \\    case pocket {
+    \\      %Pocket{source: source, count: 3} -> source
+    \\      %Pocket{source: source, count: count} -> B.items([S.source(source), count])
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    pocket = %Pocket{source: B.items([seed, 2]), count: seed + 1}
+    \\    first = BoxFromAPattern.head(pocket)
+    \\    second = S.source(BoxFromAPattern.clause(pocket))
+    \\    third = S.source(BoxFromAPattern.arm(pocket))
+    \\    first * 1000 + second * 100 + third * 10 + S.source(pocket.source)
+    \\  }
+    \\}
+    },
+    .{ .name = "ClosureFromAField", .source =
+    \\pub struct ClosureFromAField {
+    \\  callback :: fn(i64) -> i64
+    \\  count :: i64
+    \\
+    \\  pub fn adder(items :: [i64]) -> fn(i64) -> i64 {
+    \\    fn(number :: i64) -> i64 { number + L.length(items) }
+    \\  }
+    \\
+    \\  pub fn copied(value :: ClosureFromAField, number :: i64) -> i64 {
+    \\    copy = %ClosureFromAField{callback: value.callback, count: 4}
+    \\    copy.callback(number)
+    \\  }
+    \\
+    \\  pub fn listed(value :: ClosureFromAField, number :: i64) -> i64 {
+    \\    _callbacks = [value.callback, ClosureFromAField.adder([number])]
+    \\    value.callback(number)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    value = %ClosureFromAField{callback: ClosureFromAField.adder([seed, 2]), count: 3}
+    \\    first = ClosureFromAField.copied(value, 1)
+    \\    second = ClosureFromAField.listed(value, 2)
+    \\    named = value.callback
+    \\    first * 100 + second * 10 + value.callback(3) + named(4)
     \\  }
     \\}
     },

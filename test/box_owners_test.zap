@@ -1,5 +1,7 @@
 ## A method with a `unique` receiver uses its protocol value up: it gives back
 ## the next state, or nothing. Whoever else has the value keeps it as it was.
+## That holds wherever the value comes from: a call, a name, a branch, a struct
+## or a pattern.
 
 @doc = """
   Something that goes on step by step.
@@ -87,6 +89,15 @@ pub struct BoxOwnersTest.Pocket {
   count :: i64
 }
 
+@doc = """
+  A struct with a closure beside something else.
+  """
+
+pub struct BoxOwnersTest.Button {
+  action :: fn(i64) -> i64
+  count :: i64
+}
+
 pub struct BoxOwnersTest {
   use Zest.Case
 
@@ -124,6 +135,44 @@ pub struct BoxOwnersTest {
     test("when it is finished instead of advanced") {
       assert(finished(ticker(3)) == 3131)
       assert(finished(wrapped(3)) == 3131)
+    }
+  }
+
+  describe("a protocol value that a struct has stays there") {
+    test("when a function returns it") {
+      assert(returned_from_a_struct(ticker(3)) == 31317181)
+      assert(returned_from_a_struct(wrapped(3)) == 31317181)
+    }
+
+    test("when an arm hands it on") {
+      assert(chosen_from_a_struct(ticker(3)) == 31513171)
+      assert(chosen_from_a_struct(wrapped(3)) == 31513171)
+    }
+
+    test("when the head of a function takes the struct apart") {
+      assert(from_a_head(ticker(3)) == 31213171)
+      assert(from_a_head(wrapped(3)) == 31213171)
+    }
+
+    test("when an arm takes the struct apart") {
+      assert(from_an_arm(ticker(3)) == 31213171)
+      assert(from_an_arm(wrapped(3)) == 31213171)
+    }
+
+    test("when another struct gets it, too") {
+      assert(pressed([7, 8]) == 345)
+    }
+  }
+
+  describe("a protocol value out of a branch") {
+    test("is there as long as its name is") {
+      assert(from_a_branch(ticker(3), 1) == 31713171)
+      assert(from_a_branch(ticker(3), 2) == 21713171)
+      assert(from_a_branch(wrapped(3), 1) == 31713171)
+    }
+
+    test("can be used up") {
+      assert(stepped(if List.empty?([1]) { ticker(9) } else { ticker(3) }) == 22)
     }
   }
 
@@ -203,6 +252,110 @@ pub struct BoxOwnersTest {
     second = first
     left = BoxOwnersTest.Ticker.finish(first)
     left * 100 + BoxOwnersTest.Ticker.finish(second) + others()
+  }
+
+  fn inner(pocket :: BoxOwnersTest.Pocket) -> BoxOwnersTest.Ticker(i64) {
+    pocket.ticker
+  }
+
+  fn inner_reading(pocket :: BoxOwnersTest.Pocket) -> i64 {
+    BoxOwnersTest.Ticker.reading(inner(pocket))
+  }
+
+  # Here and below, a value that was given back too early makes room for the
+  # tickers that follow.
+  fn returned_from_a_struct(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    pocket = %BoxOwnersTest.Pocket{ticker: first, count: 1}
+    left = inner_reading(pocket)
+    one = ticker(7)
+    two = ticker(8)
+    right = BoxOwnersTest.Ticker.reading(pocket.ticker)
+    left * 1000000 + right * 10000 + BoxOwnersTest.Ticker.reading(one) * 100 + BoxOwnersTest.Ticker.reading(two)
+  }
+
+  fn chosen(pocket :: BoxOwnersTest.Pocket, remaining :: i64) -> BoxOwnersTest.Ticker(i64) {
+    case remaining {
+      1 -> pocket.ticker
+      _ -> ticker(remaining)
+    }
+  }
+
+  fn chosen_reading(pocket :: BoxOwnersTest.Pocket, remaining :: i64) -> i64 {
+    BoxOwnersTest.Ticker.reading(chosen(pocket, remaining))
+  }
+
+  fn chosen_from_a_struct(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    pocket = %BoxOwnersTest.Pocket{ticker: first, count: 1}
+    left = chosen_reading(pocket, 1)
+    right = chosen_reading(pocket, 5)
+    one = ticker(7)
+    left * 1000000 + right * 10000 + BoxOwnersTest.Ticker.reading(pocket.ticker) * 100 + BoxOwnersTest.Ticker.reading(one)
+  }
+
+  fn by_count(%BoxOwnersTest.Pocket{ticker: there, count: 1} :: BoxOwnersTest.Pocket) -> BoxOwnersTest.Ticker(i64) {
+    there
+  }
+
+  fn by_count(%BoxOwnersTest.Pocket{ticker: _, count: count} :: BoxOwnersTest.Pocket) -> BoxOwnersTest.Ticker(i64) {
+    ticker(count)
+  }
+
+  fn by_count_reading(pocket :: BoxOwnersTest.Pocket) -> i64 {
+    BoxOwnersTest.Ticker.reading(by_count(pocket))
+  }
+
+  fn from_a_head(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    pocket = %BoxOwnersTest.Pocket{ticker: first, count: 1}
+    left = by_count_reading(pocket)
+    right = by_count_reading(%BoxOwnersTest.Pocket{ticker: first, count: 2})
+    one = ticker(7)
+    left * 1000000 + right * 10000 + BoxOwnersTest.Ticker.reading(pocket.ticker) * 100 + BoxOwnersTest.Ticker.reading(one)
+  }
+
+  fn in_an_arm(pocket :: BoxOwnersTest.Pocket) -> BoxOwnersTest.Ticker(i64) {
+    case pocket {
+      %BoxOwnersTest.Pocket{ticker: there, count: 1} -> there
+      %BoxOwnersTest.Pocket{ticker: _, count: count} -> ticker(count)
+    }
+  }
+
+  fn in_an_arm_reading(pocket :: BoxOwnersTest.Pocket) -> i64 {
+    BoxOwnersTest.Ticker.reading(in_an_arm(pocket))
+  }
+
+  fn from_an_arm(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    pocket = %BoxOwnersTest.Pocket{ticker: first, count: 1}
+    left = in_an_arm_reading(pocket)
+    right = in_an_arm_reading(%BoxOwnersTest.Pocket{ticker: first, count: 2})
+    one = ticker(7)
+    left * 1000000 + right * 10000 + BoxOwnersTest.Ticker.reading(pocket.ticker) * 100 + BoxOwnersTest.Ticker.reading(one)
+  }
+
+  fn adder(items :: [i64]) -> fn(i64) -> i64 {
+    fn(number :: i64) -> i64 { number + List.length(items) }
+  }
+
+  fn press_a_copy(button :: BoxOwnersTest.Button, number :: i64) -> i64 {
+    copy = %BoxOwnersTest.Button{action: button.action, count: 2}
+    copy.action(number)
+  }
+
+  fn pressed(items :: [i64]) -> i64 {
+    button = %BoxOwnersTest.Button{action: adder(items), count: 1}
+    left = press_a_copy(button, 1)
+    other = adder([1])
+    middle = press_a_copy(button, 2)
+    left * 100 + middle * 10 + other(4)
+  }
+
+  fn from_a_branch(first :: BoxOwnersTest.Ticker(i64), remaining :: i64) -> i64 {
+    second = case remaining {
+      1 -> first
+      _ -> ticker(remaining)
+    }
+    one = ticker(7)
+    left = BoxOwnersTest.Ticker.reading(second)
+    left * 1000000 + BoxOwnersTest.Ticker.reading(one) * 10000 + BoxOwnersTest.Ticker.reading(first) * 100 + BoxOwnersTest.Ticker.reading(one)
   }
 
   fn walked(ticker :: unique BoxOwnersTest.Ticker(i64), times :: i64) -> i64 {
