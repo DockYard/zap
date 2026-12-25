@@ -121,7 +121,7 @@ pub const Desugarer = struct {
     capture_type_env: std.AutoHashMapUnmanaged(ast.StringId, *const ast.TypeExpr) = .empty,
 
     /// The names that the statements so far have given to values, the newest
-    /// last, and whether the value is a closure literal.
+    /// last, and whether the value is a closure.
     names: std.ArrayListUnmanaged(struct { name: ast.StringId, is_closure: bool }) = .empty,
 
     /// The monotonic counters behind every name desugar synthesizes. One
@@ -1273,14 +1273,16 @@ pub const Desugarer = struct {
         for (stmts, new_stmts, 0..) |stmt, *new_stmt, index| {
             const is_result = index + 1 == stmts.len;
             const name: ?ast.StringId = if (stmt == .assignment and stmt.assignment.pattern.* == .bind) stmt.assignment.pattern.bind.name else null;
-            const is_closure = name != null and isClosureLiteral(stmt.assignment.value);
+            const is_closure_literal = name != null and isClosureLiteral(stmt.assignment.value);
+            const names_so_far: BranchWays = .{ .desugarer = self, .closure = null };
+            const is_closure = name != null and names_so_far.givesClosure(stmt.assignment.value, &.{});
             new_stmt.* = if (is_result and stmt == .expr)
                 .{ .expr = switch (result) {
                     .plain => try self.desugarExpr(stmt.expr),
                     .escaping => try self.desugarExprEscaping(stmt.expr),
                     .boxed_slot => try self.desugarExprEscapingBoxedSlot(stmt.expr),
                 } }
-            else if (is_closure and self.goesIntoBoxedSlot(name.?, stmts[index + 1 ..], result == .boxed_slot))
+            else if (is_closure_literal and self.goesIntoBoxedSlot(name.?, stmts[index + 1 ..], result == .boxed_slot))
                 // It is one value for all who use its name, so it is boxed here.
                 .{ .assignment = try self.create(ast.Assignment, .{
                     .meta = stmt.assignment.meta,
@@ -1303,8 +1305,12 @@ pub const Desugarer = struct {
                 .expr => |expr| if (self.putsIntoBoxedSlot(name, expr, result_in_slot and index + 1 == stmts.len)) return true,
                 .assignment => |assignment| {
                     if (self.putsIntoBoxedSlot(name, assignment.value, false)) return true;
+                    if (assignment.pattern.* != .bind) continue;
+                    const given = assignment.pattern.bind.name;
+                    // The closure goes where a second name for it goes.
+                    if (isOnlyName(assignment.value, name) and self.goesIntoBoxedSlot(given, stmts[index + 1 ..], result_in_slot)) return true;
                     // From here on the name stands for something else.
-                    if (assignment.pattern.* == .bind and assignment.pattern.bind.name == name) return false;
+                    if (given == name) return false;
                 },
                 .function_decl => |function| if (self.functionPutsIntoBoxedSlot(name, function)) return true,
                 .attribute => |attribute| if (attribute.value) |value| {
@@ -2241,6 +2247,14 @@ pub const Desugarer = struct {
         };
     }
 
+    fn isOnlyName(expr: *const ast.Expr, name: ast.StringId) bool {
+        return switch (expr.*) {
+            .var_ref => |reference| reference.name == name,
+            .type_annotated => |annotated| isOnlyName(annotated.expr, name),
+            else => false,
+        };
+    }
+
     /// Whether some way through `clauses` gives a closure and another one nil, as
     /// far as the source shows it. `closure` is one more name for a closure.
     fn meetsNil(self: *const Desugarer, clauses: []const ast.CaseClause, closure: ?ast.StringId) bool {
@@ -2260,18 +2274,23 @@ pub const Desugarer = struct {
             if (stmts.len == 0 or stmts[stmts.len - 1] != .expr) return;
             const result = stmts[stmts.len - 1].expr;
             switch (result.*) {
-                .anonymous_function => self.give_closure = true,
-                .type_annotated => |annotated| if (isClosureLiteral(annotated.expr)) {
-                    self.give_closure = true;
-                },
                 .nil_literal => self.give_nil = true,
-                .var_ref => |reference| if (self.isClosure(reference.name, stmts)) {
-                    self.give_closure = true;
-                },
                 .block => |block| self.add(block.stmts),
                 .case_expr => |inner| for (inner.clauses) |clause| self.add(clause.body),
-                else => {},
+                else => if (self.givesClosure(result, stmts)) {
+                    self.give_closure = true;
+                },
             }
+        }
+
+        /// Whether `expr`, which stands behind `stmts`, is a closure or a name for
+        /// one.
+        fn givesClosure(self: *const BranchWays, expr: *const ast.Expr, stmts: []const ast.Stmt) bool {
+            return switch (expr.*) {
+                .var_ref => |reference| self.isClosure(reference.name, stmts),
+                .type_annotated => |annotated| self.givesClosure(annotated.expr, stmts),
+                else => isClosureLiteral(expr),
+            };
         }
 
         /// Whether `name` is a closure behind `stmts`, or before them.
@@ -2281,7 +2300,7 @@ pub const Desugarer = struct {
                 index -= 1;
                 if (stmts[index] != .assignment) continue;
                 const assignment = stmts[index].assignment;
-                if (assignment.pattern.* == .bind and assignment.pattern.bind.name == name) return isClosureLiteral(assignment.value);
+                if (assignment.pattern.* == .bind and assignment.pattern.bind.name == name) return self.givesClosure(assignment.value, stmts[0..index]);
             }
             if (self.closure == name) return true;
             const names = self.desugarer.names.items;

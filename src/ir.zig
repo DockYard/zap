@@ -788,6 +788,16 @@ fn zigTypeCanBe(value_type: ZigType, target_type: ZigType) bool {
     };
 }
 
+/// Whether the backend has one type for all values of `zig_type`, which may be
+/// nil. A function in no box has a type of its own if it captured something, so
+/// nothing can be said about nil beside it.
+pub fn isNilableOfOneType(zig_type: ZigType) bool {
+    return zig_type == .optional and switch (zig_type.optional.*) {
+        .any, .function => false,
+        else => true,
+    };
+}
+
 /// Optional-payload counterpart of `zigTypeEql` (`null` = unit variant).
 pub fn zigTypeOptionalEql(left: ?ZigType, right: ?ZigType) bool {
     if (left == null and right == null) return true;
@@ -8156,8 +8166,8 @@ pub const IrBuilder = struct {
                 const box_local = try self.maybeBoxAsProtocol(value_local, zig_type);
                 return if (box_local == value_local) null else box_local;
             },
-            .optional => |payload_type| {
-                if (payload_type.* == .any or self.local_hir_types.get(arg_local) != types_mod.TypeStore.NIL) return null;
+            .optional => {
+                if (!isNilableOfOneType(zig_type) or self.local_hir_types.get(arg_local) != types_mod.TypeStore.NIL) return null;
                 const nil_local = self.newLocal();
                 try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = nil_local, .optional_type = zig_type } });
                 try self.local_hir_types.put(nil_local, parameter_type);
@@ -14230,7 +14240,7 @@ pub const IrBuilder = struct {
         const joined_zig = try typeIdToZigTypeWithStore(joined_type, self.type_store);
         if (joined_zig == .optional) {
             const tail_type = self.known_local_types.get(tail) orelse return tail;
-            if (tail_type != .nil) return tail;
+            if (tail_type != .nil or !isNilableOfOneType(joined_zig)) return tail;
             const typed_nil = self.newLocal();
             try target.append(self.allocator, .{ .const_nil = .{ .dest = typed_nil, .optional_type = joined_zig } });
             return typed_nil;
@@ -17813,7 +17823,7 @@ pub const IrBuilder = struct {
             const type_id = builder.local_hir_types.get(dest.*) orelse return false;
             if (builder.trueOptionalPayloadTypeId(type_id) == null) return false;
             const zig_type = try typeIdToZigTypeWithStore(type_id, builder.type_store);
-            if (zig_type != .optional or zig_type.optional.* == .any) return false;
+            if (!isNilableOfOneType(zig_type)) return false;
             var nils = TypedNils{ .builder = builder, .type_id = type_id, .zig_type = zig_type };
             var ways = WaysOut(TypedNils){ .allocator = builder.allocator, .results = &nils };
             try ways.rewrite(branch);
