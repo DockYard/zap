@@ -1494,10 +1494,9 @@ pub fn evaluateMemoryManagerAdapterFromSources(
     // + collect surface (which populates `scope_graph.impls` and
     // registers source files); no HIR/IR lowering or CTFE interpreter
     // is constructed here. `target_name`/`build_opts` no longer
-    // participate in adapter resolution — the active backend `.zig`
-    // content is still independently folded into the build cache key
-    // by `hashActiveManagerSource` (main.zig), so cache correctness is
-    // unchanged. They remain in the signature because every manifest
+    // participate in adapter resolution. The files of the active backend
+    // are inputs of the program by themselves (`memory_driver.resolve`).
+    // They remain in the signature because every manifest
     // entry path (build/run/test/doc/script/watch) routes through this
     // unchanged caller signature.
     _ = target_name;
@@ -1743,10 +1742,9 @@ fn resolveMemoryManagerBackendFromSourceGraph(
 /// manager type name and its declaring `.zap` path. `result_hash` is a
 /// stable Wyhash over `(type_name ++ resolved source path)` — the same
 /// `std.hash.Wyhash` approach the cache-key helpers use. It changes
-/// whenever the selected manager or its declaring file changes;
-/// backend `.zig` content changes are independently folded into the
-/// build cache key by `hashActiveManagerSource` (main.zig), so the
-/// combined cache key still invalidates on both axes.
+/// whenever the selected manager or its declaring file changes. The
+/// backend's files are inputs of the program by themselves
+/// (`memory_driver.resolve`).
 fn buildMemoryAdapterEval(
     alloc: std.mem.Allocator,
     manager_type_name: []const u8,

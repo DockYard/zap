@@ -29,15 +29,28 @@
 #   6) A new directory is no reason for it to run the program again, nor is one
 #      without sources that gets another name. The first build makes one itself.
 #   7) Scripts and single test files, which have a cache of their own.
-#   8) A memory manager that is saved while a script or a test file is
-#      compiled with it. The Zig compiler reads it, not zap, so zap compiles
-#      again. A second name for the file, as a backup with hard links gives
-#      it, changes its state and not its content, so that is no reason to.
-#   9) A memory manager and the concurrency kernel that are saved while a
-#      daemon compiles with them.
-#   10) Two targets whose programs have the same name (#541). Their daemons used
+#   8) to 13) Memory managers, whose backends the Zig compiler reads by itself: of
+#      a project, also one that the target refuses, of a project with a daemon,
+#      in a watch session, and of scripts and single test files. The key of a
+#      project's program used to miss the managers that it spawns with, and the
+#      key of a script held only the name of its manager (#133). A manager that
+#      is saved during a build makes zap build again, and so does the
+#      concurrency kernel. A second name for its file, as a backup with hard
+#      links gives it, changes the state of the file and not its content, so
+#      that is no reason to.
+#   14) Two targets whose programs have the same name (#541). Their daemons used
 #      to link in the same directory, so one could keep what the other had
 #      linked for the program of its own target.
+#   15) A copy of a project or of a library, made with the cache of the original.
+#      The records in the cache name the files of the original by their full
+#      paths, so they say nothing about the copy.
+#   16) Files that zap cannot rely on: one with a time in the future, whose
+#      time never says when it was saved, and one that the manager does not
+#      need any more and that nobody can read.
+#   17) Links. A source of a dependency or of the library keeps their rules when
+#      its file lies elsewhere. A library is known by the path that names it,
+#      not by where a link in the path leads: a watch session has to notice when
+#      that is another version, and the kernel lies beside that path.
 #
 # A compiler that is to have an input changed under it is stopped (SIGSTOP)
 # once it has read the input, and goes on after the change. If it has finished
@@ -69,10 +82,10 @@ TARGET=cached_inputs
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-cached-program-inputs.XXXXXX")
 
 cleanup() {
-  local project_dir pid
+  local daemon_dir project_dir pid
   stop_sections
-  for project_dir in "$scratch_dir"/*/project; do
-    [ -d "$project_dir/.zap-cache/daemon" ] || continue
+  find "$scratch_dir" -type d -path '*/.zap-cache/daemon' | while IFS= read -r daemon_dir; do
+    project_dir=${daemon_dir%/.zap-cache/daemon}
     for pid in $(project_daemons "$project_dir"); do
       kill -CONT "$pid" 2>/dev/null
     done
@@ -108,6 +121,37 @@ expect_cached() {
     echo "  PASS: $1"
   else
     report_failure "$1" "expected exit 0 and a snapshot that still holds"
+  fi
+}
+
+ran_kept_file() { printf '%s\n' "$output" | grep -q '^\[script-cache hit\] '; }
+
+expect_kept() {
+  # expect_kept <description> — the script or test file ran as it was compiled
+  # before.
+  if [ "$code" -eq 0 ] && ran_kept_file; then
+    echo "  PASS: $1"
+  else
+    report_failure "$1" "expected exit 0 and a \"[script-cache hit]\" line"
+  fi
+}
+
+expect_compiled() {
+  # expect_compiled <description> — it was compiled for this run.
+  if [ "$code" -eq 0 ] && ! ran_kept_file; then
+    echo "  PASS: $1"
+  else
+    report_failure "$1" "expected exit 0 and no \"[script-cache hit]\" line"
+  fi
+}
+
+expect_repeated_build() {
+  # expect_repeated_build <description> <file> — zap says that it has built
+  # again because the file was saved during the build.
+  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -qF -- "$2 may have been changed during the build, so zap builds again]"; then
+    echo "  PASS: $1"
+  else
+    report_failure "$1" "expected exit 0 and a line that says so"
   fi
 }
 
@@ -249,7 +293,7 @@ changes_between_builds() {
 cut_cache_files() {
   # cut_cache_files — as after a crash of the system, or on a full disk.
   local cache_file
-  for cache_file in "$project/.zap-cache/$TARGET".* "$project"/.zap-cache/o/*/compile-time-inputs; do
+  for cache_file in "$project/.zap-cache/$TARGET".* "$project"/.zap-cache/o/*/found-inputs; do
     head -c 20 "$cache_file" >"$section_dir/cut"
     cat "$section_dir/cut" >"$cache_file"
   done
@@ -434,15 +478,21 @@ a_program_that_cannot_be_stored() {
   expect_line "the session knows what macros have read for that program" "file: changed"
 }
 
-changes_under_a_watch_session() {
-  local watch_log="$section_dir/watch.log" watch_pid="" frontends_seen
-  copy_project cached_inputs_project
+start_watch_session() {
+  # start_watch_session — runs the program in a watch session, which ends with
+  # the section.
   export ZAP_PROFILE=1
-  trap '[ -z "$watch_pid" ] || kill -KILL "$watch_pid" 2>/dev/null' EXIT
+  watch_log="$section_dir/watch.log"
   : >"$watch_log"
   (cd "$project" && exec "$ZAP" run "$TARGET" --watch) >"$watch_log" 2>&1 &
   watch_pid=$!
+  trap 'kill -KILL "$watch_pid" 2>/dev/null' EXIT
+}
 
+changes_under_a_watch_session() {
+  local frontends_seen
+  copy_project cached_inputs_project
+  start_watch_session
   change_during_watch_build 1 save_version_2
   expect_watch_line "the first build compiles the source that it has read" "source: 1"
   expect_watch_line "a source that was saved during the first build is compiled" "source: 2"
@@ -457,13 +507,10 @@ changes_under_a_watch_session() {
 
 new_directories_under_a_watch_session() {
   # The first build makes a directory itself: zap-out.
-  local watch_log="$section_dir/watch.log" watch_pid="" runs
+  local runs
   copy_project cached_inputs_project
   mkdir "$project/lib/templates"
-  trap '[ -z "$watch_pid" ] || kill -KILL "$watch_pid" 2>/dev/null' EXIT
-  : >"$watch_log"
-  (cd "$project" && exec "$ZAP" run "$TARGET" --watch) >"$watch_log" 2>&1 &
-  watch_pid=$!
+  start_watch_session
   expect_watch_line "the program runs" "sheets: 1"
   mkdir -p "$project/coverage" "$project/lib/empty"
   mv "$project/lib/templates" "$project/lib/pages"
@@ -496,11 +543,17 @@ change_during_watch_build() {
 
 expect_watch_line() {
   # expect_watch_line <description> <line> — the session's program prints the
-  # line, before the session has waited for changes for two minutes. A build may
-  # be silent for longer when the machine is busy.
+  # line.
+  expect_in_watch_log "$1" "$2" --line-regexp
+}
+
+expect_in_watch_log() {
+  # expect_in_watch_log <description> <text> [<grep option>] — the session says
+  # this, before it has waited for changes for two minutes. A build may be
+  # silent for longer when the machine is busy.
   local size=0 new_size quiet_since=$SECONDS
   while kill -0 "$watch_pid" 2>/dev/null; do
-    if grep -qxF -- "$2" "$watch_log"; then
+    if grep -qF ${3:+"$3"} -- "$2" "$watch_log"; then
       echo "  PASS: $1"
       return
     fi
@@ -515,7 +568,7 @@ expect_watch_line() {
   done
   output=$(cat "$watch_log")
   code=1
-  report_failure "$1" "no \"$2\" line"
+  report_failure "$1" "no \"$2\"${3:+ line}"
 }
 
 # ---------------------------------------------------------------------------
@@ -540,11 +593,7 @@ check_file() {
   run_with_note two "$@"
   expect_line "a $kind is compiled again when that file has changed" "file: two"
   run_with_note two "$@"
-  if printf '%s\n' "$output" | grep -q '^\[script-cache hit\] '; then
-    echo "  PASS: a $kind is not compiled again without a change"
-  else
-    report_failure "a $kind is not compiled again without a change" "expected a \"[script-cache hit]\" line"
-  fi
+  expect_kept "a $kind is not compiled again without a change"
   run_with_note one "$@"
   expect_line "a $kind prints the old file when it has changed back" "file: one"
 }
@@ -558,7 +607,7 @@ scripts_and_single_tests() {
 }
 
 # ---------------------------------------------------------------------------
-# 8) and 9): memory managers
+# 8) to 13): memory managers
 # ---------------------------------------------------------------------------
 
 copy_library() {
@@ -575,6 +624,10 @@ copy_library() {
 comment_manager() { printf '// A comment.\n' >>"$library/src/memory/arc/manager.zig"; }
 announce_manager() { announce "$library/src/memory/arc/manager.zig" "fn arcInit(" manager; }
 announce_kernel() { announce "$library/src/runtime/concurrency/abi.zig" "export fn zap_proc_runtime_init(" kernel; }
+announce_kernel_import() {
+  # Only the Zig compiler knows that the kernel has this file in it.
+  announce "$library/src/runtime/concurrency/pid_table.zig" "    pub fn init(allocator: std.mem.Allocator, config: Config)" kernel
+}
 
 announce() {
   # announce <file> <function> <name> — the function prints that the file has
@@ -604,17 +657,117 @@ saved_manager() {
   export ZAP_SCRIPT_CACHE_DIR="$section_dir/cache of a $kind"
   run_with_change_when frontend_has_staged_the_runtime comment_manager has_not_linked "$@"
   expect_line "a $kind runs whose memory manager was saved during its build" "file: one"
-  if printf '%s\n' "$output" | grep -qF "arc/manager.zig was changed during the build, so zap builds again]"; then
-    echo "  PASS: zap has compiled the $kind again with that manager"
-  else
-    report_failure "zap has compiled the $kind again with that manager" "zap does not say so"
-  fi
+  expect_repeated_build "zap has compiled the $kind again with that manager" arc/manager.zig
+  run_with_note one "$@"
+  expect_kept "and keeps it for the next run"
+  comment_manager
+  run_with_note one "$@"
+  expect_compiled "a $kind is compiled again when its memory manager has changed"
   if staged '*/.staging/*'; then
     output=$(ls "$ZAP_SCRIPT_CACHE_DIR/zap/.staging")
-    report_failure "nothing is left of either build of the $kind" "there is something"
+    report_failure "nothing is left of the builds of the $kind" "there is something"
   else
-    echo "  PASS: nothing is left of either build of the $kind"
+    echo "  PASS: nothing is left of the builds of the $kind"
   fi
+}
+
+copy_project_with_manager() {
+  # copy_project_with_manager — a copy of the project that runs a process under
+  # a memory manager of its own. A link leads out of the directory of its
+  # backend.
+  TARGET=spawned_manager
+  copy_project spawned_manager_project
+  backend="$project/src/spawned_manager/labelled"
+  ln -s "$repo_root/src/memory/leak/manager.zig" "$backend/base.zig"
+}
+
+save_label() { printf %s "$1" >"$backend/label.txt"; }
+break_manager() {
+  cp "$backend/manager.zig" "$section_dir/manager.zig"
+  echo "const broken = ;" >>"$backend/manager.zig"
+}
+correct_manager() { cat "$section_dir/manager.zig" >"$backend/manager.zig"; }
+save_label_five() { save_label five; }
+
+managers_of_a_project() {
+  copy_project_with_manager
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "the first build prints the label of its manager" "label: one"
+  run_project
+  expect_cached "a build without a change uses the program"
+  save_label two
+  run_project
+  expect_line "a file that a manager embeds is compiled when it has changed" "label: two"
+  save_label three
+  mv "$backend/label.txt" "$section_dir/label.txt"
+  ln -s "$section_dir/label.txt" "$backend/label.txt"
+  run_project
+  expect_line "a link in its place counts as what it leads to" "label: three"
+  printf four >"$section_dir/label.txt"
+  run_with_change save_label_five
+  expect_line "a manager that is saved during a build is compiled" "label: five"
+  expect_repeated_build "by another build" labelled/label.txt
+  run_project
+  expect_cached "which is the one that counts"
+
+  save_label six
+  run_with_change break_manager
+  expect_error "a build that fails because a manager is saved meanwhile starts again" \
+    "labelled/manager.zig may have been changed during the build, so zap builds again]"
+  correct_manager
+  run_project
+  expect_line "and the next one compiles the corrected manager" "label: six"
+}
+
+a_manager_that_the_target_refuses() {
+  # A kept program runs without anybody asking whether its managers fit the
+  # target, so another manager must not go with it.
+  local backend
+  export ZAP_NO_MANIFEST_DAEMON=1
+  project="$section_dir/project"
+  cp -R "$repo_root/script_fixtures/gc_root_proof/provider_project" "$project"
+  backend="$project/src/custom/provider_probe/manager.zig"
+  build_provider_processes
+  if [ "$code" -eq 0 ]; then
+    echo "  PASS: a program with a manager of its project builds"
+  else
+    report_failure "a program with a manager of its project builds" "expected exit 0"
+  fi
+  sed 's/^const DECLARED_CAPS: u64 = 0x0;/const DECLARED_CAPS: u64 = 0x4;/' "$backend" >"$section_dir/manager.zig"
+  cat "$section_dir/manager.zig" >"$backend"
+  build_provider_processes
+  expect_error "the manager is refused once it wants its roots scanned" "cannot be selected for"
+}
+
+build_provider_processes() {
+  output=$(cd "$project" && "$ZAP" build provider_processes 2>&1)
+  code=$?
+}
+
+managers_under_a_daemon() {
+  copy_project_with_manager
+  run_project
+  expect_line "the first build prints the label of its manager" "label: one"
+  save_label two
+  run_project
+  expect_line "a daemon compiles a manager when it has changed" "label: two"
+  run_project
+  expect_cached "and does not without a change"
+}
+
+managers_under_a_watch_session() {
+  copy_project_with_manager
+  start_watch_session
+  expect_watch_line "the first build prints the label of its manager" "label: one"
+  save_label two
+  expect_watch_line "a watch session compiles a manager when it has changed" "label: two"
+  # The label is not read while the backend does not parse.
+  break_manager
+  expect_in_watch_log "a manager that does not compile is reported where it lies" "labelled/manager.zig:"
+  save_label three
+  correct_manager
+  expect_watch_line "and is compiled once it is corrected" "label: three"
 }
 
 linked_manager() {
@@ -623,14 +776,14 @@ linked_manager() {
   export ZAP_SCRIPT_CACHE_DIR="$section_dir/cache of a linked manager"
   run_with_change_when frontend_has_staged_the_runtime link_manager has_not_linked run cached_inputs_script.zap
   expect_line "a script runs whose memory manager got a second name during its build" "file: one"
-  if [ "$built" = yes ] && ! printf '%s\n' "$output" | grep -qF "was changed during the build"; then
+  if [ "$built" = yes ] && ! printf '%s\n' "$output" | grep -qF "so zap builds again"; then
     echo "  PASS: zap has compiled the script once"
   else
     report_failure "zap has compiled the script once" "the manager got its second name: $built"
   fi
 }
 
-saved_memory_managers() {
+managers_of_scripts_and_single_tests() {
   copy_project cached_inputs_project
   copy_library
   cp "$repo_root"/script_fixtures/cached_inputs_script.zap "$repo_root"/script_fixtures/cached_inputs_test.zap "$project/"
@@ -651,7 +804,7 @@ saved_managers_under_a_daemon() {
 }
 
 # ---------------------------------------------------------------------------
-# 10) targets with one program name
+# 14) targets with one program name
 # ---------------------------------------------------------------------------
 
 linking_directories() {
@@ -676,6 +829,235 @@ two_targets_with_one_program_name() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# 15) copies
+# ---------------------------------------------------------------------------
+
+go_to_copy() {
+  # go_to_copy <directory> — copies the directory with all caches, and goes on
+  # with the project in the copy.
+  local copy="$section_dir/copy"
+  rm -rf "$copy"
+  # The socket of a daemon cannot be copied everywhere.
+  cp -a "$1" "$copy" 2>/dev/null
+  project="$copy${project#"$1"}"
+}
+
+copies_of_a_project() {
+  copy_project_with_manager
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "the original prints the label of its manager" "label: one"
+  copied_project "a copy"
+  unset ZAP_NO_MANIFEST_DAEMON
+  project="$section_dir/project"
+  run_project
+  expect_line "the original runs with a daemon" "label: one"
+  copied_project "a copy with a daemon"
+}
+
+copied_project() {
+  # copied_project <name> — a copy of the project is built with a manager that
+  # has changed in it.
+  go_to_copy "$project"
+  backend="$project/src/spawned_manager/labelled"
+  save_label two
+  run_project
+  expect_line "$1 is built with its own manager" "label: two"
+  run_project
+  expect_cached "and its program is used while nothing changes"
+}
+
+copy_script() {
+  # A script among the sources of the project would be one of them.
+  mkdir "$project/scripts"
+  cp "$repo_root/script_fixtures/cached_inputs_script.zap" "$project/scripts/"
+}
+
+copies_of_a_library() {
+  # The project and its library lie beside each other.
+  local original="$section_dir/original" outer_dir="$section_dir"
+  mkdir "$original"
+  section_dir="$original"
+  copy_library
+  copy_project cached_inputs_project
+  section_dir="$outer_dir"
+  copy_script
+  export ZAP_NO_MANIFEST_DAEMON=1 ZAP_LIB_DIR=../zap/lib ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
+  run_project
+  expect_line "a project is built with a library beside it" "source: 1"
+  run_with_note one run scripts/cached_inputs_script.zap
+  expect_line "and so is a script" "file: one"
+
+  go_to_copy "$original"
+  library="$section_dir/copy/zap"
+  announce_kernel_import
+  run_project
+  expect_line "a copy of both is built with the kernel in it" "kernel: changed"
+  run_with_note one run scripts/cached_inputs_script.zap
+  expect_line "and so is a script" "kernel: changed"
+  unset ZAP_NO_MANIFEST_DAEMON
+  run_project
+  expect_line "and with a daemon" "kernel: changed"
+}
+
+a_project_with_the_library_in_it() {
+  # What a Zap checkout is.
+  local fixture="$repo_root/script_fixtures/cached_inputs_project"
+  copy_library
+  project="$library"
+  cp -R "$fixture/assets" "$fixture/dep" "$project/"
+  cp -R "$fixture/lib" "$project/tools"
+  sed 's#"lib/#"tools/#' "$fixture/build.zap" >"$project/build.zap"
+  copy_script
+  export ZAP_NO_MANIFEST_DAEMON=1 ZAP_SCRIPT_CACHE_DIR="$section_dir/script-cache"
+  local library_name
+  for library_name in lib ./lib; do
+    export ZAP_LIB_DIR="$library_name"
+    run_with_note one run scripts/cached_inputs_script.zap
+    expect_line "a script is built with the library $library_name in the working directory" "file: one"
+  done
+  unset ZAP_LIB_DIR
+  run_project
+  expect_line "a project is built with the library in it" "source: 1"
+
+  go_to_copy "$library"
+  library="$project"
+  announce_kernel_import
+  run_project
+  expect_line "a copy is built with the kernel in it" "kernel: changed"
+  for library_name in lib ./lib; do
+    export ZAP_LIB_DIR="$library_name"
+    run_with_note one run scripts/cached_inputs_script.zap
+    expect_line "and so is a script with the library $library_name" "kernel: changed"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# 16) files that zap cannot rely on
+# ---------------------------------------------------------------------------
+
+files_with_a_time_in_the_future() {
+  copy_project_with_manager
+  # Only the program is compiled from the label, not the object by which zap
+  # validates the manager.
+  touch -t 203701010000 "$backend/label.txt"
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "a project is built whose manager has a file from the future" "label: one"
+  run_project
+  expect_cached "and its program is used while nothing changes"
+  unset ZAP_NO_MANIFEST_DAEMON
+  comment_backend
+  run_project
+  expect_line "a daemon builds it as well" "label: one"
+}
+
+comment_backend() { printf '// A comment.\n' >>"$backend/manager.zig"; }
+
+files_that_nobody_can_read() {
+  copy_project_with_manager
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "the first build prints the label of its manager" "label: one"
+  sed 's/@embedFile("label.txt")/"none"/' "$backend/manager.zig" >"$section_dir/manager.zig"
+  cat "$section_dir/manager.zig" >"$backend/manager.zig"
+  rm "$backend/label.txt"
+  ln -s label.txt "$backend/label.txt"
+  run_project
+  expect_line "a manager is built without a file that it no longer needs" "label: none"
+}
+
+# ---------------------------------------------------------------------------
+# 17) links
+# ---------------------------------------------------------------------------
+
+grow_garden() {
+  # grow_garden <plants> <file> — the source that a dependency names itself by.
+  # Only a project has to put each of its structs into a file of its own.
+  mkdir -p "$(dirname "$2")"
+  cat >"$2" <<SOURCE
+pub struct Neighbor.Garden {
+  pub fn plants() -> String { "$1" }
+}
+
+pub struct Neighbor.Fence {
+  pub fn height() -> i64 { 1 }
+}
+SOURCE
+}
+
+links_to_sources() {
+  local sources
+  copy_project cached_inputs_project
+  copy_library
+  export ZAP_NO_MANIFEST_DAEMON=1
+  sources="$project/dep/lib"
+  sed 's/"next door"/Neighbor.Garden.plants()/' "$sources/neighbor.zap" >"$section_dir/edited"
+  cat "$section_dir/edited" >"$sources/neighbor.zap"
+  grow_garden roses "$sources/neighbor/garden.zap"
+  run_project
+  expect_line "a dependency may have two structs in a file" "dependency: roses"
+
+  grow_garden tulips "$project/dep/core/garden.zap"
+  ln -sf ../../core/garden.zap "$sources/neighbor/garden.zap"
+  run_project
+  expect_line "the file may be a link to another one of the dependency" "dependency: tulips"
+  grow_garden lilies "$section_dir/elsewhere/garden.zap"
+  ln -sf "$section_dir/elsewhere/garden.zap" "$sources/neighbor/garden.zap"
+  run_project
+  expect_line "and to one that lies elsewhere" "dependency: lilies"
+  grow_garden daisies "$section_dir/elsewhere/garden.zap"
+  rm -r "$sources/neighbor"
+  ln -s "$section_dir/elsewhere" "$sources/neighbor"
+  run_project
+  expect_line "and its directory may be a link" "dependency: daisies"
+
+  mv "$library/lib/io.zap" "$section_dir/io.zap"
+  ln -s "$section_dir/io.zap" "$library/lib/io.zap"
+  save_version 2
+  run_project
+  expect_line "a file of the library may be a link, too" "source: 2"
+}
+
+name_library() {
+  # name_library <name> — the library in $library has a function that says this.
+  printf 'pub struct Edition {\n  pub fn name() -> String { "%s" }\n}\n' "$1" >"$library/lib/edition.zap"
+}
+
+another_library_under_a_watch_session() {
+  local installed="$section_dir/current"
+  copy_project cached_inputs_project
+  sed 's/"1"/Edition.name()/' "$project/lib/cached_inputs/source.zap" >"$section_dir/edited"
+  cat "$section_dir/edited" >"$project/lib/cached_inputs/source.zap"
+  copy_library
+  name_library first
+  cp -R "$library" "$section_dir/other"
+  ln -s "$library" "$installed"
+  library="$section_dir/other"
+  name_library second
+  export ZAP_LIB_DIR="$installed/lib"
+  start_watch_session
+  expect_watch_line "a watch session builds with the library that a link leads to" "source: first"
+  ln -sfn "$library" "$installed"
+  expect_watch_line "and with another one when the link leads there" "source: second"
+}
+
+a_kernel_beside_a_link_to_the_library() {
+  copy_project cached_inputs_project
+  copy_library
+  rm -r "$library/lib"
+  ln -s "$repo_root/lib" "$library/lib"
+  announce_kernel_import
+  export ZAP_NO_MANIFEST_DAEMON=1
+  run_project
+  expect_line "the kernel in a tree is used when its library is a link" "kernel: changed"
+  unset ZAP_NO_MANIFEST_DAEMON
+  save_version 2
+  run_project
+  expect_line "and by a daemon" "kernel: changed"
+}
+
 start_section changes_between_builds
 start_section changes_during_a_build
 start_section changes_under_a_daemon
@@ -683,9 +1065,21 @@ start_section a_program_that_cannot_be_stored
 start_section changes_under_a_watch_session
 start_section new_directories_under_a_watch_session
 start_section scripts_and_single_tests
-start_section saved_memory_managers
+start_section managers_of_a_project
+start_section a_manager_that_the_target_refuses
+start_section managers_under_a_daemon
 start_section saved_managers_under_a_daemon
+start_section managers_under_a_watch_session
+start_section managers_of_scripts_and_single_tests
 start_section two_targets_with_one_program_name
+start_section copies_of_a_project
+start_section copies_of_a_library
+start_section a_project_with_the_library_in_it
+start_section files_with_a_time_in_the_future
+start_section files_that_nobody_can_read
+start_section links_to_sources
+start_section another_library_under_a_watch_session
+start_section a_kernel_beside_a_link_to_the_library
 
 if ! finish_sections; then
   echo "cached program inputs acceptance: FAIL"
