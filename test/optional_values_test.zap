@@ -101,6 +101,10 @@ pub struct OptionalValuesTest {
       assert(number_or_nil(nil) == 0)
       assert(number_or_nil(7) == 8)
     }
+
+    test("nil itself, for a function that takes it over") {
+      assert(given_away(4) == 121)
+    }
   }
 
   describe("a case over a tree or nil") {
@@ -342,6 +346,21 @@ pub struct OptionalValuesTest {
       nil -> 0
       number -> number + 1
     }
+  }
+
+  fn with_one_more(maybe :: unique [i64] | nil, number :: i64) -> [i64] | nil {
+    case maybe {
+      nil -> [number]
+      items -> List.push(items, number)
+    }
+  }
+
+  fn given_away(number :: i64) -> i64 {
+    nothing = nil
+    first = with_one_more(nil, number)
+    second = with_one_more(first, 2)
+    third = with_one_more(nothing, 3)
+    length(first) * 100 + length(second) * 10 + length(third)
   }
 
   fn branch(value :: i64, left :: OptionalValuesTest.Tree | nil, right :: OptionalValuesTest.Tree | nil) -> OptionalValuesTest.Tree {
