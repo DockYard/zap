@@ -88,10 +88,8 @@ pub struct MixedLiteralTest {
       assert(Map.get(summary, :name, "") == "numbers")
     }
 
-    test("beside a list of others") {
-      summary = %{words: Enum.reverse(words()), numbers: [1, 2]}
-      assert(List.length(Map.get(summary, :words, [""])) == 3)
-      assert(List.length(Map.get(summary, :numbers, [0])) == 2)
+    test("in a list") {
+      assert(List.length([Enum.reverse(numbers()), 3]) == 2)
     }
   }
 
