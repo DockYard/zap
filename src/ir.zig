@@ -15494,7 +15494,7 @@ pub const IrBuilder = struct {
                 // the selected clause here would create a competing dispatch
                 // path and could turn an impossible second check into a
                 // match_fail instead of following the compiled continuation.
-                try self.emitStructBindings(clause);
+                // The fields of a struct have their names, too.
                 const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
                 try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
             },
