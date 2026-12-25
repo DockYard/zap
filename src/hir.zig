@@ -786,23 +786,26 @@ pub const AssignmentBinding = struct {
     name: ast.StringId,
     local_index: u32,
     type_id: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
-    /// When the binding's right-hand side is a *bare untyped integer
-    /// literal* (`name = 8080`, lowered as a default-`I64` `int_lit`),
-    /// this points at that literal `Expr`. A bare integer literal carries
-    /// no genuine type expectation — the default `I64` stamp is a
-    /// placeholder until a use-context concretizes it. When such a binding
-    /// later appears as one operand of a binary operator whose other
-    /// operand has a concrete non-`I64` integer type (the canonical case
-    /// is the Zest `assert` rewrite, which binds the literal to a temporary
-    /// before comparing it against a narrower `u16` field), the literal
-    /// must adopt the peer operand's integer type. Restamping this source
-    /// `Expr`'s `type_id` propagates the adopted type through to the IR
-    /// builder's `local_hir_types` slot, so the value is stored, read, and
-    /// compared at the peer width — the proper "untyped literal adopts the
-    /// peer type" coercion rather than a silent unsigned→signed widening.
-    /// Null for every binding whose RHS is not a bare untyped integer
-    /// literal.
-    int_lit_source: ?*const Expr = null,
+    /// What gives the value, for a name that stands alone on the left of `=`. Two
+    /// kinds of literals have no type of their own yet, and get it from a use of
+    /// the name:
+    ///
+    ///   * A *bare untyped integer literal* (`name = 8080`, lowered as a
+    ///     default-`I64` `int_lit`). The default `I64` stamp is a placeholder
+    ///     until a use-context concretizes it. When such a binding later appears
+    ///     as one operand of a binary operator whose other operand has a concrete
+    ///     non-`I64` integer type (the canonical case is the Zest `assert`
+    ///     rewrite, which binds the literal to a temporary before comparing it
+    ///     against a narrower `u16` field), the literal must adopt the peer
+    ///     operand's integer type. Restamping this `Expr`'s `type_id` propagates
+    ///     the adopted type through to the IR builder's `local_hir_types` slot, so
+    ///     the value is stored, read, and compared at the peer width — the proper
+    ///     "untyped literal adopts the peer type" coercion rather than a silent
+    ///     unsigned→signed widening (`unifyIntLiteralOperandType`).
+    ///   * An empty list or map, also as a part of the value or on one way through
+    ///     a branch: it takes its type from the first place that wants the value
+    ///     (`patchEmptyContainerTypesExpr`).
+    value: ?*const Expr = null,
 };
 
 /// Compiler-generated local whose name is never a source lexical identity.
@@ -7330,6 +7333,10 @@ pub const HirBuilder = struct {
                             // each arm's tuple wraps individually — the Server
                             // verdict lowering (docs/server-design.md #10).
                             _ = try self.wrapTaggedTupleUnionTail(hir_expr, expected_tail_type);
+                        } else if (hir_expr.kind == .local_get) {
+                            // The IR builder hands the result type of an instance
+                            // on to a literal, but not to the value of a name.
+                            _ = try self.patchEmptyContainerTypesExpr(hir_expr, expected_tail_type);
                         }
                     }
                     try hir_stmts.append(self.allocator, .{ .expr = hir_expr });
@@ -7376,23 +7383,12 @@ pub const HirBuilder = struct {
                             return error.MissingPatternOccurrence;
                         switch (occurrence) {
                             .fresh_bind => |binding_id| {
-                                // Track a bare untyped integer-literal RHS so a
-                                // later binary-operator operand referencing this
-                                // binding can adopt its peer's concrete integer
-                                // type (range-checked). See
-                                // `AssignmentBinding.int_lit_source` and
-                                // `unifyIntLiteralOperandType`.
-                                const int_lit_source: ?*const Expr =
-                                    if (value.kind == .int_lit and value.type_id == types_mod.TypeStore.I64)
-                                        value
-                                    else
-                                        null;
                                 try self.current_assignment_bindings.append(self.allocator, .{
                                     .binding_id = binding_id,
                                     .name = assign.pattern.bind.name,
                                     .local_index = value_local,
                                     .type_id = value.type_id,
-                                    .int_lit_source = int_lit_source,
+                                    .value = value,
                                 });
                             },
                             .repeated_bind, .lexical_pin, .discard => {},
@@ -8270,13 +8266,11 @@ pub const HirBuilder = struct {
                 // This is critical for empty list literals ([]) which have no elements
                 // to infer from — their type comes from the calling context.
                 for (args.items) |*arg| {
-                    if (arg.expr.type_id == types_mod.TypeStore.UNKNOWN and arg.expected_type != types_mod.TypeStore.UNKNOWN) {
-                        // Check if the expected type is concrete (no type variables)
-                        const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-                        if (!(try store_ptr.containsTypeVars(arg.expected_type))) {
-                            @constCast(arg.expr).type_id = arg.expected_type;
-                        }
-                    }
+                    if (arg.expected_type == types_mod.TypeStore.UNKNOWN) continue;
+                    // Check if the expected type is concrete (no type variables)
+                    if (try self.type_store.containsTypeVars(arg.expected_type)) continue;
+                    _ = try self.patchEmptyContainerTypesExpr(arg.expr, arg.expected_type);
+                    if (arg.expr.type_id == types_mod.TypeStore.UNKNOWN) @constCast(arg.expr).type_id = arg.expected_type;
                 }
 
                 // task #361: an untyped numeric literal argument adopts the
@@ -8909,6 +8903,7 @@ pub const HirBuilder = struct {
                     if (apply_expected) try self.expected_type_stack.append(self.allocator, expected_field_type);
                     const value = try self.buildExpr(field.value);
                     if (apply_expected) _ = self.expected_type_stack.pop();
+                    if (!try self.type_store.containsTypeVars(expected_field_type)) try self.propagateExpectedTypeToDefault(value, expected_field_type);
                     try hir_fields.append(self.allocator, .{
                         .name = field.name,
                         .value = value,
@@ -11686,26 +11681,28 @@ pub const HirBuilder = struct {
     ///   * `map_init` into a `.map` type: restamp the map's own `type_id` and
     ///     recurse into every entry key AND value against the expected key/value
     ///     types.
-    ///   * `branch` (an `if`/`else`), `case`, and `block`: recurse into the
-    ///     value-producing tail of each arm/block so an `if c {5} else {9}` or
-    ///     `case` of untyped literals in argument/element position adopts the
-    ///     expected type, the same way it does in return position.
+    ///   * `branch` (an `if`/`else`), `case`, `try_rescue` and `block`: recurse
+    ///     into the value-producing tail of each arm/block so an `if c {5} else
+    ///     {9}` or `case` of untyped literals in argument/element position adopts
+    ///     the expected type, the same way it does in return position.
     fn adoptNumericLiteralType(self: *const HirBuilder, expr: *Expr, expected_type: types_mod.TypeId) types_mod.TypeGraphError!bool {
         if (expected_type == types_mod.TypeStore.UNKNOWN) return false;
         if (expected_type >= self.type_store.types.items.len) return false;
-        const expected_kind = self.type_store.getType(expected_type);
+        // A literal is never nil.
+        const literal_type = self.type_store.optionalPayload(expected_type) orelse expected_type;
+        const expected_kind = self.type_store.getType(literal_type);
         switch (expr.kind) {
             .int_lit => |value| {
                 if (expr.type_id != types_mod.TypeStore.I64) return false;
                 if (expected_kind != .int) return false;
-                if (!self.type_store.intLiteralFitsInType(value, expected_type)) return false;
-                expr.type_id = expected_type;
+                if (!self.type_store.intLiteralFitsInType(value, literal_type)) return false;
+                expr.type_id = literal_type;
                 return true;
             },
             .float_lit => {
                 if (expr.type_id != types_mod.TypeStore.F64) return false;
                 if (expected_kind != .float) return false;
-                expr.type_id = expected_type;
+                expr.type_id = literal_type;
                 return true;
             },
             .unary => |unary| {
@@ -11734,8 +11731,8 @@ pub const HirBuilder = struct {
                 // negation is correctly NOT an adoption.
                 const negated = @subWithOverflow(@as(i64, 0), operand.kind.int_lit);
                 if (negated[1] != 0) return false;
-                if (!self.type_store.intLiteralFitsInType(negated[0], expected_type)) return false;
-                expr.type_id = expected_type;
+                if (!self.type_store.intLiteralFitsInType(negated[0], literal_type)) return false;
+                expr.type_id = literal_type;
                 return true;
             },
             .list_init => |elements| {
@@ -11763,7 +11760,7 @@ pub const HirBuilder = struct {
                     // The element widths changed — adopt the expected list
                     // type so the IR builder lowers `List(u8)` rather than
                     // re-deriving `List(i64)` from the (now restamped) elements.
-                    expr.type_id = expected_type;
+                    expr.type_id = literal_type;
                     return true;
                 }
                 return false;
@@ -11781,7 +11778,7 @@ pub const HirBuilder = struct {
                     }
                 }
                 if (adopted_any and all_qualify) {
-                    expr.type_id = expected_type;
+                    expr.type_id = literal_type;
                     return true;
                 }
                 return false;
@@ -11805,7 +11802,7 @@ pub const HirBuilder = struct {
                     }
                 }
                 if (adopted_any and all_qualify) {
-                    expr.type_id = expected_type;
+                    expr.type_id = literal_type;
                     return true;
                 }
                 return false;
@@ -11831,6 +11828,17 @@ pub const HirBuilder = struct {
                     if (try self.adoptNumericLiteralInBlockTail(arm.body, expected_type)) adopted_any = true;
                 }
                 if (adopted_any) expr.type_id = expected_type;
+                return adopted_any;
+            },
+            .try_rescue => |*try_rescue| {
+                var adopted_any = try self.adoptNumericLiteralInBlockTail(try_rescue.body, expected_type);
+                for (try_rescue.arms) |arm| {
+                    if (try self.adoptNumericLiteralInBlockTail(arm.body, expected_type)) adopted_any = true;
+                }
+                if (adopted_any) {
+                    try_rescue.result_type_id = expected_type;
+                    expr.type_id = expected_type;
+                }
                 return adopted_any;
             },
             .block => {
@@ -11906,7 +11914,7 @@ pub const HirBuilder = struct {
                     idx -= 1;
                     const binding = self.current_assignment_bindings.items[idx];
                     if (binding.local_index != local_index) continue;
-                    const source = binding.int_lit_source orelse return null;
+                    const source = binding.value orelse return null;
                     if (binding.type_id != types_mod.TypeStore.I64) return null;
                     if (source.kind != .int_lit) return null;
                     return .{
@@ -12233,14 +12241,16 @@ pub const HirBuilder = struct {
     fn patchEmptyContainerTypesExpr(self: *const HirBuilder, expr: *const Expr, expected_type: types_mod.TypeId) types_mod.TypeGraphError!bool {
         if (expected_type == types_mod.TypeStore.UNKNOWN) return false;
         if (expected_type >= self.type_store.types.items.len) return false;
-        const expected_kind = self.type_store.getType(expected_type);
+        // A literal is never nil.
+        const literal_type = self.type_store.optionalPayload(expected_type) orelse expected_type;
+        const expected_kind = self.type_store.getType(literal_type);
         const mut: *Expr = @constCast(expr);
         switch (expr.kind) {
             .list_init => |elements| {
                 if (expected_kind != .list) return false;
                 if (elements.len == 0) {
                     if (expr.type_id == types_mod.TypeStore.UNKNOWN) {
-                        mut.type_id = expected_type;
+                        mut.type_id = literal_type;
                         return true;
                     }
                     return false;
@@ -12259,7 +12269,7 @@ pub const HirBuilder = struct {
                     }
                 }
                 if (patched and all_qualify and expr.type_id == types_mod.TypeStore.UNKNOWN) {
-                    mut.type_id = expected_type;
+                    mut.type_id = literal_type;
                 }
                 return patched;
             },
@@ -12267,7 +12277,7 @@ pub const HirBuilder = struct {
                 if (expected_kind != .map) return false;
                 if (entries.len == 0) {
                     if (expr.type_id == types_mod.TypeStore.UNKNOWN) {
-                        mut.type_id = expected_type;
+                        mut.type_id = literal_type;
                         return true;
                     }
                     return false;
@@ -12289,7 +12299,7 @@ pub const HirBuilder = struct {
                     }
                 }
                 if (patched and all_qualify and expr.type_id == types_mod.TypeStore.UNKNOWN) {
-                    mut.type_id = expected_type;
+                    mut.type_id = literal_type;
                 }
                 return patched;
             },
@@ -12306,7 +12316,7 @@ pub const HirBuilder = struct {
                     }
                 }
                 if (patched and all_qualify) {
-                    mut.type_id = expected_type;
+                    mut.type_id = literal_type;
                 }
                 return patched;
             },
@@ -12316,7 +12326,7 @@ pub const HirBuilder = struct {
                 if (branch.else_block) |else_block| {
                     if (try self.patchEmptyContainerInBlockTail(else_block, expected_type)) patched = true;
                 }
-                if (patched and expr.type_id == types_mod.TypeStore.UNKNOWN) mut.type_id = expected_type;
+                if (patched and expr.type_id != literal_type) mut.type_id = expected_type;
                 return patched;
             },
             .case => |case_data| {
@@ -12324,13 +12334,37 @@ pub const HirBuilder = struct {
                 for (case_data.arms) |arm| {
                     if (try self.patchEmptyContainerInBlockTail(arm.body, expected_type)) patched = true;
                 }
-                if (patched and expr.type_id == types_mod.TypeStore.UNKNOWN) mut.type_id = expected_type;
+                if (patched and expr.type_id != literal_type) mut.type_id = expected_type;
                 return patched;
             },
             .block => {
                 const patched = try self.patchEmptyContainerInBlockTail(&expr.kind.block, expected_type);
-                if (patched and expr.type_id == types_mod.TypeStore.UNKNOWN) mut.type_id = expected_type;
+                if (patched and expr.type_id != literal_type) mut.type_id = expected_type;
                 return patched;
+            },
+            .try_rescue => |*try_rescue| {
+                var patched = try self.patchEmptyContainerInBlockTail(try_rescue.body, expected_type);
+                for (try_rescue.arms) |arm| {
+                    if (try self.patchEmptyContainerInBlockTail(arm.body, expected_type)) patched = true;
+                }
+                if (patched and expr.type_id != literal_type) {
+                    @constCast(try_rescue).result_type_id = expected_type;
+                    mut.type_id = expected_type;
+                }
+                return patched;
+            },
+            // The name of a value with an open part: the value takes the type that
+            // is wanted here, and the name has it from here on.
+            .local_get => |local_index| {
+                for (self.current_assignment_bindings.items) |*binding| {
+                    if (binding.local_index != local_index) continue;
+                    const value = binding.value orelse return false;
+                    if (!try self.patchEmptyContainerTypesExpr(value, expected_type)) return false;
+                    binding.type_id = value.type_id;
+                    mut.type_id = value.type_id;
+                    return true;
+                }
+                return false;
             },
             else => return false,
         }
@@ -12346,6 +12380,15 @@ pub const HirBuilder = struct {
         if (block.stmts.len == 0) return false;
         const last = block.stmts[block.stmts.len - 1];
         if (last != .expr) return false;
+        if (last.expr.kind == .local_get) {
+            // The block has ended, and with it the names that it gave.
+            for (block.stmts) |stmt| if (stmt == .local_set and stmt.local_set.index == last.expr.kind.local_get) {
+                if (!try self.patchEmptyContainerTypesExpr(stmt.local_set.value, expected_type)) return false;
+                @constCast(last.expr).type_id = stmt.local_set.value.type_id;
+                @constCast(block).result_type = expected_type;
+                return true;
+            };
+        }
         if (try self.patchEmptyContainerTypesExpr(last.expr, expected_type)) {
             @constCast(block).result_type = expected_type;
             return true;
