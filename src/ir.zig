@@ -13026,8 +13026,12 @@ pub const IrBuilder = struct {
                 .param_get = .{ .dest = struct_local, .index = binding.param_index },
             });
             // Track the param's struct type so the field_get lookup
-            // resolves the nominal type and can attach storage info.
-            const struct_name = self.interner.get(binding.struct_type);
+            // resolves the nominal type and can attach storage info. The
+            // pattern only names the struct, `Box`. The parameter's type names
+            // the instantiation, `Box([i64])`, and so the types of its fields.
+            if (binding.param_index >= clause.params.len) return error.MalformedDecisionTree;
+            const param_type = try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store);
+            const struct_name = if (param_type == .struct_ref) param_type.struct_ref else self.interner.get(binding.struct_type);
             try self.known_local_types.put(struct_local, .{ .struct_ref = struct_name });
             const field_name = self.interner.get(binding.field_name);
             const info = try self.fieldZigTypeAndStorage(struct_name, field_name);
@@ -13035,7 +13039,7 @@ pub const IrBuilder = struct {
             // `emitArcRetainOnAggregateExtract` can detect an ARC-managed
             // extraction. Mirrors the equivalent plumbing for tuple
             // bindings.
-            if (self.lookupStructFieldHirType(binding.struct_type, binding.field_name)) |field_hir_type| {
+            if (self.lookupStructFieldHirTypeByName(struct_name, field_name)) |field_hir_type| {
                 try self.local_hir_types.put(binding.local_index, field_hir_type);
             }
             try self.current_instrs.append(self.allocator, .{
@@ -16392,40 +16396,10 @@ pub const IrBuilder = struct {
         return zig_type == .protocol_box;
     }
 
-    /// Look up the TypeId of `field_name` on the struct named
-    /// `struct_name_id`. Returns null when the type store is missing,
-    /// the struct cannot be resolved, or the field name is not a
-    /// member. Used by the destructuring helpers (`emitStructBindings`,
-    /// pattern-match field bindings) to plumb the field's HIR type
-    /// onto the destructured local so `isArcManagedLocal` can detect
-    /// ARC-managed extractions.
-    fn lookupStructFieldHirType(
-        self: *const IrBuilder,
-        struct_name_id: ast.StringId,
-        field_name_id: ast.StringId,
-    ) ?hir_mod.TypeId {
-        const ts = self.type_store orelse return null;
-        const struct_type_id = ts.name_to_type.get(struct_name_id) orelse return null;
-        const struct_type = ts.getType(struct_type_id);
-        if (struct_type != .struct_type) return null;
-        for (struct_type.struct_type.fields) |f| {
-            if (f.name == field_name_id) return f.type_id;
-        }
-        return null;
-    }
-
-    /// String-keyed analogue of `lookupStructFieldHirType`. The
-    /// multi-clause dispatch decision-tree lowering paths
-    /// (`lowerDecisionTreeForCase`, `lowerDecisionTreeForDispatch`)
-    /// resolve the receiver's struct type via
-    /// `structTypeForFieldReceiver`, which returns `?[]const u8`
-    /// (a borrowed string) rather than an `ast.StringId`. Linear-
-    /// scanning the type store by name lets those paths populate
-    /// `local_hir_types` for the field-extracted local without
-    /// having to round-trip the strings through the interner. The
-    /// alternative — interning the strings just to call
-    /// `lookupStructFieldHirType` — would mutate the interner
-    /// during IR build, which the interner's contract forbids.
+    /// The HIR type of the field `field_name` of the struct with the IR name
+    /// `struct_name`, null when there is no such struct or field. Whoever takes
+    /// a field out of a struct gives it to the local, so that
+    /// `isArcManagedLocal` knows whether the local is counted.
     fn lookupStructFieldHirTypeByName(
         self: *const IrBuilder,
         struct_name: []const u8,
