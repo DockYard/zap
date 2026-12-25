@@ -5398,6 +5398,7 @@ const Pipeline = struct {
         requested_try_variants: ?*const std.StringHashMap(void),
         program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
         program_protocol_vtables: ?*const zap.ir.IrBuilder.ProtocolVTableRegistry,
+        program_defined_types: ?*zap.ir.IrBuilder.DefinedTypes,
     ) CompileError!ir.Program {
         self.progress("IR");
         var ir_builder = zap.ir.IrBuilder.init(self.alloc, self.ctx.interner);
@@ -5408,6 +5409,7 @@ const Pipeline = struct {
         ir_builder.requested_try_variants = requested_try_variants;
         ir_builder.program_union_dispatches = program_union_dispatches;
         ir_builder.program_protocol_vtables = program_protocol_vtables;
+        ir_builder.program_defined_types = program_defined_types;
         ir_builder.boxed_impl_specs = self.boxed_impl_specs;
         defer ir_builder.deinit();
         const program = ir_builder.buildProgram(hir_program) catch |err| {
@@ -5667,12 +5669,13 @@ fn compileHirToIr(
     requested_try_variants: ?*const std.StringHashMap(void),
     program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
     program_protocol_vtables: ?*const zap.ir.IrBuilder.ProtocolVTableRegistry,
+    program_defined_types: ?*zap.ir.IrBuilder.DefinedTypes,
     boxed_impl_specs: []const zap.hir.BoxedImplSpec,
 ) CompileError!ir.Program {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
     pipeline.boxed_impl_specs = boxed_impl_specs;
-    var program = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches, program_protocol_vtables);
+    var program = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches, program_protocol_vtables, program_defined_types);
     try pipeline.runCtfeAttributesForStruct(mod_name, &program);
     return program;
 }
@@ -7130,8 +7133,9 @@ fn compileStructsToPreFinalIr(
     // every union-dispatched function once, over the whole program, so each
     // build wraps the argument of every call into one -- whatever struct
     // emits it -- without classifying the program's groups again, and
-    // resolve the types that the program's vtables name, which each build
-    // emits.
+    // resolve the types that the program's vtables name. The builds share the
+    // list of the types that are defined, so that the program gets one
+    // definition of each.
     var try_variant_scan = zap.ir.IrBuilder.init(alloc, ctx.interner);
     defer try_variant_scan.deinit();
     try_variant_scan.type_store = shared_store;
@@ -7165,7 +7169,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = &.{},
         };
         per_struct_timer.reset();
-        const mod_ir = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, &try_variant_scan.defined_types, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.IrFailed => {
                 any_struct_failed_lowering = true;
                 continue;
@@ -7193,7 +7197,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = combined_hir.top_functions,
             .impls = combined_hir.impls,
         };
-        const mod_ir = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, &try_variant_scan.defined_types, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.IrFailed => return error.IrFailed,
             else => return err,
@@ -15948,7 +15952,7 @@ test "P4J2: IR lowering wrapper propagates OutOfMemory" {
     failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(
         error.OutOfMemory,
-        pipeline.runIrLoweringWithTryIdSeed(&hir_result.hir_program, &shared_store, &next_try_id, null, null, null, null),
+        pipeline.runIrLoweringWithTryIdSeed(&hir_result.hir_program, &shared_store, &next_try_id, null, null, null, null, null),
     );
     try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
 }

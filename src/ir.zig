@@ -6329,6 +6329,12 @@ pub const IrBuilder = struct {
     /// it, so that a per-struct build resolves none of these types again.
     program_protocol_vtables: ?*const ProtocolVTableRegistry = null,
 
+    /// The types that this build has defined (`defineType`).
+    defined_types: DefinedTypes,
+    /// The types that the whole program has defined so far, when this builder
+    /// lowers one struct of it: each of these builds sees all types.
+    program_defined_types: ?*DefinedTypes = null,
+
     /// The types in the signature of a protocol method.
     pub const ProtocolMethodTypes = struct {
         /// Of the parameters after the receiver.
@@ -6525,6 +6531,7 @@ pub const IrBuilder = struct {
             .synthesized_type_defs = .empty,
             .union_dispatches = UnionDispatchRegistry.init(allocator),
             .protocol_vtables = .{ .allocator = allocator },
+            .defined_types = .{ .allocator = allocator },
             .try_variant_names = std.StringHashMap(void).init(allocator),
             .applied_specializations = .empty,
             .applied_id_to_spec = std.AutoHashMap(types_mod.TypeId, usize).init(allocator),
@@ -6551,6 +6558,7 @@ pub const IrBuilder = struct {
         self.synthesized_type_defs.deinit(self.allocator);
         self.union_dispatches.deinit();
         self.protocol_vtables.deinit();
+        self.defined_types.deinit();
         self.known_function_names.deinit();
         self.function_groups_by_id.deinit(self.allocator);
         self.try_variant_names.deinit();
@@ -8065,17 +8073,24 @@ pub const IrBuilder = struct {
         //      have no runtime layout (their field types still contain
         //      type variables) and emitting them would either crash
         //      the ZIR layer or shadow the concrete `Box(i64)` form.
+        //
+        // A struct of a program that is built one struct at a time only
+        // defines the types that no struct before it has defined.
         var type_defs: std.ArrayList(TypeDef) = .empty;
         if (self.type_store) |ts| {
             for (ts.types.items, 0..) |typ, type_index| {
                 switch (typ) {
                     .struct_type => |st| {
                         if (st.type_params.len > 0) continue; // category 3: skip template
-                        try self.appendStructTypeDef(&type_defs, ts, self.interner.get(st.name), st.fields);
+                        const type_name = self.interner.get(st.name);
+                        if (!try self.defineType(.struct_def, type_name, @intCast(type_index))) continue;
+                        try self.appendStructTypeDef(&type_defs, ts, type_name, st.fields);
                     },
                     .tagged_union => |tu| {
                         if (tu.type_params.len > 0) continue; // category 3: skip template
-                        try self.appendTaggedUnionTypeDef(&type_defs, self.interner.get(tu.name), tu.variants);
+                        const type_name = self.interner.get(tu.name);
+                        if (!try self.defineType(.union_def, type_name, @intCast(type_index))) continue;
+                        try self.appendTaggedUnionTypeDef(&type_defs, type_name, tu.variants);
                     },
                     .union_type => |ut| {
                         // A structural TAGGED-TUPLE union gets a synthesized
@@ -8084,6 +8099,10 @@ pub const IrBuilder = struct {
                         // the (structurally deduped) TypeId — matches
                         // `resolveTypeName` and the ZigType lowering.
                         const def_name = (try taggedTupleUnionDefName(self.allocator, ts, @intCast(type_index))) orelse continue;
+                        if (!try self.defineType(.union_def, def_name, @intCast(type_index))) {
+                            self.allocator.free(def_name);
+                            continue;
+                        }
                         var union_variants: std.ArrayList(UnionVariant) = .empty;
                         var member_types_ok = true;
                         for (ut.members) |member_id| {
@@ -8114,6 +8133,8 @@ pub const IrBuilder = struct {
                         // produce ghost TypeDefs.
                         const spec_idx = self.applied_id_to_spec.get(@intCast(type_index)) orelse continue;
                         const spec = &self.applied_specializations.items[spec_idx];
+                        const kind: std.meta.Tag(TypeDefKind) = if (ts.getType(spec.base_type_id) == .struct_type) .struct_def else .union_def;
+                        if (!try self.defineType(kind, spec.mangled_name, @intCast(type_index))) continue;
                         try self.appendAppliedSpecializationTypeDef(&type_defs, ts, spec);
                     },
                     else => {},
@@ -8123,6 +8144,7 @@ pub const IrBuilder = struct {
 
         // Append synthesized union type definitions
         for (self.synthesized_type_defs.items) |synth_td| {
+            if (!try self.defineType(synth_td.kind, synth_td.name, null)) continue;
             try type_defs.append(self.allocator, synth_td);
         }
 
@@ -8142,6 +8164,43 @@ pub const IrBuilder = struct {
             .type_defs = try type_defs.toOwnedSlice(self.allocator),
             .entry = null,
         };
+    }
+
+    /// The definitions of a program by their kind and name. A struct and a union
+    /// can share a name; they share a module then.
+    pub const DefinedTypes = struct {
+        allocator: std.mem.Allocator,
+        /// The type of the TypeStore that each is made from, if it is made from
+        /// one. The names belong to the definitions.
+        by_kind: std.EnumArray(TypeDefTag, std.StringHashMapUnmanaged(?types_mod.TypeId)) = .initFill(.empty),
+
+        fn deinit(self: *DefinedTypes) void {
+            for (&self.by_kind.values) |*names| names.deinit(self.allocator);
+        }
+    };
+
+    const TypeDefTag = std.meta.Tag(TypeDefKind);
+
+    /// Says that the program gets the definition `name` of the kind `kind` now.
+    /// False if it has it already. `type_id` is the type that the definition is
+    /// made from, if it is one of the TypeStore. That has one type of a name, so
+    /// a second one is a mistake of the compiler.
+    fn defineType(self: *IrBuilder, kind: TypeDefTag, name: []const u8, type_id: ?types_mod.TypeId) std.mem.Allocator.Error!bool {
+        const defined = self.program_defined_types orelse &self.defined_types;
+        const definition = try defined.by_kind.getPtr(kind).getOrPut(defined.allocator, name);
+        if (!definition.found_existing) {
+            definition.value_ptr.* = type_id;
+            return true;
+        }
+        const other = definition.value_ptr.* orelse return false;
+        if ((type_id orelse other) != other) {
+            try self.errors.append(self.allocator, .{
+                .message = try std.fmt.allocPrint(self.allocator, "two different types are named `{s}`", .{name}),
+                .span = .{ .start = 0, .end = 0 },
+                .help = "this is a compiler bug: every type of a program has a name of its own",
+            });
+        }
+        return false;
     }
 
     /// Extract a compile-time constant from an AST default expression.
@@ -17031,7 +17090,7 @@ pub const IrBuilder = struct {
                     proto_entry,
                     protocol_name,
                     declared_target_name,
-                    try self.structNameToPrefix(impl_entry.target_type),
+                    impl_entry.target_type,
                 );
                 continue;
             }
@@ -17052,7 +17111,7 @@ pub const IrBuilder = struct {
                     proto_entry,
                     protocol_name,
                     spec.mangled_name,
-                    try self.structNameToPrefix(impl_entry.target_type),
+                    impl_entry.target_type,
                 );
             }
         }
@@ -17080,29 +17139,11 @@ pub const IrBuilder = struct {
         // shared map, which keeps the vtable slot/adapter/dispatch
         // error-union rendering in lockstep with the dispatch-site unwrap
         // decision (single source of truth — no recomputation, no drift).
-        var emitted_parametric_vtables = std.StringHashMap(void).init(self.allocator);
-        defer {
-            var emitted_key_iter = emitted_parametric_vtables.keyIterator();
-            while (emitted_key_iter.next()) |key| {
-                self.allocator.free(key.*);
-            }
-            emitted_parametric_vtables.deinit();
-        }
         for (self.parametricProtocolImpls()) |*parametric_impl| {
             const impl_entry = &graph.impls.items[parametric_impl.impl_index];
             const proto_entry = graph.findProtocol(impl_entry.protocol_name) orelse continue;
 
-            // Emit the per-instantiation vtable struct once.
-            if (!emitted_parametric_vtables.contains(parametric_impl.family_name)) {
-                {
-                    const emitted_key = try cloneBytes(self.allocator, parametric_impl.family_name);
-                    errdefer self.allocator.free(emitted_key);
-                    try emitted_parametric_vtables.put(emitted_key, {});
-                }
-                try self.emitProtocolVTableDef(type_defs, proto_entry, parametric_impl.family_name, parametric_impl.type_args);
-            }
-
-            // Emit the per-impl instance.
+            try self.emitProtocolVTableDef(type_defs, proto_entry, parametric_impl.family_name, parametric_impl.type_args);
             try self.emitParametricProtocolVTableInstance(type_defs, proto_entry, impl_entry, parametric_impl);
         }
 
@@ -17115,34 +17156,14 @@ pub const IrBuilder = struct {
         // per-instantiation vtable def (deduped against 3.7.c) plus one
         // instance per entry whose adapters call the force-specialized
         // impl method symbols published in the impl's defining module.
-        var emitted_boxed_instances = std.StringHashMap(void).init(self.allocator);
-        defer {
-            var boxed_key_iter = emitted_boxed_instances.keyIterator();
-            while (boxed_key_iter.next()) |key| {
-                self.allocator.free(key.*);
-            }
-            emitted_boxed_instances.deinit();
-        }
         for (self.boxed_impl_specs) |spec| {
             // `spec.protocol_name` is the protocol's interned dotted name
             // (`Probe.Holder`), the key its declaration claimed: a one-part
             // `StructName` of it names no multi-part protocol.
             const protocol_id = graph.protocol_name_to_id.get(spec.protocol_name) orelse continue;
             const proto_entry = &graph.protocols.items[protocol_id];
-            if (!emitted_parametric_vtables.contains(spec.protocol_instantiation)) {
-                {
-                    const emitted_key = try cloneBytes(self.allocator, spec.protocol_instantiation);
-                    errdefer self.allocator.free(emitted_key);
-                    try emitted_parametric_vtables.put(emitted_key, {});
-                }
-                try self.emitProtocolVTableDef(type_defs, proto_entry, spec.protocol_instantiation, spec.protocol_arg_type_ids);
-            }
-            try self.emitBoxedParametricTargetInstance(
-                type_defs,
-                proto_entry,
-                spec,
-                &emitted_boxed_instances,
-            );
+            try self.emitProtocolVTableDef(type_defs, proto_entry, spec.protocol_instantiation, spec.protocol_arg_type_ids);
+            try self.emitBoxedParametricTargetInstance(type_defs, proto_entry, spec);
         }
 
         // ── 3.7.e: instantiations that no impl supplies ───────────
@@ -17175,7 +17196,6 @@ pub const IrBuilder = struct {
         // The table has no order of its own.
         std.mem.sort(CalledFamily, called_families.items, {}, CalledFamily.lessThan);
         for (called_families.items) |family| {
-            if (emitted_parametric_vtables.contains(family.name)) continue;
             try self.emitProtocolVTableDef(type_defs, family.protocol, family.name, family.type_args);
         }
     }
@@ -17192,21 +17212,12 @@ pub const IrBuilder = struct {
         type_defs: *std.ArrayList(TypeDef),
         proto_entry: *const scope_mod.ProtocolEntry,
         spec: hir_mod.BoxedImplSpec,
-        emitted_instances: *std.StringHashMap(void),
     ) !void {
         const store = self.type_store orelse return;
         const target_zig_type = try typeIdToZigTypeWithStore(spec.target_type_id, store);
         const target_name = try types_mod.typeIdMangledName(self.allocator, store, spec.target_type_id);
         const instance_type_name = try protocolVTableInstanceName(self.allocator, spec.protocol_instantiation, target_name);
-        if (emitted_instances.contains(instance_type_name)) {
-            self.allocator.free(instance_type_name);
-            return;
-        }
-        {
-            const emitted_key = try cloneBytes(self.allocator, instance_type_name);
-            errdefer self.allocator.free(emitted_key);
-            try emitted_instances.put(emitted_key, {});
-        }
+        if (!try self.defineType(.protocol_vtable_instance_def, instance_type_name, null)) return self.allocator.free(instance_type_name);
 
         // A struct-shaped target (`Box(i64)`) is importable by name — the
         // adapter reaches the concrete type via `@import("<name>")`, so
@@ -17292,6 +17303,7 @@ pub const IrBuilder = struct {
         type_args: []const hir_mod.TypeId,
     ) !void {
         const vtable_type_name = try protocolVTableTypeName(self.allocator, family_name);
+        if (!try self.defineType(.protocol_vtable_def, vtable_type_name, null)) return self.allocator.free(vtable_type_name);
         const methods = try self.allocator.alloc(ProtocolVTableMethod, proto_entry.decl.functions.len);
         for (methods, 0..) |*method, method_index| {
             method.* = try self.protocolVTableSlot(proto_entry, method_index, family_name, type_args);
@@ -17352,6 +17364,7 @@ pub const IrBuilder = struct {
         defer target_type_name.deinit(self.allocator);
         const target_name = target_type_name.bytes();
         const instance_type_name = try protocolVTableInstanceName(self.allocator, parametric_impl.family_name, target_name);
+        if (!try self.defineType(.protocol_vtable_instance_def, instance_type_name, null)) return self.allocator.free(instance_type_name);
         const methods = try self.allocator.alloc(ProtocolVTableInstanceMethod, proto_entry.decl.functions.len);
         for (methods, 0..) |*method, method_index| {
             const slot = try self.protocolVTableSlot(proto_entry, method_index, parametric_impl.family_name, parametric_impl.type_args);
@@ -17512,17 +17525,18 @@ pub const IrBuilder = struct {
     /// (protocol, target) pair. Used by both the concrete-target and
     /// parametric-target arms in `populateProtocolVTables` so the
     /// instance shape (name layout, method-slot ordering, signature
-    /// lowering) stays in lockstep across the two paths. `impl_module`
-    /// becomes the instance's `impl_module` (owned by the instance).
+    /// lowering) stays in lockstep across the two paths. The packed prefix
+    /// of `impl_target` becomes the instance's `impl_module`.
     fn emitProtocolVTableInstance(
         self: *IrBuilder,
         type_defs: *std.ArrayList(TypeDef),
         proto_entry: *const scope_mod.ProtocolEntry,
         protocol_name: []const u8,
         target_name: []const u8,
-        impl_module: ?[]const u8,
+        impl_target: ast.StructName,
     ) !void {
         const instance_type_name = try protocolVTableInstanceName(self.allocator, protocol_name, target_name);
+        if (!try self.defineType(.protocol_vtable_instance_def, instance_type_name, null)) return self.allocator.free(instance_type_name);
 
         const methods = try self.allocator.alloc(
             ProtocolVTableInstanceMethod,
@@ -17540,7 +17554,7 @@ pub const IrBuilder = struct {
             .kind = .{ .protocol_vtable_instance_def = .{
                 .protocol_name = try cloneBytes(self.allocator, protocol_name),
                 .target_type_name = try cloneBytes(self.allocator, target_name),
-                .impl_module = impl_module,
+                .impl_module = try self.structNameToPrefix(impl_target),
                 .methods = methods,
             } },
         });
