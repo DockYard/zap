@@ -16702,6 +16702,83 @@ test "compileStructByStruct reports the errors of each struct once" {
     }
 }
 
+test "compileStructByStruct defines each type of a program once" {
+    // The build of a struct sees all types of the program. Each of them defined
+    // them all, and the backend made a module of every copy.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/shape.zap",
+            .source =
+            \\pub protocol Shape {
+            \\  fn area(shape) -> i64
+            \\}
+            \\pub union Side { Left, Right }
+            \\pub struct Square {
+            \\  side :: i64
+            \\
+            \\  pub fn doubled(square :: Square) -> i64 { square.side * 2 }
+            \\}
+            \\pub impl Shape for Square {
+            \\  pub fn area(square :: Square) -> i64 { square.side * square.side }
+            \\}
+            \\
+            ,
+        },
+        .{
+            .file_path = "lib/holder.zap",
+            .source =
+            \\pub struct Holder(item) {
+            \\  item :: item
+            \\
+            \\  pub fn of(value :: i64) -> Holder(i64) { %Holder(i64){item: value} }
+            \\}
+            \\
+            ,
+        },
+        .{
+            .file_path = "lib/app.zap",
+            .source =
+            \\pub struct App {
+            \\  pub fn boxed(side :: i64) -> Shape { %Square{side: side} }
+            \\
+            \\  pub fn main() -> i64 {
+            \\    Shape.area(App.boxed(3)) + Square.doubled(%Square{side: 2}) + Holder.of(4).item
+            \\  }
+            \\}
+            \\
+            ,
+        },
+    };
+    const struct_order = [_][]const u8{ "Square", "Holder", "App" };
+    const options = CompileOptions{ .show_progress = false, .struct_order = &struct_order };
+    var ctx = try collectAllFromUnits(alloc, &source_units, options);
+    const result = try compileStructByStruct(alloc, &ctx, &struct_order, options);
+
+    var definitions: std.StringHashMapUnmanaged(usize) = .empty;
+    for (result.ir_program.type_defs) |type_def| {
+        const name = try std.fmt.allocPrint(alloc, "{t} {s}", .{ type_def.kind, type_def.name });
+        (try definitions.getOrPutValue(alloc, name, 0)).value_ptr.* += 1;
+    }
+    for ([_][]const u8{
+        "struct_def Square",
+        "enum_def Side",
+        "struct_def Holder(i64)",
+        "protocol_vtable_def ShapeVTable",
+        "protocol_vtable_instance_def ShapeVTable_for_Square",
+    }) |name| {
+        errdefer {
+            std.debug.print("{s} is defined {d} times; there are:\n", .{ name, definitions.get(name) orelse 0 });
+            for (result.ir_program.type_defs) |type_def| std.debug.print("  {t} {s}\n", .{ type_def.kind, type_def.name });
+        }
+        try std.testing.expectEqual(@as(?usize, 1), definitions.get(name));
+    }
+    try std.testing.expectEqual(definitions.count(), result.ir_program.type_defs.len);
+}
+
 test "compileStructByStruct refuses an unknown type in the signature of a protocol" {
     // Each struct is checked by itself, and a protocol belongs to none of them.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
