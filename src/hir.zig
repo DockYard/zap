@@ -8449,8 +8449,12 @@ pub const HirBuilder = struct {
                         chosen = try self.type_store.commonType(chosen, t) orelse
                             break :blk types_mod.TypeStore.UNKNOWN;
                     }
-                    // Nil says nothing about an arm whose type is not known.
-                    break :blk if (has_unknown and chosen == types_mod.TypeStore.NIL) types_mod.TypeStore.UNKNOWN else chosen;
+                    // Nil says nothing about an arm whose type is not known, and
+                    // neither does an arm that raises.
+                    break :blk if (has_unknown and (chosen == types_mod.TypeStore.NIL or chosen == types_mod.TypeStore.NEVER))
+                        types_mod.TypeStore.UNKNOWN
+                    else
+                        chosen;
                 };
                 // When a unified type is known, propagate it back into
                 // any arm whose result is structurally compatible but

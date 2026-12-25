@@ -624,22 +624,32 @@ pub const TypeStore = struct {
         return null;
     }
 
-    /// Whether a value of type `actual` may be nil where `expected` knows no nil.
-    /// `typeEquals` takes a union and each of its members for equal.
-    fn losesNil(self: *const TypeStore, actual: TypeId, expected: TypeId) bool {
-        if (self.optionalPayload(actual) == null) return false;
-        return switch (self.getType(expected)) {
-            .union_type => |union_type| std.mem.indexOfScalar(TypeId, union_type.members, NIL) == null,
-            .nil_type, .term_type, .never, .protocol_constraint => false,
-            else => true,
+    /// Whether the type `type_id` says that its value may be nil.
+    fn mayBeNil(self: *const TypeStore, type_id: TypeId) bool {
+        return switch (self.getType(type_id)) {
+            .union_type => |union_type| std.mem.indexOfScalar(TypeId, union_type.members, NIL) != null,
+            .nil_type => true,
+            else => false,
+        };
+    }
+
+    /// Whether nil fits where a value of the type `type_id` is wanted.
+    /// `typeEquals` cannot tell: it takes a union and each of its members for
+    /// equal, and a type variable for every type.
+    fn takesNil(self: *const TypeStore, type_id: TypeId) bool {
+        return self.mayBeNil(type_id) or switch (self.getType(type_id)) {
+            .term_type, .never, .protocol_constraint => true,
+            else => false,
         };
     }
 
     /// The type of a value that has the type `one` on one way through a branch
     /// and the type `other` on another: what is nil on one way may be nil behind
-    /// the branch. Null if the two have no such type.
+    /// the branch, and a way that raises has no value. Null if the two have no
+    /// such type.
     pub fn commonType(self: *TypeStore, one: TypeId, other: TypeId) TypeGraphError!?TypeId {
-        if (one == other) return one;
+        if (one == other or other == NEVER) return one;
+        if (one == NEVER) return other;
         if (one == NIL) return self.orNil(other);
         if (other == NIL) return self.orNil(one);
         if (self.optionalPayload(one) == other) return one;
@@ -647,11 +657,11 @@ pub const TypeStore = struct {
         return null;
     }
 
-    /// The type `type_id | nil`. Null for a type that is not known yet -- nothing
-    /// replaces the type variables in a union -- and for one without values.
+    /// The type `type_id | nil`. Null for a type that is not known yet: nothing
+    /// replaces the type variables in a union (#637).
     fn orNil(self: *TypeStore, type_id: TypeId) TypeGraphError!?TypeId {
         switch (self.getType(type_id)) {
-            .unknown, .error_type, .never => return null,
+            .unknown, .error_type => return null,
             .union_type => |union_type| if (std.mem.indexOfScalar(TypeId, union_type.members, NIL) != null) return type_id,
             else => if (try self.containsTypeVars(type_id)) return null,
         }
@@ -2819,6 +2829,11 @@ pub const TypeChecker = struct {
     /// step's function matches, so the step shares it: a unique parameter
     /// cannot consume it (`applyCallOwnershipWithSafeParams`).
     catch_basin_piped_values: std.ArrayList(*const ast.Expr) = .empty,
+    /// The branches that may give nil beside a value whose type has a type
+    /// variable in it, and the names of their values. The type of such a branch
+    /// cannot say so: nothing replaces the type variables in a union (#637).
+    branches_that_hide_nil: std.AutoHashMapUnmanaged(*const ast.Expr, void) = .empty,
+    names_that_hide_nil: std.AutoHashMapUnmanaged(scope_mod.BindingId, void) = .empty,
     analysis_context: ?*const escape_lattice.AnalysisContext,
     analysis_program: ?*const ir.Program,
 
@@ -3092,6 +3107,8 @@ pub const TypeChecker = struct {
         self.bound_struct_names.deinit(self.allocator);
         self.ownership_bindings.deinit();
         self.catch_basin_piped_values.deinit(self.allocator);
+        self.branches_that_hide_nil.deinit(self.allocator);
+        self.names_that_hide_nil.deinit(self.allocator);
         self.type_var_scope.deinit();
         self.eager_helper_in_flight.deinit();
         self.alias_resolution_stack.deinit(self.allocator);
@@ -3581,12 +3598,58 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// The type of a branch whose ways so far have the type `joined`, with one
-    /// more of the type `way`. The first way whose type is known speaks for all,
-    /// but for nil: beside a list it says that there may be none.
-    fn typeWithWay(self: *TypeChecker, joined: TypeId, way: TypeId) TypeGraphError!TypeId {
-        if (joined == TypeStore.UNKNOWN) return way;
-        return try self.store.commonType(joined, way) orelse joined;
+    /// The type of a branch, found way by way.
+    const BranchType = struct {
+        /// The type of the ways so far. Without any there is no value.
+        type_id: TypeId = TypeStore.NEVER,
+        /// Whether one of them gives nil and `type_id` does not say so.
+        hides_nil: bool = false,
+    };
+
+    /// Adds a way that goes through `body` and gives a value of the type `way`.
+    /// The first way whose type is known speaks for all, but for nil: beside a
+    /// list it says that there may be none.
+    fn addWay(self: *TypeChecker, branch: *BranchType, body: []const ast.Stmt, way: TypeId) TypeGraphError!void {
+        if (way == TypeStore.NEVER) return;
+        if (self.blockHidesNil(body)) branch.hides_nil = true;
+        const type_id = branch.type_id;
+        if (type_id == TypeStore.UNKNOWN) {
+            branch.type_id = way;
+        } else if (try self.store.commonType(type_id, way)) |common_type| {
+            branch.type_id = common_type;
+        } else if (type_id == TypeStore.NIL and try self.store.containsTypeVars(way)) {
+            branch.* = .{ .type_id = way, .hides_nil = true };
+        } else if (self.store.mayBeNil(way) and try self.store.containsTypeVars(type_id)) {
+            branch.hides_nil = true;
+        }
+    }
+
+    /// The type of the branch `expr`, once all of its ways are in `branch`.
+    fn finishBranch(self: *TypeChecker, expr: *const ast.Expr, branch: BranchType) !TypeId {
+        if (branch.hides_nil) try self.branches_that_hide_nil.put(self.allocator, expr, {});
+        return branch.type_id;
+    }
+
+    /// Whether the value of `expr` may be nil and its type does not say so.
+    fn hidesNil(self: *const TypeChecker, expr: *const ast.Expr) bool {
+        return switch (expr.*) {
+            .block => |block| self.blockHidesNil(block.stmts),
+            .type_annotated => |annotated| self.hidesNil(annotated.expr),
+            .var_ref => if (self.graph.referenceOccurrence(expr)) |binding_id|
+                self.names_that_hide_nil.contains(binding_id)
+            else
+                false,
+            else => self.branches_that_hide_nil.contains(expr),
+        };
+    }
+
+    fn blockHidesNil(self: *const TypeChecker, body: []const ast.Stmt) bool {
+        if (body.len == 0) return false;
+        return switch (body[body.len - 1]) {
+            .expr => |expr| self.hidesNil(expr),
+            .assignment => |assignment| self.hidesNil(assignment.value),
+            else => false,
+        };
     }
 
     fn casePatternIsTopLevelBind(pattern: *const ast.Pattern) bool {
@@ -4084,6 +4147,8 @@ pub const TypeChecker = struct {
             .block => |block_expr| {
                 return try self.classifyBlockTailAdoption(block_expr.stmts, expected);
             },
+            // No value comes from here, so none is left that does not fit.
+            .raise_expr, .panic_expr => return .adopts,
             else => return .not_a_literal,
         }
     }
@@ -7319,9 +7384,16 @@ pub const TypeChecker = struct {
             .type_var => if (self.store.variableBound(type_id)) |bound|
                 self.interner.get(bound.variable_name)
             else
-                "{type_var}",
+                self.typeVariableName(type_id) orelse "{type_var}",
             else => null,
         };
+    }
+
+    /// The name of a type variable in the clause that is being checked.
+    fn typeVariableName(self: *const TypeChecker, type_id: TypeId) ?[]const u8 {
+        var variables = self.type_var_scope.iterator();
+        while (variables.next()) |variable| if (variable.value_ptr.* == type_id) return variable.key_ptr.*;
+        return null;
     }
 
     /// Convert a TypeId to a human-readable diagnostic string.
@@ -10003,11 +10075,12 @@ pub const TypeChecker = struct {
             }
         }
 
-        // Verify return type matches (suppress if either side is ERROR/UNKNOWN/type_var from cascading)
+        // Verify return type matches (suppress if either side is ERROR/UNKNOWN from cascading)
         const declared_is_checkable = declared_return != TypeStore.UNKNOWN and
-            declared_return != TypeStore.ERROR and
-            self.store.getType(declared_return) != .type_var;
+            declared_return != TypeStore.ERROR;
         if (declared_is_checkable and body_type != TypeStore.UNKNOWN and body_type != TypeStore.ERROR) {
+            const hides_nil = self.blockHidesNil(clause.body.?);
+            const loses_nil = (hides_nil or self.store.mayBeNil(body_type)) and !self.store.takesNil(declared_return);
             // task #361: a bare untyped numeric literal (int, float, negated, or
             // an if/case/block whose every arm tail is one) in return position
             // adopts the declared non-default return type, range-checked. The
@@ -10015,12 +10088,16 @@ pub const TypeChecker = struct {
             // `classifyArgLiteralAdoption`, which recurses through control flow,
             // so this single call covers the plain, if-result, and case-result
             // return positions for both int and float literals.
-            const return_matches_declared = (self.store.typeEqualsModuloCallable(body_type, declared_return) and
-                !self.store.losesNil(body_type, declared_return)) or
-                if (last_expr) |expr| try self.acceptsIntegerLiteralForExpectedType(expr, declared_return) else false;
+            const return_matches_declared = !loses_nil and
+                (self.store.getType(declared_return) == .type_var or
+                    self.store.typeEqualsModuloCallable(body_type, declared_return) or
+                    if (last_expr) |expr| try self.acceptsIntegerLiteralForExpectedType(expr, declared_return) else false);
             if (!return_matches_declared) {
                 const expected = try self.typeToString(declared_return);
-                const got = try self.typeToString(body_type);
+                const got = if (hides_nil)
+                    try std.fmt.allocPrint(self.allocator, "{s} | nil", .{try self.typeToString(body_type)})
+                else
+                    try self.typeToString(body_type);
 
                 // Build the secondary span pointing to the return type
                 // annotation (inline `~~~` underline). This is the legacy
@@ -10076,6 +10153,12 @@ pub const TypeChecker = struct {
                     value_ownership,
                     assign.value.getMeta().span,
                 );
+                if (self.hidesNil(assign.value)) {
+                    if (self.graph.patternOccurrence(assign.pattern)) |occurrence| switch (occurrence) {
+                        .fresh_bind => |binding_id| try self.names_that_hide_nil.put(self.allocator, binding_id, {}),
+                        else => {},
+                    };
+                }
                 return value_type;
             },
             .function_decl => |func| {
@@ -10353,9 +10436,12 @@ pub const TypeChecker = struct {
                     try self.restoreOwnershipBindings(&ownership_before_then);
                     try self.mergeMovedOwnershipFromBranch(&then_ownership);
                     try self.mergeMovedOwnershipFromBranch(&else_ownership);
-                    if (try self.store.commonType(then_type, else_type)) |common_type| return common_type;
-                    if (self.store.typeEquals(then_type, else_type)) return then_type;
-                    return TypeStore.UNKNOWN;
+                    var branch = BranchType{};
+                    try self.addWay(&branch, ie.then_block, then_type);
+                    try self.addWay(&branch, else_block, else_type);
+                    if (!branch.hides_nil and (try self.store.commonType(then_type, else_type)) == null and
+                        !self.store.typeEquals(then_type, else_type)) return TypeStore.UNKNOWN;
+                    return try self.finishBranch(expr, branch);
                 }
                 try self.mergeMovedOwnershipFromBranch(&then_ownership);
                 return then_type;
@@ -10394,7 +10480,7 @@ pub const TypeChecker = struct {
                     for (clause_ownerships.items) |*snapshot| snapshot.deinit();
                     clause_ownerships.deinit(self.allocator);
                 }
-                var result_type: TypeId = TypeStore.UNKNOWN;
+                var branch = BranchType{};
                 var has_wildcard = false;
                 const optional_payload_type = self.store.optionalPayload(scrutinee_type);
                 var nil_excluded = false;
@@ -10411,7 +10497,7 @@ pub const TypeChecker = struct {
                         scrutinee_type;
                     const clause_type = try self.checkCaseClause(clause, scrutinee_type, binding_scrutinee_type, scrutinee_ownership);
                     try clause_ownerships.append(self.allocator, try self.cloneOwnershipBindings());
-                    result_type = try self.typeWithWay(result_type, clause_type);
+                    try self.addWay(&branch, clause.body, clause_type);
                     if (clause.guard == null and casePatternIsNilLiteral(clause.pattern)) {
                         nil_excluded = true;
                     }
@@ -10429,7 +10515,7 @@ pub const TypeChecker = struct {
                 // message-union check instead reasons over the USER arms only.
                 if (ce.receive_lowering) |receive_info| {
                     try self.checkReceiveMessageUnion(ce, scrutinee_type, receive_info);
-                    return result_type;
+                    return try self.finishBranch(expr, branch);
                 }
                 // Enum exhaustiveness check
                 if (!has_wildcard and scrutinee_type != TypeStore.UNKNOWN) {
@@ -10446,7 +10532,7 @@ pub const TypeChecker = struct {
                         }
                     }
                 }
-                return result_type;
+                return try self.finishBranch(expr, branch);
             },
 
             // `with pat <- expr, … { do } else { … }` (Phase 3.c).
@@ -10463,20 +10549,22 @@ pub const TypeChecker = struct {
                 for (we.steps) |step| {
                     _ = try self.inferExpr(step.expr);
                 }
-                var result_type: TypeId = TypeStore.NIL;
+                var do_type: TypeId = TypeStore.NIL;
                 for (we.do_body) |stmt| {
-                    result_type = try self.checkStmt(stmt);
+                    do_type = try self.checkStmt(stmt);
                 }
+                var branch = BranchType{};
+                try self.addWay(&branch, we.do_body, do_type);
                 if (we.else_clauses) |clauses| {
                     for (clauses) |clause| {
                         var clause_type: TypeId = TypeStore.NIL;
                         for (clause.body) |stmt| {
                             clause_type = try self.checkStmt(stmt);
                         }
-                        result_type = try self.typeWithWay(result_type, clause_type);
+                        try self.addWay(&branch, clause.body, clause_type);
                     }
                 }
-                return result_type;
+                return try self.finishBranch(expr, branch);
             },
 
             // `try { body } rescue { pat -> … } after { … }` (Phase 3.a).
@@ -10521,7 +10609,8 @@ pub const TypeChecker = struct {
 
                 // Type the rescue clauses; track which body-raised types each
                 // clause covers and whether a catch-all is present.
-                var result_type: TypeId = body_type;
+                var branch = BranchType{};
+                try self.addWay(&branch, tr.body, body_type);
                 var has_catch_all = false;
                 var covered: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer covered.deinit(self.allocator);
@@ -10583,7 +10672,7 @@ pub const TypeChecker = struct {
                     for (clause.body) |stmt| {
                         clause_type = try self.checkStmt(stmt);
                     }
-                    result_type = try self.typeWithWay(result_type, clause_type);
+                    try self.addWay(&branch, clause.body, clause_type);
                 }
 
                 // Re-record any body-raised error type not covered by a
@@ -10612,7 +10701,7 @@ pub const TypeChecker = struct {
                     }
                 }
 
-                return result_type;
+                return try self.finishBranch(expr, branch);
             },
 
             .block => |blk| {
@@ -17563,9 +17652,14 @@ test "a branch that yields nil on one way has a type that may be nil" {
         try std.testing.expectEqual(list_or_nil, (try store.commonType(ways[0], ways[1])).?);
     }
 
-    // Nothing is known of a way that has no type yet or never comes back.
-    for ([_]TypeId{ TypeStore.UNKNOWN, TypeStore.NEVER, try store.freshVar() }) |unknown| {
+    // Nothing is known of a way that has no type yet, and one that raises has no
+    // value.
+    for ([_]TypeId{ TypeStore.UNKNOWN, try store.freshVar() }) |unknown| {
         try std.testing.expectEqual(@as(?TypeId, null), try store.commonType(unknown, TypeStore.NIL));
+    }
+    for ([_]TypeId{ TypeStore.UNKNOWN, TypeStore.NIL, TypeStore.NEVER, list, list_or_nil }) |way| {
+        try std.testing.expectEqual(way, (try store.commonType(TypeStore.NEVER, way)).?);
+        try std.testing.expectEqual(way, (try store.commonType(way, TypeStore.NEVER)).?);
     }
     try std.testing.expectEqual(@as(?TypeId, null), try store.commonType(list, TypeStore.I64));
 }
@@ -19214,6 +19308,12 @@ test "a way that raises says nothing about the value of a branch" {
     // One that has no other way gives no value at all, which fits everything.
     const never = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] {\n    case seed { 0 -> " ++ raises ++ "\n_ -> " ++ raises ++ " }\n  }\n}\n";
     try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), never));
+
+    // A literal on the other way still takes the type of the result.
+    inline for (.{ "0 -> " ++ raises ++ "\n_ -> 5", "0 -> 5\n_ -> " ++ raises }) |ways| {
+        const small = "pub struct Test {\n  pub fn small(seed :: i64) -> u8 {\n    case seed { " ++ ways ++ " }\n  }\n}\n";
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), small));
+    }
 }
 
 test "nil does not fit a type variable" {
