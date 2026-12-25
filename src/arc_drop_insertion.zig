@@ -410,7 +410,11 @@ fn relocateDropsInTopLevelStream(
             drop_local,
         );
         if (last_use) |use_index| {
-            try relocations.append(allocator, .{ .drop = drop_instr, .after_index = use_index });
+            // What the last use took out of the value gets its own reference
+            // first, or a copy.
+            const defined = arc_liveness.collectDefs(stream[use_index]);
+            const is_retained = arc_liveness.isRetainedAt(stream[0..drop_run_start], use_index + 1, defined.slice());
+            try relocations.append(allocator, .{ .drop = drop_instr, .after_index = if (is_retained) use_index + 1 else use_index });
         } else {
             // No use found anywhere in the pre-drop region (an unused owned
             // local, or its only uses are in the terminator args). Leave the
@@ -2391,6 +2395,19 @@ test "arc_drop_insertion: a captured box is dropped after the last use of the cl
         }
     }
     try std.testing.expectEqual(last_call + 1, drop_index orelse return error.MissingDrop);
+}
+
+test "arc_drop_insertion: a value goes only when what was taken out of it last has its copy" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const field_get: ir.Instruction = .{ .field_get = .{ .dest = 1, .object = 0, .field = "items" } };
+    const copy: ir.Instruction = .{ .retain = .{ .value = 1, .kind = .persistent } };
+    const look: ir.Instruction = .{ .list_is_not_empty = .{ .dest = 2, .list = 1 } };
+    const release_items: ir.Instruction = .{ .release = .{ .value = 1 } };
+    const release_whole: ir.Instruction = .{ .release = .{ .value = 0 } };
+    const ret: ir.Instruction = .{ .ret = .{ .value = 2 } };
+    const relocated = try relocateDropsInTopLevelStream(arena_state.allocator(), &.{ field_get, copy, look, release_items, release_whole, ret });
+    try std.testing.expectEqualDeep(@as(?[]const ir.Instruction, &.{ field_get, copy, release_whole, look, release_items, ret }), relocated);
 }
 
 test "arc-drop-verify--02: protocol_box_drop IS still relocated to a top-level last use when no branch uses the box" {

@@ -619,6 +619,12 @@ pub fn computeArcOwnershipWithProgram(
     return ownership;
 }
 
+/// Whether instruction `k` of `stream` retains one of `locals`.
+pub fn isRetainedAt(stream: []const ir.Instruction, k: usize, locals: []const ir.LocalId) bool {
+    if (k >= stream.len or stream[k] != .retain) return false;
+    return std.mem.indexOfScalar(ir.LocalId, locals, stream[k].retain.value) != null;
+}
+
 // ============================================================
 // Analyzer (internal state).
 // ============================================================
@@ -1453,12 +1459,6 @@ const Analyzer = struct {
             } else done.set(self.local_to_arc_index.get(owner).?);
         }
         if (!done.isEmpty()) try self.recordLocals(&ownership.wholes_done_after, id, &done);
-    }
-
-    /// Whether instruction `k` of `stream` retains one of `locals`.
-    fn isRetainedAt(stream: []const ir.Instruction, k: usize, locals: []const ir.LocalId) bool {
-        if (k >= stream.len or stream[k] != .retain) return false;
-        return std.mem.indexOfScalar(ir.LocalId, locals, stream[k].retain.value) != null;
     }
 
     fn takesPartOf(self: *const Analyzer, instruction: ir.Instruction, whole: u32) bool {

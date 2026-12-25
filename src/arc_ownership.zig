@@ -6637,7 +6637,7 @@ test "arc_ownership: classifier uses last-wins callee conventions for owned-cons
     const totals = try countAliasOpcodes(&functions[2]);
     try std.testing.expectEqual(@as(usize, 0), totals.local_get_count);
     try std.testing.expectEqual(@as(usize, 0), totals.borrow_count);
-    try std.testing.expectEqual(@as(usize, 1), totals.copy_count);
+    try std.testing.expectEqual(@as(usize, 1), totals.move_count);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[2].local_ownership[1]);
 }
 
@@ -6744,7 +6744,7 @@ test "arc_ownership: classifier promotes existing borrow_value when merged conve
 
     const totals = try countAliasOpcodes(&functions[2]);
     try std.testing.expectEqual(@as(usize, 0), totals.borrow_count);
-    try std.testing.expectEqual(@as(usize, 1), totals.copy_count);
+    try std.testing.expectEqual(@as(usize, 1), totals.move_count);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[2].local_ownership[1]);
 }
 
@@ -6839,9 +6839,7 @@ test "arc_ownership: classifier sees owned-consume shares inside switch_return d
     try classifyAndNormalizeWithProgram(arena, &functions[1], &dummy_ownership, &dummy_store, &program);
 
     const rewritten_switch = functions[1].body[0].instructions[1].switch_return;
-    try std.testing.expect(rewritten_switch.default_instrs[0] == .copy_value);
-    try std.testing.expectEqual(@as(ir.LocalId, 1), rewritten_switch.default_instrs[0].copy_value.dest);
-    try std.testing.expectEqual(@as(ir.LocalId, 0), rewritten_switch.default_instrs[0].copy_value.source);
+    try std.testing.expectEqual(ir.Instruction{ .move_value = .{ .dest = 1, .source = 0 } }, rewritten_switch.default_instrs[0]);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[1].local_ownership[1]);
 }
 
@@ -7425,44 +7423,24 @@ test "arc_ownership: emits move_value for local_get whose dest's only use is a u
     try std.testing.expectEqual(@as(usize, 0), totals.copy_count);
 }
 
-test "arc_ownership: still emits copy_value for map_init operands — Map retains its inserted children (Phase E.10)" {
-    // Phase E.10 negative: `.map_init` is intentionally NOT in the
-    // consume-position set. Map cells are themselves ARC-managed and
-    // `Map.put` retains its inserted value via the Phase 6 substrate.
-    // A `.local_get` flowing into `.map_init.entry.value` therefore
-    // continues to classify as `.copy_value` — the runtime's retain
-    // handles the stored cell's lifetime, so the conservative copy is
-    // correct (and a `.move_value` would double-decrement at scope
-    // exit).
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const entries = try arena.alloc(ir.MapEntry, 1);
-    entries[0] = .{ .key = 0, .value = 2 };
-    const instrs = [_]ir.Instruction{
+test "arc_ownership: a name that goes into a map takes the value over and keeps it" {
+    // A map takes a reference of its own to what is put into it. The name keeps
+    // the one that it took over, and drop insertion releases it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var function = try buildMoveValueTestFunction(arena, "into_a_map", &.{
         .{ .const_atom = .{ .dest = 0, .value = "k" } },
         .{ .const_int = .{ .dest = 1, .value = 0, .type_hint = null } },
         .{ .local_get = .{ .dest = 2, .source = 1 } },
-        .{ .map_init = .{ .dest = 3, .entries = entries } },
+        .{ .map_init = .{ .dest = 3, .entries = &.{.{ .key = 0, .value = 2 }} } },
         .{ .ret = .{ .value = null } },
-    };
-    const ownership = [_]ir.OwnershipClass{ .trivial, .owned, .owned, .owned };
-
-    var function = try buildMoveValueTestFunction(arena, "map_consume", &instrs, &ownership, 0);
-
-    var dummy_ownership: arc_liveness.ArcOwnership = .{};
-    defer dummy_ownership.deinit(arena);
-    var dummy_store: types_mod.TypeStore = undefined;
-    try classifyAndNormalize(arena, &function, &dummy_ownership, &dummy_store);
-
-    const totals = try countAliasOpcodes(&function);
-    try std.testing.expectEqual(@as(usize, 0), totals.local_get_count);
-    // copy_value is correct here — Map.put's substrate retains the
-    // inserted child, and a move would clear source's +1 leaving the
-    // Map's runtime retain unbalanced.
-    try std.testing.expectEqual(@as(usize, 0), totals.move_count);
-    try std.testing.expectEqual(@as(usize, 1), totals.copy_count);
+    }, &.{ .trivial, .owned, .owned, .owned }, 0);
+    const no_table: arc_liveness.ArcOwnership = .{};
+    const dummy_store: types_mod.TypeStore = undefined;
+    try classifyAndNormalize(arena, &function, &no_table, &dummy_store);
+    try std.testing.expectEqual(ir.Instruction{ .move_value = .{ .dest = 2, .source = 1 } }, function.body[0].instructions[2]);
+    try std.testing.expectEqual(ir.OwnershipClass.owned, function.local_ownership[2]);
 }
 
 test "arc_ownership: still emits copy_value when source has additional uses outside the aggregate-init (Phase E.10 negative)" {
