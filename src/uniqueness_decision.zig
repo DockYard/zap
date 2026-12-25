@@ -23,43 +23,56 @@ const uniqueness_signature = @import("uniqueness_signature.zig");
 // Program lookups
 // ============================================================
 
-/// Resolve `name` to a function in `program` by its public `name` ONLY.
+/// The functions of a program, by number and by name. If several have a name, it
+/// is the first of them that counts.
 ///
-/// This is the resolution the fresh-allocator-wrapper scanner and the
-/// owned-receiver-slot lookup use. It deliberately does NOT consult the
-/// `local_name` alias: both analyzers' pre-consolidation copies of these
-/// helpers matched `func.name` only, and the transitive fresh-wrapper scan's
-/// termination cost depends on resolving exactly the public-name edges (a
-/// broader name+local_name match enlarges the traversed call graph, which can
-/// blow up the unmemoized transitive scan). Signature resolution — which DID
-/// match the alias in both analyzers — uses `lookupFunctionByNameOrLocal`.
-pub fn lookupFunctionByName(program: *const ir.Program, name: []const u8) ?*const ir.Function {
-    for (program.functions) |*func| {
-        if (std.mem.eql(u8, func.name, name)) return func;
-    }
-    return null;
-}
+/// The decisions here ask for a function at every call. So whoever asks for a
+/// whole program makes one index of it.
+pub const ProgramFunctionIndex = struct {
+    allocator: std.mem.Allocator,
+    by_id: std.AutoHashMapUnmanaged(ir.FunctionId, *const ir.Function) = .empty,
+    by_name: std.StringHashMapUnmanaged(*const ir.Function) = .empty,
+    by_name_or_local_name: std.StringHashMapUnmanaged(*const ir.Function) = .empty,
 
-/// Resolve `name` to a function in `program`, matching either the public
-/// `name` or the `local_name` alias. This mirrors the pre-consolidation
-/// `lookupByName` used by BOTH analyzers for SIGNATURE resolution inside the
-/// convention-pair freshness gate (and only there). Returns null when
-/// unresolvable.
-pub fn lookupFunctionByNameOrLocal(program: *const ir.Program, name: []const u8) ?*const ir.Function {
-    for (program.functions) |*func| {
-        if (std.mem.eql(u8, func.name, name)) return func;
-        if (func.local_name.len != 0 and std.mem.eql(u8, func.local_name, name)) return func;
+    pub fn init(allocator: std.mem.Allocator, program: *const ir.Program) std.mem.Allocator.Error!ProgramFunctionIndex {
+        var index = ProgramFunctionIndex{ .allocator = allocator };
+        errdefer index.deinit();
+        for (program.functions) |*function| {
+            _ = try index.by_id.getOrPutValue(allocator, function.id, function);
+            _ = try index.by_name.getOrPutValue(allocator, function.name, function);
+            _ = try index.by_name_or_local_name.getOrPutValue(allocator, function.name, function);
+            if (function.local_name.len != 0) {
+                _ = try index.by_name_or_local_name.getOrPutValue(allocator, function.local_name, function);
+            }
+        }
+        return index;
     }
-    return null;
-}
 
-/// Resolve `function_id` to a function in `program`. Returns null when absent.
-pub fn lookupFunctionById(program: *const ir.Program, function_id: ir.FunctionId) ?*const ir.Function {
-    for (program.functions) |*func| {
-        if (func.id == function_id) return func;
+    pub fn deinit(self: *ProgramFunctionIndex) void {
+        self.by_id.deinit(self.allocator);
+        self.by_name.deinit(self.allocator);
+        self.by_name_or_local_name.deinit(self.allocator);
     }
-    return null;
-}
+
+    pub fn withId(self: *const ProgramFunctionIndex, function_id: ir.FunctionId) ?*const ir.Function {
+        return self.by_id.get(function_id);
+    }
+
+    /// The function with the public name `name`.
+    ///
+    /// The scan for fresh-allocator wrappers and the lookup of an owned receiver
+    /// slot go by this name only. The local name would add edges to the calls
+    /// that the scan follows.
+    pub fn named(self: *const ProgramFunctionIndex, name: []const u8) ?*const ir.Function {
+        return self.by_name.get(name);
+    }
+
+    /// The function with the public or the local name `name`. A signature is
+    /// found by either.
+    pub fn namedOrLocal(self: *const ProgramFunctionIndex, name: []const u8) ?*const ir.Function {
+        return self.by_name_or_local_name.get(name);
+    }
+};
 
 // ============================================================
 // Owned-receiver convention pair
@@ -81,10 +94,9 @@ pub fn ownedReceiverSlot(function: *const ir.Function) ?usize {
     return null;
 }
 
-/// Resolve `name` in `program`, then return its owned-receiver slot.
-pub fn ownedReceiverSlotByName(program: *const ir.Program, name: []const u8) ?usize {
-    const func = lookupFunctionByName(program, name) orelse return null;
-    return ownedReceiverSlot(func);
+/// The owned-receiver slot of the function `name`.
+pub fn ownedReceiverSlotByName(functions: *const ProgramFunctionIndex, name: []const u8) ?usize {
+    return ownedReceiverSlot(functions.named(name) orelse return null);
 }
 
 // ============================================================
@@ -109,35 +121,35 @@ pub const FRESH_ALLOCATOR_MAX_DEPTH: usize = 8;
 /// allocation, refcount = 1" contract, so the uniqueness dataflow treats their
 /// result as `definitely_unique` on every path.
 ///
-/// Recognition is TRANSITIVE when `program` is non-null: a
-/// `call_named`/`call_direct` whose target is itself a fresh-allocator wrapper
-/// counts as an allocator call (bounded by `FRESH_ALLOCATOR_MAX_DEPTH`). This
-/// is essential for benchmark patterns like
+/// Recognition is TRANSITIVE: a `call_named`/`call_direct` whose target is
+/// itself a fresh-allocator wrapper counts as an allocator call (bounded by
+/// `FRESH_ALLOCATOR_MAX_DEPTH`). This is essential for benchmark patterns like
 /// `ones(n) -> List.new_filled(n, 1.0)` where the user wraps the runtime
-/// allocator in a thin Zap helper. When `program` is null, every non-builtin
-/// call counts as "other" (no transitive recognition).
+/// allocator in a thin Zap helper. A call to a function that is not in
+/// `functions` counts as "other".
 ///
-/// Returns `error.OutOfMemory` when the temporary program index or recursion
-/// memo cannot be allocated. Infrastructure failure is never demoted to
-/// "not fresh" because that would silently change uniqueness decisions.
+/// `known` keeps the answers. They hold as long as nobody changes the convention
+/// of a result.
+///
+/// Returns `error.OutOfMemory` when the recursion memo cannot be allocated.
+/// Infrastructure failure is never demoted to "not fresh" because that would
+/// silently change uniqueness decisions.
 pub fn isFreshAllocatorWrapper(
     allocator: std.mem.Allocator,
+    functions: *const ProgramFunctionIndex,
+    known: *FreshAllocatorWrappers,
     function: *const ir.Function,
-    program: ?*const ir.Program,
 ) std.mem.Allocator.Error!bool {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    return try isFreshAllocatorWrapperWithAllocator(arena.allocator(), function, program);
+    if (known.get(function)) |fresh| return fresh;
+    var decision: FreshAllocatorWrapperDecision = .{ .allocator = allocator, .functions = functions };
+    defer decision.deinit();
+    const fresh = try decision.isFreshWithDepth(function, 0);
+    try known.put(allocator, function, fresh);
+    return fresh;
 }
 
-fn isFreshAllocatorWrapperWithAllocator(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    program: ?*const ir.Program,
-) std.mem.Allocator.Error!bool {
-    var ctx = try FreshAllocatorWrapperDecision.init(allocator, program);
-    return try ctx.isFresh(function);
-}
+/// Whether each of these functions is a fresh-allocator wrapper.
+pub const FreshAllocatorWrappers = std.AutoHashMapUnmanaged(*const ir.Function, bool);
 
 const FreshAllocatorWrapperState = enum {
     visiting,
@@ -145,63 +157,14 @@ const FreshAllocatorWrapperState = enum {
     not_fresh,
 };
 
-const ProgramFunctionIndex = struct {
-    allocator: std.mem.Allocator,
-    by_name: std.StringHashMapUnmanaged(*const ir.Function) = .empty,
-    by_id: std.AutoHashMapUnmanaged(ir.FunctionId, *const ir.Function) = .empty,
-
-    fn init(allocator: std.mem.Allocator, program: *const ir.Program) std.mem.Allocator.Error!ProgramFunctionIndex {
-        var index = ProgramFunctionIndex{ .allocator = allocator };
-        errdefer index.deinit();
-
-        for (program.functions) |*func| {
-            const name_entry = try index.by_name.getOrPut(allocator, func.name);
-            if (!name_entry.found_existing) name_entry.value_ptr.* = func;
-
-            const id_entry = try index.by_id.getOrPut(allocator, func.id);
-            if (!id_entry.found_existing) id_entry.value_ptr.* = func;
-        }
-        return index;
-    }
-
-    fn deinit(self: *ProgramFunctionIndex) void {
-        self.by_name.deinit(self.allocator);
-        self.by_id.deinit(self.allocator);
-    }
-
-    fn lookupByName(self: *const ProgramFunctionIndex, name: []const u8) ?*const ir.Function {
-        return self.by_name.get(name);
-    }
-
-    fn lookupById(self: *const ProgramFunctionIndex, function_id: ir.FunctionId) ?*const ir.Function {
-        return self.by_id.get(function_id);
-    }
-};
-
 const FreshAllocatorWrapperDecision = struct {
     allocator: std.mem.Allocator,
-    index: ?ProgramFunctionIndex,
+    functions: *const ProgramFunctionIndex,
     memo: std.AutoHashMapUnmanaged(usize, FreshAllocatorWrapperState) = .empty,
-    scan_count: ?*usize = null,
-
-    fn init(
-        allocator: std.mem.Allocator,
-        program: ?*const ir.Program,
-    ) std.mem.Allocator.Error!FreshAllocatorWrapperDecision {
-        return .{
-            .allocator = allocator,
-            .index = if (program) |p| try ProgramFunctionIndex.init(allocator, p) else null,
-        };
-    }
+    scan_count: usize = 0,
 
     fn deinit(self: *FreshAllocatorWrapperDecision) void {
-        if (self.index) |*index| index.deinit();
         self.memo.deinit(self.allocator);
-    }
-
-    fn isFresh(self: *FreshAllocatorWrapperDecision, function: *const ir.Function) std.mem.Allocator.Error!bool {
-        defer self.deinit();
-        return self.isFreshWithDepth(function, 0);
     }
 
     fn isFreshWithDepth(
@@ -232,7 +195,7 @@ const FreshAllocatorWrapperDecision = struct {
         function: *const ir.Function,
         depth: usize,
     ) std.mem.Allocator.Error!bool {
-        if (self.scan_count) |count| count.* += 1;
+        self.scan_count += 1;
 
         var allocator_count: usize = 0;
         var other_call_count: usize = 0;
@@ -248,55 +211,7 @@ const FreshAllocatorWrapperDecision = struct {
         }
         return allocator_count == 1 and other_call_count == 0;
     }
-
-    fn lookupByName(self: *const FreshAllocatorWrapperDecision, name: []const u8) ?*const ir.Function {
-        if (self.index) |*index| return index.lookupByName(name);
-        return null;
-    }
-
-    fn lookupById(self: *const FreshAllocatorWrapperDecision, function_id: ir.FunctionId) ?*const ir.Function {
-        if (self.index) |*index| return index.lookupById(function_id);
-        return null;
-    }
 };
-
-fn isFreshAllocatorWrapperWithScanCount(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    program: ?*const ir.Program,
-    scan_count: *usize,
-) std.mem.Allocator.Error!bool {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var ctx = try FreshAllocatorWrapperDecision.init(arena.allocator(), program);
-    ctx.scan_count = scan_count;
-    return try ctx.isFresh(function);
-}
-
-fn isFreshAllocatorWrapperWithDepth(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    program: ?*const ir.Program,
-    depth: usize,
-) std.mem.Allocator.Error!bool {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var ctx = try FreshAllocatorWrapperDecision.init(arena.allocator(), program);
-    defer ctx.deinit();
-    return try ctx.isFreshWithDepth(function, depth);
-}
-
-/// Resolve `name` in `program` and decide whether it is a thin
-/// fresh-allocator wrapper. Returns false when the name does not match, and
-/// `error.OutOfMemory` when recognition state cannot be allocated.
-pub fn isFreshAllocatorWrapperByName(
-    allocator: std.mem.Allocator,
-    program: *const ir.Program,
-    name: []const u8,
-) std.mem.Allocator.Error!bool {
-    const func = lookupFunctionByName(program, name) orelse return false;
-    return try isFreshAllocatorWrapper(allocator, func, program);
-}
 
 const AllocatorWrapperScan = struct {
     decision: *FreshAllocatorWrapperDecision,
@@ -389,11 +304,11 @@ fn scanAllocatorWrapperInstruction(
             }
         },
         // Transitive recognition: a call to another fresh-allocator wrapper
-        // counts as an allocator call when the program is available. Mutual
-        // recursion is rejected by the decision context's `.visiting` state
-        // instead of repeatedly rescanning.
+        // counts as an allocator call. Mutual recursion is rejected by the
+        // decision context's `.visiting` state instead of repeatedly
+        // rescanning.
         .call_named => |cn| {
-            if (ctx.decision.lookupByName(cn.name)) |target| {
+            if (ctx.decision.functions.named(cn.name)) |target| {
                 if (try ctx.decision.isFreshWithDepth(target, ctx.depth + 1)) {
                     ctx.allocator_count.* += 1;
                     return;
@@ -402,7 +317,7 @@ fn scanAllocatorWrapperInstruction(
             ctx.other_call_count.* += 1;
         },
         .call_direct => |cd| {
-            if (ctx.decision.lookupById(cd.function)) |target| {
+            if (ctx.decision.functions.withId(cd.function)) |target| {
                 if (try ctx.decision.isFreshWithDepth(target, ctx.depth + 1)) {
                     ctx.allocator_count.* += 1;
                     return;
@@ -552,7 +467,7 @@ pub fn signatureWholeReturnPreservesUniqueness(
 /// (conservative).
 pub fn conventionPairResultUnique(
     signatures: ?*const uniqueness_signature.ProgramSignatures,
-    program: *const ir.Program,
+    functions: *const ProgramFunctionIndex,
     name: []const u8,
     slot: usize,
     pre_arg_unique: []const bool,
@@ -561,7 +476,7 @@ pub fn conventionPairResultUnique(
     if (!pre_arg_unique[slot]) return false;
     // Signature resolution matches the alias too (mirrors the pre-consolidation
     // `lookupByName` both analyzers used here).
-    const function_id = (lookupFunctionByNameOrLocal(program, name) orelse return false).id;
+    const function_id = (functions.namedOrLocal(name) orelse return false).id;
     return signatureWholeReturnPreservesUniqueness(signatures, function_id, slot);
 }
 
@@ -601,20 +516,20 @@ pub fn conventionPairResultUniqueByFunction(
 ///      prove result freshness.
 ///
 /// Returns `error.OutOfMemory` if fresh-wrapper recognition cannot allocate
-/// its temporary index or memo.
+/// its memo.
 pub fn calleeContractResultUnique(
     allocator: std.mem.Allocator,
     signatures: ?*const uniqueness_signature.ProgramSignatures,
-    program: *const ir.Program,
+    functions: *const ProgramFunctionIndex,
+    known_wrappers: *FreshAllocatorWrappers,
     name: []const u8,
     pre_arg_unique: []const bool,
 ) std.mem.Allocator.Error!bool {
     if (arc_liveness.ownedMutatingBuiltinSlot(name) != null) return true;
-    if (try isFreshAllocatorWrapperByName(allocator, program, name)) return true;
-    if (ownedReceiverSlotByName(program, name)) |slot| {
-        return conventionPairResultUnique(signatures, program, name, slot, pre_arg_unique);
-    }
-    return false;
+    const function = functions.named(name) orelse return false;
+    if (try isFreshAllocatorWrapper(allocator, functions, known_wrappers, function)) return true;
+    const slot = ownedReceiverSlot(function) orelse return false;
+    return conventionPairResultUnique(signatures, functions, name, slot, pre_arg_unique);
 }
 
 /// uniqueness--03 — the receiver slot that a `try_call_named` to `name`
@@ -624,10 +539,8 @@ pub fn calleeContractResultUnique(
 /// fresh-allocator wrapper or a non-mutating call). Used by each analyzer's
 /// `try_call_named` arg-effect to clear the consumed receiver's uniqueness,
 /// matching the plain-call receiver removal.
-pub fn calleeReceiverSlotForTryCall(program: *const ir.Program, name: []const u8) ?usize {
-    if (arc_liveness.ownedMutatingBuiltinSlot(name)) |slot| return slot;
-    if (ownedReceiverSlotByName(program, name)) |slot| return slot;
-    return null;
+pub fn calleeReceiverSlotForTryCall(functions: *const ProgramFunctionIndex, name: []const u8) ?usize {
+    return arc_liveness.ownedMutatingBuiltinSlot(name) orelse ownedReceiverSlotByName(functions, name);
 }
 
 // ============================================================
@@ -729,6 +642,19 @@ fn buildProgram(arena: std.mem.Allocator, functions: []const ir.Function) !ir.Pr
     };
 }
 
+/// Whether the function at `position` is a wrapper, in a program of `functions`.
+/// Asks twice, because the second answer comes from what is known.
+fn isFreshIn(functions: []const ir.Function, position: usize) !bool {
+    const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
+    var index = try ProgramFunctionIndex.init(testing.allocator, &program);
+    defer index.deinit();
+    var known: FreshAllocatorWrappers = .empty;
+    defer known.deinit(testing.allocator);
+    const fresh = try isFreshAllocatorWrapper(testing.allocator, &index, &known, &functions[position]);
+    try testing.expectEqual(fresh, try isFreshAllocatorWrapper(testing.allocator, &index, &known, &functions[position]));
+    return fresh;
+}
+
 fn buildDeepGuardInstructionStream(
     allocator: std.mem.Allocator,
     depth: usize,
@@ -758,7 +684,7 @@ test "uniqueness_decision: fresh allocator wrapper recognizes a single builtin a
     const instrs = [_]ir.Instruction{builtinCall("List.new_empty")};
     const function = try buildWrapperCandidate(arena, 0, "new_list", &instrs);
 
-    try testing.expect(try isFreshAllocatorWrapper(testing.allocator, &function, null));
+    try testing.expect(try isFreshIn(&.{function}, 0));
 }
 
 test "uniqueness_decision: fresh allocator wrapper scans deeply nested child streams iteratively" {
@@ -770,7 +696,7 @@ test "uniqueness_decision: fresh allocator wrapper scans deeply nested child str
     const instructions = try buildDeepGuardInstructionStream(arena, depth, builtinCall("List.new_empty"));
     const function = try buildWrapperCandidate(arena, 0, "deep_new_list", instructions[0..1]);
 
-    try testing.expect(try isFreshAllocatorWrapper(testing.allocator, &function, null));
+    try testing.expect(try isFreshIn(&.{function}, 0));
 }
 
 test "uniqueness_decision: fresh allocator wrapper propagates OOM from child-stream stack growth" {
@@ -782,9 +708,10 @@ test "uniqueness_decision: fresh allocator wrapper propagates OOM from child-str
     const instructions = try buildDeepGuardInstructionStream(arena, depth, builtinCall("List.new_empty"));
 
     var failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const no_functions = ProgramFunctionIndex{ .allocator = testing.allocator };
     var decision = FreshAllocatorWrapperDecision{
         .allocator = failing_allocator.allocator(),
-        .index = null,
+        .functions = &no_functions,
     };
     defer decision.deinit();
 
@@ -811,8 +738,7 @@ test "uniqueness_decision: fresh allocator wrapper rejects non-allocator calls" 
     const instrs = [_]ir.Instruction{builtinCall("List.length")};
     const function = try buildWrapperCandidate(arena, 0, "length", &instrs);
 
-    const is_fresh = try isFreshAllocatorWrapper(testing.allocator, &function, null);
-    try testing.expect(!is_fresh);
+    try testing.expect(!try isFreshIn(&.{function}, 0));
 }
 
 test "uniqueness_decision: fresh allocator wrapper propagates OOM from recognition allocations" {
@@ -823,21 +749,18 @@ test "uniqueness_decision: fresh allocator wrapper propagates OOM from recogniti
     const instrs = [_]ir.Instruction{builtinCall("List.new_empty")};
     const function = try buildWrapperCandidate(arena, 0, "new_list", &instrs);
 
-    var memo_failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(
-        error.OutOfMemory,
-        isFreshAllocatorWrapper(memo_failing_allocator.allocator(), &function, null),
-    );
-    try testing.expect(memo_failing_allocator.has_induced_failure);
-
     const functions = [_]ir.Function{function};
     const program = try buildProgram(arena, &functions);
-    var index_failing_allocator = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(
-        error.OutOfMemory,
-        isFreshAllocatorWrapperByName(index_failing_allocator.allocator(), &program, "new_list"),
-    );
-    try testing.expect(index_failing_allocator.has_induced_failure);
+    const Recognition = struct {
+        fn run(allocator: std.mem.Allocator, of: *const ir.Program) !void {
+            var index = try ProgramFunctionIndex.init(allocator, of);
+            defer index.deinit();
+            var known: FreshAllocatorWrappers = .empty;
+            defer known.deinit(allocator);
+            try testing.expect(try isFreshAllocatorWrapper(allocator, &index, &known, index.named("new_list").?));
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Recognition.run, .{&program});
 }
 
 test "uniqueness_decision: fresh allocator wrapper recognizes public-name and direct-id transitive wrappers" {
@@ -853,10 +776,9 @@ test "uniqueness_decision: fresh allocator wrapper recognizes public-name and di
         try buildWrapperCandidate(arena, 1, "named_outer", &named_instrs),
         try buildWrapperCandidate(arena, 2, "direct_outer", &direct_instrs),
     };
-    const program = try buildProgram(arena, &functions);
 
-    try testing.expect(try isFreshAllocatorWrapper(testing.allocator, &program.functions[1], &program));
-    try testing.expect(try isFreshAllocatorWrapper(testing.allocator, &program.functions[2], &program));
+    try testing.expect(try isFreshIn(&functions, 1));
+    try testing.expect(try isFreshIn(&functions, 2));
 }
 
 test "uniqueness_decision: fresh allocator wrapper does not resolve transitive edges through local aliases" {
@@ -872,10 +794,8 @@ test "uniqueness_decision: fresh allocator wrapper does not resolve transitive e
         base,
         try buildWrapperCandidate(arena, 1, "alias_outer", &alias_instrs),
     };
-    const program = try buildProgram(arena, &functions);
 
-    const is_fresh = try isFreshAllocatorWrapper(testing.allocator, &program.functions[1], &program);
-    try testing.expect(!is_fresh);
+    try testing.expect(!try isFreshIn(&functions, 1));
 }
 
 test "uniqueness_decision: fresh allocator wrapper rejects recursive cycles without repeated rescanning" {
@@ -891,10 +811,12 @@ test "uniqueness_decision: fresh allocator wrapper rejects recursive cycles with
     };
     const program = try buildProgram(arena, &functions);
 
-    var scan_count: usize = 0;
-    const is_fresh = try isFreshAllocatorWrapperWithScanCount(testing.allocator, &program.functions[0], &program, &scan_count);
-    try testing.expect(!is_fresh);
-    try testing.expect(scan_count <= functions.len);
+    var index = try ProgramFunctionIndex.init(testing.allocator, &program);
+    defer index.deinit();
+    var decision: FreshAllocatorWrapperDecision = .{ .allocator = testing.allocator, .functions = &index };
+    defer decision.deinit();
+    try testing.expect(!try decision.isFreshWithDepth(&program.functions[0], 0));
+    try testing.expect(decision.scan_count <= functions.len);
 }
 
 test "uniqueness_decision: fresh allocator wrapper memoizes cross-linked transitive calls" {
@@ -919,10 +841,12 @@ test "uniqueness_decision: fresh allocator wrapper memoizes cross-linked transit
     };
     const program = try buildProgram(arena, &functions);
 
-    var scan_count: usize = 0;
-    const is_fresh = try isFreshAllocatorWrapperWithScanCount(testing.allocator, &program.functions[0], &program, &scan_count);
-    try testing.expect(!is_fresh);
-    try testing.expect(scan_count <= functions.len);
+    var index = try ProgramFunctionIndex.init(testing.allocator, &program);
+    defer index.deinit();
+    var decision: FreshAllocatorWrapperDecision = .{ .allocator = testing.allocator, .functions = &index };
+    defer decision.deinit();
+    try testing.expect(!try decision.isFreshWithDepth(&program.functions[0], 0));
+    try testing.expect(decision.scan_count <= functions.len);
 }
 
 test "uniqueness_decision: ownedReceiverSlot recognizes the .owned/.owned pair" {
@@ -949,6 +873,8 @@ test "uniqueness_decision: conventionPairResultUnique gates on receiver uniquene
     const functions = try arena.alloc(ir.Function, 1);
     functions[0] = callee;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
+    var index = try ProgramFunctionIndex.init(testing.allocator, &program);
+    defer index.deinit();
 
     var signatures = uniqueness_signature.ProgramSignatures.init(testing.allocator);
     defer signatures.deinit(testing.allocator);
@@ -961,14 +887,14 @@ test "uniqueness_decision: conventionPairResultUnique gates on receiver uniquene
     });
 
     // Receiver unique + whole-return PU → unique.
-    try testing.expect(conventionPairResultUnique(&signatures, &program, "accum", 0, &[_]bool{true}));
+    try testing.expect(conventionPairResultUnique(&signatures, &index, "accum", 0, &[_]bool{true}));
     // Receiver shared + whole-return PU → NOT unique (alias hazard).
-    try testing.expect(!conventionPairResultUnique(&signatures, &program, "accum", 0, &[_]bool{false}));
+    try testing.expect(!conventionPairResultUnique(&signatures, &index, "accum", 0, &[_]bool{false}));
 
     // No signature → conservative NOT unique even with a unique receiver.
     var empty_sigs = uniqueness_signature.ProgramSignatures.init(testing.allocator);
     defer empty_sigs.deinit(testing.allocator);
-    try testing.expect(!conventionPairResultUnique(&empty_sigs, &program, "accum", 0, &[_]bool{true}));
+    try testing.expect(!conventionPairResultUnique(&empty_sigs, &index, "accum", 0, &[_]bool{true}));
 }
 
 test "uniqueness_decision: calleeContractResultUnique routes owned-mutating builtins, wrappers, and the convention pair" {
@@ -980,6 +906,8 @@ test "uniqueness_decision: calleeContractResultUnique routes owned-mutating buil
     const functions = try arena.alloc(ir.Function, 1);
     functions[0] = callee;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
+    var index = try ProgramFunctionIndex.init(testing.allocator, &program);
+    defer index.deinit();
 
     var signatures = uniqueness_signature.ProgramSignatures.init(testing.allocator);
     defer signatures.deinit(testing.allocator);
@@ -991,17 +919,20 @@ test "uniqueness_decision: calleeContractResultUnique routes owned-mutating buil
         .return_components = &.{},
     });
 
+    var known: FreshAllocatorWrappers = .empty;
+    defer known.deinit(testing.allocator);
+
     // Convention-pair callee: gated by receiver uniqueness.
-    try testing.expect(try calleeContractResultUnique(testing.allocator, &signatures, &program, "accum", &[_]bool{true}));
-    const shared_receiver_unique = try calleeContractResultUnique(testing.allocator, &signatures, &program, "accum", &[_]bool{false});
+    try testing.expect(try calleeContractResultUnique(testing.allocator, &signatures, &index, &known, "accum", &[_]bool{true}));
+    const shared_receiver_unique = try calleeContractResultUnique(testing.allocator, &signatures, &index, &known, "accum", &[_]bool{false});
     try testing.expect(!shared_receiver_unique);
 
     // Owned-mutating builtin: unconditionally fresh (receiver uniqueness
     // irrelevant). "Map.put" is the canonical owned-mutating builtin.
-    try testing.expect(try calleeContractResultUnique(testing.allocator, &signatures, &program, "Map.put", &[_]bool{false}));
+    try testing.expect(try calleeContractResultUnique(testing.allocator, &signatures, &index, &known, "Map.put", &[_]bool{false}));
 
     // Receiver slot for an owned-mutating builtin try_call is the builtin's
     // owned slot; for the convention-pair callee it is slot 0.
-    try testing.expectEqual(arc_liveness.ownedMutatingBuiltinSlot("Map.put"), calleeReceiverSlotForTryCall(&program, "Map.put"));
-    try testing.expectEqual(@as(?usize, 0), calleeReceiverSlotForTryCall(&program, "accum"));
+    try testing.expectEqual(arc_liveness.ownedMutatingBuiltinSlot("Map.put"), calleeReceiverSlotForTryCall(&index, "Map.put"));
+    try testing.expectEqual(@as(?usize, 0), calleeReceiverSlotForTryCall(&index, "accum"));
 }
