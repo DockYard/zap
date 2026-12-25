@@ -4,6 +4,7 @@ const ast = @import("ast.zig");
 const types_mod = @import("types.zig");
 const hir_mod = @import("hir.zig");
 const scope_mod = @import("scope.zig");
+const arc_liveness = @import("arc_liveness.zig");
 
 // ============================================================
 // Zig-shaped IR (spec §19)
@@ -19863,8 +19864,15 @@ pub const IrBuilder = struct {
                         // The ZIR backend also consumes this metadata for
                         // constructor-style generic runtime calls such as
                         // `List.new_empty(capacity)`, where there is no receiver
-                        // argument to recover `List(T)` from.
-                        const call_result_type = try typeIdToZigTypeWithStore(tracked_hir_type, self.type_store);
+                        // argument to recover `List(T)` from. If the expression
+                        // has none, a call that changes a list or a map makes
+                        // one of the same type.
+                        const result_hir_type = try self.usableContextType(tracked_hir_type) orelse of_receiver: {
+                            const receiver = arc_liveness.ownedMutatingBuiltinSlot(name) orelse break :of_receiver tracked_hir_type;
+                            break :of_receiver self.local_hir_types.get(lowered_args[receiver]) orelse tracked_hir_type;
+                        };
+                        try self.local_hir_types.put(dest, result_hir_type);
+                        const call_result_type = try typeIdToZigTypeWithStore(result_hir_type, self.type_store);
                         try self.current_instrs.append(self.allocator, .{
                             .call_builtin = .{
                                 .dest = dest,
@@ -25408,7 +25416,6 @@ test "Phase E.5 Gap 5: arc_managed_locals registers map_init / list_init / call 
 
     // Now run arc_liveness and assert the call dest is in
     // arc_managed_locals.
-    const arc_liveness = @import("arc_liveness.zig");
     var ownership = try arc_liveness.computeArcOwnership(
         std.testing.allocator,
         func,
