@@ -7414,6 +7414,22 @@ test "memory: a program gives back what each of its rounds makes" {
         \\    walk_over([seed, 2, 3])
         \\  }
         \\
+        \\  fn twice(callback :: fn([i64]) -> i64) -> i64 {
+        \\    callback([1]) + callback([1, 2])
+        \\  }
+        \\
+        \\  fn measure_over(captured :: [i64]) -> i64 {
+        \\    fn measure(items :: [i64]) -> i64 {
+        \\      if List.length(items) > 2 { List.length(items) } else { measure(captured) }
+        \\    }
+        \\
+        \\    twice(measure)
+        \\  }
+        \\
+        \\  fn local_function_as_a_value(seed :: i64) -> i64 {
+        \\    measure_over([seed, 2, 3])
+        \\  }
+        \\
         \\  fn made_in_an_arm(seed :: i64) -> i64 {
         \\    if seed == 0 {
         \\      0
@@ -7505,6 +7521,7 @@ test "memory: a program gives back what each of its rounds makes" {
         \\      "traded_places" -> traded_places(seed)
         \\      "local_function" -> local_function(seed)
         \\      "local_function_passes_on" -> local_function_passes_on(seed)
+        \\      "local_function_as_a_value" -> local_function_as_a_value(seed)
         \\      "made_in_an_arm" -> made_in_an_arm(seed)
         \\      "in_a_tuple" -> in_a_tuple(seed)
         \\      "in_a_struct" -> in_a_struct(seed)
@@ -7536,11 +7553,11 @@ test "memory: a program gives back what each of its rounds makes" {
         \\}
     ;
     const forms = [_][]const u8{
-        "started_with_a_name",      "traded_places",                "local_function",
-        "local_function_passes_on", "made_in_an_arm",               "in_a_tuple",
-        "in_a_struct",              "in_an_option",                 "beside_nil",
-        "from_a_closure",           "protocol_value_out_of_an_arm", "protocol_value_out_of_a_struct",
-        "closure_out_of_an_arm",
+        "started_with_a_name",            "traded_places",             "local_function",
+        "local_function_passes_on",       "local_function_as_a_value", "made_in_an_arm",
+        "in_a_tuple",                     "in_a_struct",               "in_an_option",
+        "beside_nil",                     "from_a_closure",            "protocol_value_out_of_an_arm",
+        "protocol_value_out_of_a_struct", "closure_out_of_an_arm",
     };
     const Memory = struct {
         fn expectConstant(_: std.mem.Allocator, binary: []const u8, manager: []const u8) anyerror!void {

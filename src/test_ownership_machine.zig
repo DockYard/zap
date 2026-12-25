@@ -2363,12 +2363,27 @@ test "ownership machine: a slot of a loop belongs to whoever can give its value 
         \\    %Slots{count: count}
         \\  }
         \\
+        \\  pub fn twice(callback :: fn([i64]) -> i64) -> i64 {
+        \\    callback([1]) + callback([1, 2])
+        \\  }
+        \\
+        \\  pub fn over(captured :: [i64]) -> i64 {
+        \\    fn measure(items :: [i64]) -> i64 {
+        \\      case L.length(items) {
+        \\        3 -> 3
+        \\        _ -> measure(captured)
+        \\      }
+        \\    }
+        \\
+        \\    Slots.twice(measure)
+        \\  }
+        \\
         \\  pub fn run(seed :: i64) -> i64 {
         \\    first = [seed]
         \\    second = [seed, 2]
         \\    sum = Slots.passed_on(first, 2) + Slots.filled(first, second, 2) + Slots.declared(first, 2)
         \\    more = Growing.grown(Slots.boxed(3), first)
-        \\    sum + L.length(more) + L.length(first) + L.length(second)
+        \\    sum + L.length(more) + L.length(first) + L.length(second) + Slots.over([seed, 2, 3])
         \\  }
         \\}
         \\
@@ -2393,8 +2408,12 @@ test "ownership machine: a slot of a loop belongs to whoever can give its value 
         // These callers cannot hand anything over.
         .{ .function = "Slots__declared__2", .conventions = &.{ .adopted, .trivial } },
         .{ .function = "Slots__grown__2", .conventions = &.{ .trivial, .adopted } },
+        // The closure has what it captured as long as somebody can call it.
+        .{ .function = "Slots__measure__local", .conventions = &.{.borrowed} },
     }) |expected| {
-        const function = machine.functionByName(expected.function) orelse return error.MissingFunction;
+        const function = for (compiled.functions) |*function| {
+            if (std.mem.startsWith(u8, function.name, expected.function)) break function;
+        } else return error.MissingFunction;
         try std.testing.expectEqualSlices(ir.ParamConvention, expected.conventions, function.param_conventions);
         // A tail call of the backend has no place for the first reference.
         if (std.mem.indexOfScalar(ir.ParamConvention, expected.conventions, .adopted) != null) try std.testing.expect(function.loopify);
@@ -2403,7 +2422,7 @@ test "ownership machine: a slot of a loop belongs to whoever can give its value 
         std.debug.print("{s}\n", .{machine.fault});
         return err;
     };
-    try std.testing.expectEqual(1 + 5 + 3 + 4 + 1 + 2, sum.int);
+    try std.testing.expectEqual(1 + 5 + 3 + 4 + 1 + 2 + 6, sum.int);
 }
 
 test "ownership machine: programs that went wrong once" {

@@ -4454,6 +4454,36 @@ test "arc_liveness: identity function returns its borrowed parameter (Phase E.5 
     try std.testing.expectEqual(@as(u32, 0), ownership.consume_share_sites.count());
 }
 
+test "arc_liveness: a closure returns a value that it captured with a new reference" {
+    // The environment of the closure keeps the reference that it has.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn given(h :: Handle) -> Handle {
+        \\    give = fn(_times :: i64) -> Handle { h }
+        \\    give(1)
+        \\  }
+        \\}
+    ;
+    var suite = try TestSuite.init(std.testing.allocator, source);
+    defer suite.deinit();
+
+    const closure = for (suite.ir_program.functions) |*function| {
+        if (function.captures.len == 1) break function;
+    } else return error.MissingFunction;
+    var ownership = try computeArcOwnership(
+        std.testing.allocator,
+        closure,
+        suite.typeStore(),
+        defaultArcManagedTypeId,
+    );
+    defer ownership.deinit(std.testing.allocator);
+
+    try std.testing.expect(ownership.arc_managed_locals.count() > 0);
+    try std.testing.expectEqual(@as(u32, 0), ownership.return_source_locals.count());
+}
+
 test "arc_liveness: branching case last-uses param in both arms" {
     const source =
         \\pub struct Test {
