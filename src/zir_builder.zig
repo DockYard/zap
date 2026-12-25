@@ -6765,9 +6765,7 @@ pub const ZirDriver = struct {
         try self.emitInstructionAlone(instr);
         const result: ir.LocalId = switch (instr) {
             .index_get => |read| read.dest,
-            // A struct lends its box. Who takes it over gets a copy
-            // (`IrBuilder.cloneConsumedBoxFieldExtraction`).
-            .field_get => |read| if (self.fieldType(read) == .protocol_box) return else read.dest,
+            .field_get => |read| read.dest,
             .variant_payload_get => |read| read.dest,
             .optional_unwrap => |read| read.dest,
             .list_get => |read| read.dest,

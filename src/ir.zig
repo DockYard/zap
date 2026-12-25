@@ -3876,11 +3876,8 @@ fn isArcManagedInside(
         // devirtualized parametric protocol (`Enumerable(element)`) keeps
         // its `protocol_constraint` PARAM type but never materialises a
         // box, and classifying it ARC-managed trips the V11 verifier on
-        // `Enum.sum`'s share_value. A BOXED parametric existential
-        // (`Callable`) is instead classified owning at the box-dest LOCAL
-        // via its `.protocol_box` ZigType (see `isArcManagedBoxLocal` /
-        // the box-dest stamping in `maybeBoxAsProtocol`), not via this
-        // type-level predicate.
+        // `Enum.sum`'s share_value. Whether a local holds a box is told by
+        // its Zig type (`IrBuilder.isArcManagedLocal`).
         .protocol_constraint => |pc| pc.type_params.len == 0,
         // A recursive struct (a tree) keeps its children in counted cells.
         .struct_type => |struct_type| structTypeUsesRecursiveBoxing(type_store, type_id) or for (struct_type.fields) |field| {
@@ -3930,12 +3927,11 @@ fn isArcManagedPart(
     // Enumerable-devirtualization contract keys boxed-vs-devirtualized at
     // the construction-site LOCAL.
     //
-    // This must NOT be gated on the type arguments being concrete
-    // (`protocolConstraintIsConcreteParametric`): Zap monomorphizes a
-    // generic struct's BODY by use-site substitution rather than by cloning
-    // the struct DECLARATION, so a parametric adapter keeps its declared
-    // field type mentioning the formal `type_var` even for a fully concrete
-    // instantiation. Requiring concreteness here misclassified every such
+    // This must NOT be gated on the type arguments being concrete: Zap
+    // monomorphizes a generic struct's BODY by use-site substitution rather
+    // than by cloning the struct DECLARATION, so a parametric adapter keeps
+    // its declared field type mentioning the formal `type_var` even for a
+    // fully concrete instantiation. Requiring concreteness here misclassified every such
     // instantiation `.trivial`, its param never dropped, and the boxed field
     // LEAKED (invisible under ARC; a `leak summary:` under `Memory.Tracking`)
     // — while the structurally-identical concrete struct was clean.
@@ -3956,32 +3952,6 @@ fn isArcManagedPart(
 /// so its owning `ProtocolBox` must be deep-released by the enclosing
 /// aggregate's drop. Keyed precisely on the `Callable` protocol name so it
 /// never matches the devirtualized `Enumerable` param.
-/// True when the `:zig.` runtime container-builder primitive `name` STORES the
-/// argument at `slot` DIRECTLY into the freshly-built cell — i.e. the slot is a
-/// consuming ELEMENT position (not a borrow). The canonical case is
-/// `:zig.List.cons(value, list)`'s head (slot 0): cons writes `value` into the
-/// new cons cell verbatim, with no `ownElement` clone. The element-encoded
-/// forms (`List:<T>.cons`, `ListNested:<T>.cons`) share the primitive. Slot 1
-/// (the tail list) is excluded here — it is not an element position and a tail
-/// is never a boxed `Callable` value anyway.
-///
-/// Used by the `.builtin` call lowering to clone-on-share a boxed `Callable`
-/// element into an independent owner the cell consumes (the INSERT counterpart
-/// of `List.get`/`reverse`/`next` `ownElement` clone-on-extract). This is the
-/// runtime primitive's ABI, recognised exactly as the same `.builtin` arm
-/// already recognises `List.`/`Map.` method names for type-specialised
-/// encoding — NOT a Zap user-function name.
-fn builtinConsumesElementAtSlot(name: []const u8, slot: usize) bool {
-    if (slot != 0) return false;
-    const dot_index = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
-    const method = name[dot_index + 1 ..];
-    const prefix = name[0..dot_index];
-    if (!std.mem.eql(u8, method, "cons")) return false;
-    return std.mem.eql(u8, prefix, "List") or
-        std.mem.startsWith(u8, prefix, "List:") or
-        std.mem.startsWith(u8, prefix, "ListNested:");
-}
-
 pub fn protocolConstraintIsBoxedCallable(
     type_store: *const types_mod.TypeStore,
     type_id: types_mod.TypeId,
@@ -4004,10 +3974,9 @@ pub fn protocolConstraintIsBoxedCallable(
 /// keys boxed-vs-devirtualized at a construction-site LOCAL, never at a field),
 /// so its owning box must be deep-released by the enclosing struct's drop.
 ///
-/// This deliberately does NOT require concrete type arguments, unlike
-/// `protocolConstraintIsConcreteParametric`. Zap monomorphizes a generic
-/// struct's BODY by use-site substitution rather than by cloning the struct
-/// DECLARATION, so a parametric adapter
+/// This deliberately does NOT require concrete type arguments. Zap
+/// monomorphizes a generic struct's BODY by use-site substitution rather than
+/// by cloning the struct DECLARATION, so a parametric adapter
 /// (`struct Transform(element) { source :: Enumerable(element) }`) keeps its
 /// declared field type mentioning the formal `type_var` even for a fully
 /// concrete instantiation (`Transform(i64)`). The declared field type is what
@@ -4025,77 +3994,6 @@ pub fn protocolConstraintIsParametricBoxedField(
     const typ = type_store.getType(type_id);
     if (typ != .protocol_constraint) return false;
     return typ.protocol_constraint.type_params.len > 0;
-}
-
-/// True when `type_id` is a PARAMETRIC protocol constraint whose type
-/// arguments are all concrete (no free type variables) — the shape of a
-/// genuinely-boxed parametric existential after monomorphization
-/// (`Enumerable(i64)`, `Callable({i64}, i64)`). A constraint still
-/// carrying type variables belongs to a generic body (skipped by IR
-/// emission) or a devirtualized position and never materializes a box.
-pub fn protocolConstraintIsConcreteParametric(
-    type_store: *const types_mod.TypeStore,
-    type_id: types_mod.TypeId,
-) bool {
-    if (type_id >= type_store.types.items.len) return false;
-    const typ = type_store.getType(type_id);
-    if (typ != .protocol_constraint) return false;
-    if (typ.protocol_constraint.type_params.len == 0) return false;
-    for (typ.protocol_constraint.type_params) |arg_type_id| {
-        if (typeIdContainsTypeVar(type_store, arg_type_id, 0)) return false;
-    }
-    return true;
-}
-
-/// Depth-guarded structural scan for a free type variable anywhere in a
-/// type graph. The `depth > types.items.len` cutoff terminates on any
-/// self-referential graph without a visited set (same rationale as
-/// `isArcManagedTypeIdDepth`).
-fn typeIdContainsTypeVar(
-    type_store: *const types_mod.TypeStore,
-    type_id: types_mod.TypeId,
-    depth: usize,
-) bool {
-    if (type_id >= type_store.types.items.len) return false;
-    if (depth > type_store.types.items.len) return false;
-    return switch (type_store.getType(type_id)) {
-        .type_var => true,
-        .list => |list_type| typeIdContainsTypeVar(type_store, list_type.element, depth + 1),
-        .map => |map_type| typeIdContainsTypeVar(type_store, map_type.key, depth + 1) or
-            typeIdContainsTypeVar(type_store, map_type.value, depth + 1),
-        .tuple => |tuple_type| blk: {
-            for (tuple_type.elements) |element| {
-                if (typeIdContainsTypeVar(type_store, element, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        .function => |fn_type| blk: {
-            for (fn_type.params) |param| {
-                if (typeIdContainsTypeVar(type_store, param, depth + 1)) break :blk true;
-            }
-            break :blk typeIdContainsTypeVar(type_store, fn_type.return_type, depth + 1);
-        },
-        .applied => |applied_type| blk: {
-            if (typeIdContainsTypeVar(type_store, applied_type.base, depth + 1)) break :blk true;
-            for (applied_type.args) |arg| {
-                if (typeIdContainsTypeVar(type_store, arg, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        .protocol_constraint => |constraint| blk: {
-            for (constraint.type_params) |arg| {
-                if (typeIdContainsTypeVar(type_store, arg, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        .union_type => |union_type| blk: {
-            for (union_type.members) |member| {
-                if (typeIdContainsTypeVar(type_store, member, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        else => false,
-    };
 }
 
 fn structTypeUsesRecursiveBoxing(type_store: *const types_mod.TypeStore, type_id: types_mod.TypeId) bool {
@@ -6067,36 +5965,6 @@ pub const IrBuilder = struct {
     /// `noteMaterializedClosureLocal`, propagated source→dest through
     /// `emitLocalGet`. Cleared per function group like `known_local_types`.
     materialized_closure_locals: std.AutoHashMapUnmanaged(LocalId, void),
-    /// FCC Phase 2 — IR locals that hold a GENUINELY-BOXED protocol
-    /// existential whose CURRENT ZigType is `.protocol_box`: the dest of a
-    /// `box_as_protocol` (or an alias of one), OR a call-result local whose
-    /// callee returns an owned box. These OWN a heap-allocated typed inner
-    /// (the closure environment) and need a scope-exit `.protocol_box_drop`.
-    ///
-    /// This is the PRECISE, builder-local, V11-safe ownership discriminator
-    /// for boxed parametric existentials (`Callable` closures):
-    ///   * It only ever contains locals produced by an actual
-    ///     `box_as_protocol` (construction site) or a call to a
-    ///     box-returning callee — never a DEVIRTUALIZED parametric-protocol
-    ///     local (`Enumerable(element)` iteration state in
-    ///     `Enum.count_total_next`), which is produced by `make_closure` /
-    ///     `index_get` / `param_get`, carries a non-box ZigType where it is
-    ///     not boxed, and is NEVER a `box_as_protocol` dest. Keying ownership
-    ///     here (not on the parametric `protocol_constraint` HIR type, which
-    ///     a devirtualized `Enumerable` shares, nor on a whole-program
-    ///     "boxed families" set, which is inconsistent across the
-    ///     stdlib/user per-struct build split) is what keeps ARC verifier
-    ///     V11 from firing on `Enum.*`.
-    ///   * Membership is gated by `localZigTypeIsBox` at every consult so a
-    ///     closure that was boxed then DEVIRTUALIZED by #201/Gap-E to a bare
-    ///     `.function` pointer is excluded (`retainAny` rejects a `fn()`).
-    ///
-    /// Populated by `maybeBoxAsProtocol` (box dest) and the call lowering
-    /// (call-result of a box-returning callee), propagated source→dest
-    /// through `emitLocalGet` / the `local_set` alias path (like
-    /// `materialized_closure_locals`). Read by `isArcManagedLocal`. Cleared
-    /// per function group.
-    boxed_existential_locals: std.AutoHashMapUnmanaged(LocalId, void),
     /// Parametric-protocol instantiation names whose vtable families THIS
     /// build emits — 3.7.c concrete-impl instantiations
     /// (`Callable_Tuple_i64_i64`, `Enumerable_i64` from `impl
@@ -6263,7 +6131,7 @@ pub const IrBuilder = struct {
     /// to its mangled per-instantiation name.
     applied_id_to_spec: std.AutoHashMap(types_mod.TypeId, usize) = undefined,
     /// Maps a per-instantiation mangled name (`Box_i64`) to its index
-    /// in `applied_specializations`. Used by `lookupStructFieldHirTypeByName`
+    /// in `applied_specializations`. Used by `lookupStructFieldHirType`
     /// and `fieldZigTypeAndStorage` to recover the substituted field
     /// type list when the IR's field-receiver tracker hands them the
     /// post-monomorphization nominal name rather than the parametric
@@ -6481,7 +6349,6 @@ pub const IrBuilder = struct {
             .known_local_types = std.AutoHashMap(LocalId, ZigType).init(allocator),
             .local_hir_types = std.AutoHashMap(LocalId, hir_mod.TypeId).init(allocator),
             .materialized_closure_locals = .empty,
-            .boxed_existential_locals = .empty,
             .owned_transfer_locals = .empty,
             .param_backed_locals = std.AutoHashMap(LocalId, void).init(allocator),
             .borrowed_locals = std.AutoHashMap(LocalId, void).init(allocator),
@@ -6508,7 +6375,6 @@ pub const IrBuilder = struct {
         self.known_local_types.deinit();
         self.local_hir_types.deinit();
         self.materialized_closure_locals.deinit(self.allocator);
-        self.boxed_existential_locals.deinit(self.allocator);
         self.owned_transfer_locals.deinit(self.allocator);
         self.param_backed_locals.deinit();
         self.borrowed_locals.deinit();
@@ -7004,26 +6870,6 @@ pub const IrBuilder = struct {
         if (zig_type != .any and zig_type != .void) {
             try self.known_local_types.put(dest, zig_type);
         }
-        try self.ownReturnedBox(dest, zig_type);
-    }
-
-    /// FCC Phase 2 — a call whose result ZigType is `.protocol_box`
-    /// returns an OWNED boxed existential (the callee transfers the box;
-    /// a function returning `fn(i64) -> i64` lowers it to
-    /// `.protocol_box(Callable_…)` and its result convention is owned).
-    /// Mark the result local as a boxed owner so the caller's binding
-    /// (`add5 = Maker.make_adder(5)`) gets a scope-exit
-    /// `.protocol_box_drop`. This is the cross-function counterpart of the
-    /// `box_as_protocol` construction-site mark — precise (only
-    /// `.protocol_box`-typed call results, never a devirtualized
-    /// `.function` closure result nor a devirtualized `Enumerable`, which
-    /// `Enum.*` never RETURNS as a box) and builder-local (no
-    /// whole-program "boxed families" set, which is inconsistent across
-    /// the stdlib/user per-struct build split and tripped V11). Bare
-    /// protocol existentials (`-> Error`) are already owned via the
-    /// type-level predicate; marking them here is redundant but harmless.
-    fn ownReturnedBox(self: *IrBuilder, dest: LocalId, result_type: ZigType) !void {
-        if (result_type == .protocol_box) try self.boxed_existential_locals.put(self.allocator, dest, {});
     }
 
     /// True when a `==`/`!=` operand cannot safely use Zig's own `==`, so the
@@ -8188,19 +8034,9 @@ pub const IrBuilder = struct {
         };
         const lowered_arg = switch (facts.mode) {
             .move => blk: {
-                // Partial-move fix: a concrete-parametric protocol
-                // box extracted from a struct field and CONSUMED
-                // here is an unretained borrow of the parent's
-                // field. Route it through the manager-adaptive
-                // clone-on-share so the consume owns its own inner
-                // and does not steal the reference the parent's
-                // scope-exit whole-struct drop re-releases (the
-                // boxed-existential-field double-free). A no-op for
-                // every non-box / non-field-extracted `.move` arg.
-                const consume_local = if (facts.expr) |arg_expr| try self.cloneConsumedBoxFieldExtraction(arg_local, arg_expr) else arg_local;
-                if (arg_autoboxes) break :blk consume_local;
+                if (arg_autoboxes) break :blk arg_local;
                 const should_move_arc = blk_move: {
-                    if (self.owned_transfer_locals.contains(consume_local)) {
+                    if (self.owned_transfer_locals.contains(arg_local)) {
                         break :blk_move true;
                     }
                     const target_ownership_type = self.callTargetExpectedType(target, arity, arg_index) orelse facts.expected_type;
@@ -8222,13 +8058,13 @@ pub const IrBuilder = struct {
                     {
                         break :blk_move true;
                     }
-                    break :blk_move self.isArcManagedLocal(consume_local);
+                    break :blk_move self.isArcManagedLocal(arg_local);
                 };
-                if (!should_move_arc) break :blk consume_local;
+                if (!should_move_arc) break :blk arg_local;
                 const moved_local = self.next_local;
                 self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{ .move_value = .{ .dest = moved_local, .source = consume_local } });
-                try self.recordMoveValueMetadata(moved_local, consume_local);
+                try self.current_instrs.append(self.allocator, .{ .move_value = .{ .dest = moved_local, .source = arg_local } });
+                try self.recordMoveValueMetadata(moved_local, arg_local);
                 break :blk moved_local;
             },
             .share => blk: {
@@ -8589,7 +8425,6 @@ pub const IrBuilder = struct {
         self.known_local_types.clearRetainingCapacity();
         self.local_hir_types.clearRetainingCapacity();
         self.materialized_closure_locals.clearRetainingCapacity();
-        self.boxed_existential_locals.clearRetainingCapacity();
         self.owned_transfer_locals.clearRetainingCapacity();
         self.param_backed_locals.clearRetainingCapacity();
         self.borrowed_locals.clearRetainingCapacity();
@@ -8811,8 +8646,8 @@ pub const IrBuilder = struct {
     /// `buildFunctionGroup` (→ `buildTypedClauseEntrypoint` / the inline-group
     /// path) resets every per-function map at its start
     /// (`clearRetainingCapacity` on `known_local_types`, `local_hir_types`,
-    /// `materialized_closure_locals`, `boxed_existential_locals`,
-    /// `owned_transfer_locals`, `param_backed_locals`,
+    /// `materialized_closure_locals`, `owned_transfer_locals`,
+    /// `param_backed_locals`,
     /// `borrowed_locals`, `term_tuple_locals`, and resets the
     /// `current_param_*` lists). Those maps drive `computeLocalOwnership` /
     /// `snapshotProtocolBoxLocals` — which run at the ENCLOSING function's
@@ -8820,7 +8655,7 @@ pub const IrBuilder = struct {
     /// `Enum.map` callback) WIPES the enclosing function's tracking state, so
     /// a boxed-`Callable` local bound BEFORE the nested closure (`f =
     /// make_adder(5)` followed by `Enum.map([..], fn(x){..})`) loses its
-    /// `boxed_existential_locals` membership and is mis-classified `.trivial`:
+    /// type and is mis-classified `.trivial`:
     /// no scope-exit `.protocol_box_drop` (a leak under `Memory.Tracking`) and
     /// a borrow (not a retain) at its dispatch site. Save/restore the FULL set
     /// so ownership analysis is independent of where the nested closure
@@ -8849,7 +8684,6 @@ pub const IrBuilder = struct {
         const saved_known_local_types = self.known_local_types;
         const saved_local_hir_types = self.local_hir_types;
         const saved_materialized_closure_locals = self.materialized_closure_locals;
-        const saved_boxed_existential_locals = self.boxed_existential_locals;
         const saved_owned_transfer_locals = self.owned_transfer_locals;
         const saved_param_backed_locals = self.param_backed_locals;
         const saved_borrowed_locals = self.borrowed_locals;
@@ -8863,7 +8697,6 @@ pub const IrBuilder = struct {
         self.known_local_types = std.AutoHashMap(LocalId, ZigType).init(self.allocator);
         self.local_hir_types = std.AutoHashMap(LocalId, hir_mod.TypeId).init(self.allocator);
         self.materialized_closure_locals = .empty;
-        self.boxed_existential_locals = .empty;
         self.owned_transfer_locals = .empty;
         self.param_backed_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
         self.borrowed_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
@@ -8880,8 +8713,6 @@ pub const IrBuilder = struct {
             self.local_hir_types = saved_local_hir_types;
             self.materialized_closure_locals.deinit(self.allocator);
             self.materialized_closure_locals = saved_materialized_closure_locals;
-            self.boxed_existential_locals.deinit(self.allocator);
-            self.boxed_existential_locals = saved_boxed_existential_locals;
             self.owned_transfer_locals.deinit(self.allocator);
             self.owned_transfer_locals = saved_owned_transfer_locals;
             self.param_backed_locals.deinit();
@@ -8949,7 +8780,6 @@ pub const IrBuilder = struct {
         self.known_local_types.clearRetainingCapacity();
         self.local_hir_types.clearRetainingCapacity();
         self.materialized_closure_locals.clearRetainingCapacity();
-        self.boxed_existential_locals.clearRetainingCapacity();
         self.owned_transfer_locals.clearRetainingCapacity();
         self.param_backed_locals.clearRetainingCapacity();
         self.borrowed_locals.clearRetainingCapacity();
@@ -9216,8 +9046,7 @@ pub const IrBuilder = struct {
             self.known_local_types.clearRetainingCapacity();
             self.local_hir_types.clearRetainingCapacity();
             self.materialized_closure_locals.clearRetainingCapacity();
-            self.boxed_existential_locals.clearRetainingCapacity();
-                self.owned_transfer_locals.clearRetainingCapacity();
+            self.owned_transfer_locals.clearRetainingCapacity();
             self.param_backed_locals.clearRetainingCapacity();
             self.borrowed_locals.clearRetainingCapacity();
             self.term_tuple_locals.clearRetainingCapacity();
@@ -13095,33 +12924,7 @@ pub const IrBuilder = struct {
             // resolves the nominal type and can attach storage info.
             const struct_name = self.interner.get(binding.struct_type);
             try self.known_local_types.put(struct_local, .{ .struct_ref = struct_name });
-            const field_name = self.interner.get(binding.field_name);
-            const info = try self.fieldZigTypeAndStorage(struct_name, field_name);
-            // Plumb the field's HIR type onto the destructured local so
-            // `emitArcRetainOnAggregateExtract` can detect an ARC-managed
-            // extraction. Mirrors the equivalent plumbing for tuple
-            // bindings.
-            if (self.lookupStructFieldHirType(binding.struct_type, binding.field_name)) |field_hir_type| {
-                try self.local_hir_types.put(binding.local_index, field_hir_type);
-            }
-            try self.current_instrs.append(self.allocator, .{
-                .field_get = .{
-                    .dest = binding.local_index,
-                    .object = struct_local,
-                    .field = field_name,
-                    .struct_type = struct_name,
-                },
-            });
-            // Retain the extracted ARC value: a plain struct's
-            // `field_get` lowers to `field_val`, which never bumps the
-            // cell's refcount. Without this retain, multiple struct
-            // destructures of distinct parents that share the same
-            // underlying ARC pointer would each fire a scope-exit
-            // release against a single +1.
-            try self.emitArcRetainOnAggregateExtract(binding.local_index);
-            if (info) |i| {
-                try self.known_local_types.put(binding.local_index, i.type_expr);
-            }
+            try self.takeOutStructField(binding.local_index, struct_local, struct_name, self.interner.get(binding.field_name));
         }
     }
 
@@ -15237,48 +15040,7 @@ pub const IrBuilder = struct {
                 for (es.fields) |fe| {
                     const field_local = self.next_local;
                     self.next_local += 1;
-                    const field_name = self.interner.get(fe.field_name);
-                    const field_info = if (struct_type) |sname|
-                        try self.fieldZigTypeAndStorage(sname, field_name)
-                    else
-                        null;
-                    // Plumb the field's HIR type onto the destructured
-                    // local so the matching `emitArcRetainOnAggregateExtract`
-                    // call below can detect ARC-managed extractions
-                    // (boxed-recursive struct types like `Tree | nil`
-                    // included). Without this, the field-extracted
-                    // local has no recorded HIR type,
-                    // `isArcManagedLocal` returns its conservative-
-                    // false default, and no `.retain` IR is emitted —
-                    // leaving the runtime's `retainAnyOpt` (formerly
-                    // emitted from the ZIR backend) without a matching
-                    // IR-level release. This is the binarytrees-class
-                    // leak: ~610M tree nodes never freed because the
-                    // field-extracted child locals never reached
-                    // `arc_managed_locals` and never got a scope-exit
-                    // `.release`.
-                    if (struct_type) |sname| {
-                        if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                            try self.local_hir_types.put(field_local, field_hir_type);
-                        }
-                    }
-                    try self.current_instrs.append(self.allocator, .{
-                        .field_get = .{
-                            .dest = field_local,
-                            .object = scrutinee_local,
-                            .field = field_name,
-                            .struct_type = struct_type,
-                        },
-                    });
-                    // Retain the extracted ARC value at the IR level.
-                    // The matching `.release` is inserted by
-                    // `arc_drop_insertion` once the field-extracted
-                    // local enters `arc_managed_locals` (via the
-                    // `local_hir_types` plumbing above).
-                    try self.emitArcRetainOnAggregateExtract(field_local);
-                    if (field_info) |i| {
-                        try self.known_local_types.put(field_local, i.type_expr);
-                    }
+                    try self.takeOutStructField(field_local, scrutinee_local, struct_type, self.interner.get(fe.field_name));
                     try scrutinee_map.put(fe.scrutinee_id, field_local);
                 }
                 try self.lowerDecisionTreeForCaseNode(es.success, case_arms, scrutinee_map, dest, span);
@@ -15884,36 +15646,7 @@ pub const IrBuilder = struct {
                 for (es.fields) |fe| {
                     const field_local = self.next_local;
                     self.next_local += 1;
-                    const field_name = self.interner.get(fe.field_name);
-                    const field_info = if (struct_type) |sname|
-                        try self.fieldZigTypeAndStorage(sname, field_name)
-                    else
-                        null;
-                    // See parallel comment in lowerDecisionTreeForCase's
-                    // extract_struct arm: this plumbing is what closes
-                    // the binarytrees-class leak by exposing the field-
-                    // extracted local's HIR type to
-                    // `emitArcRetainOnAggregateExtract`, which then
-                    // emits an explicit `.retain` IR that
-                    // `arc_drop_insertion` balances with a matching
-                    // scope-exit `.release`.
-                    if (struct_type) |sname| {
-                        if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                            try self.local_hir_types.put(field_local, field_hir_type);
-                        }
-                    }
-                    try self.current_instrs.append(self.allocator, .{
-                        .field_get = .{
-                            .dest = field_local,
-                            .object = scrutinee_local,
-                            .field = field_name,
-                            .struct_type = struct_type,
-                        },
-                    });
-                    try self.emitArcRetainOnAggregateExtract(field_local);
-                    if (field_info) |i| {
-                        try self.known_local_types.put(field_local, i.type_expr);
-                    }
+                    try self.takeOutStructField(field_local, scrutinee_local, struct_type, self.interner.get(fe.field_name));
                     try scrutinee_map.put(fe.scrutinee_id, field_local);
                 }
                 try self.lowerDecisionTreeForDispatch(es.success, clauses, scrutinee_map);
@@ -16319,14 +16052,38 @@ pub const IrBuilder = struct {
         if (zig_type != .any and zig_type != .void) {
             try self.known_local_types.put(part, zig_type);
         }
-        // A part of a parametric protocol type is a box, as in
-        // `isArcManagedPart`; the type of the local alone does not tell.
-        if (self.type_store) |store| {
-            if (zig_type == .protocol_box and protocolConstraintIsParametricBoxedField(store, type_id)) {
-                try self.boxed_existential_locals.put(self.allocator, part, {});
+        try self.emitArcRetainOnAggregateExtract(part);
+    }
+
+    /// Takes the field `field_name` out of `struct_local`, which holds a
+    /// `struct_name` if that is known, and makes `field_local` an owner of it.
+    ///
+    /// The type is the one that the declaration of the struct gives the field.
+    /// The type checker may have left it open.
+    fn takeOutStructField(
+        self: *IrBuilder,
+        field_local: LocalId,
+        struct_local: LocalId,
+        struct_name: ?[]const u8,
+        field_name: []const u8,
+    ) !void {
+        if (struct_name) |name| {
+            if (self.lookupStructFieldHirType(name, field_name)) |field_type| {
+                try self.local_hir_types.put(field_local, field_type);
+            }
+            if (try self.fieldZigTypeAndStorage(name, field_name)) |info| {
+                try self.known_local_types.put(field_local, info.type_expr);
             }
         }
-        try self.emitArcRetainOnAggregateExtract(part);
+        try self.current_instrs.append(self.allocator, .{
+            .field_get = .{
+                .dest = field_local,
+                .object = struct_local,
+                .field = field_name,
+                .struct_type = struct_name,
+            },
+        });
+        try self.emitArcRetainOnAggregateExtract(field_local);
     }
 
     /// Takes the component `element_index` out of `tuple_local`.
@@ -16393,51 +16150,21 @@ pub const IrBuilder = struct {
         return isArcManagedTypeId(store, type_id);
     }
 
-    /// Returns whether the value held in `local` is ARC-managed at the
-    /// HIR-type level, consulting `local_hir_types`. Returns `false` if
-    /// no HIR type was recorded for the local — this is a conservative
-    /// default that avoids spurious retains on locals whose types we
-    /// genuinely don't know.
+    /// Returns whether the value held in `local` is ARC-managed, which its
+    /// types tell. Returns `false` if no type was recorded for the local —
+    /// this is a conservative default that avoids spurious retains on locals
+    /// whose types we genuinely don't know.
     fn isArcManagedLocal(self: *const IrBuilder, local: LocalId) bool {
-        // FCC Phase 2 — a GENUINELY-BOXED protocol existential (dest of a
-        // `box_as_protocol`, an alias of one, or a call-result of a
-        // box-returning callee) OWNS a heap-allocated typed inner and needs
-        // a scope-exit drop. Recognised via the precise construction-site
-        // set `boxed_existential_locals`, GATED on the local's current
-        // ZigType still being `.protocol_box` (so a closure that was boxed
-        // then DEVIRTUALIZED by #201/Gap-E to a bare `.function` pointer is
-        // excluded — `retainAny`/`releaseAny` reject a `fn()` value). The
-        // type-level `isArcManagedType` deliberately returns false for the
-        // parametric `protocol_constraint` HIR type these carry (a
-        // devirtualized `Enumerable(element)` shares that type), so the
-        // boxed case must be recognised through this construction-site
-        // signal — never the type alone (which would trip ARC verifier V11
-        // on `Enum.count_total_next`'s devirtualized iteration state).
-        if (self.boxed_existential_locals.contains(local) and self.localZigTypeIsBox(local)) {
-            return true;
-        }
-        if (self.localIsParamBackedBoxedCallable(local)) {
-            return true;
+        // The HIR type of a value whose implementation the compiler has chosen
+        // may still be the protocol's. Only a box has the Zig type of one.
+        if (self.known_local_types.get(local)) |zig_type| {
+            if (zig_type == .protocol_box and self.isArcManagedZigType(zig_type)) return true;
         }
         if (self.localIsArcManagedDispatchUnion(local)) {
             return true;
         }
         const hir_type = self.local_hir_types.get(local) orelse return false;
         return self.isArcManagedType(hir_type);
-    }
-
-    fn localIsParamBackedBoxedCallable(self: *const IrBuilder, local: LocalId) bool {
-        if (!self.param_backed_locals.contains(local)) return false;
-        const zig_type = self.known_local_types.get(local) orelse return false;
-        if (self.zigTypeIsBoxedCallable(zig_type)) return true;
-        // Generalized to every protocol family with an emitted vtable: a
-        // parameter whose FINAL (post-monomorphization) ZigType is a
-        // `.protocol_box` of a real vtable family is a genuine box the
-        // caller transferred — a devirtualized value's specialized
-        // parameter carries its concrete type (`.list`, `.struct_ref`)
-        // instead, so it never matches here.
-        if (zig_type != .protocol_box) return false;
-        return self.protocolHasVTable(zig_type.protocol_box);
     }
 
     fn localHasVoidLikeType(self: *const IrBuilder, local: LocalId) TypeWalkError!bool {
@@ -16448,51 +16175,10 @@ pub const IrBuilder = struct {
         return isVoidLikeZigType((try typeIdToZigTypeWithStore(hir_type, self.type_store)));
     }
 
-    /// FCC Phase 2 — true iff `local`'s tracked ZigType is `.protocol_box`
-    /// (a genuinely-boxed protocol existential right now). False for a
-    /// DEVIRTUALIZED `.function` closure (#201/Gap-E) or any non-box local.
-    /// Gates the boxed-existential ARC ownership signal so a closure that
-    /// was boxed then devirtualized to a bare fn pointer is not mis-managed.
-    fn localZigTypeIsBox(self: *const IrBuilder, local: LocalId) bool {
-        const zig_type = self.known_local_types.get(local) orelse return false;
-        return zig_type == .protocol_box;
-    }
-
-    /// Look up the TypeId of `field_name` on the struct named
-    /// `struct_name_id`. Returns null when the type store is missing,
-    /// the struct cannot be resolved, or the field name is not a
-    /// member. Used by the destructuring helpers (`emitStructBindings`,
-    /// pattern-match field bindings) to plumb the field's HIR type
-    /// onto the destructured local so `isArcManagedLocal` can detect
-    /// ARC-managed extractions.
+    /// The type that `field_name` has in the struct `struct_name`. Returns null
+    /// when the type store is missing, the struct cannot be resolved, or the
+    /// field name is not a member.
     fn lookupStructFieldHirType(
-        self: *const IrBuilder,
-        struct_name_id: ast.StringId,
-        field_name_id: ast.StringId,
-    ) ?hir_mod.TypeId {
-        const ts = self.type_store orelse return null;
-        const struct_type_id = ts.name_to_type.get(struct_name_id) orelse return null;
-        const struct_type = ts.getType(struct_type_id);
-        if (struct_type != .struct_type) return null;
-        for (struct_type.struct_type.fields) |f| {
-            if (f.name == field_name_id) return f.type_id;
-        }
-        return null;
-    }
-
-    /// String-keyed analogue of `lookupStructFieldHirType`. The
-    /// multi-clause dispatch decision-tree lowering paths
-    /// (`lowerDecisionTreeForCase`, `lowerDecisionTreeForDispatch`)
-    /// resolve the receiver's struct type via
-    /// `structTypeForFieldReceiver`, which returns `?[]const u8`
-    /// (a borrowed string) rather than an `ast.StringId`. Linear-
-    /// scanning the type store by name lets those paths populate
-    /// `local_hir_types` for the field-extracted local without
-    /// having to round-trip the strings through the interner. The
-    /// alternative — interning the strings just to call
-    /// `lookupStructFieldHirType` — would mutate the interner
-    /// during IR build, which the interner's contract forbids.
-    fn lookupStructFieldHirTypeByName(
         self: *const IrBuilder,
         struct_name: []const u8,
         field_name: []const u8,
@@ -16540,8 +16226,7 @@ pub const IrBuilder = struct {
         const hir_convention = defaultParamConvention(self.type_store, param.type_id);
         if (param.ownership_explicit) {
             const has_managed_runtime = hir_convention != .trivial or
-                self.isArcManagedZigType(param.type_expr) or
-                self.zigTypeIsBoxedCallable(param.type_expr);
+                self.isArcManagedZigType(param.type_expr);
             switch (param.ownership) {
                 .unique => return if (has_managed_runtime or self.paramTypeIsProtocolConstraint(param) or self.paramIsErasedAny(param)) .owned else .trivial,
                 .borrowed => return if (has_managed_runtime) .borrowed else .trivial,
@@ -16549,7 +16234,6 @@ pub const IrBuilder = struct {
             }
         }
         if (hir_convention != .trivial) return hir_convention;
-        if (self.zigTypeIsBoxedCallable(param.type_expr)) return .borrowed;
         return if (self.isArcManagedZigType(param.type_expr)) .borrowed else .trivial;
     }
 
@@ -16558,7 +16242,6 @@ pub const IrBuilder = struct {
         const hir_convention = defaultParamConvention(self.type_store, param.type_id);
         return hir_convention != .trivial or
             self.isArcManagedZigType(param.type_expr) or
-            self.zigTypeIsBoxedCallable(param.type_expr) or
             self.typeIdIsProtocolConstraint(param.type_id) or
             self.paramIsErasedAny(param);
     }
@@ -16658,7 +16341,7 @@ pub const IrBuilder = struct {
             // ZigType as ARC-managed would route `arc_drop_insertion`
             // toward a `drop` helper that doesn't exist; explicitly
             // exclude them here by consulting the scope graph.
-            .protocol_box => |protocol_name| self.protocolHasVTable(protocol_name),
+            .protocol_box => |protocol_name| self.protocolHasVTable(protocol_name) or self.zigTypeIsBoxedCallable(type_expr),
             .optional => |inner| self.isArcManagedZigType(inner.*),
             .ptr => |pointee| self.isArcManagedZigType(pointee.*),
             .struct_ref => |type_name| blk: {
@@ -16889,7 +16572,7 @@ pub const IrBuilder = struct {
     /// plus the two indexes (`applied_id_to_spec`, `applied_name_to_spec`).
     /// Called at the start of `buildProgram` so every downstream IR
     /// pass — `lowerExpr` for `struct_init`/`field_get`,
-    /// `resolveTypeName`, `lookupStructFieldHirTypeByName`,
+    /// `resolveTypeName`, `lookupStructFieldHirType`,
     /// `fieldZigTypeAndStorage`, and the per-instantiation TypeDef
     /// emitter — can consult the same precomputed map. Per-instantiation
     /// substitution runs exactly once per `.applied { base, args }`
@@ -17701,32 +17384,9 @@ pub const IrBuilder = struct {
         const base_protocol = self.baseProtocolName(box_name);
         if (!std.mem.eql(u8, base_protocol, "Callable")) return false;
 
-        // FCC unified model — inline boxed-`Callable` invocation owns its box.
-        // When the callee is a FRESH box produced by a CALL (the inline
-        // `List.get(ops, i)(v)` extracts a CLONED boxed element — an owned
-        // single-use `ProtocolBox` — and immediately dispatches on it), the
-        // dispatch receiver below is a BORROW, so nothing else owns or frees
-        // that box. It must be recorded as a boxed-existential OWNER so
-        // `computeLocalOwnership` classifies it `.owned` and `arc_drop_insertion`
-        // schedules its scope-exit `.protocol_box_drop` (otherwise the cloned
-        // element leaks under `Memory.Tracking` — the box's `known_local_types`
-        // is `.protocol_box` here even when the call-result type-flow did not
-        // mark it at `trackCallResultType` time, because the inline `List.get`
-        // return type was not substituted to `Callable` without a binding).
-        // A binding-REFERENCE callee (`f0(v)` where `f0` is a local/param) is
-        // EXCLUDED: a bound local is already a recorded owner (its own
-        // scope-exit drop), and a borrowed PARAM (`f(v)` in the crux) is owned
-        // by the caller and must never be promoted to an owner here (that would
-        // double-free with the caller). Keyed on the callee EXPRESSION being a
-        // call — exact, no use-count lookahead.
-        switch (callee.kind) {
-            .call => {
-                if (!self.param_backed_locals.contains(callee_local)) {
-                    try self.boxed_existential_locals.put(self.allocator, callee_local, {});
-                }
-            },
-            else => {},
-        }
+        // The result of a generic call, as in `List.get(ops, i)(v)`, may have
+        // no type yet. It has to be released like any other box.
+        try self.known_local_types.put(callee_local, callee_zig);
 
         // Resolve the `Callable` existential TypeId so the method slot's
         // parametric return type (`result`) and the `args` tuple type resolve
@@ -18370,7 +18030,6 @@ pub const IrBuilder = struct {
         const copy = self.newLocal();
         if (self.known_local_types.get(local)) |zig_type| try self.known_local_types.put(copy, zig_type);
         if (self.local_hir_types.get(local)) |type_id| try self.local_hir_types.put(copy, type_id);
-        if (self.boxed_existential_locals.contains(local)) try self.boxed_existential_locals.put(self.allocator, copy, {});
         if (self.param_backed_locals.contains(local)) try self.param_backed_locals.put(copy, {});
         return copy;
     }
@@ -18433,24 +18092,9 @@ pub const IrBuilder = struct {
             if (entry.value_ptr.* != .protocol_box) continue;
             const protocol_name = entry.value_ptr.protocol_box;
             const local = entry.key_ptr.*;
-            // A box local's release must route through the synthetic
-            // `<Protocol>VTable.drop(box)` helper, which only exists when a
-            // vtable was emitted for the family. Two families qualify:
-            //   * a BARE protocol with an emitted per-protocol vtable
-            //     (`protocolHasVTable`), and
-            //   * FCC Phase 2: a PARAMETRIC family local that is GENUINELY
-            //     BOXED (`boxed_existential_locals`) — boxing implies a
-            //     registered concrete `impl P for T`, for which
-            //     `populateProtocolVTables` (3.7.c) emits a
-            //     `<mangled>VTable_for_<T>` instance with a `__box_header__`
-            //     drop, so the helper is guaranteed to exist.
-            // A DEVIRTUALIZED parametric `.protocol_box` local (e.g. the
-            // `Enumerable` iteration state in `Enum.count_total_next`) is
-            // NOT in `boxed_existential_locals`, so it is correctly skipped —
-            // no spurious `.protocol_box_drop` against a non-box value.
-            const has_vtable = self.protocolHasVTable(protocol_name) or
-                self.boxed_existential_locals.contains(local);
-            if (!has_vtable) continue;
+            // The release goes through the `drop` of a vtable, so there has
+            // to be one.
+            if (!self.isArcManagedZigType(entry.value_ptr.*)) continue;
             {
                 const protocol_name_copy = try cloneBytes(self.allocator, protocol_name);
                 errdefer self.allocator.free(protocol_name_copy);
@@ -18547,16 +18191,6 @@ pub const IrBuilder = struct {
         if (self.materialized_closure_locals.contains(source)) {
             try self.materialized_closure_locals.put(self.allocator, dest, {});
         }
-        // FCC Phase 2 — propagate the boxed-existential owner marker across
-        // the alias. `also = add5` makes `also` an INDEPENDENT owner of the
-        // box; `isArcManagedLocal(source)` is now true (the box source), so
-        // the `.retain` above already fired, and the alias dest needs its
-        // own scope-exit `.protocol_box_drop` — which only happens if `dest`
-        // is also classified owned. Mirrors the `materialized_closure_locals`
-        // propagation.
-        if (self.boxed_existential_locals.contains(source)) {
-            try self.boxed_existential_locals.put(self.allocator, dest, {});
-        }
     }
 
     /// Propagate metadata across a `.local_set{dest, value=source}` alias.
@@ -18564,10 +18198,9 @@ pub const IrBuilder = struct {
     /// `local_set` does not manufacture a new runtime value; it binds another
     /// local name to the source local's current value. Type and ownership
     /// sidecars must therefore move with the alias. In particular, a boxed
-    /// protocol existential must keep both its `.protocol_box` ZigType and its
-    /// boxed-owner marker so later ARC/drop passes can rewrite releases to
-    /// `<Protocol>VTable.drop(box)` instead of treating the box as an ordinary
-    /// ARC pointer.
+    /// protocol existential must keep its `.protocol_box` ZigType so later
+    /// ARC/drop passes can rewrite releases to `<Protocol>VTable.drop(box)`
+    /// instead of treating the box as an ordinary ARC pointer.
     fn recordLocalSetAliasMetadata(self: *IrBuilder, dest: LocalId, source: LocalId) !void {
         if (self.known_local_types.get(source)) |src_type| {
             try self.known_local_types.put(dest, src_type);
@@ -18581,9 +18214,6 @@ pub const IrBuilder = struct {
         if (self.materialized_closure_locals.contains(source)) {
             try self.materialized_closure_locals.put(self.allocator, dest, {});
         }
-        if (self.boxed_existential_locals.contains(source)) {
-            try self.boxed_existential_locals.put(self.allocator, dest, {});
-        }
     }
 
     /// Propagate value sidecars across an ownership transfer.
@@ -18591,10 +18221,9 @@ pub const IrBuilder = struct {
     /// A `.move_value` creates a fresh local that holds the same runtime value
     /// the source held, while later ARC liveness clears the source's owns bit at
     /// the move site. Static metadata must therefore follow the destination:
-    /// without the HIR type or precise boxed-existential marker,
-    /// `computeLocalOwnership` can classify the move destination as
-    /// `.trivial`, violating the verifier's V11 contract even though the IR
-    /// correctly transfers an owned value.
+    /// without its types, `computeLocalOwnership` can classify the move
+    /// destination as `.trivial`, violating the verifier's V11 contract even
+    /// though the IR correctly transfers an owned value.
     fn recordMoveValueMetadata(self: *IrBuilder, dest: LocalId, source: LocalId) !void {
         try self.owned_transfer_locals.put(self.allocator, source, {});
         try self.owned_transfer_locals.put(self.allocator, dest, {});
@@ -18609,9 +18238,6 @@ pub const IrBuilder = struct {
         }
         if (self.materialized_closure_locals.contains(source)) {
             try self.materialized_closure_locals.put(self.allocator, dest, {});
-        }
-        if (self.boxed_existential_locals.contains(source)) {
-            try self.boxed_existential_locals.put(self.allocator, dest, {});
         }
         if (self.term_tuple_locals.get(source)) |tuple_type| {
             try self.term_tuple_locals.put(dest, tuple_type);
@@ -19626,20 +19252,6 @@ pub const IrBuilder = struct {
         // field promotion) see the right shape.
         try self.known_local_types.put(box_dest, expected_zig_type);
 
-        // FCC Phase 2 — record the box dest as a genuinely-boxed existential
-        // (the precise construction-site ownership signal). Reaching this
-        // point proves the value was actually boxed (Path 3: a concrete
-        // struct with a registered `impl <base_protocol> for <target>`
-        // coerced into a `.protocol_box` slot), so `populateProtocolVTables`
-        // emits a `<Protocol>VTable_for_<Target>` instance with a
-        // `__box_header__.drop` (bare protocols via 3.7.b, parametric
-        // `Callable` via 3.7.c). `isArcManagedLocal` reads this set
-        // (ZigType-gated) to classify the box `.owned` and schedule a
-        // scope-exit `.protocol_box_drop`. A devirtualized
-        // `Enumerable(element)` value never reaches this boxing site, so it
-        // never enters the set (no ARC verifier V11 regression).
-        try self.boxed_existential_locals.put(self.allocator, box_dest, {});
-
         // Record the box dest's HIR type as the protocol's
         // `protocol_constraint` so the ARC ownership pass classifies the
         // box as an OWNED local that needs a scope-exit drop. Without
@@ -19657,297 +19269,6 @@ pub const IrBuilder = struct {
             try self.local_hir_types.put(box_dest, constraint_type_id);
         }
         return box_dest;
-    }
-
-    /// FCC unified model — clone-on-share a boxed `Callable` value flowing
-    /// into an OWNING aggregate slot (a struct field, closure-env field,
-    /// list/cons element, map value, or union payload) when the value is a
-    /// REFERENCE to an existing binding rather than a fresh single-use
-    /// construction.
-    ///
-    /// A boxed `Callable` stored into an owning aggregate makes the aggregate
-    /// a genuine NEW OWNER of the box: the aggregate's drop deep-releases the
-    /// boxed field (via `structTypeHasArcManagedField` / the box-in-container
-    /// deep-release walk). So the box stored there must be an INDEPENDENT
-    /// owner, exactly as a binding alias (`g = box`) is:
-    ///   * a no-REFCOUNT_V1 manager gets an independent inner CLONE (the
-    ///     aggregate-drop frees the clone, the source binding/param frees the
-    ///     original — no double-free under `Memory.Tracking`);
-    ///   * a refcount manager bumps the inner's refcount.
-    /// This is the SAME `.protocol_box_share` clone-on-share that
-    /// `RetainKind.protocol_box_share` documents for "a box stashed into a
-    /// struct field"; it was previously only emitted for binding aliases.
-    ///
-    /// The move-vs-clone discriminator is the SOURCE EXPRESSION KIND, which
-    /// is exact and needs no use-count lookahead:
-    ///   * a binding REFERENCE (`local_get` / `param_get` / `capture_get`)
-    ///     reads a box another owner (the binding or the borrowed param)
-    ///     still holds, so the aggregate must clone — otherwise it aliases
-    ///     and double-frees the source's inner.
-    ///   * any OTHER expression (a call producing a fresh box, an inline
-    ///     closure literal, a freshly-boxed concrete struct) is a fresh
-    ///     single-use owner whose ownership transfers (moves) cleanly into
-    ///     the aggregate — no clone (the `#201`/Gap-E and fresh-box-in-list
-    ///     paths, which already balance, are untouched).
-    ///
-    /// Returns the LocalId to store into the aggregate: the fresh clone owner
-    /// when a clone was emitted, otherwise `value_local` unchanged. Boxing of
-    /// a concrete struct value is applied first via `maybeBoxAsProtocol`, so
-    /// callers pass the raw field/element value and the field/element's
-    /// expected ZigType.
-    fn boxedCallableAggregateOwnerLocal(
-        self: *IrBuilder,
-        value_local: LocalId,
-        value_expr: *const hir_mod.Expr,
-        expected_zig_type: ZigType,
-    ) anyerror!LocalId {
-        const boxed_local = try self.maybeBoxAsProtocol(value_local, expected_zig_type);
-
-        // A boxed CONCRETE-PARAMETRIC existential stored into an owning
-        // aggregate needs the independent-owner clone-on-share — not just
-        // `Callable`, but every parametric box: `Enumerable(i64)` / `Stage(...)`
-        // stored into a struct field (the Stream `Transform` adapter's
-        // `source` / `stage`, or the `%Adapter{source: next_source, …}`
-        // rebuild in a consuming `next`) are equally boxed existentials whose
-        // aggregate becomes a NEW OWNER. Without the clone the stored box
-        // ALIASES the source's inner; when the source box is separately
-        // released (`.protocol_box_drop`), a clone-on-share manager
-        // (`Memory.Tracking`) frees the inner the aggregate still points at —
-        // a dangling clone-of-freed on the next deep-walk (the store-side
-        // mirror of the consumed-field double-free). Under a refcount manager
-        // the share is an inner refcount bump, so this is correct there too.
-        //
-        // A devirtualized `.function` closure (the #201/Gap-E direct path) is a
-        // bare code pointer with no heap inner — nothing to clone. A BARE
-        // protocol box (`Error`) reaches owning aggregates through its own
-        // already-correct ownership paths and is excluded (it is not
-        // concrete-parametric).
-        const boxed_zig = self.known_local_types.get(boxed_local) orelse return boxed_local;
-        if (boxed_zig != .protocol_box) return boxed_local;
-        const is_owner_clone_box = blk_box: {
-            // Concrete-parametric existential (Enumerable/Stage/Callable) —
-            // keyed on the box's HIR `protocol_constraint` type, never a name.
-            if (self.type_store) |store| {
-                if (self.local_hir_types.get(boxed_local)) |hir_type| {
-                    if (protocolConstraintIsConcreteParametric(store, hir_type)) break :blk_box true;
-                }
-            }
-            // Fallback: recognise `Callable` by its box-family name even when
-            // the HIR `protocol_constraint` type is not carried on the local
-            // (the pre-existing Callable-only contract, preserved exactly).
-            break :blk_box std.mem.eql(u8, self.baseProtocolName(boxed_zig.protocol_box), "Callable");
-        };
-        if (!is_owner_clone_box) return boxed_local;
-
-        const is_callable_box = std.mem.eql(u8, self.baseProtocolName(boxed_zig.protocol_box), "Callable");
-
-        // A CONCRETE-PARAMETRIC non-`Callable` box (Enumerable / Stage) stored
-        // into an aggregate is ALWAYS a BORROW of an owner released elsewhere:
-        //   * a struct-FIELD read (`%S{f: x.field}`) — the parent `x` still owns
-        //     the field and re-releases it at its scope-exit whole-struct drop;
-        //   * a pattern-bound dispatch-result element (`%S{f: next_source}`) —
-        //     `next_source` is a borrow of the tuple element the caller releases
-        //     at its `.protocol_box_drop`.
-        // Both need an INDEPENDENT owner materialized IN PLACE (share-rebind the
-        // extraction), NOT the `copy_value`-into-a-fresh-local clone used for a
-        // genuine owner binding below: the extraction is `.trivial`, so a
-        // `copy_value` from it trips ARC verifier V11, and marking the borrow
-        // `.owned` to satisfy V11 leaves a SPURIOUS second owner of the borrowed
-        // inner that the borrow's real owner ALSO frees — a double-free / leak
-        // under a clone-on-share manager (`Memory.Tracking`). The in-place share
-        // turns the borrow itself into the aggregate's independent owner (the
-        // aggregate-store-consumes rule clears its owns bit at the store, so it
-        // gets no scope-exit drop). A FRESH box (call result, literal) already
-        // owns its inner and moves in unchanged.
-        if (!is_callable_box) {
-            // The read of a name that owns its box has given this local a
-            // reference of its own.
-            if (self.isArcManagedLocal(boxed_local)) return boxed_local;
-            return switch (value_expr.kind) {
-                // A struct-FIELD read (`%S{f: x.field}`) borrows a field the
-                // parent `x` still owns and re-releases at its whole-struct
-                // drop; a pattern-bound / re-read LOCAL or a closure CAPTURE is
-                // likewise released by its own owner's scope-exit drop. Each
-                // needs an INDEPENDENT owner materialized in place so the store
-                // and the source-owner's drop do not both free one inner.
-                .field_get, .local_get, .capture_get => try self.shareBoxExtractionInPlace(boxed_local),
-                // A bare `.param_get` is a `unique`/owned box PARAMETER — the
-                // caller transferred sole ownership into this function and it is
-                // MOVED into the aggregate (no other owner re-releases it). It
-                // has NO balancing scope-exit drop, so cloning it here would
-                // materialize a second inner and ORPHAN the moved-in original —
-                // a leak under a clone-on-share manager (`Memory.Tracking`); the
-                // aggregate simply takes the moved box unchanged. (A box read
-                // through an intermediate binding is `.local_get`, handled
-                // above with its balancing drop.)
-                else => boxed_local,
-            };
-        }
-
-        // `Callable` (unchanged pre-existing contract): only a genuine owner
-        // BINDING (`g = make_adder(5)`, whose box value may be read again)
-        // clones via `copy_value` + share so the source binding keeps its own
-        // inner; a fresh box or a field read passes through unchanged.
-        const is_binding_reference = switch (value_expr.kind) {
-            .local_get, .param_get, .capture_get => true,
-            else => false,
-        };
-        if (!is_binding_reference) return boxed_local;
-
-        // The clone's `copy_value` reads the source box, so ARC-verifier V11
-        // requires the SOURCE local to be ARC-classified (non-`.trivial`). A
-        // boxed-`Callable` PARAMETER is already `.borrowed` (its
-        // `defaultParamConvention` was taught the `Callable` exception); a
-        // boxed-`Callable` LOCAL binding (a `g = make_adder(5)` alias whose
-        // box value is read again here) must be recognised as a box OWNER.
-        // The latter is normally propagated into `boxed_existential_locals`
-        // through `emitLocalGet`, but a read whose source-tracking did not
-        // carry the marker (the daemon/Zest merged-store path) can leave it
-        // `.trivial`. Record the source defensively when it is NOT param-
-        // backed — a non-param boxed-`Callable` local that owns its inner is
-        // `.owned`; a param read stays `.borrowed` (never promoted to an
-        // owner, which would double-free with the caller).
-        if (!self.param_backed_locals.contains(boxed_local)) {
-            try self.boxed_existential_locals.put(self.allocator, boxed_local, {});
-        }
-
-        // Materialize an independent owner: copy the 16-byte `ProtocolBox`
-        // value into a fresh local, then emit a `.protocol_box_share` retain
-        // that REBINDS the fresh local via the comptime-specialized
-        // `ArcRuntime.shareAnyPersistent` — a refcount bump (REFCOUNTED), an
-        // independent clone (INDIVIDUAL_NO_REFCOUNT), or an identity no-op
-        // (BULK_OR_NEVER / TRACED) — leaving the source binding/param's box
-        // untouched. The IR op itself is cap-independent; the model split lives
-        // entirely in the runtime helper.
-        const clone_local = self.next_local;
-        self.next_local += 1;
-        try self.current_instrs.append(self.allocator, .{
-            .copy_value = .{ .dest = clone_local, .source = boxed_local },
-        });
-        try self.current_instrs.append(self.allocator, .{
-            .retain = .{
-                .value = clone_local,
-                .kind = .protocol_box_share,
-                .protocol_name = try cloneBytes(self.allocator, boxed_zig.protocol_box),
-            },
-        });
-        try self.known_local_types.put(clone_local, boxed_zig);
-        if (self.local_hir_types.get(boxed_local)) |hir_type| {
-            try self.local_hir_types.put(clone_local, hir_type);
-        }
-        // The clone is a genuinely-boxed existential OWNER (it owns the cloned
-        // inner). Record it in `boxed_existential_locals` (ZigType-gated to
-        // `.protocol_box`) so `isArcManagedLocal` classifies it `.owned` —
-        // both for ARC-verifier V11 (the `copy_value` dest must be non-
-        // `.trivial`) and so the aggregate-store-consumes rule in
-        // `arc_liveness.applyOwnsEffect` clears its owns bit AT THE
-        // struct_init/list_init/union_init store (the aggregate takes
-        // ownership). The clone therefore gets NO separate scope-exit drop;
-        // the enclosing aggregate's drop deep-releases the boxed field/element
-        // exactly once. This mirrors a fresh `box_as_protocol` dest moved into
-        // an aggregate — the only difference is the clone's inner is a copy of
-        // the borrowed source's, not a freshly-constructed one.
-        try self.boxed_existential_locals.put(self.allocator, clone_local, {});
-        return clone_local;
-    }
-
-    /// Partial-move / consumed-box-field clone-on-share. A concrete-parametric
-    /// protocol-box value read out of a STRUCT FIELD (`adapter.source`, typed
-    /// `Enumerable(i64)` / `Stage(...)`) and then CONSUMED — moved into a
-    /// `unique`-receiver protocol dispatch (`Enumerable.next(self.source)`) or
-    /// an `.owned` box parameter — is an UNRETAINED BORROW of the parent
-    /// struct's field. `field_get` does NOT retain a concrete-parametric box
-    /// (`isArcManagedTypeId` deliberately classifies a parametric
-    /// `protocol_constraint` as non-ARC — the V11 Enumerable-devirtualization
-    /// contract — so `emitArcRetainOnAggregateExtract` short-circuits; a BARE
-    /// protocol field IS retained at extraction and is excluded below).
-    ///
-    /// Consuming that borrow steals the parent's SINGLE reference to the box
-    /// inner, which the parent's scope-exit whole-struct drop
-    /// (`ArcRuntime.releaseChildrenAny` → `releaseProtocolBoxValue`) then
-    /// re-releases — a double free (REFCOUNT_V1 `assert(prev > 0)` at
-    /// `arc/manager.zig`), because the compiler does not track partial
-    /// (per-field) moves of a struct value. (The sibling failure mode: when
-    /// the parent is a box-only / box+scalar struct it is misclassified
-    /// `.trivial`, never drops, and its OTHER owned fields LEAK.)
-    ///
-    /// The fix routes the consumed extraction through the SAME manager-adaptive
-    /// clone-on-share (`ArcRuntime.shareAnyPersistent`) that a box STORED into an
-    /// aggregate uses (`boxedCallableAggregateOwnerLocal`) and that
-    /// `ProtocolDispatch.receiver_consuming` documents for "a non-last-use read
-    /// feeding the receiver": under a refcount manager `share` bumps the
-    /// inner's refcount and returns the same box (identity rebind); under a
-    /// clone-on-share manager (`Memory.Tracking`) it returns an INDEPENDENT
-    /// CLONE. Either way the consumed value becomes its OWN owner — the consume
-    /// balances against it and the parent's field stays owned, released exactly
-    /// once by the parent's drop. The clone gets no separate scope-exit drop:
-    /// the `receiver_consuming` liveness rule (`arc_liveness`) — or the
-    /// `.owned`-argument transfer for a consuming function call — clears its
-    /// owns bit at the consume, so the consume is its sole release.
-    ///
-    /// GENERAL over any concrete-parametric protocol box field (Enumerable,
-    /// Stage, a boxed `Callable` field, …); keyed on the `field_get` origin
-    /// plus the concrete-parametric-box type, NEVER on a struct or protocol
-    /// name. A bare-protocol field, a fresh box (call result), a binding/param
-    /// owner, and every non-box value pass through unchanged.
-    fn cloneConsumedBoxFieldExtraction(
-        self: *IrBuilder,
-        value_local: LocalId,
-        value_expr: *const hir_mod.Expr,
-    ) anyerror!LocalId {
-        // Only a value read directly out of a struct FIELD is an unretained
-        // borrow of a parent-owned box. A fresh box (call result), a
-        // binding/param owner, or any other source already owns (or cleanly
-        // transfers) its inner, so the existing move machinery is correct.
-        if (value_expr.kind != .field_get) return value_local;
-
-        // Must be a protocol box at the ZigType level (concrete-parametric
-        // Enumerable/Stage/Callable fields resolve to `.protocol_box`).
-        const value_zig = self.known_local_types.get(value_local) orelse return value_local;
-        if (value_zig != .protocol_box) return value_local;
-
-        // Must be a CONCRETE-PARAMETRIC protocol constraint — precisely the box
-        // fields `field_get` does NOT retain. A BARE protocol field (`Error`)
-        // IS retained at extraction (`isArcManagedTypeId` true), so cloning it
-        // here would over-retain and leak; exclude it.
-        const store = self.type_store orelse return value_local;
-        const value_hir = self.local_hir_types.get(value_local) orelse value_expr.type_id;
-        if (!protocolConstraintIsConcreteParametric(store, value_hir)) return value_local;
-
-        return try self.shareBoxExtractionInPlace(value_local);
-    }
-
-    /// Turn a borrowed protocol-box extraction into a genuine INDEPENDENT owner
-    /// IN PLACE via the manager-adaptive share helper. The `.protocol_box_share`
-    /// retain REBINDS `value_local` to `ArcRuntime.shareAnyPersistent(box)`: a refcount
-    /// bump returning the SAME box under a refcount manager (identity rebind),
-    /// an independent inner CLONE under a clone-on-share manager
-    /// (`Memory.Tracking`). Retaining the extraction in place — rather than
-    /// `copy_value`-ing it into a fresh local — is deliberate: the extraction is
-    /// `.trivial`, so a `copy_value` from it would trip ARC verifier V11
-    /// (`.copy_value` source must be non-`.trivial`), and marking the borrow
-    /// itself `.owned` to satisfy V11 would leave a spurious SECOND owner of the
-    /// borrowed inner that the borrow's real owner also frees (a double-free /
-    /// leak under a clone-on-share manager). The in-place share turns the borrow
-    /// into the sole new owner with no extra dataflow edge. Classifying it
-    /// non-`.trivial` (via `boxed_existential_locals`) makes
-    /// `computeLocalOwnership` treat it `.owned`; the consuming site — a
-    /// `receiver_consuming` dispatch, an `.owned`-argument transfer, or the
-    /// aggregate-store-consumes rule — clears its owns bit at the consume/store,
-    /// so it gets NO separate scope-exit drop and the consume/store is its sole
-    /// release, exactly balancing the share.
-    fn shareBoxExtractionInPlace(self: *IrBuilder, value_local: LocalId) anyerror!LocalId {
-        const value_zig = self.known_local_types.get(value_local) orelse return value_local;
-        if (value_zig != .protocol_box) return value_local;
-        try self.current_instrs.append(self.allocator, .{
-            .retain = .{
-                .value = value_local,
-                .kind = .protocol_box_share,
-                .protocol_name = try cloneBytes(self.allocator, value_zig.protocol_box),
-            },
-        });
-        try self.boxed_existential_locals.put(self.allocator, value_local, {});
-        return value_local;
     }
 
     /// Resolve the BASE protocol name from a vtable-family name carried by
@@ -20485,7 +19806,6 @@ pub const IrBuilder = struct {
                         if (return_type != .any and return_type != .void) {
                             try self.known_local_types.put(dest, return_type);
                         }
-                        try self.ownReturnedBox(dest, return_type);
                         // #201 — when the invoked closure's type carries the
                         // `raises` effect, its body returned
                         // `error{ZapRaise}!T` in `dest`. Unwrap it in place to
@@ -20652,48 +19972,6 @@ pub const IrBuilder = struct {
                             break :blk map_resolved;
                         } else map_resolved;
 
-                        // FCC container-builder element clone-on-share (the
-                        // filter/reject double-free fix). A consuming
-                        // container-builder runtime call (`:zig.List.cons`'s
-                        // head, slot 0) STORES its boxed `Callable` element
-                        // DIRECTLY into the freshly-built cell (no `ownElement`
-                        // clone), CONSUMING it (`alwaysConsumingBuiltinArg`
-                        // clears the arg's owns bit in `applyOwnsEffect`). The
-                        // ONLY caller of `:zig.List.cons` is the `lib/list.zap`
-                        // `List.prepend(list, value)` wrapper, where the element
-                        // is its `value` PARAMETER — which the caller passes by
-                        // borrow (the wrapper's slot stays `.borrowed`) and the
-                        // caller scope-exit-drops. Under no-REFCOUNT_V1 the cell
-                        // and the caller would then both free ONE inner — a
-                        // `List.reverse`/`ownElement` SIGSEGV. So the element
-                        // must become an INDEPENDENT owner the cell consumes:
-                        // route it through `boxedCallableAggregateOwnerLocal`,
-                        // the SAME clone-on-share the `list_cons`/`list_init` IR
-                        // nodes use (a binding-reference box — `param_get` here
-                        // — is deep-cloned; a fresh box moves in unchanged). The
-                        // clone is recorded as a boxed-existential owner and the
-                        // builtin's element consume (`alwaysConsumingBuiltinArg`)
-                        // clears its owns bit, so it gets NO separate scope-exit
-                        // drop — the cell's deep-release frees the clone's inner
-                        // exactly once, independent of the borrowed source. This
-                        // is the INSERT counterpart of `List.get`/`reverse`/`next`
-                        // `ownElement` clone-on-EXTRACT. Keyed on the `Callable`
-                        // box (a `[i64]`/`[String]` element is `.trivial`/arena,
-                        // never `.protocol_box`; an `Error` box is a different
-                        // protocol name `boxedCallableAggregateOwnerLocal`
-                        // rejects).
-                        for (lowered_args, 0..) |arg_local, slot| {
-                            if (!builtinConsumesElementAtSlot(resolved_name, slot)) continue;
-                            const arg_zig = self.known_local_types.get(arg_local) orelse continue;
-                            if (arg_zig != .protocol_box) continue;
-                            if (slot >= call.args.len) continue;
-                            lowered_args[slot] = try self.boxedCallableAggregateOwnerLocal(
-                                arg_local,
-                                call.args[slot].expr,
-                                arg_zig,
-                            );
-                        }
-
                         // Track the call result's type from the HIR expression.
                         // The ZIR backend also consumes this metadata for
                         // constructor-style generic runtime calls such as
@@ -20720,7 +19998,6 @@ pub const IrBuilder = struct {
                         if (call_result_type != .any and call_result_type != .void) {
                             try self.known_local_types.put(dest, call_result_type);
                         }
-                        try self.ownReturnedBox(dest, call_result_type);
                     },
                 }
                 // Phase 3.b: when the callee carries the `raises` effect it
@@ -20841,17 +20118,10 @@ pub const IrBuilder = struct {
                 // existential (`[fn(i64) -> i64]` -> `[Callable(...)]`),
                 // box each concrete element value (a `%__closure_N` struct
                 // or any other concrete `impl Callable` value) into the
-                // existential so the list is homogeneous. A list is an OWNING
-                // aggregate, so a boxed `Callable` element REFERENCED from an
-                // existing binding/param is clone-on-shared into an
-                // independent owner (the list-drop deep-releases its own
-                // clone, the source binding/param frees the original); a fresh
-                // boxed element moves in. `maybeBoxAsProtocol` is a no-op for
-                // an element already boxed.
-                if (elem_type == .protocol_box) {
-                    for (elements_owner.?, elems) |*elem_local, elem_expr| {
-                        elem_local.* = try self.boxedCallableAggregateOwnerLocal(elem_local.*, elem_expr, elem_type);
-                    }
+                // existential so the list is homogeneous. `maybeBoxAsProtocol`
+                // is a no-op for an element already boxed.
+                for (elements_owner.?) |*elem_local| {
+                    elem_local.* = try self.maybeBoxAsProtocol(elem_local.*, elem_type);
                 }
 
                 try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
@@ -20865,19 +20135,13 @@ pub const IrBuilder = struct {
                 elements_owner = null;
             },
             .list_cons => |lc| {
-                var head = try self.lowerExpr(lc.head);
+                const head_value = try self.lowerExpr(lc.head);
                 const tail = try self.lowerExpr(lc.tail);
                 const fallback_elem_type = self.listElementTypeFromTailLocal(tail) orelse
-                    self.listElementTypeFromLocal(head);
+                    self.listElementTypeFromLocal(head_value);
                 const elem_type = try self.chooseListElementType(expr.type_id, fallback_elem_type orelse .any);
                 if (elem_type == .any and fallback_elem_type == null) return error.ListElementTypeUnavailable;
-                // FCC unified model: a cons cell is an OWNING aggregate slot
-                // for its head, so a boxed `Callable` head REFERENCED from an
-                // existing binding/param is clone-on-shared into an
-                // independent owner (a fresh boxed head moves in unchanged).
-                if (elem_type == .protocol_box) {
-                    head = try self.boxedCallableAggregateOwnerLocal(head, lc.head, elem_type);
-                }
+                const head = try self.maybeBoxAsProtocol(head_value, elem_type);
                 try self.current_instrs.append(self.allocator, .{
                     .list_cons = .{ .dest = dest, .head = head, .tail = tail, .element_type = elem_type },
                 });
@@ -20954,6 +20218,7 @@ pub const IrBuilder = struct {
                     try self.current_instrs.append(self.allocator, .{
                         .local_set = .{ .dest = dest, .value = ll },
                     });
+                    if (self.known_local_types.get(ll)) |zig_type| try self.known_local_types.put(dest, zig_type);
                 } else {
                     try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = dest } });
                 }
@@ -20975,12 +20240,7 @@ pub const IrBuilder = struct {
                     var val = try self.lowerExpr(field.value);
                     const field_name_str = self.interner.get(field.name);
                     if (try self.fieldZigTypeAndStorage(struct_type_name, field_name_str)) |field_info| {
-                        // FCC unified model: a struct field (incl. a
-                        // closure-env capture field) is an OWNING aggregate
-                        // slot, so a boxed `Callable` REFERENCED from an
-                        // existing binding/param is clone-on-shared into an
-                        // independent owner; a fresh boxed value moves in.
-                        val = try self.boxedCallableAggregateOwnerLocal(val, field.value, field_info.type_expr);
+                        val = try self.maybeBoxAsProtocol(val, field_info.type_expr);
                     }
                     try ir_fields.append(self.allocator, .{
                         .name = field_name_str,
@@ -21096,11 +20356,7 @@ pub const IrBuilder = struct {
                 // implementing P, wrap the value in a
                 // `runtime.ProtocolBox` via `box_as_protocol`.
                 if (try self.variantPayloadZigTypeByName(type_name, variant_name_str)) |variant_payload_type| {
-                    // FCC unified model: a tagged-union payload is an OWNING
-                    // aggregate slot, so a boxed `Callable` payload REFERENCED
-                    // from an existing binding/param is clone-on-shared into an
-                    // independent owner; a fresh boxed payload moves in.
-                    value_local = try self.boxedCallableAggregateOwnerLocal(value_local, ui.value, variant_payload_type);
+                    value_local = try self.maybeBoxAsProtocol(value_local, variant_payload_type);
                 }
                 try self.current_instrs.append(self.allocator, .{
                     .union_init = .{
@@ -21117,6 +20373,7 @@ pub const IrBuilder = struct {
                 var typed = try_rescue;
                 typed.result_type_id = try self.usableContextType(try_rescue.result_type_id) orelse tracked_hir_type;
                 try self.lowerTryRescue(typed, dest);
+                try self.trackCallResultType(dest, typed.result_type_id);
             },
             .field_get => |fg| {
                 // Check for enum variant access (object is nil_lit placeholder with enum type)
@@ -21206,60 +20463,7 @@ pub const IrBuilder = struct {
                     }
                 }
                 const obj = try self.lowerExpr(fg.object);
-                const field_name = self.interner.get(fg.field);
-                const struct_type = self.structTypeForFieldReceiver(obj);
-                // If the HIR type checker did not resolve the field
-                // access to a concrete TypeId (it stays `UNKNOWN`),
-                // fall back to the field's declared type from the
-                // struct definition. Without this, a `t.left` access
-                // on a `Tree { left :: Tree | nil }` value records
-                // `local_hir_types[dest] = UNKNOWN`, and
-                // `emitArcRetainOnAggregateExtract` short-circuits
-                // because `isArcManagedTypeId(UNKNOWN)` is false. The
-                // resulting missed retain is the binarytrees-class
-                // leak: ~610M tree nodes never freed because their
-                // field-extracted child locals never reached
-                // `arc_managed_locals`.
-                if (struct_type) |sname| {
-                    if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                        try self.local_hir_types.put(dest, field_hir_type);
-                    }
-                }
-                try self.current_instrs.append(self.allocator, .{
-                    .field_get = .{
-                        .dest = dest,
-                        .object = obj,
-                        .field = field_name,
-                        .struct_type = struct_type,
-                    },
-                });
-                // Retain the extracted ARC value at the IR level. A plain
-                // (non-ARC) struct's `field_get` lowers to `field_val`, which
-                // never bumps the cell's refcount. Mirrors the tuple
-                // `index_get` retain — multiple field reads from distinct
-                // parents that share the underlying ARC pointer would
-                // otherwise share a single +1 and double-free at scope exit.
-                //
-                // ARC-managed parent aggregates (Map, List) extract via
-                // dedicated opcodes (`map_get`, `list_head`, …) whose runtime
-                // helpers retain children internally, so they never reach
-                // this `.field_get` site.
-                //
-                // Indirect-storage recursive struct fields (`?Tree.left` in
-                // a `Tree { left :: Tree | nil, … }` shape) ARE handled here:
-                // `isArcManagedTypeId` returns true for boxed-recursive
-                // struct types via `structTypeUsesRecursiveBoxing`, so the
-                // helper emits `.retain` IR. The matching scope-exit
-                // `.release` is emitted by `arc_drop_insertion`. The ZIR
-                // `.field_get` lowering performs only the storage-shape
-                // auto-deref (`?*const T → ?T`); no ZIR-level retain
-                // emission. (Phase 1 Class A.)
-                try self.emitArcRetainOnAggregateExtract(dest);
-                if (struct_type) |sname| {
-                    if (try self.fieldZigTypeAndStorage(sname, field_name)) |info| {
-                        try self.known_local_types.put(dest, info.type_expr);
-                    }
-                }
+                try self.takeOutStructField(dest, obj, self.structTypeForFieldReceiver(obj), self.interner.get(fg.field));
             },
             .tuple_index_get => |tig| {
                 const obj = try self.lowerReadOnlyExpr(tig.object);
@@ -21348,17 +20552,7 @@ pub const IrBuilder = struct {
                 }
                 for (entries) |entry| {
                     const key = try self.lowerExpr(entry.key);
-                    var value = try self.lowerExpr(entry.value);
-                    // FCC unified model: a map is an OWNING aggregate slot for
-                    // its values, so a boxed `Callable` value REFERENCED from
-                    // an existing binding/param is clone-on-shared into an
-                    // independent owner; a fresh boxed value moves in. (A
-                    // `Map(Atom, fn(i64) -> i64)` value type lowers to
-                    // `.protocol_box(Callable_…)` via the residual-4 type
-                    // flow.)
-                    if (value_type == .protocol_box) {
-                        value = try self.boxedCallableAggregateOwnerLocal(value, entry.value, value_type);
-                    }
+                    const value = try self.maybeBoxAsProtocol(try self.lowerExpr(entry.value), value_type);
                     try ir_entries.append(self.allocator, .{ .key = key, .value = value });
                 }
                 try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
@@ -27724,7 +26918,7 @@ test "IR builder's applied specialization table indexes by name and TypeId" {
     try std.testing.expectEqual(ZigType.string, box_str_spec.substituted_field_zig_types[0]);
 
     // The HIR-side substituted field TypeIds match the canonical
-    // primitive TypeIds — this is what `lookupStructFieldHirTypeByName`
+    // primitive TypeIds — this is what `lookupStructFieldHirType`
     // returns to the IR's ARC-management classifier.
     try std.testing.expectEqual(types_mod.TypeStore.I64, box_i64_spec.substituted_field_hir_types[0]);
     try std.testing.expectEqual(types_mod.TypeStore.STRING, box_str_spec.substituted_field_hir_types[0]);
