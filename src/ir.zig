@@ -6941,7 +6941,8 @@ pub const IrBuilder = struct {
     fn typeIdNeedsStructuralEquality(store: *const types_mod.TypeStore, type_id: types_mod.TypeId) bool {
         if (type_id >= store.types.items.len) return false;
         return switch (store.getType(type_id)) {
-            .tuple, .list, .map, .struct_type, .tagged_union => true,
+            .tuple, .list, .map, .struct_type => true,
+            .tagged_union => |tagged_union| tagged_union.hasPayloads(),
             .applied => |applied| typeIdNeedsStructuralEquality(store, applied.base),
             .union_type => |union_type| switch (classifyUnionRepresentation(store, union_type.members)) {
                 .optional => |payload_type_id| typeIdNeedsStructuralEquality(store, payload_type_id),
@@ -20318,14 +20319,7 @@ pub const IrBuilder = struct {
                         // own union-constructor HIR path). An ALL-unit union is
                         // instead an `enum_def` represented as a `u32` atom set,
                         // so it keeps the `enum_literal` path below.
-                        var union_has_payload_variant = false;
-                        for (typ.tagged_union.variants) |variant| {
-                            if (variant.type_id != null) {
-                                union_has_payload_variant = true;
-                                break;
-                            }
-                        }
-                        if (union_has_payload_variant) {
+                        if (typ.tagged_union.hasPayloads()) {
                             const void_payload_local = self.next_local;
                             self.next_local += 1;
                             try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = void_payload_local } });

@@ -261,6 +261,15 @@ pub const Type = union(enum) {
         /// builds a `SubstitutionMap` binding `type_params[i]` -> `args[i]`
         /// and applies it through variant payload types.
         type_params: []const TypeId = &.{},
+
+        /// Whether a variant carries something. The values of a union without
+        /// payloads are the atoms of its variants' names.
+        pub fn hasPayloads(self: TaggedUnionType) bool {
+            for (self.variants) |variant| {
+                if (variant.type_id != null) return true;
+            }
+            return false;
+        }
     };
     pub const TaggedUnionVariant = struct {
         name: ast.StringId,
