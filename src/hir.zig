@@ -956,6 +956,15 @@ pub fn typeFromParts(
             }
             return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = element_types } }, element_types);
         },
+        .struct_init => |literal| {
+            const struct_type = store.getType(literal.type_id);
+            if (struct_type != .applied) return null;
+            const values = try store.allocator.alloc(types_mod.TypeStore.FieldValueType, literal.fields.len);
+            defer store.allocator.free(values);
+            for (literal.fields, values) |field, *value| value.* = .{ .name = field.name, .type_id = try context.typeOfPart(field.value) };
+            const instance = (try store.instanceToldBy(struct_type.applied.base, values)) orelse return null;
+            return if (try context.isResolvedType(instance)) instance else null;
+        },
         .list_init => |elements| {
             var element_types: PartTypes = .{ .if_mixed = if (expr.mixed_type == types_mod.TypeStore.UNKNOWN) expr.mixed_type else store.getType(expr.mixed_type).list.element };
             for (elements) |element| try element_types.add(store, element, context);
@@ -8964,6 +8973,7 @@ pub const HirBuilder = struct {
                 }
                 if (se.update_source == null) {
                     try self.appendStructDefaults(&hir_fields, declaration_type_id);
+                    if (literal_type_id == declaration_type_id) literal_type_id = try self.openInstance(declaration_type_id, hir_fields.items) orelse literal_type_id;
                 }
                 // The struct of a closure is only what its box holds: the value
                 // is a `Callable`, as the type checker says too.
@@ -10926,6 +10936,19 @@ pub const HirBuilder = struct {
         }
         const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
         return try subs.applyToType(store_ptr, declared_field_type);
+    }
+
+    /// The instance of the generic struct `declaration_type_id` that a literal with
+    /// `fields` is, if what a called function returns belongs to its type arguments.
+    /// The type checker knows the others (`TypeStore.literal_instances`). This one is
+    /// open until the function is made for its arguments (`typeFromParts`).
+    fn openInstance(self: *HirBuilder, declaration_type_id: types_mod.TypeId, fields: []const StructFieldInit) !?types_mod.TypeId {
+        if (declaration_type_id == types_mod.TypeStore.UNKNOWN) return null;
+        const values = try self.allocator.alloc(types_mod.TypeStore.FieldValueType, fields.len);
+        defer self.allocator.free(values);
+        for (fields, values) |field, *value| value.* = .{ .name = field.name, .type_id = field.value.type_id };
+        const instance = (try self.type_store.instanceToldBy(declaration_type_id, values)) orelse return null;
+        return if (try self.type_store.containsTypeVars(instance)) instance else null;
     }
 
     /// Context-driven inference for `%Box{...}` (no explicit `(...)`).

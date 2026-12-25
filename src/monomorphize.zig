@@ -2183,6 +2183,18 @@ const MonomorphContext = struct {
         return type_id;
     }
 
+    /// Makes the literal of a generic struct the instance that its fields tell, now that
+    /// the functions that they call are made. If the fields do not tell it, the literal is
+    /// one of the struct as it is declared.
+    fn settleInstance(self: *const MonomorphContext, literal: *const hir.Expr) TypeWalkError!void {
+        const struct_type = self.store.getType(literal.kind.struct_init.type_id);
+        if (!self.callsAreMade() or struct_type != .applied or try self.isResolvedType(literal.kind.struct_init.type_id)) return;
+        const instance = try hir.typeFromParts(TypeWalkError, self.store, literal, self) orelse struct_type.applied.base;
+        const settled = @constCast(literal);
+        settled.type_id = instance;
+        settled.kind.struct_init.type_id = instance;
+    }
+
     /// What `hir.typeFromParts` asks about a part of an expression.
     pub fn typeOfPart(self: *const MonomorphContext, expr: *const hir.Expr) TypeWalkError!TypeId {
         return self.effectiveExprType(expr);
@@ -3089,6 +3101,7 @@ const MonomorphContext = struct {
                 for (si.fields) |field| {
                     try self.scanExprBudgeted(field.value, budget, depth + 1);
                 }
+                try self.settleInstance(expr);
             },
             .field_get => |fg| try self.scanExprBudgeted(fg.object, budget, depth + 1),
             .tuple_index_get => |tig| try self.scanExprBudgeted(tig.object, budget, depth + 1),

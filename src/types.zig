@@ -933,6 +933,67 @@ pub const TypeStore = struct {
         return try substitutions.applyToType(self, field_type);
     }
 
+    /// The value of a struct's field, by its type.
+    pub const FieldValueType = struct {
+        name: ast.StringId,
+        type_id: TypeId,
+    };
+
+    /// The instance of the generic struct `declaration` that the values of its
+    /// fields tell: a `Crate` whose `value` is a list of numbers is a
+    /// `Crate([i64])`. Null if it is no generic struct, or if they do not tell all of
+    /// its type arguments. Nil does not tell one.
+    pub fn instanceToldBy(self: *TypeStore, declaration: TypeId, values: []const FieldValueType) TypeGraphError!?TypeId {
+        const typ = self.getType(declaration);
+        if (typ != .struct_type or typ.struct_type.type_params.len == 0) return null;
+        const struct_type = typ.struct_type;
+        var told = SubstitutionMap.init(self.allocator);
+        defer told.deinit();
+        for (values) |value| {
+            const declared_type = for (struct_type.fields) |declared| {
+                if (declared.name == value.name) break declared.type_id;
+            } else continue;
+            if (try self.hasUntoldInstance(value.type_id)) return null;
+            if (!try self.unify(declared_type, value.type_id, &told)) return null;
+        }
+        const args = try self.allocator.alloc(TypeId, struct_type.type_params.len);
+        errdefer self.allocator.free(args);
+        for (struct_type.type_params, args) |param, *arg| {
+            arg.* = try told.applyToType(self, param);
+            if (arg.* == param or arg.* == UNKNOWN or arg.* == NIL) {
+                self.allocator.free(args);
+                return null;
+            }
+        }
+        return try self.addTypeWithOwnedTypeIds(.{ .applied = .{ .base = declaration, .args = args } }, args);
+    }
+
+    /// Whether `type_id` is a generic struct or union without type arguments, or has
+    /// one in it: nobody knows yet which instance that is.
+    fn hasUntoldInstance(self: *const TypeStore, type_id: TypeId) TypeGraphError!bool {
+        var budget = TypeGraphBudget.init(default_type_graph_limits);
+        return self.hasUntoldInstanceBudgeted(type_id, 0, &budget);
+    }
+
+    fn hasUntoldInstanceBudgeted(self: *const TypeStore, type_id: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        try budget.enter(depth);
+        return switch (self.getType(type_id)) {
+            .struct_type => |struct_type| struct_type.type_params.len > 0,
+            .tagged_union => |tagged_union| tagged_union.type_params.len > 0,
+            .list => |list_type| self.anyHasUntoldInstance(&.{list_type.element}, depth, budget),
+            .map => |map_type| self.anyHasUntoldInstance(&.{ map_type.key, map_type.value }, depth, budget),
+            .tuple => |tuple_type| self.anyHasUntoldInstance(tuple_type.elements, depth, budget),
+            .union_type => |union_type| self.anyHasUntoldInstance(union_type.members, depth, budget),
+            .applied => |applied_type| self.anyHasUntoldInstance(applied_type.args, depth, budget),
+            else => false,
+        };
+    }
+
+    fn anyHasUntoldInstance(self: *const TypeStore, parts: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        for (parts) |part| if (try self.hasUntoldInstanceBudgeted(part, try budget.childDepth(depth), budget)) return true;
+        return false;
+    }
+
     /// The type that a function has where it shares a place with others: in a
     /// field, a collection or a union. There it is a box, a `Callable`, which has
     /// one type for all functions with these parameters and this result. What a
@@ -8266,22 +8327,13 @@ pub const TypeChecker = struct {
         const literal = expr.struct_expr;
         if (struct_type.type_params.len == 0 or literal.type_args.len > 0 or literal.type_args_parens_present) return null;
         if (try self.defaultedAppliedForBareName(type_name, declaration) != null) return null;
-        var told = SubstitutionMap.init(self.allocator);
-        defer told.deinit();
-        for (literal.fields) |field| {
-            const declared_type = for (struct_type.fields) |declared| {
-                if (declared.name == field.name) break declared.type_id;
-            } else continue;
-            if (!(try self.store.unify(declared_type, try self.inferExpr(field.value), &told))) return null;
-        }
-        const args = try self.allocator.alloc(TypeId, struct_type.type_params.len);
-        for (struct_type.type_params, args) |param, *arg| {
-            const variable = self.store.getType(param);
-            if (variable != .type_var) return null;
-            arg.* = told.resolve(variable.type_var) orelse return null;
-            if (arg.* == TypeStore.UNKNOWN or arg.* == TypeStore.NIL or try self.store.containsTypeVars(arg.*)) return null;
-        }
-        const instance = try self.store.addType(.{ .applied = .{ .base = declaration, .args = args } });
+        const values = try self.allocator.alloc(TypeStore.FieldValueType, literal.fields.len);
+        defer self.allocator.free(values);
+        for (literal.fields, values) |field, *value| value.* = .{ .name = field.name, .type_id = try self.inferExpr(field.value) };
+        const instance = (try self.store.instanceToldBy(declaration, values)) orelse return null;
+        // What a called function returns may be open still. It is found when the
+        // function is made for its arguments (`hir.typeFromParts`).
+        if (try self.store.containsTypeVars(instance)) return null;
         try self.store.literal_instances.put(self.store.allocator, expr, instance);
         return instance;
     }
