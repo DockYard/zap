@@ -27,22 +27,23 @@
 //!
 //! ## Caching
 //!
-//! The object is content-addressed, mirroring the manager validation
-//! cache (`src/memory/driver.zig` §10.3 semantics): the cache key
-//! digests every `.zig` file of the kernel unit (sorted path + content,
-//! length-prefixed), the root basename, the toolchain identity digests,
-//! the optimize mode, the target identity (triple, or host arch/os/abi
-//! for native), and the CPU string. A keyed object already on disk is
+//! The object is kept like that of a memory manager
+//! (`zig_object_cache.zig`): under a key for the root file, the toolchain
+//! identity digests, the optimize mode, the target identity (triple, or
+//! host arch/os/abi for native) and the CPU string, and for as long as
+//! every file that the compiler has read stays as it was. A kept object is
 //! reused without invoking the fork; a fresh compile lands via
 //! write-to-temporary + atomic rename so a crashed build can never
-//! leave a truncated object that later cache-hits. The key's hex form
-//! is also folded into the build's artifact cache key by `src/main.zig`
-//! so editing a kernel source invalidates cached user binaries.
+//! leave a truncated object that later cache-hits. The program that links
+//! the object depends on the same files, so editing a kernel source
+//! invalidates cached user binaries.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_inputs = @import("build_inputs.zig");
 const memory_driver = @import("memory/driver.zig");
 const progress_mod = @import("progress.zig");
+const ZigObjectCache = @import("zig_object_cache.zig");
 
 /// Schema tag folded into the cache key so a future change to what the
 /// key covers self-invalidates every older entry. v2: the P6-J6
@@ -53,8 +54,9 @@ const progress_mod = @import("progress.zig");
 /// kernel object now links libc. v4: the stack-check posture
 /// (`KERNEL_OBJECT_STACK_CHECK`) joined the key — every object cached by
 /// an older schema was compiled UNPROBED, and reusing one would silently
-/// put unprobed code back on fiber stacks.
-const KERNEL_CACHE_SCHEMA = "zap.concurrency.kernel.object.cache.v4";
+/// put unprobed code back on fiber stacks. v5: the source files left the key
+/// for the record beside the object.
+const KERNEL_CACHE_SCHEMA = "zap.concurrency.kernel.object.cache.v5";
 
 /// The kernel object's libc posture (7.1a): ALWAYS compiled with
 /// `link_libc = true`, matching the final binary's link
@@ -63,7 +65,7 @@ const KERNEL_CACHE_SCHEMA = "zap.concurrency.kernel.object.cache.v4";
 /// documented production seams — so on targets where the fork's
 /// internal default would skip libc (Linux) the object would otherwise
 /// fail to compile with `std.c` resolution errors. A single constant
-/// feeds BOTH the cache key (`kernelCacheKeyHex`) and the fork compile
+/// feeds BOTH the cache key (`knownKernelKeyHex`) and the fork compile
 /// (`compileKernelUnit`) so the key can never drift from the object it
 /// addresses.
 pub const KERNEL_OBJECT_LINK_LIBC: memory_driver.ZapForkLinkLibc = .on;
@@ -86,7 +88,7 @@ pub const KERNEL_OBJECT_LINK_LIBC: memory_driver.ZapForkLinkLibc = .on;
 /// driven by remote input — so this is not a theoretical exposure.
 ///
 /// As with `KERNEL_OBJECT_LINK_LIBC`, a single constant feeds BOTH the
-/// cache key (`kernelCacheKeyHex`) and the fork compile
+/// cache key (`knownKernelKeyHex`) and the fork compile
 /// (`compileKernelUnit`). Without that, flipping the policy would leave
 /// a previously-cached UNPROBED object addressable by the same key, and
 /// a warm or daemon build would silently link it over a probed source
@@ -157,6 +159,8 @@ pub const KernelResolveError = error{
     ObjectReadFailed,
     /// The compiled object does not export the sentinel intrinsic.
     ValidationFailed,
+    /// A kernel source was saved during each attempt to compile it.
+    KernelSourceChanged,
     /// Internal driver error (filesystem, allocator misuse) not
     /// described above.
     InternalError,
@@ -166,6 +170,9 @@ pub const KernelResolveError = error{
 /// Inputs for kernel-object resolution. Mirrors the shape of
 /// `memory_driver.ResolveOptions` for the fields both drivers share.
 pub const KernelResolveOptions = struct {
+    /// Reads for the build that links the kernel. Its source files become
+    /// inputs of that build which only its compile has found.
+    reader: *build_inputs.Reader,
     /// Absolute or cwd-relative path to the kernel source unit
     /// directory (production: `<zap_source_root>/src/runtime/concurrency`).
     kernel_source_dir: []const u8,
@@ -204,14 +211,11 @@ pub const KernelResolveOptions = struct {
     runtime_tracing: bool = false,
 };
 
-/// A resolved (content-addressed, validated) kernel object.
+/// A resolved (validated) kernel object.
 pub const ResolvedKernel = struct {
     /// Absolute-or-cwd-relative path of the compiled kernel object,
     /// owned by the caller's allocator.
     object_path: []const u8,
-    /// Hex form of the content-address key. Value type — callers fold
-    /// it into the build artifact cache key.
-    cache_key_hex: [64]u8,
 };
 
 /// Free the owned memory inside a `ResolvedKernel`. Safe to call once.
@@ -220,28 +224,16 @@ pub fn freeResolvedKernel(allocator: std.mem.Allocator, resolved: *ResolvedKerne
     resolved.object_path = "";
 }
 
-/// Compute the kernel unit's content-address key WITHOUT compiling
-/// (cheap; safe to run before an artifact-cache check, mirroring
-/// `memory_driver.resolveManagerSource`'s role). Digests every `.zig`
-/// file under `kernel_source_dir` (recursively, sorted) plus the build
-/// controls listed in the module doc.
-pub fn kernelCacheKeyHex(
-    allocator: std.mem.Allocator,
+/// The key of all that is known about the kernel object before it is
+/// compiled. The source files do not belong to it (`ZigObjectCache`).
+fn knownKernelKeyHex(
     options: KernelResolveOptions,
     diag: *memory_driver.DriverDiagnostic,
 ) KernelResolveError![64]u8 {
-    // Capability gate first: no cache key exists for a target the kernel
-    // cannot exist on. Every build path reaches the driver through this
-    // function (the manifest compile tail and script-mode key computation
-    // call it directly; `resolveKernelObject` calls it before compiling),
-    // so this is the single earliest enforcement point.
-    try validateKernelTargetSupport(options.target, diag);
-
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hashLenPrefixed(&hasher, KERNEL_CACHE_SCHEMA);
+    hashLenPrefixed(&hasher, options.kernel_source_dir);
     hashLenPrefixed(&hasher, options.kernel_root_basename);
-
-    try hashKernelSources(allocator, &hasher, options, diag);
 
     const compiler_identity = try requiredIdentity(options.compiler_identity_digest, "compiler", diag);
     const zig_lib_identity = try requiredIdentity(options.zig_lib_identity_digest, "Zig lib", diag);
@@ -285,13 +277,11 @@ pub fn kernelCacheKeyHex(
     const stack_check_byte: u8 = @intFromEnum(KERNEL_OBJECT_STACK_CHECK);
     hasher.update(std.mem.asBytes(&stack_check_byte));
 
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    return digestHex(digest);
+    return std.fmt.bytesToHex(hasher.finalResult(), .lower);
 }
 
-/// Resolve the compiled kernel object for this build: compute the
-/// content-address key, reuse the keyed object when present, otherwise
+/// Resolve the compiled kernel object for this build: reuse the kept
+/// object that was compiled from the source files as they are, otherwise
 /// compile the kernel unit through the fork primitive (temporary path +
 /// atomic rename) and assert the sentinel intrinsic export. The
 /// returned `object_path` is owned by `allocator`.
@@ -300,25 +290,26 @@ pub fn resolveKernelObject(
     options: KernelResolveOptions,
     diag: *memory_driver.DriverDiagnostic,
 ) KernelResolveError!ResolvedKernel {
-    const cache_key_hex = try kernelCacheKeyHex(allocator, options, diag);
+    // Capability gate first: no kernel object exists for a target the kernel
+    // cannot exist on.
+    try validateKernelTargetSupport(options.target, diag);
 
+    const known_key_hex = try knownKernelKeyHex(options, diag);
     std.Io.Dir.cwd().createDirPath(std.Options.debug_io, options.cache_dir) catch {};
+    const cache: ZigObjectCache = .{
+        .reader = options.reader,
+        .directory = options.cache_dir,
+        .name = "zap_concurrency_kernel",
+        .known_key_hex = &known_key_hex,
+    };
 
-    const object_basename = std.fmt.allocPrint(
-        allocator,
-        "zap_concurrency_kernel-{s}.o",
-        .{cache_key_hex},
-    ) catch return KernelResolveError.OutOfMemory;
-    defer allocator.free(object_basename);
-    const object_path = std.fs.path.join(allocator, &.{ options.cache_dir, object_basename }) catch
-        return KernelResolveError.OutOfMemory;
-    errdefer allocator.free(object_path);
-
-    // Content-addressed reuse: the key covers every input that affects
-    // the object, and completed objects are published atomically below,
-    // so existence at the keyed path IS validity.
-    if (pathIsReadable(object_path)) {
-        return .{ .object_path = object_path, .cache_key_hex = cache_key_hex };
+    const maybe_kept_path = cache.find(allocator) catch |err|
+        return cacheError(err, "could not check the concurrency kernel objects in", options, diag);
+    if (maybe_kept_path) |kept_path| {
+        // Completed objects are published atomically below, so existence
+        // at the keyed path IS validity.
+        if (pathIsReadable(kept_path)) return .{ .object_path = kept_path };
+        allocator.free(kept_path);
     }
 
     if (options.progress) |progress| {
@@ -326,76 +317,38 @@ pub fn resolveKernelObject(
         progress.commitLine();
     }
 
-    const root_source_path = std.fs.path.join(
-        allocator,
-        &.{ options.kernel_source_dir, options.kernel_root_basename },
-    ) catch return KernelResolveError.OutOfMemory;
-    defer allocator.free(root_source_path);
+    // Compile to a path of this build, then rename into the keyed path. A
+    // crash mid-compile leaves only a stale file that no key names.
+    const private_path = cache.privatePath(allocator) catch return KernelResolveError.OutOfMemory;
+    defer allocator.free(private_path);
+    errdefer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, private_path) catch {};
 
     // P6-J6: with `runtime_tracing` ON, compile from a STAGED COPY of the
     // kernel unit whose `trace.zig` marker is rewritten to `true` — the
     // P2-J1 marker-rewrite pattern applied to the kernel; the source tree
     // is never modified. OFF compiles from the tree unchanged (the
     // zero-cost posture: the OFF object is byte-for-byte the object a
-    // build with no tracing support would produce). The staging directory
-    // is process-unique and removed after the compile (the OBJECT is what
-    // the cache keeps).
-    var staging_dir_path: ?[]const u8 = null;
-    defer if (staging_dir_path) |staged_dir| {
-        std.Io.Dir.cwd().deleteTree(std.Options.debug_io, staged_dir) catch {};
-        allocator.free(staged_dir);
-    };
-    var staged_root_path: ?[]const u8 = null;
-    defer if (staged_root_path) |staged_root| allocator.free(staged_root);
-    if (options.runtime_tracing) {
-        const staged_dir = std.fmt.allocPrint(
-            allocator,
-            "{s}/traced-src.tmp-{d}",
-            .{ options.cache_dir, interimPathDiscriminator() },
-        ) catch return KernelResolveError.OutOfMemory;
-        staging_dir_path = staged_dir;
-        try stageTracedKernelUnit(allocator, options, staged_dir, diag);
-        staged_root_path = std.fs.path.join(
-            allocator,
-            &.{ staged_dir, options.kernel_root_basename },
-        ) catch return KernelResolveError.OutOfMemory;
-    }
+    // build with no tracing support would produce).
+    const inputs = if (options.runtime_tracing)
+        try compileTracedKernelUnit(allocator, options, private_path, diag)
+    else
+        try compileKernelUnitInPlace(allocator, options, private_path, diag);
+    try assertKernelObjectExports(allocator, private_path, diag);
 
-    // Compile to a process-unique temporary sibling, then rename into
-    // the keyed path. A crash mid-compile leaves only a stale `.tmp-*`
-    // file that can never satisfy the reuse check above.
-    const temporary_object_path = std.fmt.allocPrint(
-        allocator,
-        "{s}.tmp-{d}",
-        .{ object_path, interimPathDiscriminator() },
-    ) catch return KernelResolveError.OutOfMemory;
-    defer allocator.free(temporary_object_path);
+    const object_path = cache.keep(allocator, private_path, inputs) catch |err|
+        return cacheError(err, "could not keep the concurrency kernel object in", options, diag);
+    return .{ .object_path = object_path };
+}
 
-    try compileKernelUnit(
-        allocator,
-        staged_root_path orelse root_source_path,
-        temporary_object_path,
-        options,
-        diag,
-    );
-    errdefer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, temporary_object_path) catch {};
-
-    try assertKernelObjectExports(allocator, temporary_object_path, diag);
-
-    std.Io.Dir.cwd().rename(
-        temporary_object_path,
-        std.Io.Dir.cwd(),
-        object_path,
-        std.Options.debug_io,
-    ) catch {
-        diag.write(
-            "concurrency kernel: could not publish compiled object to '{s}'",
-            .{object_path},
-        );
-        return KernelResolveError.InternalError;
-    };
-
-    return .{ .object_path = object_path, .cache_key_hex = cache_key_hex };
+fn cacheError(
+    err: anyerror,
+    comptime what: []const u8,
+    options: KernelResolveOptions,
+    diag: *memory_driver.DriverDiagnostic,
+) KernelResolveError {
+    if (err == error.OutOfMemory) return KernelResolveError.OutOfMemory;
+    diag.write(what ++ " '{s}': {s}", .{ options.cache_dir, @errorName(err) });
+    return KernelResolveError.InternalError;
 }
 
 /// Reject a build target that cannot host the concurrency kernel (plan
@@ -564,86 +517,83 @@ fn requiredIdentity(
     };
 }
 
-/// Digest every `.zig` file under the kernel unit directory
-/// (recursively), in sorted relative-path order, folding path and
-/// content length-prefixed. An empty unit (no `.zig` files) is a
-/// configuration error, not an empty digest.
-fn hashKernelSources(
+/// Compiles the kernel unit where it lies. Returns the files that the compiler
+/// has read, which live as long as the build's reader.
+fn compileKernelUnitInPlace(
     allocator: std.mem.Allocator,
-    hasher: *std.crypto.hash.sha2.Sha256,
     options: KernelResolveOptions,
+    object_path: []const u8,
     diag: *memory_driver.DriverDiagnostic,
-) KernelResolveError!void {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var relative_paths: std.ArrayListUnmanaged([]const u8) = .empty;
-
-    var dir = std.Io.Dir.cwd().openDir(std.Options.debug_io, options.kernel_source_dir, .{ .iterate = true }) catch {
-        diag.write(
-            "concurrency kernel source unit not found at '{s}'",
-            .{options.kernel_source_dir},
-        );
+) KernelResolveError![]const build_inputs.Dependency {
+    const root_source_path = std.fs.path.join(allocator, &.{ options.kernel_source_dir, options.kernel_root_basename }) catch
+        return KernelResolveError.OutOfMemory;
+    defer allocator.free(root_source_path);
+    _ = options.reader.readFile(root_source_path, .unlimited) catch {
+        diag.write("concurrency kernel root source not found at '{s}'", .{root_source_path});
         return KernelResolveError.KernelSourceNotFound;
     };
-    defer dir.close(std.Options.debug_io);
 
-    var walker = dir.walk(arena) catch return KernelResolveError.OutOfMemory;
-    defer walker.deinit();
-    while (walker.next(std.Options.debug_io) catch {
-        diag.write(
-            "concurrency kernel source unit at '{s}' could not be walked",
-            .{options.kernel_source_dir},
-        );
-        return KernelResolveError.KernelSourceNotFound;
-    }) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        const owned = arena.dupe(u8, entry.path) catch return KernelResolveError.OutOfMemory;
-        relative_paths.append(arena, owned) catch return KernelResolveError.OutOfMemory;
-    }
+    const Compiler = struct {
+        allocator: std.mem.Allocator,
+        root_source_path: []const u8,
+        object_path: []const u8,
+        options: KernelResolveOptions,
+        diag: *memory_driver.DriverDiagnostic,
+        outcome: KernelResolveError!void = {},
 
-    if (relative_paths.items.len == 0) {
-        diag.write(
-            "concurrency kernel source unit at '{s}' contains no .zig sources",
-            .{options.kernel_source_dir},
-        );
-        return KernelResolveError.KernelSourceNotFound;
-    }
-
-    std.mem.sort([]const u8, relative_paths.items, {}, struct {
-        fn lessThan(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.lessThan(u8, left, right);
-        }
-    }.lessThan);
-
-    var found_root = false;
-    for (relative_paths.items) |relative_path| {
-        if (std.mem.eql(u8, relative_path, options.kernel_root_basename)) found_root = true;
-        const contents = dir.readFileAlloc(
-            std.Options.debug_io,
-            relative_path,
-            arena,
-            .limited(64 * 1024 * 1024),
-        ) catch {
-            diag.write(
-                "concurrency kernel source '{s}/{s}' could not be read",
-                .{ options.kernel_source_dir, relative_path },
+        pub fn run(compiler: *@This(), report: *build_inputs.ZigReport) bool {
+            compiler.outcome = compileKernelUnit(
+                compiler.allocator,
+                compiler.root_source_path,
+                compiler.object_path,
+                compiler.options,
+                report,
+                compiler.diag,
             );
-            return KernelResolveError.KernelSourceNotFound;
-        };
-        hashLenPrefixed(hasher, relative_path);
-        hashLenPrefixed(hasher, contents);
+            return if (compiler.outcome) |_| true else |_| false;
+        }
+    };
+    var compiler: Compiler = .{
+        .allocator = allocator,
+        .root_source_path = root_source_path,
+        .object_path = object_path,
+        .options = options,
+        .diag = diag,
+    };
+    const findings = build_inputs.runZig(options.reader, &compiler) catch |err| {
+        if (err == error.OutOfMemory) return KernelResolveError.OutOfMemory;
+        diag.write("could not read what the concurrency kernel is compiled from: {s}", .{@errorName(err)});
+        return KernelResolveError.InternalError;
+    };
+    try compiler.outcome;
+    switch (findings) {
+        .certain => |inputs| return inputs,
+        .uncertain => |path| {
+            diag.write("'{s}' was changed while the concurrency kernel was compiled", .{path});
+            return KernelResolveError.KernelSourceChanged;
+        },
     }
+}
 
-    if (!found_root) {
-        diag.write(
-            "concurrency kernel root '{s}' not found under '{s}'",
-            .{ options.kernel_root_basename, options.kernel_source_dir },
-        );
-        return KernelResolveError.KernelSourceNotFound;
-    }
+/// Compiles a copy of the kernel unit in which tracing is on. The copy is made
+/// from what the build has read, so these files are what the object is made
+/// from. They live as long as the build's reader.
+fn compileTracedKernelUnit(
+    allocator: std.mem.Allocator,
+    options: KernelResolveOptions,
+    object_path: []const u8,
+    diag: *memory_driver.DriverDiagnostic,
+) KernelResolveError![]const build_inputs.Dependency {
+    const staging_dir = std.fmt.allocPrint(allocator, "{s}.src", .{object_path}) catch return KernelResolveError.OutOfMemory;
+    defer allocator.free(staging_dir);
+    // The OBJECT is what the cache keeps.
+    defer std.Io.Dir.cwd().deleteTree(std.Options.debug_io, staging_dir) catch {};
+    const inputs = try stageTracedKernelUnit(allocator, options, staging_dir, diag);
+    const staged_root_path = std.fs.path.join(allocator, &.{ staging_dir, options.kernel_root_basename }) catch
+        return KernelResolveError.OutOfMemory;
+    defer allocator.free(staged_root_path);
+    try compileKernelUnit(allocator, staged_root_path, object_path, options, null, diag);
+    return inputs;
 }
 
 /// P6-J6: copy every `.zig` file of the kernel unit into `staging_dir`
@@ -652,12 +602,14 @@ fn hashKernelSources(
 /// A missing or already-rewritten marker is a hard error: the marker is
 /// the trace gate's single source of truth, and drifting silently would
 /// ship a "traced" binary with no instrumentation.
+///
+/// Returns the copied files as the build has read them.
 fn stageTracedKernelUnit(
     allocator: std.mem.Allocator,
     options: KernelResolveOptions,
     staging_dir: []const u8,
     diag: *memory_driver.DriverDiagnostic,
-) KernelResolveError!void {
+) KernelResolveError![]const build_inputs.Dependency {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -679,6 +631,7 @@ fn stageTracedKernelUnit(
     };
     defer source_dir.close(std.Options.debug_io);
 
+    var inputs: std.ArrayListUnmanaged(build_inputs.Dependency) = .empty;
     var marker_rewritten = false;
     var walker = source_dir.walk(arena) catch return KernelResolveError.OutOfMemory;
     defer walker.deinit();
@@ -700,18 +653,14 @@ fn stageTracedKernelUnit(
             );
             return KernelResolveError.InternalError;
         }
-        const contents = source_dir.readFileAlloc(
-            std.Options.debug_io,
-            entry.path,
-            arena,
-            .limited(64 * 1024 * 1024),
-        ) catch {
-            diag.write(
-                "concurrency kernel source '{s}/{s}' could not be read",
-                .{ options.kernel_source_dir, entry.path },
-            );
+        const source_path = std.fs.path.join(arena, &.{ options.kernel_source_dir, entry.path }) catch
+            return KernelResolveError.OutOfMemory;
+        const contents = options.reader.readFile(source_path, .limited(64 * 1024 * 1024)) catch {
+            diag.write("concurrency kernel source '{s}' could not be read", .{source_path});
             return KernelResolveError.KernelSourceNotFound;
         };
+        const input = (options.reader.fileDependency(source_path) catch return KernelResolveError.OutOfMemory).?;
+        inputs.append(options.reader.arena.allocator(), input) catch return KernelResolveError.OutOfMemory;
         var staged_contents: []const u8 = contents;
         if (std.mem.eql(u8, entry.path, TRACE_MARKER_FILE_BASENAME)) {
             const marker_index = std.mem.find(u8, contents, TRACE_MARKER_OFF) orelse {
@@ -753,6 +702,7 @@ fn stageTracedKernelUnit(
         );
         return KernelResolveError.KernelCompileFailed;
     }
+    return inputs.items;
 }
 
 fn compileKernelUnit(
@@ -760,8 +710,12 @@ fn compileKernelUnit(
     root_source_path: []const u8,
     object_path: []const u8,
     options: KernelResolveOptions,
+    maybe_report: ?*build_inputs.ZigReport,
     diag: *memory_driver.DriverDiagnostic,
 ) KernelResolveError!void {
+    // The compiler reads this one in any case.
+    if (maybe_report) |report| build_inputs.ZigReport.receive(report, root_source_path.ptr, root_source_path.len);
+
     const source_z = allocator.dupeZ(u8, root_source_path) catch return KernelResolveError.OutOfMemory;
     defer allocator.free(source_z);
     const object_z = allocator.dupeZ(u8, object_path) catch return KernelResolveError.OutOfMemory;
@@ -825,6 +779,8 @@ fn compileKernelUnit(
         // only isolation from its neighbour is one guard page — see
         // `KERNEL_OBJECT_STACK_CHECK`.
         KERNEL_OBJECT_STACK_CHECK,
+        if (maybe_report != null) build_inputs.ZigReport.receive else null,
+        maybe_report,
     );
 
     switch (result) {
@@ -911,36 +867,10 @@ fn pathIsReadable(path: []const u8) bool {
     return true;
 }
 
-/// Discriminator for the temporary object path: pid + a monotonic
-/// counter, unique enough that two concurrent builds in one cache
-/// directory never collide on the temporary name (each publishes via
-/// rename, so the final path is race-free either way).
-var interim_counter = std.atomic.Value(u64).init(0);
-
-fn interimPathDiscriminator() u64 {
-    const counter = interim_counter.fetchAdd(1, .monotonic);
-    const pid: u64 = switch (builtin.os.tag) {
-        .windows => @intCast(std.os.windows.GetCurrentProcessId()),
-        .wasi => 0,
-        else => @intCast(std.c.getpid()),
-    };
-    return pid *% 0x1_0000 +% counter;
-}
-
 fn hashLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     const len: u64 = bytes.len;
     hasher.update(std.mem.asBytes(&len));
     hasher.update(bytes);
-}
-
-fn digestHex(digest: [32]u8) [64]u8 {
-    const alphabet = "0123456789abcdef";
-    var out: [64]u8 = undefined;
-    for (digest, 0..) |byte, index| {
-        out[index * 2] = alphabet[byte >> 4];
-        out[index * 2 + 1] = alphabet[byte & 0x0f];
-    }
-    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -954,6 +884,7 @@ const testing = std.testing;
 /// intrinsic (modeled on `memory/driver.zig`'s `synthesizeElfWithCaps`,
 /// minus the `.zapmem` machinery the kernel does not carry).
 const TestUnit = struct {
+    reader: build_inputs.Reader,
     tmp: testing.TmpDir,
     // Sentinel-terminated on purpose: `realPathFileAlloc` returns a
     // `dupeZ` allocation, and `allocator.free` must see the sentinel in
@@ -977,17 +908,26 @@ const TestUnit = struct {
         const dir_path = try tmp.dir.realPathFileAlloc(std.Options.debug_io, "kernel", allocator);
         errdefer allocator.free(dir_path);
         const cache_path = try tmp.dir.realPathFileAlloc(std.Options.debug_io, "cache", allocator);
-        return .{ .tmp = tmp, .dir_path = dir_path, .cache_path = cache_path };
+        errdefer allocator.free(cache_path);
+        const reader: build_inputs.Reader = try .init(allocator, testing.io, cache_path);
+        return .{ .reader = reader, .tmp = tmp, .dir_path = dir_path, .cache_path = cache_path };
+    }
+
+    /// The next build reads every file anew.
+    fn beginBuild(unit: *TestUnit) !void {
+        try unit.reader.restart(unit.cache_path);
     }
 
     fn deinit(unit: *TestUnit, allocator: std.mem.Allocator) void {
+        unit.reader.deinit();
         allocator.free(unit.dir_path);
         allocator.free(unit.cache_path);
         unit.tmp.cleanup();
     }
 
-    fn options(unit: *const TestUnit, fork_fn: memory_driver.ForkCompileFn) KernelResolveOptions {
+    fn options(unit: *TestUnit, fork_fn: memory_driver.ForkCompileFn) KernelResolveOptions {
         return .{
+            .reader = &unit.reader,
             .kernel_source_dir = unit.dir_path,
             .cache_dir = unit.cache_path,
             .fork_compile_fn = fork_fn,
@@ -1019,6 +959,8 @@ fn mockForkCompileKernel(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: memory_driver.ZapForkLinkLibc,
     stack_check: memory_driver.ZapForkStackCheck,
+    receive_input: ?memory_driver.ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) memory_driver.ZapForkResult {
     _ = source_path;
     _ = target;
@@ -1029,6 +971,8 @@ fn mockForkCompileKernel(
     _ = local_cache_dir_opt;
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
+    _ = receive_input;
+    _ = input_context;
     mock_kernel_compile_count += 1;
     mock_kernel_last_link_libc = link_libc;
     mock_kernel_last_stack_check = stack_check;
@@ -1055,6 +999,8 @@ fn mockForkCompileGarbage(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: memory_driver.ZapForkLinkLibc,
     stack_check: memory_driver.ZapForkStackCheck,
+    receive_input: ?memory_driver.ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) memory_driver.ZapForkResult {
     _ = source_path;
     _ = target;
@@ -1065,6 +1011,8 @@ fn mockForkCompileGarbage(
     _ = local_cache_dir_opt;
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
+    _ = receive_input;
+    _ = input_context;
     _ = link_libc;
     _ = stack_check;
     const object_path = std.mem.sliceTo(out_object_path, 0);
@@ -1193,7 +1141,6 @@ test "concurrency driver: resolve compiles once and content-addressed reuse skip
     // Cache hit: the fork primitive is NOT re-invoked and the paths agree.
     try testing.expectEqual(@as(usize, 1), mock_kernel_compile_count);
     try testing.expectEqualStrings(first.object_path, second.object_path);
-    try testing.expectEqualSlices(u8, &first.cache_key_hex, &second.cache_key_hex);
 }
 
 test "concurrency driver: kernel objects compile with link_libc=on, matching the final binary's posture" {
@@ -1235,7 +1182,32 @@ test "concurrency driver: kernel objects compile with link_libc=on, matching the
     try testing.expectEqual(memory_driver.ZapForkStackCheck.on, KERNEL_OBJECT_STACK_CHECK);
 }
 
-test "concurrency driver: editing any kernel source changes the cache key and recompiles" {
+/// Compiles like `mockForkCompileKernel`, and says that it has read a sibling of
+/// the source.
+fn mockForkCompileKernelWithSibling(
+    source_path: [*:0]const u8,
+    target: *const memory_driver.ZapForkTarget,
+    optimize: memory_driver.ZapForkOptimize,
+    out_object_path: [*:0]const u8,
+    out_diagnostic_buffer: ?[*]u8,
+    out_diagnostic_capacity: usize,
+    zig_lib_dir_opt: ?[*:0]const u8,
+    local_cache_dir_opt: ?[*:0]const u8,
+    global_cache_dir_opt: ?[*:0]const u8,
+    cpu_features_opt: ?[*:0]const u8,
+    link_libc: memory_driver.ZapForkLinkLibc,
+    stack_check: memory_driver.ZapForkStackCheck,
+    receive_input: ?memory_driver.ForkInputFn,
+    input_context: ?*anyopaque,
+) callconv(.c) memory_driver.ZapForkResult {
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const directory = std.fs.path.dirname(std.mem.span(source_path)).?;
+    const sibling_path = std.fmt.bufPrint(&path_buffer, "{s}/scheduler.zig", .{directory}) catch return .InternalError;
+    receive_input.?(input_context, sibling_path.ptr, sibling_path.len);
+    return mockForkCompileKernel(source_path, target, optimize, out_object_path, out_diagnostic_buffer, out_diagnostic_capacity, zig_lib_dir_opt, local_cache_dir_opt, global_cache_dir_opt, cpu_features_opt, link_libc, stack_check, receive_input, input_context);
+}
+
+test "concurrency driver: the kernel is compiled again when a source has changed that the compiler has read" {
     const allocator = testing.allocator;
     var unit = try TestUnit.init(allocator);
     defer unit.deinit(allocator);
@@ -1244,20 +1216,60 @@ test "concurrency driver: editing any kernel source changes the cache key and re
     var diag: memory_driver.DriverDiagnostic = .{ .buffer = &diag_buf };
 
     mock_kernel_compile_count = 0;
-    var first = try resolveKernelObject(allocator, unit.options(mockForkCompileKernel), &diag);
-    defer freeResolvedKernel(allocator, &first);
+    // The first compile shows that there is a sibling. It has just been saved,
+    // so only a second one tells that the compiler has read this content.
+    for ([_][]const u8{ "// one", "// one", "// two" }, [_]usize{ 2, 2, 3 }) |sibling, expected_compiles| {
+        try unit.tmp.dir.writeFile(std.Options.debug_io, .{ .sub_path = "kernel/scheduler.zig", .data = sibling });
+        try unit.beginBuild();
+        var resolved = try resolveKernelObject(allocator, unit.options(mockForkCompileKernelWithSibling), &diag);
+        defer freeResolvedKernel(allocator, &resolved);
+        try testing.expectEqual(expected_compiles, mock_kernel_compile_count);
+        // The program that links the object depends on both sources.
+        try testing.expectEqual(@as(usize, 2), unit.reader.compile_time.items.len);
+    }
+}
 
-    // Edit a NON-ROOT sibling: the whole unit participates in the key.
-    try unit.tmp.dir.writeFile(std.Options.debug_io, .{
-        .sub_path = "kernel/scheduler.zig",
-        .data = "// fake sibling, edited\n",
-    });
+/// Compiles like `mockForkCompileKernel`, and somebody saves another version of
+/// the source meanwhile.
+fn mockForkCompileOfSavedKernel(
+    source_path: [*:0]const u8,
+    target: *const memory_driver.ZapForkTarget,
+    optimize: memory_driver.ZapForkOptimize,
+    out_object_path: [*:0]const u8,
+    out_diagnostic_buffer: ?[*]u8,
+    out_diagnostic_capacity: usize,
+    zig_lib_dir_opt: ?[*:0]const u8,
+    local_cache_dir_opt: ?[*:0]const u8,
+    global_cache_dir_opt: ?[*:0]const u8,
+    cpu_features_opt: ?[*:0]const u8,
+    link_libc: memory_driver.ZapForkLinkLibc,
+    stack_check: memory_driver.ZapForkStackCheck,
+    receive_input: ?memory_driver.ForkInputFn,
+    input_context: ?*anyopaque,
+) callconv(.c) memory_driver.ZapForkResult {
+    std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{ .sub_path = std.mem.span(source_path), .data = "// kernel v2" }) catch return .InternalError;
+    return mockForkCompileKernel(source_path, target, optimize, out_object_path, out_diagnostic_buffer, out_diagnostic_capacity, zig_lib_dir_opt, local_cache_dir_opt, global_cache_dir_opt, cpu_features_opt, link_libc, stack_check, receive_input, input_context);
+}
 
-    var second = try resolveKernelObject(allocator, unit.options(mockForkCompileKernel), &diag);
-    defer freeResolvedKernel(allocator, &second);
-    try testing.expectEqual(@as(usize, 2), mock_kernel_compile_count);
-    try testing.expect(!std.mem.eql(u8, &first.cache_key_hex, &second.cache_key_hex));
-    try testing.expect(!std.mem.eql(u8, first.object_path, second.object_path));
+test "concurrency driver: the object of a kernel that was saved while it was compiled is not kept" {
+    const allocator = testing.allocator;
+    var unit = try TestUnit.init(allocator);
+    defer unit.deinit(allocator);
+
+    var diag_buf: [512]u8 = undefined;
+    var diag: memory_driver.DriverDiagnostic = .{ .buffer = &diag_buf };
+    try testing.expectError(
+        KernelResolveError.KernelSourceChanged,
+        resolveKernelObject(allocator, unit.options(mockForkCompileOfSavedKernel), &diag),
+    );
+    try testing.expect(std.mem.find(u8, diag.text(), "kernel/abi.zig") != null);
+
+    mock_kernel_compile_count = 0;
+    try unit.tmp.dir.writeFile(std.Options.debug_io, .{ .sub_path = "kernel/abi.zig", .data = "// fake kernel root\n" });
+    try unit.beginBuild();
+    var kernel = try resolveKernelObject(allocator, unit.options(mockForkCompileKernel), &diag);
+    defer freeResolvedKernel(allocator, &kernel);
+    try testing.expectEqual(@as(usize, 1), mock_kernel_compile_count);
 }
 
 test "concurrency driver: cache key separates optimize, target, and cpu" {
@@ -1269,20 +1281,20 @@ test "concurrency driver: cache key separates optimize, target, and cpu" {
     var diag: memory_driver.DriverDiagnostic = .{ .buffer = &diag_buf };
 
     var base_options = unit.options(mockForkCompileKernel);
-    const base_key = try kernelCacheKeyHex(allocator, base_options, &diag);
+    const base_key = try knownKernelKeyHex(base_options, &diag);
 
     base_options.optimize = .ReleaseFast;
-    const optimize_key = try kernelCacheKeyHex(allocator, base_options, &diag);
+    const optimize_key = try knownKernelKeyHex(base_options, &diag);
     try testing.expect(!std.mem.eql(u8, &base_key, &optimize_key));
 
     base_options.optimize = .ReleaseSafe;
     base_options.target = "aarch64-linux-gnu";
-    const target_key = try kernelCacheKeyHex(allocator, base_options, &diag);
+    const target_key = try knownKernelKeyHex(base_options, &diag);
     try testing.expect(!std.mem.eql(u8, &base_key, &target_key));
 
     base_options.target = null;
     base_options.cpu = "baseline";
-    const cpu_key = try kernelCacheKeyHex(allocator, base_options, &diag);
+    const cpu_key = try knownKernelKeyHex(base_options, &diag);
     try testing.expect(!std.mem.eql(u8, &base_key, &cpu_key));
 }
 
@@ -1311,7 +1323,7 @@ test "concurrency driver: gate-ON wasm32 target fails early with one actionable 
     try testing.expect(std.mem.indexOf(u8, diag.text(), "-Druntime-concurrency") != null);
 }
 
-test "concurrency driver: the wasm rejection covers the cache-key path and explicit-abi triples" {
+test "concurrency driver: the wasm rejection covers explicit-abi triples" {
     const allocator = testing.allocator;
     var unit = try TestUnit.init(allocator);
     defer unit.deinit(allocator);
@@ -1322,12 +1334,9 @@ test "concurrency driver: the wasm rejection covers the cache-key path and expli
     var options = unit.options(mockForkCompileKernel);
     options.target = "wasm32-wasi-musl";
 
-    // `kernelCacheKeyHex` is the FIRST driver entry point every build path
-    // hits (the manifest compile tail, script-mode key computation, and
-    // `resolveKernelObject` itself), so the capability check must fire there.
     try testing.expectError(
         KernelResolveError.KernelTargetUnsupported,
-        kernelCacheKeyHex(allocator, options, &diag),
+        resolveKernelObject(allocator, options, &diag),
     );
     try testing.expect(std.mem.indexOf(u8, diag.text(), "runtime_concurrency is not supported on wasm32") != null);
 }
@@ -1381,23 +1390,17 @@ test "concurrency driver: gate-ON riscv64 is rejected with the fiber diagnostic 
 }
 
 test "concurrency driver: fiber-capable cross targets pass the capability check" {
-    const allocator = testing.allocator;
-    var unit = try TestUnit.init(allocator);
-    defer unit.deinit(allocator);
-
     var diag_buf: [1024]u8 = undefined;
     var diag: memory_driver.DriverDiagnostic = .{ .buffer = &diag_buf };
 
-    var options = unit.options(mockForkCompileKernel);
     const fiber_capable_triples = [_][]const u8{
         "x86_64-linux-gnu",
         "aarch64-macos",
     };
     for (fiber_capable_triples) |triple| {
-        options.target = triple;
-        // Key computation succeeds: the capability check lets the build
-        // proceed to the kernel compile for every fiber-capable target.
-        _ = try kernelCacheKeyHex(allocator, options, &diag);
+        // The capability check lets the build proceed to the kernel compile for
+        // every fiber-capable target.
+        try validateKernelTargetSupport(triple, &diag);
     }
 }
 
@@ -1430,7 +1433,7 @@ test "concurrency driver: gate-ON windows target fails early with the OS port-li
     try testing.expect(std.mem.indexOf(u8, diag.text(), "-Druntime-concurrency") != null);
 }
 
-test "concurrency driver: the windows rejection covers the cache-key path and the bare arch-os triple" {
+test "concurrency driver: the windows rejection covers the bare arch-os triple" {
     const allocator = testing.allocator;
     var unit = try TestUnit.init(allocator);
     defer unit.deinit(allocator);
@@ -1440,14 +1443,12 @@ test "concurrency driver: the windows rejection covers the cache-key path and th
 
     var options = unit.options(mockForkCompileKernel);
     // A bare `arch-os` triple resolves its default ABI (`gnu` for windows,
-    // mirroring the build's own triple resolution) and must be rejected on
-    // `kernelCacheKeyHex` — the FIRST driver entry point every build path
-    // hits — exactly like the wasm rejection.
+    // mirroring the build's own triple resolution).
     options.target = "x86_64-windows";
 
     try testing.expectError(
         KernelResolveError.KernelTargetUnsupported,
-        kernelCacheKeyHex(allocator, options, &diag),
+        resolveKernelObject(allocator, options, &diag),
     );
     try testing.expect(std.mem.indexOf(u8, diag.text(), "runtime_concurrency is not supported on windows") != null);
 }

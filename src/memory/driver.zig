@@ -29,8 +29,11 @@ const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const elision = @import("elision.zig");
 const atomic_publication = @import("../atomic_publication.zig");
+const build_cache = @import("../build_cache.zig");
+const build_inputs = @import("../build_inputs.zig");
 const section_parser = @import("section_parser.zig");
 const progress_mod = @import("../progress.zig");
+const ZigObjectCache = @import("../zig_object_cache.zig");
 
 // ---------------------------------------------------------------------------
 // Zig-fork primitive — extern declarations.
@@ -148,7 +151,13 @@ pub const ForkCompileFn = *const fn (
     /// The caller's stack-clash protection decision — see
     /// `ZapForkStackCheck`.
     stack_check: ZapForkStackCheck,
+    /// Receives the path of each file that the compile has read, also when it
+    /// fails (`build_inputs.ZigReport`). Not those of the Zig library.
+    receive_input: ?ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) ZapForkResult;
+
+pub const ForkInputFn = *const fn (context: ?*anyopaque, path: [*]const u8, path_len: usize) callconv(.c) void;
 
 /// The real Zig fork primitive, provided by `libzap_compiler.a` in the
 /// production link. Declared only in non-test builds so the test binary
@@ -173,6 +182,8 @@ extern "c" fn zap_fork_compile_zig_to_object(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
     stack_check: ZapForkStackCheck,
+    receive_input: ?ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) ZapForkResult;
 
 /// Thin shim that the driver invokes through `default_fork_fn_or_null`.
@@ -192,6 +203,8 @@ fn zapForkCompileShim(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
     stack_check: ZapForkStackCheck,
+    receive_input: ?ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) ZapForkResult {
     return zap_fork_compile_zig_to_object(
         source_path,
@@ -206,6 +219,8 @@ fn zapForkCompileShim(
         cpu_features_opt,
         link_libc,
         stack_check,
+        receive_input,
+        input_context,
     );
 }
 
@@ -267,21 +282,15 @@ pub const ResolvedManager = struct {
     refcount_sized_extension: bool,
 };
 
-const MANAGER_VALIDATION_CACHE_SCHEMA = "zap.manager.validation.cache.v2";
+const MANAGER_VALIDATION_CACHE_SCHEMA = "zap.manager.validation.cache.v3";
 const MANAGER_VALIDATION_SIDECAR_MAGIC: u32 = 0x4d_56_43_5a; // "ZCVM" little-endian
 const MANAGER_VALIDATION_SIDECAR_VERSION: u16 = 2;
 const MANAGER_VALIDATION_SIDECAR_LEN: usize = 216;
 const TOOLCHAIN_IDENTITY_DIGEST_LEN: usize = std.crypto.hash.sha2.Sha256.digest_length;
 const ToolchainIdentityDigest = [TOOLCHAIN_IDENTITY_DIGEST_LEN]u8;
 
-/// Lightweight, owned resolution of the selected manager backend source.
-///
-/// This is the part of `resolve()` that is safe to run before a build
-/// artifact cache check: it validates the manifest-provided adapter
-/// binding and resolves the package-convention backend source path, but
-/// does not create cache directories, compile a validation object, read
-/// `.zapmem`, or inspect object symbols.
-pub const ManagerSourceSelection = struct {
+/// The selected manager and where its backend lies.
+const ManagerSourceSelection = struct {
     /// Concrete manager type selected by the manifest.
     type_name: []const u8,
 
@@ -368,6 +377,9 @@ pub const SourceRoot = struct {
 
 /// Inputs passed to `resolve`.
 pub const ResolveOptions = struct {
+    /// Reads for the build that needs the manager. What the manager is made
+    /// from becomes an input of that build which only its compile has found.
+    reader: *build_inputs.Reader,
     /// Binding produced by evaluating the selected `Memory.Manager`
     /// adapter through CTFE.
     adapter: ?AdapterMetadata,
@@ -485,23 +497,7 @@ pub fn resolve(
         progress.stage("Memory: compiling manager object", .{});
         progress.commitLine();
     }
-    try compileManagerSource(
-        allocator,
-        source_selection.type_name,
-        source_selection.active_manager_source_path,
-        cache_entry.object_path,
-        options,
-        diag,
-    );
-
-    const validated = try validateManagerObjectAtPath(
-        allocator,
-        source_selection.type_name,
-        cache_entry.object_path,
-        targetPointerSize(options),
-        diag,
-    );
-    try writeValidationSidecar(allocator, cache_entry.sidecar_path, cache_entry.record_identity, validated);
+    const validated = try compileManagerValidation(allocator, source_selection, &cache_entry, options, diag);
 
     try admitManagerSelection(source_selection.type_name, validated.declared_caps, options, diag);
     return resolvedFromValidation(source_selection, validated);
@@ -679,7 +675,7 @@ pub fn freeResolved(allocator: std.mem.Allocator, resolved: *ResolvedManager) vo
 /// Resolve only the selected manager backend source. The returned
 /// strings are owned by `allocator` and must be released with
 /// `freeManagerSourceSelection`.
-pub fn resolveManagerSource(
+fn resolveManagerSource(
     allocator: std.mem.Allocator,
     options: ResolveOptions,
     diag: *DriverDiagnostic,
@@ -695,8 +691,17 @@ pub fn resolveManagerSource(
 
     const type_name = allocator.dupe(u8, adapter.type_name) catch return ResolveError.OutOfMemory;
     errdefer allocator.free(type_name);
+
+    // The way to the backend can go through links, which can be made to lead
+    // to another one.
+    const reader = options.reader;
+    const outer_witness = reader.witness;
+    var way: std.ArrayListUnmanaged(build_inputs.Dependency) = .empty;
+    reader.witness = &way;
+    defer reader.witness = outer_witness;
     const manager_source_path = try resolveBackendSourcePath(allocator, adapter, options, diag);
     errdefer allocator.free(manager_source_path);
+    for (way.items) |link| reader.recordAtCompileTime(link) catch return ResolveError.OutOfMemory;
 
     return .{
         .type_name = type_name,
@@ -705,7 +710,7 @@ pub fn resolveManagerSource(
 }
 
 /// Free the owned memory inside a `ManagerSourceSelection`. Safe to call once.
-pub fn freeManagerSourceSelection(allocator: std.mem.Allocator, selection: *ManagerSourceSelection) void {
+fn freeManagerSourceSelection(allocator: std.mem.Allocator, selection: *ManagerSourceSelection) void {
     allocator.free(selection.type_name);
     allocator.free(selection.active_manager_source_path);
     selection.type_name = "";
@@ -740,19 +745,20 @@ fn resolveBackendSourcePath(
             return ResolveError.InvalidManagerBackendSource;
         },
     };
-    errdefer allocator.free(backend_path);
+    defer allocator.free(backend_path);
 
-    std.Io.Dir.cwd().access(std.Options.debug_io, backend_path, .{}) catch {
+    const maybe_canonical_path = options.reader.realPath(backend_path) catch |err| switch (err) {
+        error.OutOfMemory => return ResolveError.OutOfMemory,
+        else => null,
+    };
+    const canonical_path = maybe_canonical_path orelse {
         diag.write(
             "memory manager backend for '{s}' not found; expected package backend file '{s}'",
             .{ adapter.type_name, backend_path },
         );
         return ResolveError.ManagerSourceNotFound;
     };
-
-    const canonical = canonicalPathOrSelf(allocator, backend_path) catch return ResolveError.OutOfMemory;
-    allocator.free(backend_path);
-    return canonical;
+    return allocator.dupe(u8, canonical_path) catch return ResolveError.OutOfMemory;
 }
 
 const BackendPathError = error{ OutOfMemory, InvalidSourcePath };
@@ -787,9 +793,9 @@ fn adapterPackageLocation(
     var best_location: ?AdapterPackageLocation = null;
 
     for (options.source_roots) |source_root| {
-        const package_source_root = packageSourceRootForSearch(allocator, source_root.path) catch return error.OutOfMemory;
+        const package_source_root = packageSourceRootForSearch(allocator, options.reader, source_root.path) catch return error.OutOfMemory;
         defer allocator.free(package_source_root);
-        const relative_source_path = (try relativePathUnderRoot(allocator, adapter_source_path, package_source_root)) orelse continue;
+        const relative_source_path = (try relativePathUnderRoot(allocator, options.reader, adapter_source_path, package_source_root)) orelse continue;
         errdefer allocator.free(relative_source_path);
         if (best_package_source_root) |best_root| {
             if (package_source_root.len <= best_root.len) {
@@ -800,7 +806,7 @@ fn adapterPackageLocation(
             allocator.free(best_location.?.package_root);
             allocator.free(best_location.?.relative_source_path);
         }
-        const package_root = packageRootFromSourceRoot(allocator, package_source_root) catch return error.OutOfMemory;
+        const package_root = packageRootFromSourceRoot(allocator, options.reader, package_source_root) catch return error.OutOfMemory;
         best_package_source_root = allocator.dupe(u8, package_source_root) catch return error.OutOfMemory;
         best_location = .{
             .package_root = package_root,
@@ -813,15 +819,15 @@ fn adapterPackageLocation(
         return location;
     }
 
-    if (try relativePathUnderRoot(allocator, adapter_source_path, options.project_root)) |relative_source_path| {
+    if (try relativePathUnderRoot(allocator, options.reader, adapter_source_path, options.project_root)) |relative_source_path| {
         return .{
-            .package_root = canonicalPathOrSelf(allocator, options.project_root) catch return error.OutOfMemory,
+            .package_root = canonicalPathOrSelf(allocator, options.reader, options.project_root) catch return error.OutOfMemory,
             .relative_source_path = relative_source_path,
         };
     }
-    if (try relativePathUnderRoot(allocator, adapter_source_path, options.zap_source_root)) |relative_source_path| {
+    if (try relativePathUnderRoot(allocator, options.reader, adapter_source_path, options.zap_source_root)) |relative_source_path| {
         return .{
-            .package_root = canonicalPathOrSelf(allocator, options.zap_source_root) catch return error.OutOfMemory,
+            .package_root = canonicalPathOrSelf(allocator, options.reader, options.zap_source_root) catch return error.OutOfMemory,
             .relative_source_path = relative_source_path,
         };
     }
@@ -829,8 +835,8 @@ fn adapterPackageLocation(
     return error.InvalidSourcePath;
 }
 
-fn packageSourceRootForSearch(allocator: std.mem.Allocator, source_root: []const u8) ![]const u8 {
-    const canonical_root = try canonicalPathOrSelf(allocator, source_root);
+fn packageSourceRootForSearch(allocator: std.mem.Allocator, reader: *build_inputs.Reader, source_root: []const u8) ![]const u8 {
+    const canonical_root = try canonicalPathOrSelf(allocator, reader, source_root);
     defer allocator.free(canonical_root);
 
     var current: ?[]const u8 = canonical_root;
@@ -850,25 +856,21 @@ fn packageSourceRootForSearch(allocator: std.mem.Allocator, source_root: []const
 
 fn relativePathUnderRoot(
     allocator: std.mem.Allocator,
+    reader: *build_inputs.Reader,
     file_path: []const u8,
     root_path: []const u8,
 ) BackendPathError!?[]const u8 {
-    const canonical_file = canonicalPathOrSelf(allocator, file_path) catch return error.OutOfMemory;
+    const canonical_file = canonicalPathOrSelf(allocator, reader, file_path) catch return error.OutOfMemory;
     defer allocator.free(canonical_file);
-    const canonical_root = canonicalPathOrSelf(allocator, root_path) catch return error.OutOfMemory;
+    const canonical_root = canonicalPathOrSelf(allocator, reader, root_path) catch return error.OutOfMemory;
     defer allocator.free(canonical_root);
 
-    if (std.mem.eql(u8, canonical_file, canonical_root)) return null;
-
-    const root_with_sep = std.fmt.allocPrint(allocator, "{s}{c}", .{ canonical_root, std.fs.path.sep }) catch
-        return error.OutOfMemory;
-    defer allocator.free(root_with_sep);
-    if (!std.mem.startsWith(u8, canonical_file, root_with_sep)) return null;
-    return allocator.dupe(u8, canonical_file[root_with_sep.len..]) catch return error.OutOfMemory;
+    const relative_path = build_inputs.pathInDirectory(canonical_root, canonical_file) orelse return null;
+    return allocator.dupe(u8, relative_path) catch return error.OutOfMemory;
 }
 
-fn packageRootFromSourceRoot(allocator: std.mem.Allocator, source_root: []const u8) ![]const u8 {
-    const canonical_root = try canonicalPathOrSelf(allocator, source_root);
+fn packageRootFromSourceRoot(allocator: std.mem.Allocator, reader: *build_inputs.Reader, source_root: []const u8) ![]const u8 {
+    const canonical_root = try canonicalPathOrSelf(allocator, reader, source_root);
     errdefer allocator.free(canonical_root);
     const basename = std.fs.path.basename(canonical_root);
     if (std.mem.eql(u8, basename, "lib") or
@@ -883,10 +885,12 @@ fn packageRootFromSourceRoot(allocator: std.mem.Allocator, source_root: []const 
     return canonical_root;
 }
 
-fn canonicalPathOrSelf(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const real_path = std.Io.Dir.cwd().realPathFileAlloc(std.Options.debug_io, path, allocator) catch
-        return std.fs.path.resolve(allocator, &.{path});
-    defer allocator.free(real_path);
+fn canonicalPathOrSelf(allocator: std.mem.Allocator, reader: *build_inputs.Reader, path: []const u8) std.mem.Allocator.Error![]const u8 {
+    const maybe_real_path = reader.realPath(path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const real_path = maybe_real_path orelse return std.fs.path.resolve(allocator, &.{path});
     return allocator.dupe(u8, real_path);
 }
 
@@ -917,7 +921,11 @@ const ManagerValidationRecordIdentity = struct {
 };
 
 const ManagerValidationCacheEntry = struct {
+    known_key_hex: [64]u8,
+    /// Where the object lies that was compiled from the backend's files as they
+    /// are now, or else where this build can compile one.
     object_path: []const u8,
+    /// Where it is written down what the object says.
     sidecar_path: []const u8,
     record_identity: ManagerValidationRecordIdentity,
 
@@ -925,7 +933,28 @@ const ManagerValidationCacheEntry = struct {
         allocator.free(self.object_path);
         allocator.free(self.sidecar_path);
     }
+
+    /// Takes `object_path`, which the caller has allocated.
+    fn setObjectPath(self: *ManagerValidationCacheEntry, allocator: std.mem.Allocator, object_path: []const u8) std.mem.Allocator.Error!void {
+        errdefer allocator.free(object_path);
+        const sidecar_path = try std.fmt.allocPrint(allocator, "{s}.zapmem", .{object_path});
+        self.deinit(allocator);
+        self.object_path = object_path;
+        self.sidecar_path = sidecar_path;
+        // The name of an object ends in its key.
+        self.record_identity.key_digest = sha256Digest(std.fs.path.basename(object_path));
+    }
 };
+
+/// The objects that were compiled for this backend, target and compiler.
+fn managerObjectCache(safe_name: []const u8, known_key_hex: []const u8, options: ResolveOptions) ZigObjectCache {
+    return .{
+        .reader = options.reader,
+        .directory = options.cache_dir,
+        .name = safe_name,
+        .known_key_hex = known_key_hex,
+    };
+}
 
 fn resolveCacheIdentities(options: ResolveOptions, diag: *DriverDiagnostic) ResolveError!CacheIdentities {
     const compiler_identity_digest = options.compiler_identity_digest orelse blk: {
@@ -963,19 +992,13 @@ fn managerValidationCacheEntry(
     identities: CacheIdentities,
     diag: *DriverDiagnostic,
 ) ResolveError!ManagerValidationCacheEntry {
-    const source_bytes = std.Io.Dir.cwd().readFileAlloc(
-        std.Options.debug_io,
-        source_selection.active_manager_source_path,
-        allocator,
-        .limited(64 * 1024 * 1024),
-    ) catch {
+    const source_bytes = options.reader.readFile(source_selection.active_manager_source_path, .limited(64 * 1024 * 1024)) catch {
         diag.write(
             "memory manager backend source for '{s}' could not be read at '{s}'",
             .{ source_selection.type_name, source_selection.active_manager_source_path },
         );
         return ResolveError.ManagerSourceNotFound;
     };
-    defer allocator.free(source_bytes);
 
     const source_content_digest = sha256Digest(source_bytes);
     const target_descriptor = try targetDescriptorForOptions(source_selection.type_name, options, diag);
@@ -989,7 +1012,6 @@ fn managerValidationCacheEntry(
     hashField(&hasher, MANAGER_VALIDATION_CACHE_SCHEMA);
     hashField(&hasher, source_selection.type_name);
     hashField(&hasher, source_selection.active_manager_source_path);
-    hasher.update(&source_content_digest);
     hashInt(&hasher, @as(u8, @intCast(@intFromEnum(options.optimize))));
     hashBool(&hasher, target_descriptor.is_native);
     hashField(&hasher, target_descriptor.identity_text);
@@ -1005,35 +1027,30 @@ fn managerValidationCacheEntry(
         hashField(&hasher, host_os);
         hashField(&hasher, host_abi);
     }
-    var key_digest: [32]u8 = undefined;
-    hasher.final(&key_digest);
+    var known_key_digest: [32]u8 = undefined;
+    hasher.final(&known_key_digest);
 
-    var key_hex_buf: [64]u8 = undefined;
-    const key_hex = digestHex(&key_hex_buf, key_digest);
+    const known_key_hex = std.fmt.bytesToHex(known_key_digest, .lower);
     const safe_name = try makeSafeFileName(allocator, source_selection.type_name);
     defer allocator.free(safe_name);
-    const object_basename = std.fmt.allocPrint(
-        allocator,
-        "{s}-{s}.o",
-        .{ safe_name, key_hex },
-    ) catch return ResolveError.OutOfMemory;
-    defer allocator.free(object_basename);
-    const sidecar_basename = std.fmt.allocPrint(
-        allocator,
-        "{s}-{s}.zapmem",
-        .{ safe_name, key_hex },
-    ) catch return ResolveError.OutOfMemory;
-    defer allocator.free(sidecar_basename);
+    const cache = managerObjectCache(safe_name, &known_key_hex, options);
+    const maybe_object_path = cache.find(allocator) catch |err| switch (err) {
+        error.OutOfMemory => return ResolveError.OutOfMemory,
+        else => {
+            diag.write(
+                "could not check the objects of memory manager '{s}' in '{s}': {s}",
+                .{ source_selection.type_name, options.cache_dir, @errorName(err) },
+            );
+            return ResolveError.InternalError;
+        },
+    };
 
-    const object_path = std.fs.path.join(allocator, &.{ options.cache_dir, object_basename }) catch return ResolveError.OutOfMemory;
-    errdefer allocator.free(object_path);
-    const sidecar_path = std.fs.path.join(allocator, &.{ options.cache_dir, sidecar_basename }) catch return ResolveError.OutOfMemory;
-
-    return .{
-        .object_path = object_path,
-        .sidecar_path = sidecar_path,
+    var entry: ManagerValidationCacheEntry = .{
+        .known_key_hex = known_key_hex,
+        .object_path = "",
+        .sidecar_path = "",
         .record_identity = .{
-            .key_digest = key_digest,
+            .key_digest = undefined,
             .source_content_digest = source_content_digest,
             .manager_name_hash = stableHash(source_selection.type_name),
             .source_path_hash = stableHash(source_selection.active_manager_source_path),
@@ -1049,6 +1066,93 @@ fn managerValidationCacheEntry(
             .target_is_native = target_descriptor.is_native,
         },
     };
+    try entry.setObjectPath(allocator, maybe_object_path orelse try cache.privatePath(allocator));
+    return entry;
+}
+
+/// Compiles the backend to the path in `cache_entry` and validates the object.
+/// It is kept if it is certain which files it was made from; then the entry
+/// names its new place.
+fn compileManagerValidation(
+    allocator: std.mem.Allocator,
+    source_selection: ManagerSourceSelection,
+    cache_entry: *ManagerValidationCacheEntry,
+    options: ResolveOptions,
+    diag: *DriverDiagnostic,
+) ResolveError!ValidatedSection {
+    const Compiler = struct {
+        allocator: std.mem.Allocator,
+        source_selection: ManagerSourceSelection,
+        object_path: []const u8,
+        options: ResolveOptions,
+        diag: *DriverDiagnostic,
+        outcome: ResolveError!void = {},
+
+        pub fn run(compiler: *@This(), report: *build_inputs.ZigReport) bool {
+            compiler.outcome = compileManagerSource(
+                compiler.allocator,
+                compiler.source_selection.type_name,
+                compiler.source_selection.active_manager_source_path,
+                compiler.object_path,
+                compiler.options,
+                report,
+                compiler.diag,
+            );
+            return if (compiler.outcome) |_| true else |_| false;
+        }
+    };
+    var compiler: Compiler = .{
+        .allocator = allocator,
+        .source_selection = source_selection,
+        .object_path = cache_entry.object_path,
+        .options = options,
+        .diag = diag,
+    };
+    errdefer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, compiler.object_path) catch {};
+    const findings = build_inputs.runZig(options.reader, &compiler) catch |err| switch (err) {
+        error.OutOfMemory => return ResolveError.OutOfMemory,
+        else => {
+            diag.write(
+                "could not read what memory manager '{s}' is compiled from: {s}",
+                .{ source_selection.type_name, @errorName(err) },
+            );
+            return ResolveError.InternalError;
+        },
+    };
+    try compiler.outcome;
+
+    const validated = try validateManagerObjectAtPath(
+        allocator,
+        source_selection.type_name,
+        cache_entry.object_path,
+        targetPointerSize(options),
+        diag,
+    );
+    const inputs = switch (findings) {
+        .certain => |inputs| inputs,
+        .uncertain => {
+            // Somebody keeps saving the file. The compile of the program reads
+            // it as well, and that build starts again.
+            std.Io.Dir.cwd().deleteFile(std.Options.debug_io, cache_entry.object_path) catch {};
+            return validated;
+        },
+    };
+    const safe_name = try makeSafeFileName(allocator, source_selection.type_name);
+    defer allocator.free(safe_name);
+    const cache = managerObjectCache(safe_name, &cache_entry.known_key_hex, options);
+    const object_path = cache.keep(allocator, cache_entry.object_path, inputs) catch |err| switch (err) {
+        error.OutOfMemory => return ResolveError.OutOfMemory,
+        else => {
+            diag.write(
+                "could not keep the object of memory manager '{s}' in '{s}': {s}",
+                .{ source_selection.type_name, options.cache_dir, @errorName(err) },
+            );
+            return ResolveError.InternalError;
+        },
+    };
+    try cache_entry.setObjectPath(allocator, object_path);
+    try writeValidationSidecar(allocator, cache_entry.sidecar_path, cache_entry.record_identity, validated);
+    return validated;
 }
 
 const TargetDescriptor = struct {
@@ -1206,15 +1310,6 @@ fn testToolchainIdentityDigest(byte: u8) ToolchainIdentityDigest {
     return [_]u8{byte} ** TOOLCHAIN_IDENTITY_DIGEST_LEN;
 }
 
-fn digestHex(buffer: *[64]u8, digest: [32]u8) []const u8 {
-    const alphabet = "0123456789abcdef";
-    for (digest, 0..) |byte, index| {
-        buffer[index * 2] = alphabet[byte >> 4];
-        buffer[index * 2 + 1] = alphabet[byte & 0x0f];
-    }
-    return buffer[0..];
-}
-
 fn stableHash(bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(0, bytes);
 }
@@ -1255,8 +1350,12 @@ fn compileManagerSource(
     source_path: []const u8,
     object_path: []const u8,
     options: ResolveOptions,
+    report: *build_inputs.ZigReport,
     diag: *DriverDiagnostic,
 ) ResolveError!void {
+    // The compiler reads this one in any case.
+    build_inputs.ZigReport.receive(report, source_path.ptr, source_path.len);
+
     const source_z = allocator.dupeZ(u8, source_path) catch return ResolveError.OutOfMemory;
     defer allocator.free(source_z);
     const object_z = allocator.dupeZ(u8, object_path) catch return ResolveError.OutOfMemory;
@@ -1319,6 +1418,8 @@ fn compileManagerSource(
         // exists only to prove the source compiles, and pinning a policy
         // here would slow validation without protecting anything that runs.
         .default,
+        build_inputs.ZigReport.receive,
+        report,
     );
 
     switch (result) {
@@ -1455,6 +1556,8 @@ fn enumTag(comptime E: type, name: []const u8) ?usize {
 }
 
 test "manager backend binding resolves package src backend from adapter source" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -1484,6 +1587,7 @@ test "manager backend binding resolves package src backend from adapter source" 
         .source_roots = &source_roots,
         .project_root = tmp_path,
         .zap_source_root = tmp_path,
+        .reader = &reader,
         .execution_model = .image_thread,
         .cache_dir = "",
     }, &diag);
@@ -1492,6 +1596,8 @@ test "manager backend binding resolves package src backend from adapter source" 
 }
 
 test "manager source selection resolves backend without validation artifacts" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -1522,6 +1628,7 @@ test "manager source selection resolves backend without validation artifacts" {
         .source_roots = &source_roots,
         .project_root = tmp_path,
         .zap_source_root = tmp_path,
+        .reader = &reader,
         .execution_model = .image_thread,
         .cache_dir = cache_root,
     }, &diag);
@@ -1533,6 +1640,8 @@ test "manager source selection resolves backend without validation artifacts" {
 }
 
 test "resolve uses the same selected manager source as lightweight resolution" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -1561,6 +1670,7 @@ test "resolve uses the same selected manager source as lightweight resolution" {
         .source_roots = &source_roots,
         .project_root = tmp_path,
         .zap_source_root = tmp_path,
+        .reader = &reader,
         .execution_model = .image_thread,
         .cache_dir = cache_root,
         .fork_compile_fn = mockForkCompileNoOp,
@@ -1582,6 +1692,8 @@ test "resolve uses the same selected manager source as lightweight resolution" {
 }
 
 test "manager backend binding rejects missing source and non-zap adapters" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -1610,6 +1722,7 @@ test "manager backend binding rejects missing source and non-zap adapters" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = "",
         }, &diag),
@@ -1627,6 +1740,7 @@ test "manager backend binding rejects missing source and non-zap adapters" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = "",
         }, &diag),
@@ -2557,6 +2671,8 @@ fn bitForTag(tag: u32) ?u6 {
 // ---------------------------------------------------------------------------
 
 test "resolve requires evaluated adapter binding" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     var diag_buf: [512]u8 = undefined;
     var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
 
@@ -2568,6 +2684,7 @@ test "resolve requires evaluated adapter binding" {
                 .adapter = null,
                 .project_root = ".",
                 .zap_source_root = ".",
+                .reader = &reader,
                 .execution_model = .image_thread,
                 .cache_dir = "/tmp/zap-driver-test-missing-adapter",
             },
@@ -2578,6 +2695,8 @@ test "resolve requires evaluated adapter binding" {
 }
 
 test "resolve rejects empty adapter backend binding before compiling" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     var diag_buf: [512]u8 = undefined;
     var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
 
@@ -2591,6 +2710,7 @@ test "resolve rejects empty adapter backend binding before compiling" {
                 },
                 .project_root = ".",
                 .zap_source_root = ".",
+                .reader = &reader,
                 .execution_model = .image_thread,
                 .cache_dir = "/tmp/zap-driver-test-bad-adapter",
             },
@@ -3122,6 +3242,8 @@ fn mockForkCompileNoOp(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
     stack_check: ZapForkStackCheck,
+    receive_input: ?ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = target;
@@ -3134,6 +3256,8 @@ fn mockForkCompileNoOp(
     _ = cpu_features_opt;
     _ = link_libc;
     _ = stack_check;
+    _ = receive_input;
+    _ = input_context;
 
     mock_noop_compile_count += 1;
 
@@ -3150,6 +3274,7 @@ fn mockForkCompileNoOp(
 }
 
 const CacheTestProject = struct {
+    reader: build_inputs.Reader,
     tmp_path: [:0]u8,
     cache_root: []const u8,
     adapter_source_path: []const u8,
@@ -3158,6 +3283,7 @@ const CacheTestProject = struct {
     source_roots: [1]SourceRoot,
 
     fn deinit(self: *CacheTestProject, allocator: std.mem.Allocator) void {
+        self.reader.deinit();
         allocator.free(self.tmp_path);
         allocator.free(self.cache_root);
         allocator.free(self.adapter_source_path);
@@ -3165,8 +3291,14 @@ const CacheTestProject = struct {
         allocator.free(self.manager_source_path);
     }
 
-    fn options(self: *const CacheTestProject, fork_compile_fn: ForkCompileFn) ResolveOptions {
+    /// The next build reads every file anew.
+    fn beginBuild(self: *CacheTestProject) !void {
+        try self.reader.restart(self.cache_root);
+    }
+
+    fn options(self: *CacheTestProject, fork_compile_fn: ForkCompileFn) ResolveOptions {
         return .{
+            .reader = &self.reader,
             .adapter = .{
                 .type_name = "Example.CachedManager",
                 .adapter_source_path = self.adapter_source_path,
@@ -3207,6 +3339,7 @@ fn makeCacheTestProject(
     errdefer allocator.free(manager_source_path);
 
     return .{
+        .reader = try .init(allocator, std.testing.io, cache_root),
         .tmp_path = tmp_path,
         .cache_root = cache_root,
         .adapter_source_path = adapter_source_path,
@@ -3309,6 +3442,7 @@ test "manager validation cache key changes with source target cpu and optimize i
     try std.testing.expectEqual(@as(usize, 1), mock_noop_compile_count);
 
     try writeFileAtomic(allocator, project.manager_source_path, "// backend v2");
+    try project.beginBuild();
     var source_changed = try resolve(allocator, base_options, &diag);
     defer freeResolved(allocator, &source_changed);
     try std.testing.expectEqual(@as(usize, 2), mock_noop_compile_count);
@@ -3332,6 +3466,105 @@ test "manager validation cache key changes with source target cpu and optimize i
     try std.testing.expectEqual(@as(usize, 5), mock_noop_compile_count);
 }
 
+/// Compiles like `mockForkCompileNoOp`, and says that it has read a file beside
+/// the source.
+fn mockForkCompileWithLabel(
+    source_path: [*:0]const u8,
+    target: *const ZapForkTarget,
+    optimize: ZapForkOptimize,
+    out_object_path: [*:0]const u8,
+    out_diagnostic_buffer: ?[*]u8,
+    out_diagnostic_capacity: usize,
+    zig_lib_dir_opt: ?[*:0]const u8,
+    local_cache_dir_opt: ?[*:0]const u8,
+    global_cache_dir_opt: ?[*:0]const u8,
+    cpu_features_opt: ?[*:0]const u8,
+    link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
+    receive_input: ?ForkInputFn,
+    input_context: ?*anyopaque,
+) callconv(.c) ZapForkResult {
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const directory = std.fs.path.dirname(std.mem.span(source_path)).?;
+    const label_path = std.fmt.bufPrint(&path_buffer, "{s}/parts/label.txt", .{directory}) catch return .InternalError;
+    receive_input.?(input_context, label_path.ptr, label_path.len);
+    return mockForkCompileNoOp(source_path, target, optimize, out_object_path, out_diagnostic_buffer, out_diagnostic_capacity, zig_lib_dir_opt, local_cache_dir_opt, global_cache_dir_opt, cpu_features_opt, link_libc, stack_check, receive_input, input_context);
+}
+
+test "a backend is compiled again when any file has changed that the compiler has read" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var project = try makeCacheTestProject(allocator, &tmp_dir, "const label = @embedFile(\"parts/label.txt\");");
+    defer project.deinit(allocator);
+    const label_path = try std.fs.path.join(allocator, &.{ project.tmp_path, "src/cached_manager/parts/label.txt" });
+    defer allocator.free(label_path);
+
+    mock_noop_compile_count = 0;
+    // The very first compile shows that there is a label. It has just been
+    // saved, so only a second one tells that the compiler has read this label.
+    for ([_][]const u8{ "one", "one", "two", "two" }, [_]usize{ 2, 2, 3, 3 }) |label, expected_compiles| {
+        try writeFileAtomic(allocator, label_path, label);
+        try project.beginBuild();
+        var diag_buf: [1024]u8 = undefined;
+        var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+        var resolved = try resolve(allocator, project.options(mockForkCompileWithLabel), &diag);
+        defer freeResolved(allocator, &resolved);
+        try std.testing.expectEqual(expected_compiles, mock_noop_compile_count);
+        // The program depends on them, however the object has come here.
+        try std.testing.expectEqual(@as(usize, 2), project.reader.compile_time.items.len);
+        for (project.reader.compile_time.items, [_][]const u8{ project.manager_source_path, label_path }) |input, path| {
+            try std.testing.expectEqualStrings(path, input.subject());
+        }
+    }
+}
+
+/// Compiles like `mockForkCompileNoOp`, and somebody saves another version of
+/// the source meanwhile.
+fn mockForkCompileOfSavedSource(
+    source_path: [*:0]const u8,
+    target: *const ZapForkTarget,
+    optimize: ZapForkOptimize,
+    out_object_path: [*:0]const u8,
+    out_diagnostic_buffer: ?[*]u8,
+    out_diagnostic_capacity: usize,
+    zig_lib_dir_opt: ?[*:0]const u8,
+    local_cache_dir_opt: ?[*:0]const u8,
+    global_cache_dir_opt: ?[*:0]const u8,
+    cpu_features_opt: ?[*:0]const u8,
+    link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
+    receive_input: ?ForkInputFn,
+    input_context: ?*anyopaque,
+) callconv(.c) ZapForkResult {
+    writeFileAtomic(std.testing.allocator, std.mem.span(source_path), "// backend v2") catch return .InternalError;
+    return mockForkCompileNoOp(source_path, target, optimize, out_object_path, out_diagnostic_buffer, out_diagnostic_capacity, zig_lib_dir_opt, local_cache_dir_opt, global_cache_dir_opt, cpu_features_opt, link_libc, stack_check, receive_input, input_context);
+}
+
+test "the object of a backend that was saved while it was compiled is not kept" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp_dir.cleanup();
+    var project = try makeCacheTestProject(allocator, &tmp_dir, "// backend v1");
+    defer project.deinit(allocator);
+    var diag_buf: [1024]u8 = undefined;
+    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+
+    var of_saved_source = try resolve(allocator, project.options(mockForkCompileOfSavedSource), &diag);
+    defer freeResolved(allocator, &of_saved_source);
+    var cache_dir = try tmp_dir.dir.openDir(std.testing.io, "cache", .{ .iterate = true });
+    defer cache_dir.close(std.testing.io);
+    var iterator = cache_dir.iterate();
+    try std.testing.expectEqual(null, try iterator.next(std.testing.io));
+
+    try writeFileAtomic(allocator, project.manager_source_path, "// backend v1");
+    try project.beginBuild();
+    mock_noop_compile_count = 0;
+    var resolved = try resolve(allocator, project.options(mockForkCompileNoOp), &diag);
+    defer freeResolved(allocator, &resolved);
+    try std.testing.expectEqual(@as(usize, 1), mock_noop_compile_count);
+}
+
 /// Mock `ForkCompileFn` used by the Mach-O integration test. Writes a
 /// NoOp-style Mach-O 64-bit object whose symbol table exports
 /// `_zap_memory_section` and returns `.Ok`. This is the platform
@@ -3351,6 +3584,8 @@ fn mockForkCompileNoOpMacho(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
     stack_check: ZapForkStackCheck,
+    receive_input: ?ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = target;
@@ -3363,6 +3598,8 @@ fn mockForkCompileNoOpMacho(
     _ = cpu_features_opt;
     _ = link_libc;
     _ = stack_check;
+    _ = receive_input;
+    _ = input_context;
 
     var buffer: [4096]u8 = undefined;
     const written = synthesizeNoOpMacho(&buffer);
@@ -3377,6 +3614,8 @@ fn mockForkCompileNoOpMacho(
 }
 
 test "Phase 2 adapters: stdlib manager resolves through generic compile validation" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -3410,6 +3649,7 @@ test "Phase 2 adapters: stdlib manager resolves through generic compile validati
             .source_roots = &source_roots,
             .project_root = ".",
             .zap_source_root = ".",
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileNoOp,
@@ -3432,6 +3672,7 @@ test "Phase 2 adapters: stdlib manager resolves through generic compile validati
         .source_roots = &source_roots,
         .project_root = ".",
         .zap_source_root = ".",
+        .reader = &reader,
         .execution_model = .image_thread,
         .cache_dir = cache_root,
         .fork_compile_fn = mockForkCompileNoOp,
@@ -3445,6 +3686,7 @@ test "Phase 2 adapters: stdlib manager resolves through generic compile validati
         .source_roots = &source_roots,
         .project_root = ".",
         .zap_source_root = ".",
+        .reader = &reader,
         .execution_model = .image_thread,
         .cache_dir = cache_root,
         .fork_compile_fn = mockForkCompileNoOp,
@@ -3458,6 +3700,8 @@ test "Phase 2 adapters: stdlib manager resolves through generic compile validati
 }
 
 test "Phase 2 adapters: project manager resolves through same ELF validation path" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -3492,6 +3736,7 @@ test "Phase 2 adapters: project manager resolves through same ELF validation pat
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileNoOp,
@@ -3506,6 +3751,8 @@ test "Phase 2 adapters: project manager resolves through same ELF validation pat
 }
 
 test "Phase 2 adapters: project manager resolves through same Mach-O validation path" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -3540,6 +3787,7 @@ test "Phase 2 adapters: project manager resolves through same Mach-O validation 
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileNoOpMacho,
@@ -3632,6 +3880,8 @@ fn admissionCellOptions(target: ?[]const u8, execution_model: abi.ExecutionModel
         .zap_source_root = "/tmp",
         .cache_dir = "/tmp",
         .target = target,
+        // Admission reads nothing.
+        .reader = undefined,
         .execution_model = execution_model,
     };
 }
@@ -4286,6 +4536,8 @@ fn mockForkCompileCaptureTarget(
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
     stack_check: ZapForkStackCheck,
+    receive_input: ?ForkInputFn,
+    input_context: ?*anyopaque,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = optimize;
@@ -4293,6 +4545,8 @@ fn mockForkCompileCaptureTarget(
     _ = out_diagnostic_capacity;
     _ = zig_lib_dir_opt;
     _ = stack_check;
+    _ = receive_input;
+    _ = input_context;
 
     captured_target_state.target = target.*;
     captured_target_state.link_libc = link_libc;
@@ -4341,6 +4595,8 @@ fn mockForkCompileCaptureTarget(
 }
 
 test "resolve threads compile_target through to fork_compile_fn" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     // End-to-end check: when the build supplies a cross-compile target,
     // `resolve()` must `parseTargetTriple` it and pass the resulting
     // `ZapForkTarget` to the fork primitive. Without this plumbing the
@@ -4388,6 +4644,7 @@ test "resolve threads compile_target through to fork_compile_fn" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = cache_root,
             .target = "x86_64-linux-gnu",
@@ -4428,6 +4685,8 @@ test "resolve threads compile_target through to fork_compile_fn" {
 }
 
 test "resolve threads cpu through to fork_compile_fn" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     // The CPU plumbing sibling of the target test: when the build
     // supplies `-Dcpu=`, `resolve()` must pass that exact string to
     // the fork primitive so the manager `.o` is built for the same
@@ -4470,6 +4729,7 @@ test "resolve threads cpu through to fork_compile_fn" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = cache_root,
             .target = "x86_64-linux-gnu",
@@ -4489,6 +4749,8 @@ test "resolve threads cpu through to fork_compile_fn" {
 }
 
 test "resolve passes a null cpu when none is requested" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     // Complementary: with no `cpu` set, the driver must pass null so
     // the fork uses the resolved triple's default CPU.
     const allocator = std.testing.allocator;
@@ -4528,6 +4790,7 @@ test "resolve passes a null cpu when none is requested" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileCaptureTarget,
@@ -4574,6 +4837,8 @@ test "resolve passes cache dir pointers to fork compile primitive" {
 }
 
 test "resolve passes NATIVE sentinel when compile_target is null" {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     // The complementary case: when no `target` is set, the driver passes
     // `ZAP_FORK_ARCH_NATIVE` so the manager `.o` builds for the host.
     // Uses the same adapter path as the cross-target sibling, but leaves
@@ -4615,6 +4880,7 @@ test "resolve passes NATIVE sentinel when compile_target is null" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = cache_root,
             // .target intentionally omitted — defaults to null.
@@ -4960,6 +5226,8 @@ test "real Tracking manager source compiles and exports a valid section (system 
 fn simulateWatchInitForManager(
     manager_type_name: []const u8,
 ) !void {
+    var reader: build_inputs.Reader = .initUnkept(std.testing.allocator, std.testing.io);
+    defer reader.deinit();
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -4993,6 +5261,7 @@ fn simulateWatchInitForManager(
             .source_roots = &source_roots,
             .project_root = ".",
             .zap_source_root = ".",
+            .reader = &reader,
             .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileNoOp,

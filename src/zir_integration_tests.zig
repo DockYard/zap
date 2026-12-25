@@ -6041,7 +6041,7 @@ const TwoRunResult = struct {
 /// The per-test-unique shared `ZAP_SCRIPT_CACHE_DIR` for a test whose
 /// tmp dir realpath is `tmp_dir_path`: a `-skcache` SIBLING of the
 /// tmp dir. SINGLE source of truth so the spawner and
-/// `countScriptKeyDirs` always resolve the IDENTICAL location, and
+/// `countKeptPrograms` always resolve the IDENTICAL location, and
 /// per-test-unique (tmp dir names are unique) so concurrently- or
 /// sequentially-run Phase 5 tests can never see each other's keys.
 /// A sibling (not a child) keeps it out of the script's own dir so
@@ -6089,7 +6089,7 @@ fn runScriptTwiceSharedCache(
     // unique-per-test (tests never interfere) yet not inside the
     // script dir (so the no-litter assertion on the tmp dir stays
     // exact). Derived through the shared `scriptSharedCachePath` so
-    // `countScriptKeyDirs` resolves the identical location.
+    // `countKeptPrograms` resolves the identical location.
     const script_cache = try scriptSharedCachePath(allocator, tmp_dir_path);
     defer allocator.free(script_cache);
     // Start clean so a prior run of THIS test can't pre-seed a hit.
@@ -6191,12 +6191,14 @@ fn runScriptWithCacheRoot(
     };
 }
 
-/// Count immediate entries under `script_cache`/zap/scripts —
-/// i.e. how many distinct content-key directories exist. A
-/// cache HIT for an unchanged script keeps this at 1; a key
-/// change adds a second sibling. Returns 0 when the tree is
-/// absent (never created).
-fn countScriptKeyDirs(
+/// How many programs are kept under `script_cache`/zap/scripts. A cache hit for
+/// an unchanged script leaves the number as it is, and another key adds one.
+///
+/// A program lies in the directory of its key. What its compile has read is
+/// recorded in a directory of its own, that of the key which is known before the
+/// compile (`build_cache.recordKeyHex`), so a directory with nothing but the
+/// record holds no program. 0 when nothing was compiled yet.
+fn countKeptPrograms(
     allocator: std.mem.Allocator,
     tmp_dir: *std.testing.TmpDir,
 ) TestError!usize {
@@ -6212,10 +6214,19 @@ fn countScriptKeyDirs(
     var dir = std.Io.Dir.cwd().openDir(getTestIo(), scripts_dir, .{ .iterate = true }) catch
         return 0;
     defer dir.close(getTestIo());
-    var it = dir.iterate();
-    var n: usize = 0;
-    while (it.next(getTestIo()) catch null) |_| n += 1;
-    return n;
+    var programs: usize = 0;
+    var keys = dir.iterate();
+    while (keys.next(getTestIo()) catch return error.Unexpected) |key| {
+        var key_dir = dir.openDir(getTestIo(), key.name, .{ .iterate = true }) catch return error.Unexpected;
+        defer key_dir.close(getTestIo());
+        var files = key_dir.iterate();
+        while (files.next(getTestIo()) catch return error.Unexpected) |file| {
+            if (std.mem.eql(u8, file.name, "found-inputs")) continue;
+            programs += 1;
+            break;
+        }
+    }
+    return programs;
 }
 
 test "Phase5 script cache: unchanged script second run is a cache hit (no recompile), same output + exit" {
@@ -6249,8 +6260,8 @@ test "Phase5 script cache: unchanged script second run is a cache hit (no recomp
         );
         return error.Unexpected;
     }
-    // Exactly ONE content-key dir (the unchanged script reused it).
-    try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
+    // Exactly one program (the unchanged script reused it).
+    try std.testing.expectEqual(@as(usize, 1), try countKeptPrograms(allocator, &tmp_dir));
     // Still nothing beside the script after BOTH runs.
     try expectOnlyScriptInDir(&tmp_dir, "cached.zap");
 }
@@ -6285,7 +6296,7 @@ test "Phase5 script cache: editing the script source forces a recompile (new key
     try std.testing.expect(std.mem.indexOf(u8, r.second.stdout, "v1-output") == null);
     try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) == null);
     // Two distinct keys now coexist under the shared root.
-    try std.testing.expectEqual(@as(usize, 2), try countScriptKeyDirs(allocator, &tmp_dir));
+    try std.testing.expectEqual(@as(usize, 2), try countKeptPrograms(allocator, &tmp_dir));
     try expectOnlyScriptInDir(&tmp_dir, "edit.zap");
 }
 
@@ -6306,7 +6317,7 @@ test "Phase5 script cache: -Doptimize change recompiles, unchanged hits" {
         defer r.deinit();
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) != null);
-        try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
+        try std.testing.expectEqual(@as(usize, 1), try countKeptPrograms(allocator, &tmp_dir));
     }
     // Flag flipped between runs ⇒ MISS (distinct key).
     {
@@ -6316,7 +6327,7 @@ test "Phase5 script cache: -Doptimize change recompiles, unchanged hits" {
         defer r.deinit();
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) == null);
-        try std.testing.expectEqual(@as(usize, 2), try countScriptKeyDirs(allocator, &tmp_dir));
+        try std.testing.expectEqual(@as(usize, 2), try countKeptPrograms(allocator, &tmp_dir));
     }
 }
 
@@ -6336,7 +6347,7 @@ test "Phase5 script cache: -Dmemory change recompiles, unchanged hits" {
         defer r.deinit();
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) != null);
-        try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
+        try std.testing.expectEqual(@as(usize, 1), try countKeptPrograms(allocator, &tmp_dir));
     }
     {
         var tmp_dir = std.testing.tmpDir(.{});
@@ -6345,7 +6356,7 @@ test "Phase5 script cache: -Dmemory change recompiles, unchanged hits" {
         defer r.deinit();
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) == null);
-        try std.testing.expectEqual(@as(usize, 2), try countScriptKeyDirs(allocator, &tmp_dir));
+        try std.testing.expectEqual(@as(usize, 2), try countKeptPrograms(allocator, &tmp_dir));
     }
 }
 
@@ -6366,7 +6377,7 @@ test "Phase5 script cache: -Dcpu change recompiles, unchanged hits (still host-r
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stdout, "cpu-key-ok") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) != null);
-        try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
+        try std.testing.expectEqual(@as(usize, 1), try countKeptPrograms(allocator, &tmp_dir));
     }
     {
         var tmp_dir = std.testing.tmpDir(.{});
@@ -6376,7 +6387,7 @@ test "Phase5 script cache: -Dcpu change recompiles, unchanged hits (still host-r
         defer r.deinit();
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) == null);
-        try std.testing.expectEqual(@as(usize, 2), try countScriptKeyDirs(allocator, &tmp_dir));
+        try std.testing.expectEqual(@as(usize, 2), try countKeptPrograms(allocator, &tmp_dir));
     }
 }
 
@@ -6402,7 +6413,7 @@ test "Phase5 script cache: -Dtarget change yields a distinct key (foreign target
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stdout, "tgt-key-ok") == null);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) != null);
-        try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
+        try std.testing.expectEqual(@as(usize, 1), try countKeptPrograms(allocator, &tmp_dir));
     }
     // Different target ⇒ distinct key, fresh cross build. Neither target
     // runs on an arm64 macOS or Linux host, and nothing but the target
@@ -6417,7 +6428,7 @@ test "Phase5 script cache: -Dtarget change yields a distinct key (foreign target
         try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, "Cross-compiled for '" ++ foreign.target ++ "'") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) == null);
-        try std.testing.expectEqual(@as(usize, 2), try countScriptKeyDirs(allocator, &tmp_dir));
+        try std.testing.expectEqual(@as(usize, 2), try countKeptPrograms(allocator, &tmp_dir));
     }
 }
 
@@ -6496,7 +6507,7 @@ test "Phase5 script cache: a different --zap-lib-dir (different stdlib) yields a
     try copyTreeAbs(allocator, repo_src_memory, alt_src_memory);
 
     // Per-test-unique shared cache root (the shared single-source
-    // location) so the key-dir count is exact and tests never
+    // location) so the number of programs is exact and tests never
     // interfere.
     const script_cache = try scriptSharedCachePath(allocator, tmp_dir_path);
     defer allocator.free(script_cache);
@@ -6529,7 +6540,7 @@ test "Phase5 script cache: a different --zap-lib-dir (different stdlib) yields a
     try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, r2.stdout, "stdlib-key-ok") != null);
     try std.testing.expect(std.mem.indexOf(u8, r2.stderr, SCRIPT_CACHE_HIT_MARKER) == null);
-    try std.testing.expectEqual(@as(usize, 2), try countScriptKeyDirs(allocator, &tmp_dir));
+    try std.testing.expectEqual(@as(usize, 2), try countKeptPrograms(allocator, &tmp_dir));
 }
 
 test "Phase5 script cache: NOTHING is written next to the script after many runs (incl. cache hits)" {
@@ -6566,8 +6577,8 @@ test "Phase5 script cache: NOTHING is written next to the script after many runs
         }
         try expectOnlyScriptInDir(&tmp_dir, "many.zap");
     }
-    // One key dir total across all 5 invocations.
-    try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
+    // One program across all 5 invocations.
+    try std.testing.expectEqual(@as(usize, 1), try countKeptPrograms(allocator, &tmp_dir));
 }
 
 test "Phase5 script cache: artifacts land under the cache root, not cwd/script dir" {
@@ -6586,10 +6597,10 @@ test "Phase5 script cache: artifacts land under the cache root, not cwd/script d
 
     try std.testing.expectEqual(@as(u8, 0), r.second.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, r.second.stderr, SCRIPT_CACHE_HIT_MARKER) != null);
-    // The content-key dir tree exists under the explicit cache
+    // The program lies under the explicit cache
     // root (proving the override is honored and artifacts do NOT
     // land in cwd/the script dir).
-    try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
+    try std.testing.expectEqual(@as(usize, 1), try countKeptPrograms(allocator, &tmp_dir));
     try expectOnlyScriptInDir(&tmp_dir, "root.zap");
 }
 
@@ -6759,8 +6770,8 @@ test "Phase5 script cache: concurrent identical runs are race-safe (atomic publi
     // EVERY concurrent invocation must have produced correct
     // output and exit 0 — the atomic publish is race-safe.
     try std.testing.expectEqual(@as(usize, N), ok_count);
-    // Exactly one published content-key dir despite the race.
-    try std.testing.expectEqual(@as(usize, 1), try countScriptKeyDirs(allocator, &tmp_dir));
+    // Exactly one published program despite the race.
+    try std.testing.expectEqual(@as(usize, 1), try countKeptPrograms(allocator, &tmp_dir));
     try expectOnlyScriptInDir(&tmp_dir, script_name);
 }
 

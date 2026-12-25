@@ -135,6 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - An `import` with `only:` or `except:` that a macro adds imports just what it
     says. Name the other functions there as well, or leave the filter out.
     (#458)
+- zap no longer keeps evaluated functions in `.zap-cache/ctfe`. Nothing reads
+  or deletes that directory any more, so an old one can be deleted by hand.
 
 ### Fixed
 
