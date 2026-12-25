@@ -41,6 +41,14 @@ pub struct NilBesideValueTest.Job {
 }
 
 @doc = """
+  A struct with a function.
+  """
+
+pub struct NilBesideValueTest.Work {
+  change :: fn(i64) -> i64
+}
+
+@doc = """
   A struct with another one in it.
   """
 
@@ -274,6 +282,64 @@ pub struct NilBesideValueTest {
       assert(counted_by_closure(0) == 2300)
       assert(counted_by_closure(3) == 2359)
     }
+
+    # The function that made it has ended when it is called.
+    test("comes from a function that has it as a parameter") {
+      assert(applied(literal_given(0)) == 0)
+      kept = literal_given(3)
+      other = literal_given(4)
+      assert(applied(kept) == 11)
+      assert(applied(other) == 12)
+      assert(applied(kept) == 11)
+    }
+
+    test("comes out of a field and through a function that has it as a parameter") {
+      held = %NilBesideValueTest.Work{change: adds_length(3)}
+      kept = given(held.change, 3)
+      other = given(held.change, 0)
+      assert(applied(kept) == 11)
+      assert(applied(other) == 0)
+      assert(held.change(5) == 11)
+    }
+
+    test("comes from a function that has it as a parameter on every way") {
+      kept = named_given(3)
+      other = named_given(4)
+      assert(applied(kept) == 11)
+      assert(applied(other) == 12)
+    }
+
+    test("comes from a function that has it as a parameter and passes it on") {
+      kept = passed_given(3)
+      other = passed_given(4)
+      assert(applied(kept) == 11)
+      assert(applied(other) == 12)
+      assert(applied(passed_given(0)) == 0)
+    }
+
+    test("captured one that is a parameter") {
+      kept = wrapped_given(3)
+      other = wrapped_given(4)
+      assert(applied(kept) == 12)
+      assert(applied(other) == 13)
+      assert(applied(wrapped_given(0)) == 0)
+    }
+
+    test("comes out of a rescue") {
+      kept = rescued_given(3)
+      other = rescued_given(4)
+      assert(applied(kept) == 11)
+      assert(applied(other) == 12)
+      assert(applied(rescued_given(0)) == 0)
+    }
+
+    test("goes from a parameter into a struct") {
+      kept = job_given(3)
+      other = job_given(4)
+      assert(applied(kept.work) == 11)
+      assert(applied(other.work) == 12)
+      assert(applied(job_given(0).work) == 0)
+    }
   }
 
   describe("an empty list is not nil") {
@@ -333,6 +399,34 @@ pub struct NilBesideValueTest {
       assert(two_crates(crate_or_nil(0), crate_or_nil(2)) == 11)
       assert(two_crates(crate_or_nil(2), crate_or_nil(0)) == 101)
       assert(two_crates(crate_or_nil(2), crate_or_nil(3)) == 1011)
+    }
+  }
+
+  describe("a head takes a value apart that may be nil") {
+    test("a struct") {
+      assert(crate_apart(counted_crate(0)) == 0)
+      assert(crate_apart(counted_crate(1)) == 100)
+      assert(crate_apart(counted_crate(3)) == 32)
+      assert(crate_apart(nil) == 0)
+    }
+
+    test("a list") {
+      assert(list_apart(nil) == 0)
+      assert(list_apart(from_if(0)) == 0)
+      assert(list_apart(from_if(4)) == 43)
+      assert(list_apart(empty_or_nil(2)) == 1)
+      assert(list_apart_first(from_if(4)) == 43)
+      assert(list_apart_first(empty_or_nil(2)) == 1)
+      assert(list_apart_first(empty_or_nil(0)) == 0)
+    }
+
+    test("a string and a number") {
+      assert(told_words("many") == 3)
+      assert(told_words("other") == 2)
+      assert(told_words(text(0)) == 1)
+      assert(told_count(number(0)) == 1)
+      assert(told_count(number(2)) == 2)
+      assert(told_count(number(7)) == 3)
     }
   }
 
@@ -557,6 +651,70 @@ pub struct NilBesideValueTest {
 
   fn always_adder(seed :: i64) -> (fn(i64) -> i64) | nil {
     fn(number :: i64) -> i64 { number + seed }
+  }
+
+  # A parameter that is a function takes one in a box and one in none.
+  fn given(change :: fn(i64) -> i64, seed :: i64) -> (fn(i64) -> i64) | nil {
+    if seed > 0 { change } else { nil }
+  }
+
+  fn adds_length(seed :: i64) -> fn(i64) -> i64 {
+    items = [seed, 2, 5]
+    fn(number :: i64) -> i64 { number + List.length(items) + List.head(items) }
+  }
+
+  fn literal_given(seed :: i64) -> (fn(i64) -> i64) | nil {
+    items = [seed, 2, 5]
+    given(fn(number :: i64) -> i64 { number + List.length(items) + List.head(items) }, seed)
+  }
+
+  fn given_under_a_name(change :: fn(i64) -> i64, seed :: i64) -> (fn(i64) -> i64) | nil {
+    again = change
+    if seed > 0 { change } else { again }
+  }
+
+  fn named_given(seed :: i64) -> (fn(i64) -> i64) | nil {
+    given_under_a_name(adds_length(seed), seed - 3)
+  }
+
+  fn passed_on_given(change :: fn(i64) -> i64, seed :: i64) -> (fn(i64) -> i64) | nil {
+    given(change, seed)
+  }
+
+  fn passed_given(seed :: i64) -> (fn(i64) -> i64) | nil {
+    passed_on_given(adds_length(seed), seed)
+  }
+
+  fn wrapped(change :: fn(i64) -> i64, seed :: i64) -> (fn(i64) -> i64) | nil {
+    if seed > 0 { fn(number :: i64) -> i64 { change(number + 1) } } else { nil }
+  }
+
+  fn wrapped_given(seed :: i64) -> (fn(i64) -> i64) | nil {
+    wrapped(adds_length(seed), seed)
+  }
+
+  fn given_or_rescued(change :: fn(i64) -> i64, seed :: i64) -> (fn(i64) -> i64) | nil {
+    try {
+      if seed > 0 { change } else { raise "too small" }
+    } rescue {
+      _ -> nil
+    }
+  }
+
+  fn rescued_given(seed :: i64) -> (fn(i64) -> i64) | nil {
+    given_or_rescued(adds_length(seed), seed)
+  }
+
+  fn job_of(change :: fn(i64) -> i64, seed :: i64) -> NilBesideValueTest.Job {
+    if seed > 0 {
+      %NilBesideValueTest.Job{work: change, count: 1}
+    } else {
+      %NilBesideValueTest.Job{work: nil, count: 0}
+    }
+  }
+
+  fn job_given(seed :: i64) -> NilBesideValueTest.Job {
+    job_of(adds_length(seed), seed)
   }
 
   fn job(seed :: i64) -> NilBesideValueTest.Job {
@@ -851,6 +1009,70 @@ pub struct NilBesideValueTest {
 
   fn crates_or_nil(nil, nil) -> i64 {
     0
+  }
+
+  fn counted_crate(seed :: i64) -> NilBesideValueTest.Crate | nil {
+    if seed > 0 { %NilBesideValueTest.Crate{got: [seed, 2], count: seed} } else { nil }
+  }
+
+  fn crate_apart(nil) -> i64 {
+    0
+  }
+
+  fn crate_apart(%NilBesideValueTest.Crate{count: 1} :: NilBesideValueTest.Crate | nil) -> i64 {
+    100
+  }
+
+  fn crate_apart(%NilBesideValueTest.Crate{got: got, count: count} :: NilBesideValueTest.Crate | nil) -> i64 {
+    size(got) + count * 10
+  }
+
+  fn list_apart(nil) -> i64 {
+    0
+  }
+
+  fn list_apart([] :: [i64] | nil) -> i64 {
+    1
+  }
+
+  fn list_apart([first | rest] :: [i64] | nil) -> i64 {
+    first * 10 + List.length(rest) + 1
+  }
+
+  fn list_apart_first([first | rest] :: [i64] | nil) -> i64 {
+    first * 10 + List.length(rest) + 1
+  }
+
+  fn list_apart_first([] :: [i64] | nil) -> i64 {
+    1
+  }
+
+  fn list_apart_first(nil) -> i64 {
+    0
+  }
+
+  fn told_words(nil) -> i64 {
+    1
+  }
+
+  fn told_words("many" :: String | nil) -> i64 {
+    3
+  }
+
+  fn told_words(_words :: String | nil) -> i64 {
+    2
+  }
+
+  fn told_count(nil) -> i64 {
+    1
+  }
+
+  fn told_count(2 :: i64 | nil) -> i64 {
+    2
+  }
+
+  fn told_count(_count :: i64 | nil) -> i64 {
+    3
   }
 
   fn long_first(nil) -> i64 {
