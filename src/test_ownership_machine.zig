@@ -725,7 +725,7 @@ pub const Machine = struct {
         const suffix = "_owned_unchecked";
         const unchecked = std.mem.endsWith(u8, name, suffix);
         const method = if (unchecked) name[dot + 1 .. name.len - suffix.len] else name[dot + 1 ..];
-        const Method = enum { length, get, push, set, append, cons, next, put, size, delete, hasKey, other };
+        const Method = enum { length, get, push, set, append, cons, next, put, size, delete, hasKey, new_filled, other };
         const list = if (args.len > 0 and args[0] == .counted) args[0].counted.contents else &.{};
         const is_map = std.mem.startsWith(u8, name, "Map");
         switch (std.meta.stringToEnum(Method, method) orelse .other) {
@@ -748,6 +748,13 @@ pub const Machine = struct {
                 try self.release(items[index]);
                 items[index] = args[2];
                 return self.putBack(changed, items);
+            },
+            .new_filled => {
+                // The first place takes the caller's reference over.
+                const items = try self.arena.alloc(Value, @intCast(args[0].int));
+                for (items, 0..) |*item, index| item.* = if (index == 0) args[1] else try self.share(args[1]);
+                if (items.len == 0) try self.release(args[1]);
+                return self.newCell(items);
             },
             .append => {
                 // The second list stays with the caller.
@@ -871,6 +878,10 @@ pub const ProgramMaker = struct {
         \\
         \\  pub fn at(rows :: [[i64]], index :: i64) -> [i64] {
         \\    :zig.List.get(rows, index)
+        \\  }
+        \\
+        \\  pub fn filled(count :: i64, row :: [i64]) -> [[i64]] {
+        \\    :zig.List.new_filled(count, row)
         \\  }
         \\}
         },
@@ -1431,7 +1442,12 @@ pub const ProgramMaker = struct {
                     try self.write(")", .{});
                 },
             },
-            .rows => switch (self.below(4)) {
+            .rows => switch (self.below(5)) {
+                4 => {
+                    try self.write("R.filled({d}, ", .{self.random.intRangeAtMost(usize, 1, 3)});
+                    try self.expression(.list, depth - 1);
+                    try self.write(")", .{});
+                },
                 0 => {
                     try self.write("[", .{});
                     try self.expression(.list, depth - 1);
@@ -2256,6 +2272,17 @@ const known_programs = [_]ProgramMaker.Unit{
     \\  pub fn run(seed :: i64) -> i64 {
     \\    captured = [1, 2, 3]
     \\    LocalLoop.over(captured, %{1 => seed}, seed) * 10 + L.length(captured)
+    \\  }
+    \\}
+    },
+    .{ .name = "FilledWithOneList", .source =
+    \\pub struct FilledWithOneList {
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    row = [seed, 2]
+    \\    rows = R.filled(3, row)
+    \\    one = R.filled(1, [seed])
+    \\    none = R.filled(0, [seed])
+    \\    R.length(rows) * 1000 + L.length(R.first(rows)) * 100 + L.length(row) * 10 + R.length(one) + R.length(none)
     \\  }
     \\}
     },
