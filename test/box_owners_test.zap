@@ -90,6 +90,23 @@ pub struct BoxOwnersTest.Pocket {
 }
 
 @doc = """
+  A struct with a list of tickers.
+  """
+
+pub struct BoxOwnersTest.Row {
+  tickers :: [BoxOwnersTest.Ticker(i64)]
+}
+
+@doc = """
+  A struct with a closure that gives a list.
+  """
+
+pub struct BoxOwnersTest.Collector {
+  collect :: fn(i64) -> [i64]
+  count :: i64
+}
+
+@doc = """
   A struct with a closure beside something else.
   """
 
@@ -161,6 +178,39 @@ pub struct BoxOwnersTest {
 
     test("when another struct gets it, too") {
       assert(pressed([7, 8]) == 345)
+    }
+  }
+
+  describe("a protocol value that a list has stays there") {
+    test("when an arm takes the list apart") {
+      assert(from_a_list_in_an_arm(ticker(3)) == 52221252)
+      assert(from_a_list_in_an_arm(wrapped(3)) == 52221252)
+    }
+
+    test("when the head of a function takes the list apart") {
+      assert(from_a_list_in_a_head(ticker(3)) == 52221252)
+      assert(from_a_list_in_a_head(wrapped(3)) == 52221252)
+    }
+
+    test("when the list is in a struct") {
+      assert(from_a_list_in_a_struct(ticker(3)) == 222231)
+      assert(from_a_list_in_a_struct(wrapped(3)) == 222231)
+    }
+  }
+
+  describe("a protocol value that a closure has stays there") {
+    test("when the closure gives it back") {
+      assert(given_back(ticker(3)) == 31513171)
+      assert(given_back(wrapped(3)) == 31513171)
+    }
+  }
+
+  describe("a struct with a closure") {
+    test("comes out of a branch") {
+      assert(collected_out_of_a_branch(1) == 3572)
+      assert(collected_out_of_a_branch(2) == 2571)
+      assert(collected_again(1) == 15722572)
+      assert(collected_out_of_a_branch(3) == 3571)
     }
   }
 
@@ -329,6 +379,105 @@ pub struct BoxOwnersTest {
     right = in_an_arm_reading(%BoxOwnersTest.Pocket{ticker: first, count: 2})
     one = ticker(7)
     left * 1000000 + right * 10000 + BoxOwnersTest.Ticker.reading(pocket.ticker) * 100 + BoxOwnersTest.Ticker.reading(one)
+  }
+
+  fn sum_in_an_arm(tickers :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
+    case tickers {
+      [] -> 0
+      [first | rest] -> BoxOwnersTest.Ticker.reading(first) + sum_in_an_arm(rest)
+    }
+  }
+
+  fn both_in_an_arm(tickers :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
+    case tickers {
+      [one, two] -> stepped(one) * 100 + stepped(two)
+      _ -> 0
+    }
+  }
+
+  # The sum of 31 and 21, the states behind them, and the same sum again.
+  fn from_a_list_in_an_arm(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    tickers = [first, ticker(2)]
+    left = sum_in_an_arm(tickers)
+    middle = both_in_an_arm(tickers)
+    left * 1000000 + middle * 100 + sum_in_an_arm(tickers) + others()
+  }
+
+  fn sum_in_a_head([] :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
+    0
+  }
+
+  fn sum_in_a_head([first | rest] :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
+    BoxOwnersTest.Ticker.reading(first) + sum_in_a_head(rest)
+  }
+
+  fn both_in_a_head([one, two] :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
+    stepped(one) * 100 + stepped(two)
+  }
+
+  fn both_in_a_head(_ :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
+    0
+  }
+
+  fn from_a_list_in_a_head(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    tickers = [first, ticker(2)]
+    left = sum_in_a_head(tickers)
+    middle = both_in_a_head(tickers)
+    left * 1000000 + middle * 100 + sum_in_a_head(tickers) + others()
+  }
+
+  fn first_of_a_row(%BoxOwnersTest.Row{tickers: tickers} :: BoxOwnersTest.Row) -> i64 {
+    case tickers {
+      [first | _] -> stepped(first)
+      _ -> 0
+    }
+  }
+
+  fn from_a_list_in_a_struct(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    row = %BoxOwnersTest.Row{tickers: [first, ticker(5)]}
+    left = first_of_a_row(row)
+    right = first_of_a_row(row)
+    left * 10000 + right * 100 + BoxOwnersTest.Ticker.reading(first) + others()
+  }
+
+  fn given_back(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    give = fn(remaining :: i64) -> BoxOwnersTest.Ticker(i64) {
+      if remaining == 1 { first } else { ticker(remaining) }
+    }
+    left = BoxOwnersTest.Ticker.reading(give(1))
+    right = BoxOwnersTest.Ticker.reading(give(5))
+    one = ticker(7)
+    left * 1000000 + right * 10000 + BoxOwnersTest.Ticker.reading(first) * 100 + BoxOwnersTest.Ticker.reading(one)
+  }
+
+  fn collector(seed :: i64) -> fn(i64) -> [i64] {
+    items = [seed, 5]
+    fn(number :: i64) -> [i64] { List.push(items, number) }
+  }
+
+  # The list that the closure gives for 7, as a number.
+  fn collected(collect :: fn(i64) -> [i64]) -> i64 {
+    case collect(7) {
+      [first, second, third] -> first * 100 + second * 10 + third
+      _ -> 0
+    }
+  }
+
+  fn collected_out_of_a_branch(seed :: i64) -> i64 {
+    first = collector(seed)
+    chosen = if seed > 1 {
+      %BoxOwnersTest.Collector{collect: first, count: 1}
+    } else {
+      %BoxOwnersTest.Collector{collect: collector(3), count: 2}
+    }
+    collected(chosen.collect) * 10 + chosen.count
+  }
+
+  fn collected_again(seed :: i64) -> i64 {
+    first = %BoxOwnersTest.Collector{collect: collector(seed), count: 1}
+    again = %BoxOwnersTest.Collector{collect: first.collect, count: first.count + 1}
+    other = %BoxOwnersTest.Collector{collect: collector(2), count: 2}
+    (collected(again.collect) * 10 + again.count) * 10000 + collected(other.collect) * 10 + other.count
   }
 
   fn adder(items :: [i64]) -> fn(i64) -> i64 {
