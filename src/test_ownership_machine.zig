@@ -837,6 +837,9 @@ pub const ProgramMaker = struct {
     next_name: usize = 0,
     /// The kinds of values that the program uses.
     kinds: []const Kind = std.enums.values(Kind),
+    /// Whether a `case` takes structs apart. An arm that does may build another
+    /// one, which the release modes do not compile (#510).
+    takes_structs: bool = true,
 
     /// `crate` and `chest` hold a list and a pair in a generic struct.
     pub const Kind = enum { number, list, rows, map, pair, nest, pairs, maybe, holder, crate, chest, cargo, boxed, source, pocket, closure };
@@ -1751,7 +1754,11 @@ pub const ProgramMaker = struct {
         const count = self.names.items.len;
         const taken = while (true) {
             const taken = self.anyKind();
-            if (taken != .closure) break taken;
+            switch (taken) {
+                .closure => {},
+                .holder, .crate, .chest, .pocket => if (self.takes_structs) break taken,
+                else => break taken,
+            }
         } else unreachable;
         try self.write("(case ", .{});
         if (self.below(4) != 0 and self.pick(taken) != null)
@@ -2027,6 +2034,7 @@ fn checkPrograms(settings: Settings) !void {
                 .random = random_state.random(),
                 .name = try std.fmt.allocPrint(arena, "Case{d}", .{number}),
                 .kinds = settings.kinds,
+                .takes_structs = settings.mode == .debug,
             };
             program.* = try maker.make();
         }

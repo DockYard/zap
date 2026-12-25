@@ -120,20 +120,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - a protocol value or a closure that comes out of a branch or a struct, a
     struct that is passed as a protocol value, and a list that a method gets
     through a protocol value (#660, #655, #657);
-  - a list or a map that `List.new_filled` puts into every place (#624).
+  - a list or a map that `List.new_filled` puts into every place (#624);
+  - a list or a map that the arm of a `case` gives a second name (#676).
 - A protocol value stays what it was for everybody who has it. A method that
   uses its receiver up, as `Enumerable.next` does, changed it for all of them.
   (#659, #509)
 - Nil stays nil beside a value. An `if` or a `case` that gives a list on one way
   and nil on another gave an empty list for nil, and an empty list that was
   passed to a parameter `[i64] | nil` arrived as nil. (#608, #115)
+- A function can be missing: `(fn(i64) -> i64) | nil` can be a parameter, a
+  result, a field and the value of a branch. (#608)
 - A number or a string can be passed to a parameter `i64 | nil` or
   `String | nil`. (#115)
 - The clauses of a function can bind a list and a number in the same place.
   (#593)
+- A pattern can take a list, a map, a struct or a protocol value out of a map.
+  (#677)
+- A pattern in the head of a function can take a struct with type arguments
+  apart, such a struct can be updated, and its literal needs no type arguments
+  where the fields tell them. (#549, #565)
 - A union without payloads can be a field, the element of a tuple, and a value
-  that may be nil, and a protocol can have a method with a tuple in its
-  signature. (#481, #73)
+  that may be nil, and can be compared with `==` there. A protocol can have a
+  method with a tuple in its signature. (#481, #73)
 - A function inside a function that uses a list from around it takes its own
   arguments like any other function. A list that was passed to it could be
   released twice, a `unique` parameter did not compile, and neither did a call of
