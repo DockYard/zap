@@ -781,9 +781,12 @@ pub const CaseBinding = struct {
     local_index: u32,
     kind: CaseBindKind,
     element_index: u32, // only used for binary_element
-    /// The value that was taken apart, if its type is still open
-    /// (`AssignmentBinding.open_value`).
+    /// The value that was taken apart, if the part with this name is a `Term` in
+    /// it or not known yet (`AssignmentBinding.open_value`).
     open_value: ?*const Expr = null,
+    /// The type that the part has in that value. The type checker may know a better
+    /// one for the name.
+    open_type: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
 };
 
 pub const CaseBindKind = enum {
@@ -8547,9 +8550,7 @@ pub const HirBuilder = struct {
                     if (pattern) |pat| {
                         try self.collectCasePatternBindings(pat, true, clause.pattern.getMeta().span);
                     }
-                    if (try self.type_store.hasOpenPart(scrutinee.type_id)) {
-                        for (self.current_case_bindings.items[start_idx..]) |*binding| binding.open_value = scrutinee;
-                    }
+                    if (pattern) |pat| try self.rememberOpenParts(pat, scrutinee.type_id, scrutinee);
 
                     // Switch into the clause's scope while building the
                     // guard and body so var_refs to pattern-bound names
@@ -12167,7 +12168,53 @@ pub const HirBuilder = struct {
     /// part that is a `Term` in `value`, or whatever a called function returns, the parts
     /// of the literals in it have to tell their type.
     fn askForType(self: *HirBuilder, value: *const Expr, place_type: types_mod.TypeId) types_mod.TypeGraphError!void {
-        if (try self.type_store.namesOpenPart(place_type, value.type_id)) try self.tellByParts(value);
+        var value_type = value.type_id;
+        if (value.kind == .local_get) for (self.current_case_bindings.items) |binding| {
+            if (binding.local_index != value.kind.local_get or binding.open_type == types_mod.TypeStore.UNKNOWN) continue;
+            // A pattern takes a number or a string out of a `Term` as it is.
+            if (!self.type_store.hasParts(place_type)) return;
+            value_type = binding.open_type;
+            break;
+        };
+        if (try self.type_store.namesOpenPart(place_type, value_type)) try self.tellByParts(value);
+    }
+
+    /// Remembers where the names that `pattern` gives come from, if their parts are a
+    /// `Term` in `scrutinee` or not known yet. `value_type` is the type that the pattern
+    /// meets.
+    fn rememberOpenParts(self: *HirBuilder, pattern: *const MatchPattern, value_type: types_mod.TypeId, scrutinee: *const Expr) types_mod.TypeGraphError!void {
+        if (!try self.type_store.hasOpenPart(value_type)) return;
+        const typ = self.type_store.getType(value_type);
+        const is_open = typ == .type_var or typ == .term_type;
+        switch (pattern.*) {
+            .fresh_bind => |bound| for (self.current_case_bindings.items) |*binding| {
+                if (binding.binding_id != bound.binding_id) continue;
+                binding.open_value = scrutinee;
+                binding.open_type = value_type;
+            },
+            .tuple => |elements| for (elements, 0..) |element, index| {
+                if (is_open) {
+                    try self.rememberOpenParts(element, value_type, scrutinee);
+                } else if (typ == .tuple and index < typ.tuple.elements.len) {
+                    try self.rememberOpenParts(element, typ.tuple.elements[index], scrutinee);
+                }
+            },
+            .list => |elements| for (elements) |element| {
+                try self.rememberOpenParts(element, if (typ == .list) typ.list.element else value_type, scrutinee);
+            },
+            .list_cons => |cons| {
+                for (cons.heads) |head| try self.rememberOpenParts(head, if (typ == .list) typ.list.element else value_type, scrutinee);
+                try self.rememberOpenParts(cons.tail, value_type, scrutinee);
+            },
+            .map_match => |map| for (map.field_bindings) |binding| {
+                try self.rememberOpenParts(binding.pattern, if (typ == .map) typ.map.value else value_type, scrutinee);
+            },
+            .struct_match => |match| for (match.field_bindings) |binding| {
+                const field_type = if (is_open) value_type else try self.type_store.structFieldType(value_type, binding.field_name) orelse continue;
+                try self.rememberOpenParts(binding.pattern, field_type, scrutinee);
+            },
+            else => {},
+        }
     }
 
     /// All arms give their value to one place. So one whose type is known asks the others

@@ -1003,6 +1003,15 @@ pub const TypeStore = struct {
         return false;
     }
 
+    /// Whether the values of `type_id`, which may be nil besides, have parts with types
+    /// of their own. A number, a string or an atom has none.
+    pub fn hasParts(self: *const TypeStore, type_id: TypeId) bool {
+        return switch (self.getType(self.optionalPayload(type_id) orelse type_id)) {
+            .int, .float, .bool_type, .string_type, .atom_type, .nil_type, .never, .term_type, .type_var, .unknown, .error_type => false,
+            .tuple, .list, .map, .struct_type, .union_type, .function, .applied, .tagged_union, .opaque_type, .protocol_constraint => true,
+        };
+    }
+
     fn isOpenPart(typ: Type) bool {
         return typ == .type_var or typ == .term_type;
     }
