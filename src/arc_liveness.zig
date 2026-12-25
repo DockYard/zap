@@ -3887,7 +3887,7 @@ pub const UseList = struct {
 /// of an aggregating opcode is a *use* but not an *arm result*, so it
 /// is intentionally NOT yielded here — `collectUses` appends it
 /// separately.
-fn forEachArmResult(
+pub fn forEachArmResult(
     instr: ir.Instruction,
     context: anytype,
     comptime visitFn: fn (ctx: @TypeOf(context), result_local: ir.LocalId) void,

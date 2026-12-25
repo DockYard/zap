@@ -2045,6 +2045,27 @@ fn checkPrograms(settings: Settings) !void {
 
 /// Programs that went wrong once and that the random ones hit too rarely.
 const known_programs = [_]ProgramMaker.Unit{
+    .{ .name = "ArmHandsParameterOn", .source =
+    \\pub struct ArmHandsParameterOn {
+    \\  pub fn pruned(history :: [i64], from :: i64, times :: i64, kept :: [i64]) -> [i64] {
+    \\    case times > 0 {
+    \\      true -> {
+    \\        next = case L.first(history) >= from {
+    \\          true -> L.push(kept, times)
+    \\          false -> kept
+    \\        }
+    \\        ArmHandsParameterOn.pruned(history, from, times - 1, next)
+    \\      }
+    \\      false -> kept
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    pruned = ArmHandsParameterOn.pruned([seed, 3], 2, L.length([seed]) + 1, [0])
+    \\    L.length(L.push(pruned, seed))
+    \\  }
+    \\}
+    },
     .{ .name = "FieldOfGenericResult", .source =
     \\pub struct FieldOfGenericResult {
     \\  pub fn run(seed :: i64) -> i64 {

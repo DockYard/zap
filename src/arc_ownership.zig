@@ -1509,6 +1509,7 @@ fn collectUseSummaryWithProgram(
 
     const Walker = struct {
         allocator: std.mem.Allocator,
+        function: *const ir.Function,
         summary: *UseSummary,
         consume_share_dests: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
         conventions: ?*const ConventionIndex,
@@ -1518,10 +1519,14 @@ fn collectUseSummaryWithProgram(
             recordInstructionUses(self.allocator, self.summary, instr, self.consume_share_dests, self.conventions) catch |e| {
                 self.err = e;
             };
+            recordArmResultUses(self.allocator, self.summary, self.function, instr) catch |e| {
+                self.err = e;
+            };
         }
     };
     var walker = Walker{
         .allocator = allocator,
+        .function = function,
         .summary = summary,
         .consume_share_dests = &consume_share_dests,
         .conventions = if (conventions) |*index| index else null,
@@ -1766,7 +1771,39 @@ const OWNED_RECEIVER_CONVENTIONS = [_]ir.ParamConvention{
     .trivial,
 };
 
-/// Record every "use" of a local that this instruction performs.
+/// Records what the arms of the branch `instr` give. The branch takes it over if
+/// its own value is an owned one.
+fn recordArmResultUses(
+    allocator: std.mem.Allocator,
+    summary: *UseSummary,
+    function: *const ir.Function,
+    instr: *const ir.Instruction,
+) error{OutOfMemory}!void {
+    const takes_over = if (instr.* == .switch_return)
+        function.result_convention == .owned
+    else if (ir.primaryDefinedLocal(instr)) |dest|
+        dest < function.local_ownership.len and function.local_ownership[dest] == .owned
+    else
+        false;
+    const Recorder = struct {
+        allocator: std.mem.Allocator,
+        summary: *UseSummary,
+        takes_over: bool,
+        oom: bool = false,
+
+        fn visit(self: *@This(), result: ir.LocalId) void {
+            self.summary.recordUse(self.allocator, result, !self.takes_over) catch {
+                self.oom = true;
+            };
+        }
+    };
+    var recorder = Recorder{ .allocator = allocator, .summary = summary, .takes_over = takes_over };
+    arc_liveness.forEachArmResult(instr.*, &recorder, Recorder.visit);
+    if (recorder.oom) return error.OutOfMemory;
+}
+
+/// Record every "use" of a local that this instruction performs, but for
+/// the results of its arms (`recordArmResultUses`).
 /// For Phase C the borrowing-position bit is true when the local
 /// appears as the source of a value-aliasing instruction whose own
 /// dest's classification will (recursively) determine ownership:
