@@ -108,7 +108,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     #484);
   - the value of a `try` when nothing is raised (#630);
   - what a closure captured, when the closure leaves the arm in which it was
-    made, and a closure that another closure returns (#565, #618).
+    made, and a closure that another closure returns (#565, #618);
+  - what a function that calls itself in its last step makes for its next round
+    (#111, #621);
+  - a protocol value or a closure that comes out of a branch or a struct, a
+    struct that is passed as a protocol value, and a list that a method gets
+    through a protocol value (#660, #655, #657);
+  - a list or a map that `List.new_filled` puts into every place (#624).
+- A protocol value stays what it was for everybody who has it. A method that
+  uses its receiver up, as `Enumerable.next` does, changed it for all of them.
+  (#659, #509)
 - Nil stays nil beside a value. An `if` or a `case` that gives a list on one way
   and nil on another gave an empty list for nil, and an empty list that was
   passed to a parameter `[i64] | nil` arrived as nil. (#608, #115)
