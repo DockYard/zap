@@ -22,6 +22,23 @@ pub struct NilBesideValueTest.Basket {
   items :: [i64]
 }
 
+@doc = """
+  A struct with a list that may be missing and a number.
+  """
+
+pub struct NilBesideValueTest.Crate {
+  got :: [i64] | nil
+  count :: i64
+}
+
+@doc = """
+  A struct with another one in it.
+  """
+
+pub struct NilBesideValueTest.Outer {
+  inside :: NilBesideValueTest.Crate
+}
+
 pub struct NilBesideValueTest {
   use Zest.Case
 
@@ -85,6 +102,46 @@ pub struct NilBesideValueTest {
       }
       assert(size(numbers(0)) == -1)
       assert(size(numbers(2)) == 1)
+    }
+  }
+
+  # What the call gives has a type only once the function has been made for its
+  # arguments. The place where the value goes says what fits there, and not the
+  # value around it.
+  describe("nil beside the call of a generic function stays nil") {
+    test("in a field") {
+      assert(size(crate_by_if(0).got) == -1)
+      assert(size(crate_by_if(2).got) == 4)
+      assert(size(crate_by_case(0).got) == -1)
+      assert(size(crate_by_case(2).got) == 3)
+      assert(size(crate_by_my_own(0).got) == -1)
+      assert(size(crate_by_my_own(2).got) == 2)
+    }
+
+    test("in a tuple") {
+      assert(size(tuple_with_a_call(0).0) == -1)
+      assert(size(tuple_with_a_call(2).0) == 4)
+    }
+
+    test("in a struct in a struct") {
+      assert(size(boxed_crate(0).inside.got) == -1)
+      assert(size(boxed_crate(2).inside.got) == 4)
+    }
+
+    test("in a result, under a name and in an argument") {
+      assert(size(call_or_nil(0)) == -1)
+      assert(size(call_or_nil(2)) == 4)
+      assert(size(named_call_or_nil(0)) == -1)
+      assert(size(named_call_or_nil(2)) == 4)
+      items = [1, 2]
+      assert(size(if List.length(items) > 2 { List.append(items, items) } else { nil }) == -1)
+      assert(size(if List.length(items) > 1 { List.append(items, items) } else { nil }) == 4)
+    }
+
+    test("under a name in an arm") {
+      assert(named_in_an_arm(0) == -1)
+      assert(named_in_an_arm(2) == 4)
+      assert(named_in_an_arm(5) == 0)
     }
   }
 
@@ -188,6 +245,65 @@ pub struct NilBesideValueTest {
     case maybe {
       nil -> -1
       items -> List.length(items)
+    }
+  }
+
+  fn crate_by_if(seed :: i64) -> NilBesideValueTest.Crate {
+    items = [seed, 2]
+    %NilBesideValueTest.Crate{got: (if seed > 0 { List.append(items, items) } else { nil }), count: 1}
+  }
+
+  fn crate_by_case(seed :: i64) -> NilBesideValueTest.Crate {
+    items = [seed, 2]
+    %NilBesideValueTest.Crate{
+      got: (case seed {
+        0 -> nil
+        _ -> List.push(items, 3)
+      }),
+      count: 1
+    }
+  }
+
+  fn same(value :: anything) -> anything {
+    value
+  }
+
+  fn crate_by_my_own(seed :: i64) -> NilBesideValueTest.Crate {
+    items = [seed, 2]
+    %NilBesideValueTest.Crate{got: (if seed > 0 { same(items) } else { nil }), count: 1}
+  }
+
+  fn tuple_with_a_call(seed :: i64) -> {[i64] | nil, i64} {
+    items = [seed, 2]
+    {(if seed > 0 { List.append(items, items) } else { nil }), 1}
+  }
+
+  fn boxed_crate(seed :: i64) -> NilBesideValueTest.Outer {
+    items = [seed, 2]
+    %NilBesideValueTest.Outer{
+      inside: %NilBesideValueTest.Crate{got: (if seed > 0 { List.append(items, items) } else { nil }), count: 1}
+    }
+  }
+
+  fn call_or_nil(seed :: i64) -> [i64] | nil {
+    items = [seed, 2]
+    if seed > 0 { List.append(items, items) } else { nil }
+  }
+
+  fn named_call_or_nil(seed :: i64) -> [i64] | nil {
+    items = [seed, 2]
+    made = if seed > 0 { List.append(items, items) } else { nil }
+    made
+  }
+
+  # The branch is no result of the function, which is a number.
+  fn named_in_an_arm(seed :: i64) -> i64 {
+    items = [seed, 2]
+    if seed < 5 {
+      made = if seed > 0 { List.append(items, items) } else { nil }
+      size(made)
+    } else {
+      0
     }
   }
 
