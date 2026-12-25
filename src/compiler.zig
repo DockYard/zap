@@ -16844,24 +16844,19 @@ test "P4J2: per-struct HIR infrastructure OOM is not a semantic skip" {
     );
 }
 
-test "compileStructByStruct isolates per-struct diagnostics" {
-    // Regression: errors from one struct would re-fire downstream because
-    // `failWithExisting` rendered the entire diagnostic engine on every
-    // per-struct failure, and `hasErrors()` checks tripped on prior
-    // structs' residual errors. The downstream symptom is that any struct
-    // following a failed one would itself fail — even when its own source
-    // was perfectly clean — and the same error block would print over and
-    // over with each subsequent struct's progress label.
-    //
-    // Fix verification: with one broken struct followed by two clean ones,
-    // the clean structs must still produce IR functions.
+test "compileStructByStruct reports the errors of each struct once" {
+    // Regression: `failWithExisting` rendered the whole diagnostic engine for
+    // every struct that failed, and `hasErrors()` checks tripped on the errors
+    // of the structs before. So every struct behind a failed one failed too,
+    // however clean its own source was, and the same errors were printed again
+    // and again.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     const source_units = [_]SourceUnit{
         .{
-            .file_path = "broken.zap",
+            .file_path = "first.zap",
             .source = "pub struct Broken {\n" ++
                 "  pub fn go() -> i64 {\n" ++
                 "    nonexistent_function(1)\n" ++
@@ -16869,15 +16864,15 @@ test "compileStructByStruct isolates per-struct diagnostics" {
                 "}\n",
         },
         .{
-            .file_path = "clean_a.zap",
-            .source = "pub struct CleanA {\n" ++
+            .file_path = "clean.zap",
+            .source = "pub struct Clean {\n" ++
                 "  pub fn ok() -> i64 { 1 }\n" ++
                 "}\n",
         },
         .{
-            .file_path = "clean_b.zap",
-            .source = "pub struct CleanB {\n" ++
-                "  pub fn ok() -> i64 { 2 }\n" ++
+            .file_path = "last.zap",
+            .source = "pub struct AlsoBroken {\n" ++
+                "  pub fn go() -> i64 { also_nonexistent(2) }\n" ++
                 "}\n",
         },
     };
@@ -16885,32 +16880,22 @@ test "compileStructByStruct isolates per-struct diagnostics" {
     var ctx = try collectAllFromUnits(alloc, &source_units, .{ .show_progress = false });
 
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
-    for (ctx.struct_programs) |mp| {
-        names.append(alloc, mp.name) catch {};
+    for (ctx.struct_programs) |mp| try names.append(alloc, mp.name);
+
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &captured, .allocator = alloc });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    try std.testing.expectError(
+        error.TypeCheckFailed,
+        compileStructByStruct(alloc, &ctx, names.items, .{ .show_progress = false }),
+    );
+
+    errdefer std.debug.print("{s}\n", .{captured.items});
+    try std.testing.expectEqual(@as(usize, 2), ctx.diag_engine.errorCount());
+    for ([_][]const u8{ "first.zap:3:", "clean.zap:", "last.zap:2:" }, [_]usize{ 1, 0, 1 }) |place, times| {
+        const footer = try std.fmt.allocPrint(alloc, "\u{2514}\u{2500} {s}", .{place});
+        try std.testing.expectEqual(times, std.mem.count(u8, captured.items, footer));
     }
-
-    const result = compileStructByStruct(
-        alloc,
-        &ctx,
-        names.items,
-        .{ .show_progress = false },
-    ) catch |err| {
-        std.debug.print("compileStructByStruct failed unexpectedly: {}\n", .{err});
-        return error.TestUnexpectedResult;
-    };
-
-    try std.testing.expect(ctx.diag_engine.errorCount() >= 1);
-
-    var found_clean_a = false;
-    var found_clean_b = false;
-    for (result.ir_program.functions) |func| {
-        if (func.struct_name) |mod_name| {
-            if (std.mem.eql(u8, mod_name, "CleanA")) found_clean_a = true;
-            if (std.mem.eql(u8, mod_name, "CleanB")) found_clean_b = true;
-        }
-    }
-    try std.testing.expect(found_clean_a);
-    try std.testing.expect(found_clean_b);
 }
 
 test "compileStructByStruct refuses an unknown type in the signature of a protocol" {
@@ -17505,6 +17490,148 @@ test "staged desugar: an escaping capturing closure registers its closure type o
         std.debug.print("unexpected diagnostic: {s}\n", .{diagnostic.message});
     }
     try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
+}
+
+test "a build reports the type errors of every struct, and nothing that only follows from them" {
+    // A project's structs were type checked while its macros were expanded, for
+    // the case that a macro calls one of their functions. The first error there
+    // ended the build.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/first.zap",
+            .source = "pub struct First {\n" ++
+                "  pub fn go() -> i64 { missing_in_first(1) }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/second.zap",
+            .source = "pub struct Second {\n" ++
+                "  pub fn go() -> i64 { missing_in_second(1) }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/caller.zap",
+            .source = "pub struct Caller {\n" ++
+                "  pub fn main() -> i64 { First.go() + Second.go() }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "First", "Second", "Caller" };
+    const options = CompileOptions{ .show_progress = false, .struct_order = &struct_order };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, options);
+    try std.testing.expectError(error.TypeCheckFailed, compileStructByStruct(alloc, &ctx, &struct_order, options));
+
+    try std.testing.expectEqual(@as(usize, 2), ctx.diag_engine.errorCount());
+    for ([_][]const u8{ "missing_in_first", "missing_in_second" }, 0..) |name, index| {
+        const message = ctx.diag_engine.diagnostics.items[index].message;
+        errdefer std.debug.print("error {d} is: {s}\n", .{ index, message });
+        try std.testing.expect(std.mem.indexOf(u8, message, name) != null);
+    }
+}
+
+test "a macro can call the functions of all structs that are expanded before the call" {
+    // `Counts.first` calls `Globber`, which is compiled for that while `Middle`
+    // is expanded. `Counts.second` calls `Middle`, which is not among those yet.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/globber.zap",
+            .source = "pub struct Globber {\n" ++
+                "  pub fn files() -> [String] { :zig.Prim.glob(\"test/zap/zest_runner_test.zap\") }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/counts.zap",
+            .source = "pub struct Counts {\n" ++
+                "  pub macro first() -> Expr {\n" ++
+                "    count = list_length(Globber.files())\n" ++
+                "    quote { unquote(count) }\n" ++
+                "  }\n" ++
+                "\n" ++
+                "  pub macro second() -> Expr {\n" ++
+                "    count = list_length(Middle.files())\n" ++
+                "    quote { unquote(count) }\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/middle.zap",
+            .source = "pub struct Middle {\n" ++
+                "  pub fn one() -> i64 { Counts.first() }\n" ++
+                "\n" ++
+                "  pub fn files() -> [String] { :zig.Prim.glob(\"test/zap/zest_features_test.zap\") }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/caller.zap",
+            .source = "pub struct Caller {\n" ++
+                "  pub fn main() -> i64 { Middle.one() * 100 + Counts.first() * 10 + Counts.second() }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "Globber", "Counts", "Middle", "Caller" };
+    const options = CompileOptions{ .show_progress = false, .struct_order = &struct_order };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, options);
+    var result = try compileStructByStruct(alloc, &ctx, &struct_order, options);
+
+    var interpreter = try zap.ctfe.Interpreter.init(alloc, &result.ir_program);
+    defer interpreter.deinit();
+    const value = try interpreter.evalByName("Caller__main__0", &.{});
+
+    try std.testing.expect(value == .int);
+    try std.testing.expectEqual(@as(i64, 111), value.int);
+}
+
+test "a macro that calls a function with a type error reports that error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/broken.zap",
+            .source = "pub struct Broken {\n" ++
+                "  pub fn value() -> i64 { missing_in_broken(1) }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/macro_provider.zap",
+            .source = "pub struct MacroProvider {\n" ++
+                "  pub macro build() -> Expr {\n" ++
+                "    value = Broken.value()\n" ++
+                "    quote { unquote(value) }\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/caller.zap",
+            .source = "pub struct Caller {\n" ++
+                "  pub fn main() -> i64 { MacroProvider.build() }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "Broken", "MacroProvider", "Caller" };
+
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &captured, .allocator = alloc });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    try std.testing.expectError(error.TypeCheckFailed, collectAllFromUnits(alloc, &source_units, .{
+        .show_progress = false,
+        .struct_order = &struct_order,
+    }));
+    errdefer std.debug.print("{s}\n", .{captured.items});
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "missing_in_broken") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "MacroProvider") == null);
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "expansion") == null);
 }
 
 test "staged macro provider rejects direct underscore-prefixed call before compilation" {
