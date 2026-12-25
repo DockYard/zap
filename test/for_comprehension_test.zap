@@ -179,6 +179,27 @@ pub struct ForComprehensionTest {
     }
   }
 
+  # `tripled` and `accepted` go over a list that they get, and give it back. Each
+  # caller here needs its list only on one way behind that call. The new list has
+  # its size, and would be in its place.
+  describe("a list that another function went over") {
+    test("is still there in an if") {
+      assert(read_in_an_if(1) == 621)
+      assert(read_in_an_if(0) == 15)
+    }
+
+    test("is still there in a case") {
+      assert(read_in_a_case(1) == 621)
+      assert(read_in_a_case(0) == 15)
+      assert(read_in_a_case(4) == 21)
+    }
+
+    test("is still there in a rescue") {
+      assert(read_in_a_rescue(-3) == "921")
+      assert(read_in_a_rescue(3) == "10!, 2!, 3!")
+    }
+  }
+
   describe("a for over many elements") {
     # It kept a stack frame for each of them.
     test("of a list") {
@@ -241,6 +262,40 @@ pub struct ForComprehensionTest {
     numbers = for number <- 1..1000000 { number }
     _sent = Process.send(parent, List.length(numbers))
     nil
+  }
+
+  fn tripled(numbers :: [i64]) -> [i64] {
+    for number <- numbers { number * 3 }
+  }
+
+  fn read_in_an_if(first :: i64) -> i64 {
+    numbers = [first, 2, 3]
+    more = tripled(numbers)
+    other = [7, 7, 7]
+    if first > 0 { sum(numbers) * 100 + sum(other) } else { sum(more) }
+  }
+
+  fn read_in_a_case(first :: i64) -> i64 {
+    numbers = [first, 2, 3]
+    more = tripled(numbers)
+    other = [7, 7, 7]
+    case first {
+      0 -> sum(more)
+      1 -> sum(numbers) * 100 + sum(other)
+      _ -> sum(other)
+    }
+  }
+
+  fn read_in_a_rescue(last :: i64) -> String {
+    numbers = [10, 2, last]
+    try {
+      String.join(accepted(numbers), ", ")
+    } rescue {
+      _refused :: ForComprehensionTest.Refused -> {
+        other = [7, 7, 7]
+        Integer.to_string(sum(numbers) * 100 + sum(other))
+      }
+    }
   }
 
   fn checked(numbers :: [i64]) -> String {
