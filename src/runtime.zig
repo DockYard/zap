@@ -20863,9 +20863,16 @@ pub const Kernel = struct {
         return argument;
     }
 
-    /// `functionOrNil` for a caller that hands the value over.
+    /// `argument`, a function in a box or in none, for a place that counts its functions:
+    /// a box gets a reference more, and what a function in no box refers to belongs to
+    /// the frame that made it.
+    pub inline fn ownFunction(argument: anytype) @TypeOf(argument) {
+        return ArcRuntime.shareAnyPersistent(argument);
+    }
+
+    /// `functionOrNil` for a place that counts its functions.
     pub inline fn ownFunctionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
-        return ArcRuntime.shareAnyPersistent(functionOrNil(argument));
+        return ownFunction(functionOrNil(argument));
     }
 
     fn FunctionOrNil(comptime Argument: type) type {

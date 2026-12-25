@@ -8185,26 +8185,54 @@ pub const IrBuilder = struct {
                 return if (box_local == value_local) null else box_local;
             },
             .optional => |payload_type| {
-                const converted = self.next_local;
                 if (payload_type.* != .any and self.local_hir_types.get(arg_local) == types_mod.TypeStore.NIL) {
-                    try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = converted, .optional_type = typeOfNil(zig_type) } });
-                } else if (zigTypeIsBoxedCallable(payload_type.*) and try self.isFunctionInNoBox(arg_local)) {
-                    try self.current_instrs.append(self.allocator, .{ .call_builtin = .{
-                        .dest = converted,
-                        .name = "Kernel.ownFunctionOrNil",
-                        .args = try self.allocator.dupe(LocalId, &.{arg_local}),
-                        .arg_modes = try self.allocator.dupe(ValueMode, &.{.borrow}),
-                        .result_type = zig_type,
-                        .runtime_bridge = true,
-                    } });
-                } else return null;
-                self.next_local += 1;
-                try self.local_hir_types.put(converted, parameter_type);
-                try self.known_local_types.put(converted, zig_type);
-                return converted;
+                    const nil_local = self.newLocal();
+                    try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = nil_local, .optional_type = typeOfNil(zig_type) } });
+                    try self.local_hir_types.put(nil_local, parameter_type);
+                    try self.known_local_types.put(nil_local, zig_type);
+                    return nil_local;
+                }
+                const function = (try self.functionForPlace(arg_local, parameter_type, zig_type)) orelse return null;
+                try self.current_instrs.append(self.allocator, function);
+                return primaryDefinedLocal(&function);
             },
             else => return null,
         }
+    }
+
+    /// What makes a value for a place of the type `place_type` out of `function`: a
+    /// function in no box, for a place where a function is in a box and is counted. The
+    /// parameter of a function takes a function in any form, so it may be in a box all
+    /// the same, which belongs to somebody else. The place gets a reference of its own.
+    /// Null if `function` goes there as it is.
+    fn functionForPlace(self: *IrBuilder, function: LocalId, place_type: ?types_mod.TypeId, place_zig_type: ZigType) !?Instruction {
+        const name = if (zigTypeIsBoxedCallable(place_zig_type))
+            "Kernel.ownFunction"
+        else if (place_zig_type == .optional and zigTypeIsBoxedCallable(place_zig_type.optional.*))
+            "Kernel.ownFunctionOrNil"
+        else
+            return null;
+        if (!try self.isFunctionInNoBox(function)) return null;
+        const owner = self.newLocal();
+        if (place_type) |type_id| try self.local_hir_types.put(owner, type_id);
+        try self.known_local_types.put(owner, place_zig_type);
+        return .{ .call_builtin = .{
+            .dest = owner,
+            .name = name,
+            .args = try self.allocator.dupe(LocalId, &.{function}),
+            .arg_modes = try self.allocator.dupe(ValueMode, &.{.borrow}),
+            .result_type = place_zig_type,
+            .runtime_bridge = true,
+        } };
+    }
+
+    /// `value` as a place of the type `place_type` takes it: a function as
+    /// `functionForPlace` makes it, a struct in a box of the place's protocol.
+    fn valueForPlace(self: *IrBuilder, value: LocalId, place_type: ?types_mod.TypeId, place_zig_type: ZigType) !LocalId {
+        const function = (try self.functionForPlace(value, place_type, place_zig_type)) orelse
+            return self.maybeBoxAsProtocol(value, place_zig_type);
+        try self.current_instrs.append(self.allocator, function);
+        return primaryDefinedLocal(&function).?;
     }
 
     /// The type of `local` in the backend, `.any` if nothing is known about it.
@@ -8215,6 +8243,7 @@ pub const IrBuilder = struct {
 
     /// Whether `local` is a function in no box, or one that may be nil.
     fn isFunctionInNoBox(self: *const IrBuilder, local: LocalId) TypeWalkError!bool {
+        if (self.isArcManagedLocal(local)) return false;
         const zig_type = try self.zigTypeOfLocal(local);
         return zig_type == .function or (zig_type == .optional and zig_type.optional.* == .function);
     }
@@ -14331,7 +14360,8 @@ pub const IrBuilder = struct {
     /// multi-arm branch merge (see the call site in `emitRescueArmBody`).
     ///
     /// The tail shapes that need coercion are a nil beside a value, which is the
-    /// nil of the joined type (`BranchResults`), and bare integer/float literals,
+    /// nil of the joined type, a function in no box where the joined type counts one
+    /// in a box (`BranchResults` for both), and bare integer/float literals,
     /// which the `int_lit`/`float_lit` lowering emits UNTYPED (a
     /// `comptime_int`/`comptime_float`) for the default `i64`/`f64`. Such a
     /// comptime-only value cannot flow across the runtime arm-vs-arm `condbr`
@@ -14372,6 +14402,10 @@ pub const IrBuilder = struct {
             return tail;
         }
         const joined_zig = try typeIdToZigTypeWithStore(joined_type, self.type_store);
+        if (try self.functionForPlace(tail, joined_type, joined_zig)) |function| {
+            try target.append(self.allocator, function);
+            return primaryDefinedLocal(&function).?;
+        }
         if (joined_zig == .optional) {
             const tail_type = self.known_local_types.get(tail) orelse return tail;
             if (tail_type != .nil) return tail;
@@ -15975,7 +16009,7 @@ pub const IrBuilder = struct {
         // Return-position coercion for a protocol-existential return type
         // (`-> Error`, ZigType `.protocol_box`), whose declaration the ZIR
         // backend emits explicitly as `zap_runtime.ProtocolBox`. The body's
-        // tail value must therefore be a `ProtocolBox`. Two tail shapes need
+        // tail value must therefore be a `ProtocolBox`. Three tail shapes need
         // help:
         //
         //   * A concrete impl struct (a body that constructs `%E{}`): box it
@@ -15996,6 +16030,9 @@ pub const IrBuilder = struct {
         //     dead-edge coercion does. This keeps the explicit ProtocolBox
         //     return type sound for both `take_recoverable_raise` (bridge
         //     result already a box) and abort-tailed bodies.
+        //
+        //   * A function in no box, where the caller gets one that it counts
+        //     (`functionForPlace`).
         if (result) |result_local| {
             if (expected_type) |type_id| {
                 const expected_zig = try typeIdToZigTypeWithStore(type_id, self.type_store);
@@ -16011,8 +16048,8 @@ pub const IrBuilder = struct {
                         try self.known_local_types.put(placeholder, expected_zig);
                         return placeholder;
                     }
-                    return try self.maybeBoxAsProtocol(result_local, expected_zig);
                 }
+                return try self.valueForPlace(result_local, type_id, expected_zig);
             }
         }
         return result;
@@ -17890,6 +17927,10 @@ pub const IrBuilder = struct {
     /// backend finds one type for the values that meet behind a branch, and it
     /// has a list as an optional pointer. Beside one, a nil without a type is the
     /// null of that pointer, an empty list.
+    ///
+    /// What the branch yields belongs to the frame. A function in no box belongs to
+    /// nobody, so where the branch yields one that is counted, the arm hands over a
+    /// reference of its own (`functionForPlace`).
     const BranchResults = struct {
         builder: *IrBuilder,
         /// The locals that hold a closure which refers to counted values of the
@@ -17908,8 +17949,9 @@ pub const IrBuilder = struct {
                 const with_children = try mapChildStreams(allocator, &instruction, self, rewriteChildStream);
                 if (with_children) |with_rewritten_children| instruction = with_rewritten_children;
                 const closure = try self.pairClosure(&instruction);
+                const has_functions = closure == null and try self.ownFunctions(&instruction);
 
-                const changed = has_typed_nils or with_children != null or closure != null;
+                const changed = has_typed_nils or with_children != null or closure != null or has_functions;
                 if (changed and rewritten.items.len == 0) try rewritten.appendSlice(allocator, stream[0..index]);
                 if (changed or rewritten.items.len != 0) try rewritten.append(allocator, instruction);
                 if (closure) |left| {
@@ -17991,6 +18033,28 @@ pub const IrBuilder = struct {
             }
             try self.closures.put(builder.allocator, left.closure, owners);
         }
+
+        /// Makes owners of the functions that leave `branch` in no box, if it yields one
+        /// that is counted. Returns whether there are any.
+        fn ownFunctions(self: *BranchResults, branch: *Instruction) !bool {
+            const builder = self.builder;
+            const dest = branchDest(branch) orelse return false;
+            const type_id = builder.local_hir_types.get(dest.*) orelse return false;
+            var functions = OwnedFunctions{ .builder = builder, .type_id = type_id, .zig_type = try typeIdToZigTypeWithStore(type_id, builder.type_store) };
+            var ways = WaysOut(OwnedFunctions){ .allocator = builder.allocator, .results = &functions };
+            try ways.rewrite(branch);
+            return ways.changed;
+        }
+
+        const OwnedFunctions = struct {
+            builder: *IrBuilder,
+            type_id: types_mod.TypeId,
+            zig_type: ZigType,
+
+            fn replacement(self: *OwnedFunctions, _: []const Instruction, result: LocalId) !?Instruction {
+                return self.builder.functionForPlace(result, self.type_id, self.zig_type);
+            }
+        };
 
         /// Gives the nils that leave `branch` the type of its value, if that may
         /// be nil. Returns whether there are any.
@@ -18093,7 +18157,7 @@ pub const IrBuilder = struct {
 
             /// Rewrites the `case_break`s that leave the `case_block`, not those of
             /// a `case_block` inside of it.
-            fn leaveByBreak(self: *Self, stream: []const Instruction) std.mem.Allocator.Error!?[]const Instruction {
+            fn leaveByBreak(self: *Self, stream: []const Instruction) TypeWalkError!?[]const Instruction {
                 var rewritten: std.ArrayListUnmanaged(Instruction) = .empty;
                 errdefer rewritten.deinit(self.allocator);
                 for (stream, 0..) |*original, index| {
@@ -18122,7 +18186,7 @@ pub const IrBuilder = struct {
                 return try rewritten.toOwnedSlice(self.allocator);
             }
 
-            fn leaveChildByBreak(self: *Self, child: ChildStream) std.mem.Allocator.Error!?[]const Instruction {
+            fn leaveChildByBreak(self: *Self, child: ChildStream) TypeWalkError!?[]const Instruction {
                 return self.leaveByBreak(child.stream);
             }
         };
@@ -20122,13 +20186,20 @@ pub const IrBuilder = struct {
                 var elem_zig_types: std.ArrayList(ZigType) = .empty;
                 defer elem_zig_types.deinit(self.allocator);
                 for (elems, 0..) |elem, index| {
-                    const raw_local = try self.lowerPart(elem, self.partType(tracked_hir_type, .{ .component = index }));
+                    const component_type = self.partType(tracked_hir_type, .{ .component = index });
+                    const raw_local = try self.lowerPart(elem, component_type);
                     // A bare `comptime_int`/`comptime_float` literal field would
                     // make this tuple comptime-only, tripping Zig's
                     // "comptime-only type depends on runtime control flow" once
                     // the tuple flows through a runtime `if`/`case` merge.
                     // Concretize such literal fields to their `i64`/`f64` type.
-                    const local = try self.concretizeAggregateNumericElement(raw_local, elem);
+                    var local = try self.concretizeAggregateNumericElement(raw_local, elem);
+                    if (component_type) |type_id| {
+                        if (try self.functionForPlace(local, type_id, try typeIdToZigTypeWithStore(type_id, self.type_store))) |function| {
+                            try self.current_instrs.append(self.allocator, function);
+                            local = primaryDefinedLocal(&function).?;
+                        }
+                    }
                     try locals.append(self.allocator, local);
                     try elem_zig_types.append(self.allocator, self.known_local_types.get(local) orelse .any);
                 }
@@ -20202,7 +20273,7 @@ pub const IrBuilder = struct {
                 // existential so the list is homogeneous. `maybeBoxAsProtocol`
                 // is a no-op for an element already boxed.
                 for (elements_owner.?) |*elem_local| {
-                    elem_local.* = try self.maybeBoxAsProtocol(elem_local.*, elem_type);
+                    elem_local.* = try self.valueForPlace(elem_local.*, self.partType(tracked_hir_type, .element), elem_type);
                 }
 
                 try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
@@ -20222,7 +20293,7 @@ pub const IrBuilder = struct {
                     self.listElementTypeFromLocal(head_value);
                 const elem_type = try self.chooseListElementType(expr.type_id, fallback_elem_type orelse .any);
                 if (elem_type == .any and fallback_elem_type == null) return error.ListElementTypeUnavailable;
-                const head = try self.maybeBoxAsProtocol(head_value, elem_type);
+                const head = try self.valueForPlace(head_value, self.partType(tracked_hir_type, .element), elem_type);
                 try self.current_instrs.append(self.allocator, .{
                     .list_cons = .{ .dest = dest, .head = head, .tail = tail, .element_type = elem_type },
                 });
@@ -20320,9 +20391,10 @@ pub const IrBuilder = struct {
                 defer ir_fields.deinit(self.allocator);
                 for (si.fields) |field| {
                     const field_name_str = self.interner.get(field.name);
-                    var val = try self.lowerPart(field.value, self.lookupStructFieldHirType(struct_type_name, field_name_str));
+                    const field_type = self.lookupStructFieldHirType(struct_type_name, field_name_str);
+                    var val = try self.lowerPart(field.value, field_type);
                     if (try self.fieldZigTypeAndStorage(struct_type_name, field_name_str)) |field_info| {
-                        val = try self.maybeBoxAsProtocol(val, field_info.type_expr);
+                        val = try self.valueForPlace(val, field_type, field_info.type_expr);
                     }
                     try ir_fields.append(self.allocator, .{
                         .name = field_name_str,
@@ -20428,7 +20500,8 @@ pub const IrBuilder = struct {
                 return pipe_val;
             },
             .union_init => |ui| {
-                var value_local = try self.lowerPart(ui.value, self.partType(ui.union_type_id, .{ .payload = ui.variant_name }));
+                const payload_type = self.partType(ui.union_type_id, .{ .payload = ui.variant_name });
+                var value_local = try self.lowerPart(ui.value, payload_type);
                 const type_name = self.resolveTypeName(ui.union_type_id);
                 const variant_name_str = self.interner.get(ui.variant_name);
                 // Phase 1.2.5.c: when the variant's payload is typed
@@ -20438,7 +20511,7 @@ pub const IrBuilder = struct {
                 // implementing P, wrap the value in a
                 // `runtime.ProtocolBox` via `box_as_protocol`.
                 if (try self.variantPayloadZigTypeByName(type_name, variant_name_str)) |variant_payload_type| {
-                    value_local = try self.maybeBoxAsProtocol(value_local, variant_payload_type);
+                    value_local = try self.valueForPlace(value_local, payload_type, variant_payload_type);
                 }
                 try self.current_instrs.append(self.allocator, .{
                     .union_init = .{
@@ -20587,7 +20660,8 @@ pub const IrBuilder = struct {
                 }
                 for (entries) |entry| {
                     const key = try self.lowerPart(entry.key, self.partType(tracked_hir_type, .key));
-                    const value = try self.maybeBoxAsProtocol(try self.lowerPart(entry.value, self.partType(tracked_hir_type, .value)), value_type);
+                    const value_type_id = self.partType(tracked_hir_type, .value);
+                    const value = try self.valueForPlace(try self.lowerPart(entry.value, value_type_id), value_type_id, value_type);
                     try ir_entries.append(self.allocator, .{ .key = key, .value = value });
                 }
                 try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
