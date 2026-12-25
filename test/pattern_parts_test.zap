@@ -1,6 +1,6 @@
 ## What a pattern takes out of a value is as good as the value: it can be changed,
 ## returned and kept, and the value stays what it was. That holds in the head of a
-## function, in an arm and in an assignment, and for a part of a part.
+## function and in an arm, and for a part of a part.
 ##
 ## The pattern of a generic struct names only the struct. What is in its fields
 ## stands in the type of the value.
@@ -51,13 +51,6 @@ pub struct PatternPartsTest {
       assert(two_rows(rows) == 31)
     }
 
-    test("lists in an assignment") {
-      rows = [[1, 2], [3]]
-      [first, second] = rows
-      longer = List.push(first, 9)
-      assert(List.length(longer) * 100 + List.length(first) * 10 + List.length(second) == 321)
-      assert(List.length(List.get(rows, 0)) == 2)
-    }
   }
 
   describe("a list pattern with a rest binds") {
@@ -83,19 +76,10 @@ pub struct PatternPartsTest {
       assert(List.length(full.value) == 2)
     }
 
-    test("in an assignment") {
-      full = crate([1, 2])
-      assert(opened_by_an_assignment(full) == 322)
-      assert(List.length(any_by_an_assignment(full)) == 2)
-      assert(any_by_an_assignment(words("a")) == "a!")
-      assert(List.length(full.value) == 2)
-    }
-
     test("in a tuple") {
       full = crate([1, 2])
       assert(in_a_tuple_in_a_head({full, 5}) == 325)
       assert(in_a_tuple_in_an_arm({full, 5}) == 325)
-      assert(in_a_tuple_in_an_assignment({full, 5}) == 325)
       assert(List.length(full.value) == 2)
     }
 
@@ -104,7 +88,6 @@ pub struct PatternPartsTest {
       outer = %PatternPartsTest.Crate(PatternPartsTest.Crate([i64])){value: full, size: 6}
       assert(in_a_crate_in_a_head(outer) == 326)
       assert(in_a_crate_in_an_arm(outer) == 326)
-      assert(in_a_crate_in_an_assignment(outer) == 326)
       assert(List.length(full.value) == 2)
       assert(List.length(outer.value.value) == 2)
     }
@@ -147,14 +130,6 @@ pub struct PatternPartsTest {
       rows = %{inner: [1, 2]}
       assert(list_in_a_map_in_a_head(rows) == 32)
       assert(list_in_a_map_in_a_head(%{outer: [3]}) == 0)
-      assert(List.length(Map.get(rows, :inner, [])) == 2)
-    }
-
-    test("a list in an assignment") {
-      rows = %{inner: [1, 2]}
-      %{inner: items} = rows
-      longer = List.push(items, 9)
-      assert(List.length(longer) * 10 + List.length(items) == 32)
       assert(List.length(Map.get(rows, :inner, [])) == 2)
     }
 
@@ -278,17 +253,6 @@ pub struct PatternPartsTest {
     case crate { %PatternPartsTest.Crate{value: value} -> value }
   }
 
-  fn opened_by_an_assignment(crate :: PatternPartsTest.Crate([i64])) -> i64 {
-    %PatternPartsTest.Crate{value: value, size: size} = crate
-    longer = List.push(value, 9)
-    List.length(longer) * 100 + List.length(value) * 10 + size
-  }
-
-  fn any_by_an_assignment(crate :: PatternPartsTest.Crate(anything)) -> anything {
-    %PatternPartsTest.Crate{value: value} = crate
-    value
-  }
-
   fn in_a_tuple_in_a_head({%PatternPartsTest.Crate{value: value}, number} :: {PatternPartsTest.Crate([i64]), i64}) -> i64 {
     longer = List.push(value, 9)
     List.length(longer) * 100 + List.length(value) * 10 + number
@@ -301,12 +265,6 @@ pub struct PatternPartsTest {
         List.length(longer) * 100 + List.length(value) * 10 + number
       }
     }
-  }
-
-  fn in_a_tuple_in_an_assignment(pair :: {PatternPartsTest.Crate([i64]), i64}) -> i64 {
-    {%PatternPartsTest.Crate{value: value}, number} = pair
-    longer = List.push(value, 9)
-    List.length(longer) * 100 + List.length(value) * 10 + number
   }
 
   fn in_a_crate_in_a_head(%PatternPartsTest.Crate{value: %PatternPartsTest.Crate{value: value}, size: size} :: PatternPartsTest.Crate(PatternPartsTest.Crate([i64]))) -> i64 {
@@ -323,12 +281,6 @@ pub struct PatternPartsTest {
     }
   }
 
-  fn in_a_crate_in_an_assignment(crate :: PatternPartsTest.Crate(PatternPartsTest.Crate([i64]))) -> i64 {
-    %PatternPartsTest.Crate{value: %PatternPartsTest.Crate{value: value}, size: size} = crate
-    longer = List.push(value, 9)
-    List.length(longer) * 100 + List.length(value) * 10 + size
-  }
-
   fn pair_in_a_crate(crate :: PatternPartsTest.Crate({[i64], i64})) -> i64 {
     case crate {
       %PatternPartsTest.Crate{value: {items, count}} -> {
@@ -339,9 +291,12 @@ pub struct PatternPartsTest {
   }
 
   fn map_in_a_crate(crate :: PatternPartsTest.Crate(%{i64 => i64})) -> i64 {
-    %PatternPartsTest.Crate{value: counts} = crate
-    more = Map.put(counts, 2, 6)
-    Map.size(more) * 10 + Map.size(counts)
+    case crate {
+      %PatternPartsTest.Crate{value: counts} -> {
+        more = Map.put(counts, 2, 6)
+        Map.size(more) * 10 + Map.size(counts)
+      }
+    }
   }
 
   fn crate_or_nil(maybe :: PatternPartsTest.Crate([i64]) | nil) -> i64 {

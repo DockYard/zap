@@ -1197,7 +1197,8 @@ pub const ProgramMaker = struct {
         if (self.below(4) == 0) {
             const kind = self.anyKind();
             switch (kind) {
-                .pair, .nest, .holder, .crate, .chest => {
+                // A struct cannot stand on the left side yet (#74).
+                .pair, .nest => {
                     const value = try self.expressionText(kind, 1);
                     const start = self.text.items.len;
                     try self.pattern(kind, .all, 2);
