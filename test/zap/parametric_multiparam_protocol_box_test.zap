@@ -7,14 +7,14 @@
   emission before the fix. The monomorphizer publishes the force-
   specialized impl method (`Mapper_step__i64_String__2`) in the parametric
   head module `Mapper`, whose receiver type must resolve to the SAME nominal
-  type the box cell imports (`@import("Mapper_i64_String")`). The ZIR
+  type the box cell imports (`@import("Mapper(i64,String)")`). The ZIR
   backend's `classifyTypeDef` wrongly treated the dot-free monomorph
-  sibling `Mapper_i64_String` as a NESTED decl of the head `Mapper` (prefix
-  match), emitting a DUPLICATE `Mapper.Mapper_i64_String` type — so the vtable
+  sibling `Mapper(i64,String)` as a NESTED decl of the head `Mapper` (prefix
+  match), emitting a DUPLICATE `Mapper.Mapper(i64,String)` type — so the vtable
   adapter's `ImplMod.Mapper_step__i64_String__2(inner.*, …)` call bound
-  `inner : *Mapper_i64_String` (top-level) against a receiver typed
-  `Mapper.Mapper_i64_String` (nested), a nominal `expected 'Mapper.Mapper_i64_String',
-  found 'Mapper_i64_String'` mismatch. Classification is now keyed on the
+  `inner : *Mapper(i64,String)` (top-level) against a receiver typed
+  `Mapper.Mapper(i64,String)` (nested), a nominal `expected 'Mapper.Mapper(i64,String)',
+  found 'Mapper(i64,String)'` mismatch. Classification is now keyed on the
   original name carrying a dot (genuine nesting) vs. a dot-free top-level
   module, matching the emission steps' own nested/top-level split.
 
