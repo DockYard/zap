@@ -102,7 +102,7 @@ pub fn classifyAndNormalize(
     ownership: *const arc_liveness.ArcOwnership,
     type_store: *const types_mod.TypeStore,
 ) !void {
-    return classifyAndNormalizeWithProgram(allocator, function, ownership, type_store, null);
+    return classifyAndNormalizeWithConventions(allocator, function, ownership, type_store, null);
 }
 
 /// Side tables for the borrow-through-self-tail-arg classification
@@ -452,19 +452,19 @@ fn shouldBorrowThroughSelfTailArg(
 /// up-front, so the upstream `local_get` lowers to `copy_value`
 /// plus an explicit retain, giving the eventual `move_value` a
 /// real `+1` to transfer.
-pub fn classifyAndNormalizeWithProgram(
+pub fn classifyAndNormalizeWithConventions(
     allocator: std.mem.Allocator,
     function: *ir.Function,
     ownership: *const arc_liveness.ArcOwnership,
     type_store: *const types_mod.TypeStore,
-    program: ?*const ir.Program,
+    conventions: ?*const ConventionIndex,
 ) !void {
     _ = type_store;
     var use_summary: UseSummary = .{};
     defer use_summary.deinit(allocator);
     var owning_names: arc_liveness.ArcLocalSet = .empty;
     defer owning_names.deinit(allocator);
-    try findBorrowedNames(allocator, function, program, &use_summary, &owning_names);
+    try findBorrowedNames(allocator, function, conventions, &use_summary, &owning_names);
     try rewriteNames(allocator, function, ownership, &use_summary, &owning_names);
 }
 
@@ -479,12 +479,13 @@ pub fn classifyFunction(
     function: *ir.Function,
     type_store: *const types_mod.TypeStore,
     program: *const ir.Program,
+    conventions: *const ConventionIndex,
 ) !void {
     var use_summary: UseSummary = .{};
     defer use_summary.deinit(allocator);
     var owning_names: arc_liveness.ArcLocalSet = .empty;
     defer owning_names.deinit(allocator);
-    try findBorrowedNames(allocator, function, program, &use_summary, &owning_names);
+    try findBorrowedNames(allocator, function, conventions, &use_summary, &owning_names);
     while (true) {
         var ownership = try arc_liveness.computeArcOwnershipWithProgram(
             allocator,
@@ -512,12 +513,12 @@ pub fn classifyFunction(
 fn findBorrowedNames(
     allocator: std.mem.Allocator,
     function: *ir.Function,
-    program: ?*const ir.Program,
+    conventions: ?*const ConventionIndex,
     use_summary: *UseSummary,
     owning_names: *arc_liveness.ArcLocalSet,
 ) !void {
     try refineParamGetOwnership(allocator, function);
-    try collectUseSummaryWithProgram(allocator, function, use_summary, program);
+    try collectUseSummaryWithConventions(allocator, function, use_summary, conventions);
     try collectNamesOfSeveralValues(allocator, function, owning_names);
     try preclassifyBorrowedAliases(allocator, function, use_summary, owning_names);
 }
@@ -1478,14 +1479,15 @@ fn collectUseSummary(
     function: *const ir.Function,
     summary: *UseSummary,
 ) error{OutOfMemory}!void {
-    return collectUseSummaryWithProgram(allocator, function, summary, null);
+    return collectUseSummaryWithConventions(allocator, function, summary, null);
 }
 
-fn collectUseSummaryWithProgram(
+/// `conventions` says what the callees do with their arguments.
+fn collectUseSummaryWithConventions(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     summary: *UseSummary,
-    program: ?*const ir.Program,
+    conventions: ?*const ConventionIndex,
 ) error{OutOfMemory}!void {
     // Phase H.5: pre-collect the set of share_value dests whose
     // matching call's callee param convention is `.owned`. Those
@@ -1499,10 +1501,7 @@ fn collectUseSummaryWithProgram(
     // has a real `+1` to transfer at the eventual call site.
     var consume_share_dests: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
     defer consume_share_dests.deinit(allocator);
-    // What the callees do with their arguments.
-    var conventions: ?ConventionIndex = if (program) |known| try ConventionIndex.build(allocator, known) else null;
-    defer if (conventions) |*index| index.deinit();
-    if (conventions) |*index| {
+    if (conventions) |index| {
         for (function.body) |block| {
             try collectConsumeShareDestsInStream(allocator, block.instructions, index, &consume_share_dests);
         }
@@ -1530,13 +1529,13 @@ fn collectUseSummaryWithProgram(
         .function = function,
         .summary = summary,
         .consume_share_dests = &consume_share_dests,
-        .conventions = if (conventions) |*index| index else null,
+        .conventions = conventions,
     };
     try ir.forEachInstruction(allocator, function, &walker, Walker.visit);
     if (walker.err) |e| return e;
 }
 
-/// Pre-pass for `collectUseSummaryWithProgram`. Walks `stream` and
+/// Pre-pass for `collectUseSummaryWithConventions`. Walks `stream` and
 /// everything nested in it, and records the LocalId of
 /// each `share_value` whose dest flows into a call whose callee
 /// param convention at the matching slot is `.owned`. Those
@@ -2406,24 +2405,21 @@ const StreamRewriter = struct {
 // fails to participate in the convention.
 
 /// Rewrite consume sites for callees whose parameter convention has
-/// been promoted to `.owned`. Looks up callee conventions via the
-/// program-wide name/id index built from `program.functions`.
+/// been promoted to `.owned`. Looks up callee conventions in
+/// `conventions`, the index of the whole program.
 pub fn rewriteOwnedConsumeSites(
     allocator: std.mem.Allocator,
     function: *ir.Function,
-    program: *const ir.Program,
+    conventions: *const ConventionIndex,
     fn_ownership: *const arc_liveness.ArcOwnership,
 ) !void {
     // The move-vs-copy decision below is keyed by InstructionId, so this
     // pass must receive ownership computed for the current IR shape.
     arc_liveness.assertConsumerWalkMatches(fn_ownership, try arc_liveness.countInstructionRecords(allocator, function));
 
-    var index = try ConventionIndex.build(allocator, program);
-    defer index.deinit();
-
     var rewriter = ConsumeSiteRewriter{
         .allocator = allocator,
-        .index = &index,
+        .index = conventions,
         .function = function,
         .ownership = fn_ownership,
     };
@@ -2442,12 +2438,15 @@ pub fn rewriteOwnedConsumeSites(
 /// Index from function name (and FunctionId) to that function's
 /// param_conventions slice. The index is read-only; entries point
 /// directly into the program's IR.
-const ConventionIndex = struct {
+///
+/// It has an entry for every function of the program, so a pass makes one
+/// for all the functions that it walks.
+pub const ConventionIndex = struct {
     by_name: std.StringHashMapUnmanaged([]const ir.ParamConvention),
     by_id: std.AutoHashMapUnmanaged(ir.FunctionId, []const ir.ParamConvention),
     allocator: std.mem.Allocator,
 
-    fn build(
+    pub fn build(
         allocator: std.mem.Allocator,
         program: *const ir.Program,
     ) error{OutOfMemory}!ConventionIndex {
@@ -2472,7 +2471,7 @@ const ConventionIndex = struct {
         return idx;
     }
 
-    fn deinit(self: *ConventionIndex) void {
+    pub fn deinit(self: *ConventionIndex) void {
         self.by_name.deinit(self.allocator);
         self.by_id.deinit(self.allocator);
     }
@@ -4174,21 +4173,18 @@ fn withRenamedCall(instr: ir.Instruction, new_name: []const u8) ir.Instruction {
 // The verifier is run on the post-rewrite IR; any soundness gap
 // surfaces as a hard build error rather than a runtime UAF.
 
-/// Run the borrowed pass-through elision over `function`. `program`
+/// Run the borrowed pass-through elision over `function`. `conventions`
 /// is consulted to resolve callee `param_conventions` for
 /// `call_named` / `call_direct` / `try_call_named` instructions.
 pub fn elideBorrowedPassThroughShares(
     allocator: std.mem.Allocator,
     function: *ir.Function,
-    program: *const ir.Program,
+    conventions: *const ConventionIndex,
 ) !void {
-    var index = try ConventionIndex.build(allocator, program);
-    defer index.deinit();
-
     var rewriter = BorrowedPassThroughRewriter{
         .allocator = allocator,
         .function = function,
-        .index = &index,
+        .index = conventions,
         .names_arena = std.heap.ArenaAllocator.init(allocator),
     };
     defer rewriter.names_arena.deinit();
@@ -6221,7 +6217,7 @@ fn expectConsumedArgumentForTest(after_call: []const ir.Instruction) !void {
     var ownership: arc_liveness.ArcOwnership = .{};
     defer ownership.deinit(arena);
     try ownership.last_use_map.put(arena, 0, 1);
-    try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+    try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -6284,7 +6280,7 @@ test "arc_ownership: a protocol value goes into an owned slot, or a second refer
         const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
         var ownership: arc_liveness.ArcOwnership = .{};
         try ownership.last_use_map.put(arena, 0, if (case.is_read_later) 2 else 1);
-        try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+        try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
         var arguments: []const ir.LocalId = &.{};
         var moves: usize = 0;
@@ -6399,7 +6395,7 @@ test "arc_ownership: rewriteOwnedConsumeSites clones owned sources that are not 
     // Ids in caller_instrs: param_get=0, share=1, retain=2, call=3,
     // release=4, later local_get=5, ret=6. The share is not last-use.
     try ownership.last_use_map.put(arena, 0, 5);
-    try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+    try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
     const rewritten = functions[1].body[0].instructions;
     var saw_direct_move_from_source = false;
@@ -6546,7 +6542,7 @@ test "arc_ownership: rewriteOwnedConsumeSites is a no-op when callee param conve
 
     var ownership: arc_liveness.ArcOwnership = .{};
     defer ownership.deinit(arena);
-    try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+    try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
     // The stream must be unchanged: share_value still present,
     // release still present, no move_value with dest=1.
@@ -6676,7 +6672,7 @@ test "arc_ownership: rewriteOwnedConsumeSites copies-on-write a borrowed-param s
 
     var ownership: arc_liveness.ArcOwnership = .{};
     defer ownership.deinit(arena);
-    try rewriteOwnedConsumeSites(arena, &functions[1], &program, &ownership);
+    try rewriteOwnedConsumeSites(arena, &functions[1], &try ConventionIndex.build(arena, &program), &ownership);
 
     const rewritten = functions[1].body[0].instructions;
 
@@ -6852,7 +6848,7 @@ test "arc_ownership: classifier uses last-wins callee conventions for owned-cons
     var dummy_ownership: arc_liveness.ArcOwnership = .{};
     defer dummy_ownership.deinit(arena);
     var dummy_store: types_mod.TypeStore = undefined;
-    try classifyAndNormalizeWithProgram(arena, &functions[2], &dummy_ownership, &dummy_store, &program);
+    try classifyAndNormalizeWithConventions(arena, &functions[2], &dummy_ownership, &dummy_store, &try ConventionIndex.build(arena, &program));
 
     const totals = try countAliasOpcodes(&functions[2]);
     try std.testing.expectEqual(@as(usize, 0), totals.local_get_count);
@@ -6960,7 +6956,7 @@ test "arc_ownership: classifier promotes existing borrow_value when merged conve
     var dummy_ownership: arc_liveness.ArcOwnership = .{};
     defer dummy_ownership.deinit(arena);
     var dummy_store: types_mod.TypeStore = undefined;
-    try classifyAndNormalizeWithProgram(arena, &functions[2], &dummy_ownership, &dummy_store, &program);
+    try classifyAndNormalizeWithConventions(arena, &functions[2], &dummy_ownership, &dummy_store, &try ConventionIndex.build(arena, &program));
 
     const totals = try countAliasOpcodes(&functions[2]);
     try std.testing.expectEqual(@as(usize, 0), totals.borrow_count);
@@ -7056,7 +7052,7 @@ test "arc_ownership: classifier sees owned-consume shares inside switch_return d
     var dummy_ownership: arc_liveness.ArcOwnership = .{};
     defer dummy_ownership.deinit(arena);
     var dummy_store: types_mod.TypeStore = undefined;
-    try classifyAndNormalizeWithProgram(arena, &functions[1], &dummy_ownership, &dummy_store, &program);
+    try classifyAndNormalizeWithConventions(arena, &functions[1], &dummy_ownership, &dummy_store, &try ConventionIndex.build(arena, &program));
 
     const rewritten_switch = functions[1].body[0].instructions[1].switch_return;
     try std.testing.expectEqual(ir.Instruction{ .move_value = .{ .dest = 1, .source = 0 } }, rewritten_switch.default_instrs[0]);
@@ -10031,7 +10027,7 @@ test "arc_ownership: elideBorrowedPassThroughShares rewrites share+retain+call+r
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -10151,7 +10147,7 @@ test "arc_ownership: elideBorrowedPassThroughShares preserves share when source 
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -10256,7 +10252,7 @@ test "arc_ownership: elideBorrowedPassThroughShares is a no-op when callee slot 
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -10336,7 +10332,7 @@ test "arc_ownership: elideBorrowedPassThroughShares rewrites share for call_buil
     functions[0] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[0], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[0], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[0].body[0].instructions;
     var saw_share = false;
@@ -10421,7 +10417,7 @@ test "arc_ownership: elideBorrowedPassThroughShares leaves consume call_builtin 
     functions[0] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[0], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[0], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[0].body[0].instructions;
     var saw_share = false;
@@ -10543,7 +10539,7 @@ test "arc_ownership: elideBorrowedPassThroughShares handles nested streams (if_e
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     // The share+retain+release must have been elided from the else arm.
     var saw_share = false;
@@ -10669,7 +10665,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses when share dest has 
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
 
     const rewritten = functions[1].body[0].instructions;
     var saw_share = false;
@@ -10754,7 +10750,7 @@ test "arc_ownership: elideBorrowedPassThroughShares keeps the retain of a value 
         try functions.add("caller", &.{}, case.instructions);
         const program = functions.program();
         const caller = &functions.functions.items[3];
-        try elideBorrowedPassThroughShares(functions.arena.allocator(), caller, &program);
+        try elideBorrowedPassThroughShares(functions.arena.allocator(), caller, &try ConventionIndex.build(functions.arena.allocator(), &program));
         const elided = for (caller.body[0].instructions) |instr| {
             if (instr == .borrow_value and instr.borrow_value.dest == 2) break true;
         } else false;
@@ -10846,7 +10842,7 @@ test "arc_ownership: elided borrowed pass-through does not receive stale scope-e
     functions[1] = caller_func;
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[1], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[1], &try ConventionIndex.build(arena, &program));
     try std.testing.expectEqual(ir.OwnershipClass.borrowed, functions[1].local_ownership[1]);
 
     var type_store: types_mod.TypeStore = undefined;
@@ -11005,7 +11001,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses always-consuming cal
     const functions = try arena.dupe(ir.Function, &[_]ir.Function{caller_function});
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
 
-    try elideBorrowedPassThroughShares(arena, &functions[0], &program);
+    try elideBorrowedPassThroughShares(arena, &functions[0], &try ConventionIndex.build(arena, &program));
 
     try expectBorrowedPassThroughUnchanged(&functions[0], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, functions[0].local_ownership[1]);
@@ -11038,7 +11034,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses share dest with inte
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
@@ -11084,7 +11080,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses try_call_named succe
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial, .trivial, .trivial, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
@@ -11130,7 +11126,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses try_call_named handl
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial, .trivial, .trivial, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
@@ -11176,7 +11172,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses try_call_named paylo
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial, .trivial, .trivial, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
@@ -11208,7 +11204,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses non-owned share dest
         &[_]ir.OwnershipClass{ .borrowed, .trivial, .trivial },
     );
 
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
+    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &try ConventionIndex.build(arena, &fixture.program));
 
     try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
     try std.testing.expectEqual(ir.OwnershipClass.trivial, fixture.functions[1].local_ownership[1]);
@@ -11220,7 +11216,7 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses non-owned share dest
 // `rewriteOwnedConsumeBuiltinSites` changes the instruction count
 // (it drops the post-call `release` for a consumed receiver, and can
 // expand a `borrow_value` into `copy_value`+`retain`). The downstream
-// id-consuming passes — `classifyAndNormalizeWithProgram`'s three move
+// id-consuming passes — `classifyAndNormalizeWithConventions`'s three move
 // gates and the second builtin-consume run — reconstruct InstructionIds
 // purely positionally from the *current* IR. If they are handed the
 // same ownership table the analyzer built against the *pre-mutation* IR,
