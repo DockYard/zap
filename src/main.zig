@@ -3761,12 +3761,14 @@ fn resolveExeRelativeZapLibDir(allocator: std.mem.Allocator) ZapLibDirError!?[]c
 /// or null when no source resolves and no override was given. The
 /// returned path is always the `lib/` directory itself (never its
 /// parent), so `dirname(resolved)` remains a valid source-tree-root
-/// derivation. It is the real path: the caches keep programs under it, and
-/// another build with the same cache can have another working directory.
+/// derivation. It is the full path: the caches keep programs under it, and
+/// another build with the same cache can have another working directory. A link
+/// in it stays (`fullPathAlloc`): a watch session has to notice when it leads to
+/// another version, and a tree with a link for `lib` has a kernel of its own.
 fn resolveZapLibDir(allocator: std.mem.Allocator, flag: ?[]const u8, project_root: ?[]const u8) ZapLibDirError!?[]const u8 {
     const lib_dir = (try findZapLibDir(allocator, flag, project_root)) orelse return null;
     defer allocator.free(lib_dir);
-    return canonicalPathAlloc(allocator, lib_dir) catch |err| zapLibDirAccessError(err);
+    return fullPathAlloc(allocator, lib_dir) catch |err| zapLibDirAccessError(err);
 }
 
 /// `resolveZapLibDir` with the path as it was given or found.
@@ -7073,6 +7075,28 @@ fn canonicalPathAlloc(alloc: std.mem.Allocator, file_path: []const u8) std.Io.Di
     return try alloc.dupe(u8, canonical_path_z[0..canonical_path_z.len]);
 }
 
+/// The full path of `path`, with the links in it. They can be made to lead
+/// elsewhere, and what lies beside a link does not lie beside what it leads to.
+/// Only what stands before a `..` is followed, because that goes up from there.
+fn fullPathAlloc(alloc: std.mem.Allocator, path: []const u8) std.Io.Dir.RealPathFileAllocError![]const u8 {
+    var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer parts.deinit(alloc);
+    var components = std.fs.path.componentIterator(path);
+    var followed: []const u8 = components.root() orelse ".";
+    while (components.next()) |component| {
+        if (std.mem.eql(u8, component.name, "..")) {
+            followed = component.path;
+            parts.clearRetainingCapacity();
+        } else if (!std.mem.eql(u8, component.name, ".")) {
+            try parts.append(alloc, component.name);
+        }
+    }
+    const directory = try canonicalPathAlloc(alloc, followed);
+    defer alloc.free(directory);
+    try parts.insert(alloc, 0, directory);
+    return std.fs.path.join(alloc, parts.items);
+}
+
 fn cloneStringSliceDeep(alloc: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
     const cloned = try alloc.alloc([]const u8, values.len);
     var cloned_count: usize = 0;
@@ -7376,13 +7400,15 @@ fn discoverManifestSources(
     var source_units_transferred = false;
     errdefer if (!source_units_transferred) source_units.deinit(alloc);
 
-    // Dependencies and the library have rules of their own for their files. The
-    // project can have such a file under another name, so real paths tell.
+    // Dependencies and the library have rules of their own for their files. Such
+    // a file can be a link that leads out of their directory, and the project can
+    // have it under another name, so its path and its real path both tell.
     var foreign_directories: std.ArrayListUnmanaged([]const u8) = .empty;
     defer deinitOwnedPathList(alloc, &foreign_directories);
     for (source_roots) |root| {
         if (!std.mem.startsWith(u8, root.name, "dep:") and !std.mem.eql(u8, root.name, "zap_stdlib")) continue;
-        try foreign_directories.ensureUnusedCapacity(alloc, 1);
+        try foreign_directories.ensureUnusedCapacity(alloc, 2);
+        foreign_directories.appendAssumeCapacity(try fullPathAlloc(alloc, root.path));
         foreign_directories.appendAssumeCapacity(try canonicalPathAlloc(alloc, root.path));
     }
 
@@ -7397,7 +7423,10 @@ fn discoverManifestSources(
             .primary_struct_name = source_file_to_struct.get(source_file),
         });
 
+        const full_path = try fullPathAlloc(alloc, source_file);
+        defer alloc.free(full_path);
         const is_foreign = for (foreign_directories.items) |directory| {
+            if (build_inputs.pathInDirectory(directory, full_path) != null) break true;
             if (build_inputs.pathInDirectory(directory, real_path) != null) break true;
         } else false;
         if (is_foreign) continue;

@@ -1090,7 +1090,8 @@ fn fileSystemTime(io: Io, directory: []const u8) Reader.InitError!i128 {
 }
 
 /// What follows `directory` in `path`, or null when the path does not lead into
-/// the directory. That compares the text, so both have to be real paths.
+/// the directory. That compares the text, so both have to be full paths, and a
+/// link has to stand in both or in none.
 pub fn pathInDirectory(directory: []const u8, path: []const u8) ?[]const u8 {
     const directory_name = std.mem.trimEnd(u8, directory, std.fs.path.sep_str);
     if (!std.mem.startsWith(u8, path, directory_name)) return null;
