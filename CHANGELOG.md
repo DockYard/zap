@@ -167,6 +167,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build daemon compiles only some functions again, and these did not know which
   lists the others take over: they went on using such a list and released it as
   well. (#242)
+- After an edit that takes a function or a macro away, or gives a function another
+  name, the build daemon no longer loses what else has changed in that file.
+  `zap build` left the old program and reported success, also when a call to the
+  old name was still there. (#489)
 - Types that differ only in the elements of a list or a map, in how their parts
   are joined, in `usize` and `u64`, or in the tag of a tuple could count as one
   type. A struct that called a generic function for two of them did not compile
