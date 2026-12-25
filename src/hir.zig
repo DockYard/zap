@@ -8647,9 +8647,13 @@ pub const HirBuilder = struct {
                     }
                     const tail_type = try self.typeSoFar(tail_expr);
                     if (self.type_store.getType(tail_type) == .list) break :blk tail_type;
-                    if (head_expr.type_id == types_mod.TypeStore.UNKNOWN) break :blk types_mod.TypeStore.UNKNOWN;
-                    const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-                    break :blk try store_ptr.addType(.{ .list = .{ .element = head_expr.type_id } });
+                    // Neither has its type yet, so the one that they will get
+                    // stands for it.
+                    if (head_expr.type_id != types_mod.TypeStore.UNKNOWN) {
+                        const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
+                        break :blk try store_ptr.addType(.{ .list = .{ .element = head_expr.type_id } });
+                    }
+                    break :blk if (self.type_store.getType(tail_expr.type_id) == .list) tail_expr.type_id else types_mod.TypeStore.UNKNOWN;
                 };
                 return try self.create(Expr, .{
                     .kind = .{ .list_cons = .{
@@ -11973,18 +11977,25 @@ pub const HirBuilder = struct {
     }
 
     /// The type of `expr` as far as it is known when a function is built. The
-    /// result of a generic call has a type variable of the called function until
-    /// that is made for its arguments, which says nothing: `typeFromParts` finds
-    /// the type then. The variables of the function that is being built are types
-    /// like others in it.
+    /// result of a generic call has type variables of the called function until
+    /// that is made for its arguments, which say nothing: `typeFromParts` finds
+    /// the type then. The variables in the parameters of the function that is
+    /// being built are types like others in it.
     fn typeSoFar(self: *const HirBuilder, expr: *const Expr) types_mod.TypeGraphError!types_mod.TypeId {
         if (!try self.type_store.containsTypeVars(expr.type_id)) return expr.type_id;
+        if (expr.kind == .call) return types_mod.TypeStore.UNKNOWN;
         var own = types_mod.SubstitutionMap.init(self.allocator);
         defer own.deinit();
+        // The scope has the variables of the functions that were called, too.
         var variables = self.hir_type_var_scope.valueIterator();
         while (variables.next()) |variable| {
             const variable_type = self.type_store.getType(variable.*);
-            if (variable_type == .type_var) try own.bind(variable_type.type_var, types_mod.TypeStore.NIL);
+            if (variable_type != .type_var) continue;
+            for (self.current_param_types) |param_type| {
+                if (!try self.type_store.bindsTypeVariable(param_type, variable_type.type_var)) continue;
+                try own.bind(variable_type.type_var, types_mod.TypeStore.NIL);
+                break;
+            }
         }
         const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
         const without_own = try own.applyToType(store_ptr, expr.type_id);
