@@ -461,8 +461,10 @@ pub fn classifyAndNormalizeWithProgram(
     _ = type_store;
     var use_summary: UseSummary = .{};
     defer use_summary.deinit(allocator);
-    try findBorrowedNames(allocator, function, program, &use_summary);
-    try rewriteNames(allocator, function, ownership, &use_summary, &.empty);
+    var owning_names: arc_liveness.ArcLocalSet = .empty;
+    defer owning_names.deinit(allocator);
+    try findBorrowedNames(allocator, function, program, &use_summary, &owning_names);
+    try rewriteNames(allocator, function, ownership, &use_summary, &owning_names);
 }
 
 /// Classifies and normalizes `function` with an ownership table of its own.
@@ -479,10 +481,9 @@ pub fn classifyFunction(
 ) !void {
     var use_summary: UseSummary = .{};
     defer use_summary.deinit(allocator);
-    try findBorrowedNames(allocator, function, program, &use_summary);
-
     var owning_names: arc_liveness.ArcLocalSet = .empty;
     defer owning_names.deinit(allocator);
+    try findBorrowedNames(allocator, function, program, &use_summary, &owning_names);
     while (true) {
         var ownership = try arc_liveness.computeArcOwnershipWithProgram(
             allocator,
@@ -505,16 +506,58 @@ pub fn classifyFunction(
 }
 
 /// Finds out what every local of `function` is used for, and marks the names
-/// that only look at a value (`shouldBorrow`).
+/// that only look at a value (`shouldBorrow`). Puts the names into
+/// `owning_names` that need a reference even if they only look.
 fn findBorrowedNames(
     allocator: std.mem.Allocator,
     function: *ir.Function,
     program: ?*const ir.Program,
     use_summary: *UseSummary,
+    owning_names: *arc_liveness.ArcLocalSet,
 ) !void {
     try refineParamGetOwnership(allocator, function);
     try collectUseSummaryWithProgram(allocator, function, use_summary, program);
-    try preclassifyBorrowedAliases(allocator, function, use_summary);
+    try collectNamesOfSeveralValues(allocator, function, owning_names);
+    try preclassifyBorrowedAliases(allocator, function, use_summary, owning_names);
+}
+
+/// Adds the names of `function` to `names` that stand for different values on
+/// different ways. The body of an arm is lowered once for each way that leads to
+/// it, with the same names for what each way has taken out of the value. No one
+/// local has the value of such a name, so it cannot borrow it from there.
+fn collectNamesOfSeveralValues(
+    allocator: std.mem.Allocator,
+    function: *const ir.Function,
+    names: *arc_liveness.ArcLocalSet,
+) error{OutOfMemory}!void {
+    const Visitor = struct {
+        allocator: std.mem.Allocator,
+        names: *arc_liveness.ArcLocalSet,
+        /// The local that each one gets its value from, null for one that is
+        /// made where it is defined.
+        sources: std.AutoHashMapUnmanaged(ir.LocalId, ?ir.LocalId) = .empty,
+        oom: bool = false,
+
+        fn visit(self: *@This(), instr: *const ir.Instruction) void {
+            const source = if (ir.aliasEdge(instr.*)) |alias| alias.source else null;
+            for (arc_liveness.collectDefs(instr.*).slice()) |local| self.define(local, source) catch {
+                self.oom = true;
+            };
+        }
+
+        fn define(self: *@This(), local: ir.LocalId, source: ?ir.LocalId) error{OutOfMemory}!void {
+            const known = try self.sources.getOrPut(self.allocator, local);
+            if (!known.found_existing) {
+                known.value_ptr.* = source;
+            } else if (source == null or known.value_ptr.* != source) {
+                try self.names.put(self.allocator, local, {});
+            }
+        }
+    };
+    var visitor = Visitor{ .allocator = allocator, .names = names };
+    defer visitor.sources.deinit(allocator);
+    try ir.forEachInstruction(allocator, function, &visitor, Visitor.visit);
+    if (visitor.oom) return error.OutOfMemory;
 }
 
 /// Rewrites every name of a value for what `use_summary` says about it. The
@@ -588,13 +631,15 @@ fn preclassifyBorrowedAliases(
     allocator: std.mem.Allocator,
     function: *ir.Function,
     summary: *const UseSummary,
+    owning_names: *const arc_liveness.ArcLocalSet,
 ) error{OutOfMemory}!void {
     const Visitor = struct {
         function: *ir.Function,
         summary: *const UseSummary,
+        owning_names: *const arc_liveness.ArcLocalSet,
 
         fn markBorrowed(self: *@This(), local: ir.LocalId) void {
-            if (local >= self.function.local_ownership.len) return;
+            if (local >= self.function.local_ownership.len or self.owning_names.contains(local)) return;
             if (self.function.local_ownership[local] == .owned) {
                 self.function.local_ownership[local] = .borrowed;
             }
@@ -615,7 +660,7 @@ fn preclassifyBorrowedAliases(
         }
     };
 
-    var visitor = Visitor{ .function = function, .summary = summary };
+    var visitor = Visitor{ .function = function, .summary = summary, .owning_names = owning_names };
     try ir.forEachInstruction(allocator, function, &visitor, Visitor.visit);
 }
 
