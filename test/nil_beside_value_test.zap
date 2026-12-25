@@ -177,6 +177,20 @@ pub struct NilBesideValueTest {
     }
   }
 
+  # A closure that captured something cannot be called behind the test for nil
+  # yet (#568).
+  describe("nil beside a closure that captured something") {
+    test("can be told from it") {
+      assert(closure_is_missing(0))
+      reject(closure_is_missing(1))
+    }
+
+    test("can stand in its place") {
+      assert(with_or_without(0) == 0)
+      assert(with_or_without(1) == 2)
+    }
+  }
+
   describe("an empty list is not nil") {
     test("in an arm beside nil") {
       assert(size(empty_or_nil(0)) == -1)
@@ -246,6 +260,20 @@ pub struct NilBesideValueTest {
       nil -> -1
       items -> List.length(items)
     }
+  }
+
+  fn closure_is_missing(seed :: i64) -> Bool {
+    extra = seed + 1
+    work = if seed > 0 { fn(number :: i64) -> i64 { number + extra } } else { nil }
+    work == nil
+  }
+
+  fn counted(count :: i64, _work :: (fn(i64) -> i64) | nil) -> i64 {
+    count
+  }
+
+  fn with_or_without(seed :: i64) -> i64 {
+    counted(seed, fn(number :: i64) -> i64 { number + seed }) + counted(seed, nil)
   }
 
   fn crate_by_if(seed :: i64) -> NilBesideValueTest.Crate {

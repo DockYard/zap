@@ -795,6 +795,16 @@ fn cloneUnionVariants(allocator: std.mem.Allocator, variants: []const UnionVaria
 /// payloads were rendered source strings (P0-08: payloads are now
 /// structured types, and cache-adoption equality must compare the same
 /// semantic content).
+/// Whether the backend has one type for all values of `zig_type`, which may be
+/// nil. A closure that captured something has a type of its own, so nothing can
+/// be said about nil beside it (#568).
+pub fn isNilableOfOneType(zig_type: ZigType) bool {
+    return zig_type == .optional and switch (zig_type.optional.*) {
+        .any, .function => false,
+        else => true,
+    };
+}
+
 pub fn zigTypeEql(left: ZigType, right: ZigType) bool {
     const left_tag = std.meta.activeTag(left);
     const right_tag = std.meta.activeTag(right);
@@ -18031,7 +18041,7 @@ pub const IrBuilder = struct {
             const type_id = builder.local_hir_types.get(dest.*) orelse return false;
             if (builder.trueOptionalPayloadTypeId(type_id) == null) return false;
             const zig_type = try typeIdToZigTypeWithStore(type_id, builder.type_store);
-            if (zig_type != .optional or zig_type.optional.* == .any) return false;
+            if (!isNilableOfOneType(zig_type)) return false;
             var nils = TypedNils{ .builder = builder, .type_id = type_id, .zig_type = zig_type };
             var ways = WaysOut(TypedNils){ .allocator = builder.allocator, .results = &nils };
             try ways.rewrite(branch);

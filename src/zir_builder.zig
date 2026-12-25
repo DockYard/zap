@@ -5218,7 +5218,7 @@ pub const ZirDriver = struct {
             self.zigTypeIsEnum(param.type_expr) or
             self.zigTypeIsUnion(param.type_expr) or
             param.type_expr == .tuple or
-            (param.type_expr == .optional and param.type_expr.optional.* != .any))
+            ir.isNilableOfOneType(param.type_expr))
         {
             return try self.emitParamOfZigType(param.name, param.type_expr);
         }
