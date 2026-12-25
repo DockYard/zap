@@ -201,6 +201,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A number literal takes the type that is wanted on each way through an `if`, a
   `case` or a `try`, whatever the other ways give, and in `[1 | rest]`, and where a
   `u8 | nil` is wanted. (#608, #115)
+- A number that comes out of an `if` or a `case` with a name can be compared and
+  counted with: `size = if wide { 7 } else { 8 }`, then `size == 7`. (#608)
 - Nil stays nil beside a value. An `if` or a `case` that gives a list on one way
   and nil on another gave an empty list for nil, and an empty list that was
   passed to a parameter `[i64] | nil` arrived as nil. (#608, #115)

@@ -949,12 +949,11 @@ pub fn typeFromParts(
             return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = element_types } }, element_types);
         },
         .struct_init => |literal| {
-            const struct_type = store.getType(literal.type_id);
-            if (struct_type != .applied) return null;
+            const declaration = if (store.getType(literal.type_id) == .applied) store.getType(literal.type_id).applied.base else literal.type_id;
             const values = try store.allocator.alloc(types_mod.TypeStore.FieldValueType, literal.fields.len);
             defer store.allocator.free(values);
             for (literal.fields, values) |field, *value| value.* = .{ .name = field.name, .type_id = try context.typeOfPart(field.value) };
-            const instance = (try store.instanceToldBy(struct_type.applied.base, values)) orelse return null;
+            const instance = (try store.instanceToldBy(declaration, values)) orelse return null;
             return if (try context.isResolvedType(instance)) instance else null;
         },
         .list_init => |elements| for (elements) |element| {
@@ -4541,7 +4540,7 @@ pub const HirBuilder = struct {
         // copy populated below.
         const graph_binding = self.graph.bindings.items[binding_id];
         if (graph_binding.type_id) |provenance| {
-            return provenance.type_id;
+            return self.type_store.typeForPlace(provenance.type_id);
         }
         // Fall back to in-memory parameter types. The scope graph binding
         // for a parameter doesn't carry an inferred type for synthetic

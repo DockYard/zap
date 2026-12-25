@@ -6052,6 +6052,8 @@ pub const IrBuilder = struct {
     /// call NOT inside a `try` body in such a function propagates via `try`;
     /// in a non-raising function (e.g. `main`) it aborts via the crash report.
     current_function_raises: bool = false,
+    /// Set while `loweredType` asks for the types of parts.
+    empty_literals_have_types: bool = false,
     interner: *const ast.StringInterner,
     type_store: ?*const types_mod.TypeStore,
     /// Optional scope graph reference. Used to consult the native-type
@@ -7372,8 +7374,26 @@ pub const IrBuilder = struct {
     /// The type that the lowered parts of `expr` give it, if they do.
     fn typeFromParts(self: *IrBuilder, expr: *const hir_mod.Expr) TypeWalkError!?types_mod.TypeId {
         if (expr.kind == .local_get) return self.local_hir_types.get(expr.kind.local_get);
-        const store = self.type_store orelse return null;
-        return hir_mod.typeFromParts(TypeWalkError, @constCast(store), expr, self);
+        const store: *types_mod.TypeStore = @constCast(self.type_store orelse return null);
+        if (self.empty_literals_have_types) switch (expr.kind) {
+            .list_init => |elements| if (elements.len == 0) return try store.addType(.{ .list = .{ .element = types_mod.TypeStore.I64 } }),
+            .map_init => |entries| if (entries.len == 0) return try store.addType(.{ .map = .{ .key = types_mod.TypeStore.ATOM, .value = types_mod.TypeStore.I64 } }),
+            else => {},
+        };
+        return hir_mod.typeFromParts(TypeWalkError, store, expr, self);
+    }
+
+    /// The type of `expr`, whose parts are lowered. An empty list that nothing
+    /// tells a type is lowered as a list of numbers, and an empty map as one from
+    /// atoms to numbers. What holds them has references to count like any other
+    /// list or map, so its type has to say that.
+    fn loweredType(self: *IrBuilder, expr: *const hir_mod.Expr) TypeWalkError!?types_mod.TypeId {
+        if (try self.typeFromParts(expr)) |type_id| {
+            if (try self.isResolvedType(type_id) and !try self.isUntoldInstance(type_id)) return type_id;
+        }
+        self.empty_literals_have_types = true;
+        defer self.empty_literals_have_types = false;
+        return self.typeFromParts(expr);
     }
 
     /// What `hir.typeFromParts` asks about a part of an expression.
@@ -7382,11 +7402,22 @@ pub const IrBuilder = struct {
         const expected_type = self.current_expected_type;
         self.current_expected_type = null;
         defer self.current_expected_type = expected_type;
-        return self.effectiveTrackedHirType(expr);
+        const type_id = try self.effectiveTrackedHirType(expr);
+        // A literal of a generic struct has the name of the struct as its type
+        // when nothing told its instance. Its fields do, once they are lowered.
+        if (try self.isUntoldInstance(type_id)) return try self.typeFromParts(expr) orelse type_id;
+        return type_id;
+    }
+
+    fn isUntoldInstance(self: *const IrBuilder, type_id: types_mod.TypeId) TypeWalkError!bool {
+        const store = self.type_store orelse return false;
+        return store.hasUntoldInstance(type_id);
     }
 
     pub fn isResolvedType(self: *const IrBuilder, type_id: types_mod.TypeId) TypeWalkError!bool {
-        return try self.usableContextType(type_id) != null;
+        if (try self.usableContextType(type_id) == null) return false;
+        const store = self.type_store orelse return true;
+        return !try store.hasUnknownPart(type_id);
     }
 
     fn listElementTypeFromTailLocal(self: *const IrBuilder, tail: LocalId) ?ZigType {
@@ -16195,7 +16226,8 @@ pub const IrBuilder = struct {
     /// `struct_name` if that is known, and makes `field_local` an owner of it.
     ///
     /// The type is the one that the declaration of the struct gives the field.
-    /// The type checker may have left it open.
+    /// The type checker may have left it open. If the declaration does as well,
+    /// because the struct is a generic one, the value says it.
     fn takeOutStructField(
         self: *IrBuilder,
         field_local: LocalId,
@@ -16211,6 +16243,12 @@ pub const IrBuilder = struct {
                 try self.known_local_types.put(field_local, info.type_expr);
             }
         }
+        if (!try self.isResolvedType(self.local_hir_types.get(field_local) orelse types_mod.TypeStore.UNKNOWN)) {
+            if (try self.fieldTypeOfValue(struct_local, field_name)) |field_type| {
+                try self.local_hir_types.put(field_local, field_type);
+                try self.known_local_types.put(field_local, try typeIdToZigTypeWithStore(field_type, self.type_store));
+            }
+        }
         try self.current_instrs.append(self.allocator, .{
             .field_get = .{
                 .dest = field_local,
@@ -16220,6 +16258,15 @@ pub const IrBuilder = struct {
             },
         });
         try self.emitArcRetainOnAggregateExtract(field_local);
+    }
+
+    /// The type of the field `field_name` in the struct that `struct_local` holds, if
+    /// its type says which instance that is.
+    fn fieldTypeOfValue(self: *IrBuilder, struct_local: LocalId, field_name: []const u8) TypeWalkError!?types_mod.TypeId {
+        const store: *types_mod.TypeStore = @constCast(self.type_store orelse return null);
+        const name = self.interner.lookupExisting(field_name) orelse return null;
+        const field_type = try store.structFieldType(self.local_hir_types.get(struct_local) orelse return null, name) orelse return null;
+        return if (try self.isResolvedType(field_type)) field_type else null;
     }
 
     /// Makes `part`, which has just been taken out of a tuple, a union or a
@@ -17904,6 +17951,7 @@ pub const IrBuilder = struct {
         errdefer self.allocator.free(lowered);
         var branch_results = BranchResults{ .builder = self };
         defer branch_results.closures.deinit(self.allocator);
+        defer branch_results.untyped_numbers.deinit(self.allocator);
         const finished = try branch_results.rewriteStream(lowered) orelse return lowered;
         self.allocator.free(lowered);
         return finished;
@@ -17932,6 +17980,10 @@ pub const IrBuilder = struct {
     /// has a list as an optional pointer. Beside one, a nil without a type is the
     /// null of that pointer, an empty list.
     ///
+    /// A number literal that leaves an arm gets the type of a number. Without one it
+    /// is a value of the compile time to the backend, and which of them comes out of
+    /// the branch is only known when the program runs.
+    ///
     /// What the branch yields belongs to the frame. A function in no box belongs to
     /// nobody, so where the branch yields one that is counted, the arm hands over a
     /// reference of its own (`functionForPlace`).
@@ -17940,6 +17992,9 @@ pub const IrBuilder = struct {
         /// The locals that hold a closure which refers to counted values of the
         /// frame, each with the locals that own these values.
         closures: std.AutoHashMapUnmanaged(LocalId, []const LocalId) = .empty,
+        /// The locals that hold a number literal without a type, each with the
+        /// instruction that makes it.
+        untyped_numbers: std.AutoHashMapUnmanaged(LocalId, Instruction) = .empty,
 
         fn rewriteStream(self: *BranchResults, stream: []const Instruction) TypeWalkError!?[]const Instruction {
             const allocator = self.builder.allocator;
@@ -17952,10 +18007,11 @@ pub const IrBuilder = struct {
                 const has_typed_nils = try self.typeNils(&instruction);
                 const with_children = try mapChildStreams(allocator, &instruction, self, rewriteChildStream);
                 if (with_children) |with_rewritten_children| instruction = with_rewritten_children;
+                const has_typed_numbers = try self.typeNumbers(&instruction);
                 const closure = try self.pairClosure(&instruction);
                 const has_functions = closure == null and try self.ownFunctions(&instruction);
 
-                const changed = has_typed_nils or with_children != null or closure != null or has_functions;
+                const changed = has_typed_nils or with_children != null or has_typed_numbers or closure != null or has_functions;
                 if (changed and rewritten.items.len == 0) try rewritten.appendSlice(allocator, stream[0..index]);
                 if (changed or rewritten.items.len != 0) try rewritten.append(allocator, instruction);
                 if (closure) |left| {
@@ -17976,9 +18032,17 @@ pub const IrBuilder = struct {
             const allocator = self.builder.allocator;
             if (aliasEdge(instruction)) |alias| {
                 if (self.closures.get(alias.source)) |captured| try self.closures.put(allocator, alias.dest, captured);
+                if (self.untyped_numbers.get(alias.source)) |number| try self.untyped_numbers.put(allocator, alias.dest, number);
                 return;
             }
-            if (instruction != .make_closure) return;
+            switch (instruction) {
+                inline .const_int, .const_float => |number| {
+                    if (number.type_hint == null) try self.untyped_numbers.put(allocator, number.dest, instruction);
+                    return;
+                },
+                .make_closure => {},
+                else => return,
+            }
             const make_closure = instruction.make_closure;
             var counted: std.ArrayListUnmanaged(LocalId) = .empty;
             errdefer counted.deinit(allocator);
@@ -18057,6 +18121,39 @@ pub const IrBuilder = struct {
 
             fn replacement(self: *OwnedFunctions, _: []const Instruction, result: LocalId) !?Instruction {
                 return self.builder.functionForPlace(result, self.type_id, self.zig_type);
+            }
+        };
+
+        /// Gives the number literals that leave `branch` the type of its value, if
+        /// that is the type which such a literal has by itself. Returns whether there
+        /// are any.
+        fn typeNumbers(self: *BranchResults, branch: *Instruction) !bool {
+            const builder = self.builder;
+            if (self.untyped_numbers.count() == 0) return false;
+            const dest = branchDest(branch) orelse return false;
+            const type_id = builder.local_hir_types.get(dest.*) orelse return false;
+            const number_type = builder.trueOptionalPayloadTypeId(type_id) orelse type_id;
+            if (number_type != types_mod.TypeStore.I64 and number_type != types_mod.TypeStore.F64) return false;
+            var numbers = TypedNumbers{ .results = self, .is_integer = number_type == types_mod.TypeStore.I64 };
+            var ways = WaysOut(TypedNumbers){ .allocator = builder.allocator, .results = &numbers };
+            try ways.rewrite(branch);
+            return ways.changed;
+        }
+
+        const TypedNumbers = struct {
+            results: *BranchResults,
+            is_integer: bool,
+
+            fn replacement(self: *TypedNumbers, _: []const Instruction, result: LocalId) !?Instruction {
+                var number = self.results.untyped_numbers.get(result) orelse return null;
+                if ((number == .const_int) != self.is_integer) return null;
+                const typed = try self.results.builder.newLocalLike(result);
+                switch (number) {
+                    .const_int => |*literal| literal.* = .{ .dest = typed, .value = literal.value, .type_hint = .i64 },
+                    .const_float => |*literal| literal.* = .{ .dest = typed, .value = literal.value, .type_hint = .f64 },
+                    else => unreachable,
+                }
+                return number;
             }
         };
 
@@ -19467,7 +19564,9 @@ pub const IrBuilder = struct {
         if (expr.kind == .case) {
             const case_dest = try self.lowerCaseExpr(expr.kind.case);
             // Now that the arms are lowered, their locals have resolved types.
-            const result_hir_type = try self.usableContextType(tracked_hir_type) orelse try self.effectiveTrackedHirType(expr);
+            const result_hir_type = try self.usableContextType(tracked_hir_type) orelse
+                try self.usableContextType(try self.effectiveTrackedHirType(expr)) orelse
+                try self.loweredType(expr) orelse tracked_hir_type;
             try self.local_hir_types.put(case_dest, result_hir_type);
             const case_result_type = try typeIdToZigTypeWithStore(result_hir_type, self.type_store);
             if (case_result_type != .any and case_result_type != .void) {
@@ -20738,8 +20837,9 @@ pub const IrBuilder = struct {
         }
 
         // Now that the parts are lowered, their locals have resolved types.
-        if (!try self.isResolvedType(self.local_hir_types.get(dest) orelse tracked_hir_type)) {
-            if (try self.typeFromParts(expr)) |resolved| try self.local_hir_types.put(dest, resolved);
+        const type_so_far = self.local_hir_types.get(dest) orelse tracked_hir_type;
+        if (!try self.isResolvedType(type_so_far) or try self.isUntoldInstance(type_so_far)) {
+            if (try self.loweredType(expr)) |resolved| try self.local_hir_types.put(dest, resolved);
         }
 
         // Gap E — mark `dest` if this expression materialized a closure
@@ -28958,6 +29058,70 @@ test "a nil that leaves an arm is the nil of what the branch yields" {
     for (program.functions) |*function| try forEachInstruction(alloc, function, &typed_nils, TypedNils.visit);
     try std.testing.expectEqual(@as(usize, 2), typed_nils.of_lists);
     try std.testing.expectEqual(@as(usize, 0), typed_nils.of_functions);
+}
+
+test "a number literal that leaves an arm has the type of a number" {
+    // Without one the backend has a value of the compile time behind the branch
+    // that depends on what happens when the program runs. The same for a number
+    // under a name, and beside nil. One that stays in its arm needs no type.
+    const source =
+        \\pub struct Shelf {
+        \\  pub fn number(seed :: i64) -> i64 {
+        \\    seven = 7
+        \\    found = case seed {
+        \\      0 -> 5
+        \\      1 -> seven
+        \\      _ -> seed + 1
+        \\    }
+        \\    found
+        \\  }
+        \\
+        \\  pub fn number_or_nil(seed :: i64) -> i64 | nil {
+        \\    found = case seed {
+        \\      0 -> nil
+        \\      _ -> 5
+        \\    }
+        \\    found
+        \\  }
+        \\
+        \\  pub fn half(seed :: i64) -> f64 {
+        \\    found = case seed {
+        \\      0 -> 0.5
+        \\      _ -> 1.5
+        \\    }
+        \\    found
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const TypedNumbers = struct {
+        integers: usize = 0,
+        floats: usize = 0,
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            switch (instruction.*) {
+                .const_int => |literal| if (std.meta.eql(literal.type_hint, .i64)) {
+                    self.integers += 1;
+                },
+                .const_float => |literal| if (std.meta.eql(literal.type_hint, .f64)) {
+                    self.floats += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    var typed_numbers = TypedNumbers{};
+    for (program.functions) |*function| try forEachInstruction(alloc, function, &typed_numbers, TypedNumbers.visit);
+    try std.testing.expectEqual(@as(usize, 3), typed_numbers.integers);
+    try std.testing.expectEqual(@as(usize, 2), typed_numbers.floats);
 }
 
 test "a name of an arm or of a head is bound once" {
