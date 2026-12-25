@@ -7085,24 +7085,27 @@ fn canonicalPathAlloc(alloc: std.mem.Allocator, file_path: []const u8) std.Io.Di
 
 /// The full path of `path`, with the links in it. They can be made to lead
 /// elsewhere, and what lies beside a link does not lie beside what it leads to.
-/// Only what stands before a `..` is followed, because that goes up from there.
-fn fullPathAlloc(alloc: std.mem.Allocator, path: []const u8) std.Io.Dir.RealPathFileAllocError![]const u8 {
-    var parts: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer parts.deinit(alloc);
+/// Only a link right before a `..` is followed, because that goes up from there.
+fn fullPathAlloc(alloc: std.mem.Allocator, path: []const u8) (std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError)![]const u8 {
     var components = std.fs.path.componentIterator(path);
-    var followed: []const u8 = components.root() orelse ".";
+    var full_path = try canonicalPathAlloc(alloc, components.root() orelse ".");
+    errdefer alloc.free(full_path);
     while (components.next()) |component| {
-        if (std.mem.eql(u8, component.name, "..")) {
-            followed = component.path;
-            parts.clearRetainingCapacity();
-        } else if (!std.mem.eql(u8, component.name, ".")) {
-            try parts.append(alloc, component.name);
-        }
+        if (std.mem.eql(u8, component.name, ".")) continue;
+        const next_path = if (std.mem.eql(u8, component.name, "..")) try directoryAroundAlloc(alloc, full_path) else try std.fs.path.join(alloc, &.{ full_path, component.name });
+        alloc.free(full_path);
+        full_path = next_path;
     }
-    const directory = try canonicalPathAlloc(alloc, followed);
-    defer alloc.free(directory);
-    try parts.insert(alloc, 0, directory);
-    return std.fs.path.join(alloc, parts.items);
+    return full_path;
+}
+
+/// The directory around `path`, or around what it leads to if it is a link.
+fn directoryAroundAlloc(alloc: std.mem.Allocator, path: []const u8) (std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError)![]const u8 {
+    const stat = try std.Io.Dir.cwd().statFile(global_io, path, .{ .follow_symlinks = false });
+    if (stat.kind != .sym_link) return alloc.dupe(u8, std.fs.path.dirname(path) orelse path);
+    const target = try canonicalPathAlloc(alloc, path);
+    defer alloc.free(target);
+    return alloc.dupe(u8, std.fs.path.dirname(target) orelse target);
 }
 
 fn cloneStringSliceDeep(alloc: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
@@ -21874,6 +21877,7 @@ test "resolveZapLibDir: a link in the path of the library is not followed" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     try tmp_dir.dir.createDirPath(global_io, "first/lib/zap");
+    try tmp_dir.dir.createDirPath(global_io, "first/bin");
     try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "first/lib/kernel.zap", .data = "" });
     try tmp_dir.dir.createDirPath(global_io, "tree");
     tmp_dir.dir.symLink(global_io, "first", "current", .{ .is_directory = true }) catch return error.SkipZigTest;
@@ -21886,9 +21890,11 @@ test "resolveZapLibDir: a link in the path of the library is not followed" {
         .{ .name = "current/lib", .expected = "current/lib" },
         .{ .name = "tree/lib", .expected = "tree/lib" },
         .{ .name = "first/../tree/./lib", .expected = "tree/lib" },
-        // `..` goes up from where the link leads.
+        .{ .name = "current/bin/../lib", .expected = "current/lib" },
+        .{ .name = "tree/lib/zap/..", .expected = "tree/lib" },
+        // `..` goes up from where a link leads.
         .{ .name = "tree/lib/../lib", .expected = "first/lib" },
-        .{ .name = "tree/lib/zap/..", .expected = "first/lib" },
+        .{ .name = "current/../first/lib", .expected = "first/lib" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
         const name = try std.fs.path.join(allocator, &.{ tmp_path, case.name });
