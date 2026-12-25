@@ -2075,6 +2075,18 @@ const known_programs = [_]ProgramMaker.Unit{
     \\  }
     \\}
     },
+    .{ .name = "MethodOfAGenericResult", .source =
+    \\pub struct MethodOfAGenericResult {
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    one = B.items([seed, 2])
+    \\    left = case Source.next(G.same(one)) {
+    \\      {:cont, item, rest} -> item + Source.stop(rest)
+    \\      {:done, _, rest} -> Source.stop(rest)
+    \\    }
+    \\    left * 10 + S.source(one)
+    \\  }
+    \\}
+    },
     .{ .name = "NameInAnArmOfTwoWays", .source =
     \\pub struct NameInAnArmOfTwoWays {
     \\  pub fn run(seed :: i64) -> i64 {

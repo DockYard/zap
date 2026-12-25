@@ -268,6 +268,12 @@ pub struct BoxOwnersTest {
     test("can be used up") {
       assert(stepped(if List.empty?([1]) { ticker(9) } else { ticker(3) }) == 22)
     }
+
+    test("is the next state of one that a generic function gives") {
+      assert(advanced_in_an_arm(ticker(3), 1) == 2231)
+      assert(advanced_in_an_arm(ticker(3), 2) == 3131)
+      assert(advanced_head(ticker(3)) == 2231)
+    }
   }
 
   describe("a protocol value that nobody else has") {
@@ -325,6 +331,19 @@ pub struct BoxOwnersTest {
     tickers = [first, first]
     left = stepped(List.head(tickers))
     left * 100 + stepped(List.head(tickers)) + others()
+  }
+
+  fn advanced_in_an_arm(first :: BoxOwnersTest.Ticker(i64), way :: i64) -> i64 {
+    chosen = case way {
+      1 -> BoxOwnersTest.Ticker.advance(List.head([first]))
+      _ -> first
+    }
+    BoxOwnersTest.Ticker.reading(chosen) * 100 + BoxOwnersTest.Ticker.reading(first) + others()
+  }
+
+  fn advanced_head(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
+    left = BoxOwnersTest.Ticker.reading(BoxOwnersTest.Ticker.advance(List.head([first])))
+    left * 100 + BoxOwnersTest.Ticker.reading(first) + others()
   }
 
   fn from_a_struct(first :: BoxOwnersTest.Ticker(i64)) -> i64 {
