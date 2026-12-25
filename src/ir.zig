@@ -7375,18 +7375,14 @@ pub const IrBuilder = struct {
     fn typeFromParts(self: *IrBuilder, expr: *const hir_mod.Expr) TypeWalkError!?types_mod.TypeId {
         if (expr.kind == .local_get) return self.local_hir_types.get(expr.kind.local_get);
         const store: *types_mod.TypeStore = @constCast(self.type_store orelse return null);
-        if (self.empty_literals_have_types) switch (expr.kind) {
-            .list_init => |elements| if (elements.len == 0) return try store.addType(.{ .list = .{ .element = types_mod.TypeStore.I64 } }),
-            .map_init => |entries| if (entries.len == 0) return try store.addType(.{ .map = .{ .key = types_mod.TypeStore.ATOM, .value = types_mod.TypeStore.I64 } }),
-            else => {},
-        };
+        if (self.empty_literals_have_types) if (try hir_mod.typeOfEmptyLiteral(store, expr)) |type_id| return type_id;
         return hir_mod.typeFromParts(TypeWalkError, store, expr, self);
     }
 
-    /// The type of `expr`, whose parts are lowered. An empty list that nothing
-    /// tells a type is lowered as a list of numbers, and an empty map as one from
-    /// atoms to numbers. What holds them has references to count like any other
-    /// list or map, so its type has to say that.
+    /// The type of `expr`, whose parts are lowered. An empty list or map that nothing
+    /// tells a type has the one that it is lowered with (`hir.typeOfEmptyLiteral`).
+    /// What holds it has references to count like any other list or map, so its type
+    /// has to say that.
     fn loweredType(self: *IrBuilder, expr: *const hir_mod.Expr) TypeWalkError!?types_mod.TypeId {
         if (try self.typeFromParts(expr)) |type_id| {
             if (try self.isResolvedType(type_id) and !try self.isUntoldInstance(type_id)) return type_id;

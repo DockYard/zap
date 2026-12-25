@@ -2047,24 +2047,25 @@ const MonomorphContext = struct {
         // specialized as `[i64]`). We only do this when the parameter is
         // fully concrete; if it still has type variables (generic context),
         // let the unifier handle it.
+        //
+        // The bare-`[]` / bare-`%{}` `i64` fallback is only a sound
+        // default in a fully CONCRETE scan context. Inside a generic
+        // body (a parameter still carries a free type variable) the
+        // monomorphizer is making a single throwaway pass whose only
+        // job is to find specializations fully pinned by concrete
+        // arguments; the concrete instantiation of this very body is
+        // re-scanned later with substituted params. Guessing `[i64]`
+        // for an empty literal whose element is actually a shared,
+        // not-yet-known type variable (e.g. `collect_next(collection,
+        // [])` where `collection :: Enumerable(element)` and
+        // `accumulator :: [element]`) binds that shared `element` to
+        // `i64` and bakes a bogus `<i64>` specialization that then
+        // poisons every downstream call's element type. Suppress the
+        // fallback here and let the concrete transitive pass infer the
+        // element from the real argument.
+        const allow_empty_default = allow_default_empty_protocol_list and !self.current_scan_is_generic;
         if (!(try self.isConcreteRuntimeType(arg_type))) {
             if (param_type) |pt| {
-                // The bare-`[]` / bare-`%{}` `i64` fallback is only a sound
-                // default in a fully CONCRETE scan context. Inside a generic
-                // body (a parameter still carries a free type variable) the
-                // monomorphizer is making a single throwaway pass whose only
-                // job is to find specializations fully pinned by concrete
-                // arguments; the concrete instantiation of this very body is
-                // re-scanned later with substituted params. Guessing `[i64]`
-                // for an empty literal whose element is actually a shared,
-                // not-yet-known type variable (e.g. `collect_next(collection,
-                // [])` where `collection :: Enumerable(element)` and
-                // `accumulator :: [element]`) binds that shared `element` to
-                // `i64` and bakes a bogus `<i64>` specialization that then
-                // poisons every downstream call's element type. Suppress the
-                // fallback here and let the concrete transitive pass infer the
-                // element from the real argument.
-                const allow_empty_default = allow_default_empty_protocol_list and !self.current_scan_is_generic;
                 const effective_param_type = if (subs) |active_subs| try active_subs.applyToType(self.store, pt) else pt;
                 const param_typ = self.store.getType(effective_param_type);
                 switch (param_typ) {
@@ -2106,6 +2107,12 @@ const MonomorphContext = struct {
                     else => {},
                 }
             }
+        }
+
+        // The same for an empty list or map somewhere in the argument, as in `[[]]`
+        // or `{[], 1}`, and where the parameter may be anything.
+        if (allow_empty_default and try self.store.hasUnknownPart(arg_type)) {
+            arg_type = try self.settledExprType(arg.expr);
         }
 
         return arg_type;
@@ -2182,6 +2189,31 @@ const MonomorphContext = struct {
 
         return type_id;
     }
+
+    /// The type of `expr` where nothing is left that could tell what an empty list or
+    /// map in it holds.
+    fn settledExprType(self: *const MonomorphContext, expr: *const hir.Expr) TypeWalkError!TypeId {
+        // The body of a generic function is walked before it is made for any type.
+        if (self.current_scan_is_generic) return self.effectiveExprType(expr);
+        return (WithEmptyLiterals{ .context = self }).typeOfPart(expr);
+    }
+
+    /// Asks for the type of an expression as `effectiveExprType` does, with the types
+    /// for its empty lists and maps that they are lowered with (`hir.typeOfEmptyLiteral`).
+    const WithEmptyLiterals = struct {
+        context: *const MonomorphContext,
+
+        pub fn typeOfPart(self: WithEmptyLiterals, expr: *const hir.Expr) TypeWalkError!TypeId {
+            const type_id = try self.context.effectiveExprType(expr);
+            if (!try self.context.store.hasUnknownPart(type_id)) return type_id;
+            if (try hir.typeOfEmptyLiteral(self.context.store, expr)) |empty_type| return empty_type;
+            return try hir.typeFromParts(TypeWalkError, self.context.store, expr, self) orelse type_id;
+        }
+
+        pub fn isResolvedType(self: WithEmptyLiterals, type_id: TypeId) TypeWalkError!bool {
+            return self.context.isResolvedType(type_id);
+        }
+    };
 
     /// Makes the literal of a generic struct the instance that its fields tell, now that
     /// the functions that they call are made. If the fields do not tell it, the literal is
@@ -2642,7 +2674,7 @@ const MonomorphContext = struct {
                 .expr => |e| try self.scanExprBudgeted(e, budget, depth + 1),
                 .local_set => |ls| {
                     try self.scanExprBudgeted(ls.value, budget, depth + 1);
-                    const val_type = try self.effectiveExprType(ls.value);
+                    const val_type = try self.settledExprType(ls.value);
                     if (!(try self.store.containsTypeVars(val_type)) and val_type != types_mod.TypeStore.UNKNOWN) {
                         try self.local_types.put(ls.index, val_type);
                     }
@@ -2813,6 +2845,9 @@ const MonomorphContext = struct {
                             allow_default_empty_protocol_list,
                         );
                         if (arg_type == types_mod.TypeStore.UNKNOWN or arg_type == types_mod.TypeStore.ERROR) continue;
+                        // An argument that leaves something open, like `[[]]`, waits for
+                        // what the others tell.
+                        if (pass == 0 and try self.store.hasUnknownPart(arg_type)) continue;
                         if (try self.protocolParamConcreteType(param.type_id, arg_type)) |concrete_protocol_type| {
                             protocol_param_types[param_index] = concrete_protocol_type;
                             try self.bindProtocolTypeArgsFromImpl(param.type_id, concrete_protocol_type, &subs);
@@ -3136,7 +3171,7 @@ const MonomorphContext = struct {
             },
             .case => |cd| {
                 try self.scanExprBudgeted(cd.scrutinee, budget, depth + 1);
-                const scrutinee_type = try self.effectiveExprType(cd.scrutinee);
+                const scrutinee_type = try self.settledExprType(cd.scrutinee);
                 for (cd.arms) |arm| {
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;

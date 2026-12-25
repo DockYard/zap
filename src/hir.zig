@@ -977,6 +977,17 @@ pub fn typeFromParts(
     return null;
 }
 
+/// The type that `expr` is lowered with if it is an empty list or map which nothing
+/// tells a type: a list of numbers, or a map from atoms to numbers.
+pub fn typeOfEmptyLiteral(store: *types_mod.TypeStore, expr: *const Expr) std.mem.Allocator.Error!?types_mod.TypeId {
+    const I64 = types_mod.TypeStore.I64;
+    return switch (expr.kind) {
+        .list_init => |elements| if (elements.len == 0) try store.addType(.{ .list = .{ .element = I64 } }) else null,
+        .map_init => |entries| if (entries.len == 0) try store.addType(.{ .map = .{ .key = types_mod.TypeStore.ATOM, .value = I64 } }) else null,
+        else => null,
+    };
+}
+
 /// Finds the type that all ways through a branch have.
 const ArmTypes = struct {
     found: ?types_mod.TypeId = null,
