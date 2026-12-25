@@ -1034,12 +1034,26 @@ pub const ProgramMaker = struct {
     /// the clause before has left.
     const Values = enum { all, some, others };
 
+    /// How far a pattern goes into a value, and how far it gives names. The head
+    /// of a function names a parameter and its parts, but not the parts of these.
+    const Reach = struct {
+        parts: usize,
+        names: usize = std.math.maxInt(usize),
+
+        const head: Reach = .{ .parts = 2, .names = 2 };
+        const arm: Reach = .{ .parts = 2 };
+
+        fn inside(self: Reach) Reach {
+            return .{ .parts = self.parts -| 1, .names = self.names -| 1 };
+        }
+    };
+
     /// A parameter in the head of a function.
     fn parameter(self: *ProgramMaker, kind: Kind, values: Values) OutOfMemory!void {
         switch (values) {
-            .all => try self.pattern(kind, .all, 2),
+            .all => try self.pattern(kind, .all, .head),
             .some => {
-                try self.pattern(kind, .some, 2);
+                try self.pattern(kind, .some, .head);
                 // Nil alone says what it is.
                 if (kind == .maybe) return;
             },
@@ -1052,9 +1066,15 @@ pub const ProgramMaker = struct {
         try self.write(" :: {s}", .{typeOf(kind)});
     }
 
+    /// A new name in a pattern, or none.
+    fn patternName(self: *ProgramMaker, kind: Kind, reach: Reach) OutOfMemory!void {
+        if (reach.names == 0 or self.below(5) == 0) return self.write("_", .{});
+        return self.write("{s}", .{try self.newName(kind)});
+    }
+
     /// A pattern that fits all values of `kind`, or only some of them. It gives
     /// names to parts of the value, or one more name to the value itself.
-    fn pattern(self: *ProgramMaker, kind: Kind, values: Values, depth: usize) OutOfMemory!void {
+    fn pattern(self: *ProgramMaker, kind: Kind, values: Values, reach: Reach) OutOfMemory!void {
         const parts: []const Kind = switch (kind) {
             .pair => &.{ .list, .number },
             .nest => &.{ .pair, .rows },
@@ -1062,11 +1082,8 @@ pub const ProgramMaker = struct {
             .chest => &.{ .pair, .number },
             else => &.{},
         };
-        if (values == .all and (depth == 0 or parts.len == 0 or self.below(4) == 0)) {
-            if (self.below(5) == 0) return self.write("_", .{});
-            return self.write("{s}", .{try self.newName(kind)});
-        }
-        const inside = if (depth == 0) 0 else depth - 1;
+        if (values == .all and (reach.parts == 0 or parts.len == 0 or self.below(4) == 0)) return self.patternName(kind, reach);
+        const inside = reach.inside();
         switch (kind) {
             .pair, .nest => {
                 const chosen = self.below(parts.len);
@@ -1103,13 +1120,16 @@ pub const ProgramMaker = struct {
                     if (position > 0) try self.write(", ", .{});
                     try self.pattern(element, .all, inside);
                 }
-                if (count > 0 and self.random.boolean()) try self.write(" | {s}", .{try self.newName(kind)});
+                if (count > 0 and self.random.boolean()) {
+                    try self.write(" | ", .{});
+                    try self.patternName(kind, inside);
+                }
                 try self.write("]", .{});
             },
             .number => try self.write("{d}", .{self.below(4)}),
             .map => {
                 try self.write("%{{{d} => ", .{self.below(3)});
-                try self.pattern(.number, .all, 0);
+                try self.patternName(.number, inside);
                 try self.write("}}", .{});
             },
             .maybe => try self.write("nil", .{}),
@@ -1201,7 +1221,7 @@ pub const ProgramMaker = struct {
                 .pair, .nest => {
                     const value = try self.expressionText(kind, 1);
                     const start = self.text.items.len;
-                    try self.pattern(kind, .all, 2);
+                    try self.pattern(kind, .all, .arm);
                     if (self.text.items[start] == '_') {
                         self.text.shrinkRetainingCapacity(start);
                         try self.write("{s}", .{try self.newName(kind)});
@@ -1453,7 +1473,7 @@ pub const ProgramMaker = struct {
         const arms = self.below(3);
         for (0..arms) |index| {
             try self.write("    ", .{});
-            try self.pattern(left, .some, 2);
+            try self.pattern(left, .some, .arm);
             if (self.below(5) == 0) {
                 try self.write(" if ", .{});
                 try self.expression(.number, 0);
@@ -1465,7 +1485,7 @@ pub const ProgramMaker = struct {
             self.names.shrinkRetainingCapacity(count);
         }
         try self.write("    ", .{});
-        try self.pattern(left, .all, 2);
+        try self.pattern(left, .all, .arm);
         try self.write(" -> ", .{});
         try self.arm(made, depth);
         self.names.shrinkRetainingCapacity(count);
