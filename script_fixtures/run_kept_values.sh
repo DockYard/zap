@@ -13,6 +13,10 @@
 # runtime. The other cells run random programs: script_fixtures/kept_values/generate.py
 # writes programs whose right results it knows, so each cell runs programs of its own.
 #
+# Whether a function may change its parameter in place depends on its callers, and the
+# build daemon does not compile everything again. So one project is built three times,
+# with an edit of only the callers in between, and then the first box of a type.
+#
 # The programs run with the default manager in every optimize mode, and in ReleaseFast
 # with two managers that change values in place by another rule: Memory.ORC (its counts
 # carry more than the number of owners) and Memory.Arena (no counts: only where the
@@ -35,6 +39,7 @@
 set -u
 cd "$(dirname "$0")/.."
 repo_root=$(pwd)
+. script_fixtures/manifest_daemons.sh
 
 ZAP=${ZAP:-$repo_root/zig-out/bin/zap}
 case "$ZAP" in
@@ -50,7 +55,15 @@ PROGRAMS=${PROGRAMS:-1}
 export FUNCTIONS=${FUNCTIONS:-30} CASES=${CASES:-40} KEEP=${KEEP:-}
 
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-kept-values.XXXXXX")
-trap 'rm -rf "$scratch_dir"' EXIT
+cleanup() {
+  local project_dir
+  for project_dir in "$scratch_dir"/warm-*/; do
+    [ -d "$project_dir/.zap-cache/daemon" ] && stop_project_daemons "$project_dir"
+  done
+  rm -rf "$scratch_dir"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
 export scratch_dir
 
 run_program() {
@@ -79,6 +92,33 @@ suite_cell() {
   return 1
 }
 
+warm_cell() {
+  # warm_cell <mode>
+  local mode=$1 project=$scratch_dir/warm-$1 output=$scratch_dir/warm-$1.log
+  local caller=$project/lib/warm.zap version code
+  cp -R script_fixtures/kept_values/warm "$project"
+  for version in 1 2 3; do
+    code=0
+    case $version in
+      1) printf '%s\n' "taken 9 9" "looped 7 7" "method 6 6" "boxed 1 5" > "$output.wanted" ;;
+      2) sed 's/, List.get(changed, 0), /, List.get(given, 0), /' "$caller" > "$output.edited"
+        printf '%s\n' "taken 1 9" "looped 1 7" "method 1 6" "boxed 1 5" > "$output.wanted" ;;
+      3) sed 's/Change.change(%Fixed{number: 5}, Warm.list())/Warm.through(%Fixed{number: 5}, given)/' "$caller" > "$output.edited" ;;
+    esac
+    if [ "$version" -gt 1 ]; then
+      ! cmp -s "$output.edited" "$caller" || code=1
+      cat "$output.edited" > "$caller"
+    fi
+    (cd "$project" && env -u ZAP_NO_MANIFEST_DAEMON timeout 900 "$ZAP" run warm "-Doptimize=$mode") > "$output" 2>&1 < /dev/null || code=$?
+    if [ "$code" -ne 0 ] || ! grep -E '^(taken|looped|method|boxed) ' "$output" | cmp -s - "$output.wanted"; then
+      echo "  FAIL: $mode, build $version of a project whose callers are edited (exit $code), expected $(tr '\n' ',' < "$output.wanted")"
+      show_output "$output"
+      return 1
+    fi
+  done
+  echo "  PASS: $mode, three builds of a project whose callers are edited"
+}
+
 generated_cell() {
   # generated_cell <seed> <manager:mode>
   local seed=$1 manager=${2%:*} mode=${2#*:} code=0
@@ -94,13 +134,15 @@ generated_cell() {
   [ -z "$KEEP" ] || cp "$program" "$KEEP/"
   return 1
 }
-export -f run_program show_output suite_cell generated_cell
+export -f run_program show_output suite_cell warm_cell generated_cell
 
 fail=0
-echo "== two suites, and random programs that keep, hand on and change lists and maps =="
+echo "== two suites, an edited project, and random programs that keep, hand on and change lists and maps =="
 {
   echo "suite_cell test/kept_values_test.zap"
   echo "suite_cell test/replaced_calls_test.zap"
+  echo "warm_cell ReleaseFast"
+  echo "warm_cell ReleaseSafe"
   seed=$first_seed
   for cell in $CELLS; do
     for ((program = 0; program < PROGRAMS; program++)); do

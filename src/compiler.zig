@@ -9283,6 +9283,99 @@ test "incremental frontend macro provider body changes select only expansion con
     try std.testing.expectEqualStrings("value__0", affected_function.local_name);
 }
 
+/// The calls in the function `name` that change a list or map in place without
+/// a look at its count.
+fn uncheckedChangesIn(allocator: std.mem.Allocator, program: ir.Program, name: []const u8) !usize {
+    const Counter = struct {
+        count: usize = 0,
+
+        fn visit(self: *@This(), instruction: *const ir.Instruction) void {
+            if (instruction.* != .call_builtin) return;
+            if (zap.arc_liveness.isUncheckedOwnedMutatingBuiltin(instruction.call_builtin.name)) self.count += 1;
+        }
+    };
+    var counter: Counter = .{};
+    for (program.functions) |*function| {
+        if (std.mem.eql(u8, function.name, name)) try ir.forEachInstruction(allocator, function, &counter, Counter.visit);
+    }
+    return counter.count;
+}
+
+test "incremental frontend finishes a function again that relied on what its callers pass" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state = FrontendIncrementalState.init(std.testing.allocator);
+    defer state.deinit();
+
+    const taker_structs = [_][]const u8{"Taker"};
+    const caller_structs = [_][]const u8{"Caller"};
+    var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+    try file_to_structs.put("lib/taker.zap", &taker_structs);
+    try file_to_structs.put("lib/caller.zap", &caller_structs);
+    var file_imported_by = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_globs = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_files = std.StringHashMap([]const []const u8).init(alloc);
+    const graph = FrontendDependencyGraph{
+        .file_to_structs = &file_to_structs,
+        .file_imported_by = &file_imported_by,
+        .file_compile_after_globs = &file_compile_after_globs,
+        .file_compile_after_files = &file_compile_after_files,
+    };
+    const options = CompileOptions{
+        .show_progress = false,
+        .struct_order = &.{ "Taker", "Caller" },
+        .frontend_optimize_mode = .release_fast,
+    };
+
+    // `taken` may change its list in place as long as no caller uses the list
+    // afterwards. That depends on `run`, which does not call it directly.
+    const taker_source =
+        \\pub struct Taker {
+        \\  pub fn taken(values :: unique [i64]) -> [i64] {
+        \\    :zig.List.set(values, 0, 9)
+        \\  }
+        \\
+        \\  pub fn handed_on(values :: unique [i64]) -> [i64] {
+        \\    Taker.taken(values)
+        \\  }
+        \\}
+        \\
+    ;
+    const caller_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    one = [first, 2, 3]
+        \\    changed = Taker.handed_on(one)
+        \\    :zig.List.get(changed, 0)
+        \\  }
+        \\}
+        \\
+    ;
+    const edited_caller_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    one = [first, 2, 3]
+        \\    changed = Taker.handed_on(one)
+        \\    :zig.List.get(changed, 0) + :zig.List.get(one, 0)
+        \\  }
+        \\}
+        \\
+    ;
+
+    for ([_][]const u8{ caller_source, edited_caller_source, caller_source }, [_]usize{ 1, 0, 1 }) |source, unchecked| {
+        var units = [_]SourceUnit{
+            .{ .file_path = "lib/taker.zap", .source = taker_source, .primary_struct_name = "Taker" },
+            .{ .file_path = "lib/caller.zap", .source = source, .primary_struct_name = "Caller" },
+        };
+        var prepared = try state.prepare(alloc, &units, graph, options);
+        defer prepared.deinit();
+        try std.testing.expectEqual(unchecked, try uncheckedChangesIn(alloc, prepared.result.ir_program, "Taker__taken__1"));
+        try prepared.commit();
+    }
+}
+
 test "incremental frontend commit stores durable source and struct graph nodes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
