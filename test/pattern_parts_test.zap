@@ -537,8 +537,12 @@ pub struct PatternPartsTest {
 
   # The tuple is the last one that gets the list, but not the last one that looks
   # at it.
+  fn with_two(first :: i64) -> [i64] {
+    List.push([first], 2)
+  }
+
   fn name_of_a_new_list(first :: i64) -> i64 {
-    case List.push([first], 2) {
+    case with_two(first) {
       [] -> 0
       items -> {
         pair = {items, first}
