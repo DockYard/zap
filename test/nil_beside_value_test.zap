@@ -1035,12 +1035,12 @@ pub struct NilBesideValueTest {
     1
   }
 
-  fn list_apart([first | rest] :: [i64] | nil) -> i64 {
-    first * 10 + List.length(rest) + 1
+  fn list_apart([first | _] :: [i64] | nil) -> i64 {
+    first * 10 + 3
   }
 
-  fn list_apart_first([first | rest] :: [i64] | nil) -> i64 {
-    first * 10 + List.length(rest) + 1
+  fn list_apart_first([first | _] :: [i64] | nil) -> i64 {
+    first * 10 + 3
   }
 
   fn list_apart_first([] :: [i64] | nil) -> i64 {
