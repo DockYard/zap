@@ -318,6 +318,41 @@ pub struct NilBesideValueTest {
       assert(number_behind_nil(number(0)) == -1)
       assert(number_behind_nil(number(2)) == 2)
     }
+
+    test("in each of two parameters") {
+      assert(two_lists(nil, empty_or_nil(0)) == 0)
+      assert(two_lists(empty_or_nil(0), empty_or_nil(2)) == 10)
+      assert(two_lists(nil, [1, 2]) == 12)
+      assert(two_lists([1], empty_or_nil(0)) == 110)
+      assert(two_lists(empty_or_nil(2), empty_or_nil(2)) == 1000)
+      assert(two_lists([1], [1, 2]) == 1012)
+    }
+
+    test("in each of two parameters whose types have no nil in them") {
+      assert(two_crates(crate_or_nil(0), crate_or_nil(0)) == 0)
+      assert(two_crates(crate_or_nil(0), crate_or_nil(2)) == 11)
+      assert(two_crates(crate_or_nil(2), crate_or_nil(0)) == 101)
+      assert(two_crates(crate_or_nil(2), crate_or_nil(3)) == 1011)
+    }
+  }
+
+  describe("a head for nil comes behind one") {
+    test("for a value that is there") {
+      assert(crates_or_nil(crate_or_nil(0), crate_or_nil(0)) == 0)
+      assert(crates_or_nil(crate_or_nil(0), crate_or_nil(2)) == 11)
+      assert(crates_or_nil(crate_or_nil(2), crate_or_nil(0)) == 101)
+      assert(crates_or_nil(crate_or_nil(2), crate_or_nil(3)) == 1011)
+    }
+  }
+
+  describe("a head for a value stands between one for nil and one for both") {
+    test("and has a guard") {
+      assert(long_first(nil) == 0)
+      assert(long_first([1, 2]) == 1)
+      assert(long_first([5]) == 4)
+      assert(long_first(none()) == 3)
+      assert(long_first(empty_or_nil(0)) == 0)
+    }
   }
 
   describe("a parameter that may be nil takes") {
@@ -768,6 +803,69 @@ pub struct NilBesideValueTest {
 
   fn crate_or_nil(seed :: i64) -> NilBesideValueTest.Crate | nil {
     if seed > 1 { crate_by_if(seed) } else { nil }
+  }
+
+  fn two_lists(nil, nil) -> i64 {
+    0
+  }
+
+  fn two_lists(nil, right :: [i64] | nil) -> i64 {
+    10 + size(right)
+  }
+
+  fn two_lists(left :: [i64] | nil, nil) -> i64 {
+    100 + size(left) * 10
+  }
+
+  fn two_lists(left :: [i64] | nil, right :: [i64] | nil) -> i64 {
+    1000 + size(left) * 10 + size(right)
+  }
+
+  fn two_crates(nil, nil) -> i64 {
+    0
+  }
+
+  fn two_crates(nil, right :: NilBesideValueTest.Crate) -> i64 {
+    10 + right.count
+  }
+
+  fn two_crates(left :: NilBesideValueTest.Crate, nil) -> i64 {
+    100 + left.count
+  }
+
+  fn two_crates(left :: NilBesideValueTest.Crate, right :: NilBesideValueTest.Crate) -> i64 {
+    1000 + left.count * 10 + right.count
+  }
+
+  fn crates_or_nil(left :: NilBesideValueTest.Crate, right :: NilBesideValueTest.Crate) -> i64 {
+    1000 + left.count * 10 + right.count
+  }
+
+  fn crates_or_nil(left :: NilBesideValueTest.Crate, nil) -> i64 {
+    100 + left.count
+  }
+
+  fn crates_or_nil(nil, right :: NilBesideValueTest.Crate) -> i64 {
+    10 + right.count
+  }
+
+  fn crates_or_nil(nil, nil) -> i64 {
+    0
+  }
+
+  fn long_first(nil) -> i64 {
+    0
+  }
+
+  fn long_first(items :: [i64]) -> i64 if List.length(items) > 1 {
+    1
+  }
+
+  fn long_first(items :: [i64] | nil) -> i64 {
+    case items {
+      nil -> 2
+      there -> 3 + List.length(there)
+    }
   }
 
   fn text_behind_nil(nil) -> i64 {

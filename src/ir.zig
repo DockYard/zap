@@ -30102,6 +30102,27 @@ test "a nil clause beside one binding payload clause dispatches on the optional"
     try std.testing.expect(!facts.can_fail);
 }
 
+test "a clause behind one for nil that takes nil as well is not left out for nil" {
+    const facts = try groupDispatchFactsForTest(
+        \\pub struct Test {
+        \\  fn f(nil, 5 :: i64) -> i64 { 0 }
+        \\  fn f(_value :: i64 | nil, _count :: i64) -> i64 { 1 }
+        \\}
+    , "f");
+    try std.testing.expectEqual(@as(GroupDispatch, .decision_tree), facts.dispatch);
+}
+
+test "a value or nil in a second parameter can miss the clauses that take a value there" {
+    inline for (.{ .{ "i64", true }, .{ "i64 | nil", false } }) |case| {
+        const facts = try groupDispatchFactsForTest("pub struct Test {\n" ++
+            "  fn f(nil, nil) -> i64 { 0 }\n" ++
+            "  fn f(nil, right :: i64 | nil) -> i64 { 1 }\n" ++
+            "  fn f(left :: i64, _right :: " ++ case[0] ++ ") -> i64 { left }\n}\n", "f");
+        try std.testing.expectEqual(GroupDispatch{ .optional_variant = 0 }, facts.dispatch);
+        try std.testing.expectEqual(case[1], facts.can_fail);
+    }
+}
+
 test "clauses told apart only by parameter type are one entrypoint per clause" {
     const facts = try groupDispatchFactsForTest(
         \\pub struct Alpha { value :: i64 }
