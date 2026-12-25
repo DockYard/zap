@@ -246,8 +246,17 @@ pub struct NilBesideValueTest {
     }
 
     test("is a parameter that goes to a function") {
-      assert(parameter_goes_on(0) == 1112)
+      assert(parameter_goes_on(0) == 11112)
       assert(parameter_goes_on(3) == 2)
+    }
+
+    test("is never nil behind the check for it") {
+      assert(is_there(fn(number :: i64) -> i64 { number }))
+      reject(is_there(nil))
+    }
+
+    test("is never there") {
+      assert(judged(nil) == 1)
     }
 
     test("stands in a field and in a list") {
@@ -286,6 +295,27 @@ pub struct NilBesideValueTest {
       told = fn(maybe :: [i64] | nil) -> i64 { size(maybe) }
       assert(told(none()) == 0)
       assert(told(nil) == -1)
+    }
+  }
+
+  # The type of the second head has nil in it as well.
+  describe("a head for nil comes in front of one") {
+    test("for a list") {
+      assert(list_behind_nil(empty_or_nil(0)) == -1)
+      assert(list_behind_nil(empty_or_nil(2)) == 0)
+      assert(list_behind_nil([1, 2]) == 2)
+    }
+
+    test("for a struct with a list") {
+      assert(crate_behind_nil(crate_or_nil(0)) == -1)
+      assert(crate_behind_nil(crate_or_nil(2)) == 1)
+    }
+
+    test("for a string and for a number") {
+      assert(text_behind_nil(text(0)) == -1)
+      assert(text_behind_nil(text(2)) == 4)
+      assert(number_behind_nil(number(0)) == -1)
+      assert(number_behind_nil(number(2)) == 2)
     }
   }
 
@@ -421,6 +451,29 @@ pub struct NilBesideValueTest {
     work == nil
   }
 
+  fn is_there(work :: (fn(i64) -> i64) | nil) -> Bool {
+    case work {
+      nil -> false
+      there -> there != nil
+    }
+  }
+
+  fn missing_by_head(nil) -> Bool {
+    true
+  }
+
+  fn missing_by_head(_work :: (fn(i64) -> i64) | nil) -> Bool {
+    false
+  }
+
+  # No function of this type is in a box anywhere.
+  fn judged(judge :: (fn(String, i64) -> Bool) | nil) -> i64 {
+    case judge {
+      nil -> 1
+      there -> if there("a", 2) { 2 } else { 3 }
+    }
+  }
+
   fn missing_in_a_loop(work :: (fn(i64) -> i64) | nil, times :: i64) -> Bool {
     if times == 0 {
       is_missing(work)
@@ -429,7 +482,7 @@ pub struct NilBesideValueTest {
     }
   }
 
-  # 1000, 100 and 10 for each way on which there is no function.
+  # A 1 for each way on which there is no function.
   fn missing_ways(seed :: i64, change :: fn(i64) -> i64) -> i64 {
     work = if seed > 0 { change } else { nil }
     pair = {work, seed}
@@ -437,7 +490,9 @@ pub struct NilBesideValueTest {
     by_name = if is_missing(work) { 1000 } else { 0 }
     at_once = if is_missing(if seed > 0 { change } else { nil }) { 100 } else { 0 }
     behind_a_loop = if missing_in_a_loop(again, 3) { 10 } else { 0 }
-    by_name + at_once + behind_a_loop
+    by_head = if missing_by_head(work) { 10000 } else { 0 }
+    by_arm = if is_there(work) { 0 } else { seed }
+    by_name + at_once + behind_a_loop + by_head + by_arm
   }
 
   # The closure captured a list, which nobody gives back twice.
@@ -681,6 +736,49 @@ pub struct NilBesideValueTest {
 
   fn number(seed :: i64) -> i64 | nil {
     if seed > 1 { seed } else { nil }
+  }
+
+  fn list_behind_nil(nil) -> i64 {
+    -1
+  }
+
+  fn list_behind_nil(items :: [i64] | nil) -> i64 {
+    size(items)
+  }
+
+  fn crate_behind_nil(nil) -> i64 {
+    -1
+  }
+
+  fn crate_behind_nil(crate :: NilBesideValueTest.Crate | nil) -> i64 {
+    crate_count(crate)
+  }
+
+  fn crate_count(maybe :: NilBesideValueTest.Crate | nil) -> i64 {
+    case maybe {
+      nil -> -2
+      crate -> crate.count
+    }
+  }
+
+  fn crate_or_nil(seed :: i64) -> NilBesideValueTest.Crate | nil {
+    if seed > 1 { crate_by_if(seed) } else { nil }
+  }
+
+  fn text_behind_nil(nil) -> i64 {
+    -1
+  }
+
+  fn text_behind_nil(words :: String | nil) -> i64 {
+    String.length(text_or(words, ""))
+  }
+
+  fn number_behind_nil(nil) -> i64 {
+    -1
+  }
+
+  fn number_behind_nil(count :: i64 | nil) -> i64 {
+    number_or(count, 7)
   }
 
   fn none() -> [i64] {
