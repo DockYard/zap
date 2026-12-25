@@ -90,6 +90,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.cache/zap/zig-lib` and `~/.cache/zap/embedded-zig-lib`, about 290 MB
   each. zap does not delete those, because an older zap may still compile from
   them. Delete them by hand once no such zap is left.
+- A program built with ReleaseSafe looks at the reference count before a list or
+  map changes in place because the compiler said that nothing else refers to it.
+  If something does, the program stops and reports a compiler bug, instead of
+  going on with a changed value. ReleaseFast and ReleaseSmall do not look. (#543)
 
 ### Fixed
 
@@ -100,5 +104,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arguments like any other function. A list that was passed to it could be
   released twice, a `unique` parameter did not compile, and neither did a call of
   the function to itself. (#619, #127)
+- In the release modes a list or map stays as it is when a copy of it changes.
+  When a function had returned, stored or captured a list, a later `List.set` on
+  the original could change that one too, and the same with maps. (#543)
+- In the release modes a call does all that the called function does when that
+  function calls the runtime to change a list or map. In
+  `:zig.List.set(values, index, value + 1)` the `+ 1` could be lost. (#571)
 
 [Unreleased]: https://github.com/DockYard/zap/commits/main
