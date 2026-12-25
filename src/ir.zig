@@ -365,6 +365,30 @@ pub const Program = struct {
     functions: []const Function,
     type_defs: []const TypeDef,
     entry: ?FunctionId,
+    /// The rest of the program, if `functions` are only those that a build
+    /// finishes again: each function as the build before has finished it. The
+    /// passes change nothing here, and what they do with a call has to fit the
+    /// conventions that the code of its function was made with.
+    finished: []const Function = &.{},
+
+    /// Every function that a call can reach.
+    pub fn callees(self: *const Program) CalleeIterator {
+        return .{ .program = self };
+    }
+
+    pub const CalleeIterator = struct {
+        program: *const Program,
+        next_index: usize = 0,
+
+        pub fn next(self: *CalleeIterator) ?*const Function {
+            const index = self.next_index;
+            const functions = self.program.functions;
+            const finished = self.program.finished;
+            if (index == functions.len + finished.len) return null;
+            self.next_index += 1;
+            return if (index < functions.len) &functions[index] else &finished[index - functions.len];
+        }
+    };
 };
 
 const CloneError = std.mem.Allocator.Error || error{
@@ -378,6 +402,10 @@ pub fn cloneProgram(allocator: std.mem.Allocator, program: Program) CloneError!P
         functions[index] = try cloneFunction(allocator, function);
     }
 
+    const finished = try allocator.alloc(Function, program.finished.len);
+    errdefer allocator.free(finished);
+    for (finished, program.finished) |*clone, function| clone.* = try cloneFunction(allocator, function);
+
     const type_defs = try allocator.alloc(TypeDef, program.type_defs.len);
     errdefer allocator.free(type_defs);
     for (program.type_defs, 0..) |type_def, index| {
@@ -388,6 +416,7 @@ pub fn cloneProgram(allocator: std.mem.Allocator, program: Program) CloneError!P
         .functions = functions,
         .type_defs = type_defs,
         .entry = program.entry,
+        .finished = finished,
     };
 }
 
@@ -4726,7 +4755,8 @@ pub fn collectValueEscapingFunctions(
     // reaches every nested sub-stream (including `union_switch`
     // catch-all bodies and try/optional-dispatch bodies), so an escape
     // buried in a catch-all arm is not missed.
-    for (program.functions) |*function| {
+    var functions = program.callees();
+    while (functions.next()) |function| {
         for (function.body) |block| {
             try collectEscapingInStream(allocator, program, block.instructions, .values_and_dispatch, &result);
         }

@@ -120,6 +120,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the release modes a call does all that the called function does when that
   function calls the runtime to change a list or map. In
   `:zig.List.set(values, index, value + 1)` the `+ 1` could be lost. (#571)
+- A program that was built again after an edit does not free a list twice. The
+  build daemon compiles only some functions again, and these did not know which
+  lists the others take over: they went on using such a list and released it as
+  well. (#242)
 - Types that differ only in the elements of a list or a map, in how their parts
   are joined, in `usize` and `u64`, or in the tag of a tuple could count as one
   type. A struct that called a generic function for two of them did not compile

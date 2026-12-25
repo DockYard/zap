@@ -570,7 +570,8 @@ fn lookupConventionByName(
     // ambiguous identifiers.
     var by_name_match: ?[]const ir.ParamConvention = null;
     var by_local_name_match: ?[]const ir.ParamConvention = null;
-    for (program.functions) |func| {
+    var callees = program.callees();
+    while (callees.next()) |func| {
         if (std.mem.eql(u8, func.name, name)) {
             // Last-wins: keep overwriting so the final iteration's
             // registration wins.
@@ -591,7 +592,8 @@ fn lookupConventionById(
     program: *const ir.Program,
     function_id: ir.FunctionId,
 ) ?[]const ir.ParamConvention {
-    for (program.functions) |func| {
+    var callees = program.callees();
+    while (callees.next()) |func| {
         if (func.id == function_id) return func.param_conventions;
     }
     return null;

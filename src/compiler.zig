@@ -7564,6 +7564,9 @@ fn compileStructByStructIncrementalFinal(
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, changed_declaration_structs, &affected_functions);
         try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
     }
+    if (try addFunctionsUsedInAnotherWay(alloc, pre_final.program, cached_program, policy, &affected_functions)) {
+        try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
+    }
     incrementalTrace(
         "function-selection mode={s} invalidated_structs={d} changed_declaration_structs={d} changed_roots={d} affected_functions={d}",
         .{
@@ -7646,7 +7649,7 @@ fn compileStructByStructIncrementalFinal(
         return result;
     }
 
-    const component_program = try buildAffectedPreFinalProgram(alloc, pre_final.program, &affected_functions);
+    const component_program = try buildAffectedPreFinalProgram(alloc, pre_final.program, cached_program, &affected_functions);
     const component_result = try finishMergedIr(
         alloc,
         ctx,
@@ -8174,15 +8177,59 @@ fn expandAffectedFunctions(
     }
 }
 
+/// Adds the functions whose code in `cached_final` does not fit any more how
+/// `program` uses them, although nobody has edited them. Tells whether there
+/// are any.
+fn addFunctionsUsedInAnotherWay(
+    alloc: std.mem.Allocator,
+    program: ir.Program,
+    cached_final: ir.Program,
+    policy: FrontendPassPolicy,
+    affected_functions: *std.AutoHashMap(ir.FunctionId, void),
+) CompileError!bool {
+    var taken_as_values = try ir.collectValueEscapingFunctions(alloc, &program);
+    defer taken_as_values.deinit(alloc);
+    var found = false;
+    for (program.functions) |function| {
+        if (affected_functions.contains(function.id)) continue;
+        const cached = functionById(cached_final, function.id) orelse continue;
+        const fits = fits: {
+            // What a local function captured are parameters only as long as
+            // nothing takes it as a value (`ir.passCapturesAsParameters`).
+            if (cached.captures.len != function.captures.len or cached.param_conventions.len != function.param_conventions.len) break :fits false;
+            // It took a parameter over because all callers gave their value
+            // away, but who calls a value can only lend. The release modes have
+            // an edge for this (`cachedCodeReliesOnCallers`), and there a
+            // function can lose its last closure after `program`.
+            if (policy.run_contification or !taken_as_values.contains(function.id)) break :fits true;
+            for (function.param_conventions, cached.param_conventions) |convention, finished_convention| {
+                if (finished_convention == .owned and convention != .owned) break :fits false;
+            }
+            break :fits true;
+        };
+        if (fits) continue;
+        try affected_functions.put(function.id, {});
+        found = true;
+    }
+    return found;
+}
+
+/// The part of `program` that has to be finished again, and the rest as it is
+/// in `cached_final`, which has the same functions in the same order.
 fn buildAffectedPreFinalProgram(
     alloc: std.mem.Allocator,
     program: ir.Program,
+    cached_final: ir.Program,
     affected_functions: *const std.AutoHashMap(ir.FunctionId, void),
 ) CompileError!ir.Program {
     var functions: std.ArrayListUnmanaged(ir.Function) = .empty;
-    for (program.functions) |function| {
+    var finished: std.ArrayListUnmanaged(ir.Function) = .empty;
+    for (program.functions, cached_final.functions) |function, cached| {
         if (affected_functions.contains(function.id)) {
             try functions.append(alloc, function);
+        } else {
+            std.debug.assert(cached.id == function.id);
+            try finished.append(alloc, cached);
         }
     }
     const entry = if (program.entry) |entry_id|
@@ -8193,6 +8240,7 @@ fn buildAffectedPreFinalProgram(
         .functions = try functions.toOwnedSlice(alloc),
         .type_defs = program.type_defs,
         .entry = entry,
+        .finished = try finished.toOwnedSlice(alloc),
     };
 }
 

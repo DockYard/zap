@@ -335,7 +335,8 @@ fn specializeRecursiveOwnershipVariants(
 
     // Compute a fresh FunctionId base = max existing id + 1.
     var next_id: ir.FunctionId = 0;
-    for (program.functions) |function| {
+    var existing_functions = program.callees();
+    while (existing_functions.next()) |function| {
         if (function.id >= next_id) next_id = function.id + 1;
     }
 
@@ -775,7 +776,8 @@ fn runConventionInferenceFixpoint(
     // resolve back to the function's parameter conventions slot.
     var name_to_id: std.StringHashMapUnmanaged(ir.FunctionId) = .empty;
     defer name_to_id.deinit(allocator);
-    for (program.functions) |func| {
+    var callees = program.callees();
+    while (callees.next()) |func| {
         // Both `function.name` and `function.local_name` may appear in
         // call sites depending on whether the call resolves the named
         // function or its struct-qualified form. Index both shapes so
@@ -4206,7 +4208,8 @@ fn streamHasOwnedZapCalleeConsumingAlias(
     const targetSlotIsOwned = struct {
         fn check(prog: ?*const ir.Program, target_id: ir.FunctionId, slot_idx: usize) bool {
             const p = prog orelse return false;
-            for (p.functions) |*f| {
+            var callees = p.callees();
+            while (callees.next()) |f| {
                 if (f.id == target_id) {
                     if (slot_idx >= f.param_conventions.len) return false;
                     return f.param_conventions[slot_idx] == .owned;

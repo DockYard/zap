@@ -3324,12 +3324,14 @@ fn lookupCalleeConventions(
     callee_name: ?[]const u8,
 ) ?[]const ir.ParamConvention {
     if (callee_id) |id| {
-        for (program.functions) |func| {
+        var callees = program.callees();
+        while (callees.next()) |func| {
             if (func.id == id) return func.param_conventions;
         }
     }
     if (callee_name) |name| {
-        for (program.functions) |func| {
+        var callees = program.callees();
+        while (callees.next()) |func| {
             if (std.mem.eql(u8, func.name, name)) return func.param_conventions;
             if (func.local_name.len != 0 and std.mem.eql(u8, func.local_name, name)) {
                 return func.param_conventions;

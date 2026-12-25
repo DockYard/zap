@@ -2755,7 +2755,8 @@ const ConventionIndex = struct {
             .by_id = .empty,
             .allocator = allocator,
         };
-        for (program.functions) |func| {
+        var callees = program.callees();
+        while (callees.next()) |func| {
             try idx.by_name.put(allocator, func.name, func.param_conventions);
             // The local_name index is best-effort: collisions favour
             // the first registration. Fall back to `by_id` lookups
