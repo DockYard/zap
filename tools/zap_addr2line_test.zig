@@ -435,9 +435,9 @@ test "a crash trace and zap addr2line name the struct that declares a generic fu
     try expectResolves(result, &.{ "Mapper.refuse_first/2", "specialization.zap:" });
 }
 
-/// Each error leaks: nothing releases what an unused error keeps as its cause
-/// (`script_fixtures/phase_4c_deliberate_leak.zap`).
-const leaked_types_source =
+/// The program ends while `main` still holds each error, so nothing has released
+/// what they keep as their cause.
+const held_types_source =
     \\pub error Net_Inner {}
     \\
     \\pub error Net.Inner {}
@@ -453,6 +453,8 @@ const leaked_types_source =
     \\  second = %Outer{cause: Option.Some(%Net.Inner{})}
     \\  third = %Outer{cause: Option.Some(%Net.Error_Case{})}
     \\  fourth = %Outer{cause: Option.Some(%Disk.Error_Case{})}
+    \\  if System.arg_count() == 0 { :zig.Kernel.halt("main holds four errors") }
+    \\  IO.puts(first.message <> second.message <> third.message <> fourth.message)
     \\  0
     \\}
     \\
@@ -493,8 +495,8 @@ test "a leak report and a receive fault name a type as the source does" {
     };
     const cases = [_]Case{
         .{
-            .file_name = "leaked_types.zap",
-            .source = leaked_types_source,
+            .file_name = "held_types.zap",
+            .source = held_types_source,
             .flags = &.{ "-Dmemory=Memory.Tracking", "-Druntime-concurrency=off" },
             .report = &.{ "1 x `%Net_Inner{}`", "1 x `%Net.Inner{}`", "1 x `%Net.Error_Case{}`", "1 x `%Disk.Error_Case{}`" },
         },

@@ -7329,7 +7329,7 @@ fn peakMemory(binary: []const u8, arguments: [2][]const u8) !usize {
         .argv = &.{ binary, arguments[0], arguments[1] },
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .inherit,
+        .stderr = .ignore,
         .request_resource_usage_statistics = true,
     });
     const term = try child.wait(getTestIo());
