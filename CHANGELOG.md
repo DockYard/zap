@@ -198,6 +198,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the result of a function, in a field or its default, in a tuple or a list, and
   where there may be nil. So does a name for an empty list or map, `words = %{}`,
   in the first place that wants the value. (#674)
+- An empty list or map that nothing tells a type can be an argument of a generic
+  function: `List.push(empty, 7)` after `empty = []`, or `List.last([[]])`. (#674)
 - A number literal takes the type that is wanted on each way through an `if`, a
   `case` or a `try`, whatever the other ways give, and in `[1 | rest]`, and where a
   `u8 | nil` is wanted. (#608, #115)
