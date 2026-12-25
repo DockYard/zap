@@ -949,6 +949,18 @@ pub fn typeFromParts(
             const element_type = try context.typeOfPart(element);
             if (try context.isResolvedType(element_type)) return try store.addType(.{ .list = .{ .element = element_type } });
         },
+        .list_cons => |cons| {
+            const element_type = try context.typeOfPart(cons.head);
+            if (try context.isResolvedType(element_type)) return try store.addType(.{ .list = .{ .element = element_type } });
+            const tail_type = try context.typeOfPart(cons.tail);
+            if (try context.isResolvedType(tail_type)) return tail_type;
+        },
+        .map_init => |entries| for (entries) |entry| {
+            const key_type = try context.typeOfPart(entry.key);
+            const value_type = try context.typeOfPart(entry.value);
+            if (!try context.isResolvedType(key_type) or !try context.isResolvedType(value_type)) continue;
+            return try store.addType(.{ .map = .{ .key = key_type, .value = value_type } });
+        },
         else => {},
     }
     return null;
@@ -8628,15 +8640,16 @@ pub const HirBuilder = struct {
                 // which breaks `[String | rest]` (and any other non-i64
                 // element) emitted by the for-comp desugarer.
                 const cons_type_id: types_mod.TypeId = blk: {
-                    if (head_expr.type_id != types_mod.TypeStore.UNKNOWN) {
+                    const head_type = try self.typeSoFar(head_expr);
+                    if (head_type != types_mod.TypeStore.UNKNOWN) {
                         const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-                        break :blk try store_ptr.addType(.{ .list = .{ .element = head_expr.type_id } });
+                        break :blk try store_ptr.addType(.{ .list = .{ .element = head_type } });
                     }
-                    if (tail_expr.type_id != types_mod.TypeStore.UNKNOWN) {
-                        const tail_typ = self.type_store.getType(tail_expr.type_id);
-                        if (tail_typ == .list) break :blk tail_expr.type_id;
-                    }
-                    break :blk types_mod.TypeStore.UNKNOWN;
+                    const tail_type = try self.typeSoFar(tail_expr);
+                    if (self.type_store.getType(tail_type) == .list) break :blk tail_type;
+                    if (head_expr.type_id == types_mod.TypeStore.UNKNOWN) break :blk types_mod.TypeStore.UNKNOWN;
+                    const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
+                    break :blk try store_ptr.addType(.{ .list = .{ .element = head_expr.type_id } });
                 };
                 return try self.create(Expr, .{
                     .kind = .{ .list_cons = .{
@@ -8680,32 +8693,31 @@ pub const HirBuilder = struct {
                 // construction sites. Tuple values are unified component-wise.
                 const map_type_id = if (built_entries.len > 0) blk: {
                     const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-                    var key_type = built_entries[0].key.type_id;
-                    var val_type = built_entries[0].value.type_id;
+                    var key_type = types_mod.TypeStore.UNKNOWN;
+                    var val_type = types_mod.TypeStore.UNKNOWN;
                     var collection_budget = HirCollectionTypeBudget{};
-                    for (built_entries[1..]) |entry| {
-                        if (entry.key.type_id != types_mod.TypeStore.UNKNOWN) {
-                            key_type = unifyForCollection(store_ptr, key_type, entry.key.type_id, &collection_budget) catch |err| {
-                                try self.reportCollectionTypeError(err, m.meta.span);
-                                return err;
-                            };
-                        }
-                        if (entry.value.type_id != types_mod.TypeStore.UNKNOWN) {
-                            val_type = unifyForCollection(store_ptr, val_type, entry.value.type_id, &collection_budget) catch |err| {
-                                try self.reportCollectionTypeError(err, m.meta.span);
-                                return err;
-                            };
-                        }
+                    for (built_entries) |entry| {
+                        key_type = unifyForCollection(store_ptr, key_type, try self.typeSoFar(entry.key), &collection_budget) catch |err| {
+                            try self.reportCollectionTypeError(err, m.meta.span);
+                            return err;
+                        };
+                        val_type = unifyForCollection(store_ptr, val_type, try self.typeSoFar(entry.value), &collection_budget) catch |err| {
+                            try self.reportCollectionTypeError(err, m.meta.span);
+                            return err;
+                        };
                     }
+                    // Where no entry has its type yet, the first one stands for all.
+                    if (key_type == types_mod.TypeStore.UNKNOWN) key_type = built_entries[0].key.type_id;
+                    if (val_type == types_mod.TypeStore.UNKNOWN) val_type = built_entries[0].value.type_id;
                     if (key_type != types_mod.TypeStore.UNKNOWN and val_type != types_mod.TypeStore.UNKNOWN) {
                         for (built_entries) |entry| {
-                            if (entry.key.type_id != types_mod.TypeStore.UNKNOWN) {
+                            if (try self.typeSoFar(entry.key) != types_mod.TypeStore.UNKNOWN) {
                                 propagateUnifiedTypeToElement(store_ptr, @constCast(entry.key), key_type, &collection_budget) catch |err| {
                                     try self.reportCollectionTypeError(err, m.meta.span);
                                     return err;
                                 };
                             }
-                            if (entry.value.type_id != types_mod.TypeStore.UNKNOWN) {
+                            if (try self.typeSoFar(entry.value) != types_mod.TypeStore.UNKNOWN) {
                                 propagateUnifiedTypeToElement(store_ptr, @constCast(entry.value), val_type, &collection_budget) catch |err| {
                                     try self.reportCollectionTypeError(err, m.meta.span);
                                     return err;
@@ -11910,9 +11922,16 @@ pub const HirBuilder = struct {
         // First pass: pick a starting concrete type.
         var element_type: types_mod.TypeId = types_mod.TypeStore.UNKNOWN;
         for (built_elems) |elem| {
-            if (elem.type_id != types_mod.TypeStore.UNKNOWN) {
-                element_type = elem.type_id;
-                break;
+            element_type = try self.typeSoFar(elem);
+            if (element_type != types_mod.TypeStore.UNKNOWN) break;
+        }
+
+        // When no element has its type yet, the first one that will get one
+        // stands for all. It is a list in any case.
+        if (element_type == types_mod.TypeStore.UNKNOWN) {
+            for (built_elems) |elem| {
+                if (elem.type_id == types_mod.TypeStore.UNKNOWN) continue;
+                return try store_ptr.addType(.{ .list = .{ .element = elem.type_id } });
             }
         }
 
@@ -11931,8 +11950,7 @@ pub const HirBuilder = struct {
         // Second pass: unify the chosen type with every other element.
         var collection_budget = HirCollectionTypeBudget{};
         for (built_elems) |elem| {
-            if (elem.type_id == types_mod.TypeStore.UNKNOWN) continue;
-            element_type = unifyForCollection(store_ptr, element_type, elem.type_id, &collection_budget) catch |err| {
+            element_type = unifyForCollection(store_ptr, element_type, try self.typeSoFar(elem), &collection_budget) catch |err| {
                 try self.reportCollectionTypeError(err, diagnostic_span);
                 return err;
             };
@@ -11944,7 +11962,7 @@ pub const HirBuilder = struct {
         // `[{Atom, Term}]` — each tuple element_type must reflect the
         // promoted `Term` slot so `tuple_init` knows to emit `Term.from`).
         for (built_elems) |elem| {
-            if (elem.type_id == types_mod.TypeStore.UNKNOWN) continue;
+            if (try self.typeSoFar(elem) == types_mod.TypeStore.UNKNOWN) continue;
             propagateUnifiedTypeToElement(store_ptr, @constCast(elem), element_type, &collection_budget) catch |err| {
                 try self.reportCollectionTypeError(err, diagnostic_span);
                 return err;
@@ -11952,6 +11970,25 @@ pub const HirBuilder = struct {
         }
 
         return try store_ptr.addType(.{ .list = .{ .element = element_type } });
+    }
+
+    /// The type of `expr` as far as it is known when a function is built. The
+    /// result of a generic call has a type variable of the called function until
+    /// that is made for its arguments, which says nothing: `typeFromParts` finds
+    /// the type then. The variables of the function that is being built are types
+    /// like others in it.
+    fn typeSoFar(self: *const HirBuilder, expr: *const Expr) types_mod.TypeGraphError!types_mod.TypeId {
+        if (!try self.type_store.containsTypeVars(expr.type_id)) return expr.type_id;
+        var own = types_mod.SubstitutionMap.init(self.allocator);
+        defer own.deinit();
+        var variables = self.hir_type_var_scope.valueIterator();
+        while (variables.next()) |variable| {
+            const variable_type = self.type_store.getType(variable.*);
+            if (variable_type == .type_var) try own.bind(variable_type.type_var, types_mod.TypeStore.NIL);
+        }
+        const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
+        const without_own = try own.applyToType(store_ptr, expr.type_id);
+        return if (try self.type_store.containsTypeVars(without_own)) types_mod.TypeStore.UNKNOWN else expr.type_id;
     }
 
     fn patchEmptyContainerTypes(self: *const HirBuilder, block: *const Block, expected_type: types_mod.TypeId) types_mod.TypeGraphError!void {
