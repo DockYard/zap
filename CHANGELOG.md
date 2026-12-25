@@ -101,6 +101,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   going on with a changed value. ReleaseFast and ReleaseSmall do not look. (#543)
 - Some programs that compiled by mistake are errors now. In most of them a value
   had no type, or the wrong one, and nobody was told:
+  - A way through a branch that raises says nothing about the others. If it came
+    first, the value of the branch passed for every type. A `found` that gets a `7`
+    behind such a way is an `i64` now, as with `found = 7`; write `(7 :: u8)` where a
+    `u8` is wanted. The result of a function that returns a `u8` does not fit where
+    an `i64` is wanted, with or without such a way. (#608)
   - What a macro gets is checked like other code, such as the body of a `test`.
     The guard of an arm, the type of a `rescue` arm and that of the variable of a
     `for` were dropped there. A test may now fail to compile, or fail, because
@@ -197,6 +202,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A protocol value stays what it was for everybody who has it. A method that
   uses its receiver up, as `Enumerable.next` does, changed it for all of them.
   (#659, #509)
+- An empty map takes its type from the place where it goes, as an empty list does:
+  as the result of a function, in a field or its default, in a tuple or a list, and
+  where there may be nil. So does a name for an empty list or map, `words = %{}`,
+  in the first place that wants the value. (#674)
+- A number literal takes the type that is wanted on each way through an `if`, a
+  `case` or a `try`, whatever the other ways give, and in `[1 | rest]`, and where a
+  `u8 | nil` is wanted. (#608, #115)
 - Nil stays nil beside a value. An `if` or a `case` that gives a list on one way
   and nil on another gave an empty list for nil, and an empty list that was
   passed to a parameter `[i64] | nil` arrived as nil. (#608, #115)

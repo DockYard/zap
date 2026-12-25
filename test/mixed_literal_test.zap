@@ -38,6 +38,22 @@ pub struct MixedLiteralTest.Couple(left, right) {
 }
 
 @doc = """
+  A struct whose fields say nothing about its type argument.
+  """
+
+pub struct MixedLiteralTest.Handle(message) {
+  raw :: i64
+
+  @doc = """
+    A handle for a number. Only the place of the call tells what it is a handle of.
+    """
+
+  pub fn of(raw :: i64) -> MixedLiteralTest.Handle(message) {
+    %MixedLiteralTest.Handle{raw: raw}
+  }
+}
+
+@doc = """
   A struct with a list.
   """
 
@@ -167,6 +183,15 @@ pub struct MixedLiteralTest {
 
     test("in a tuple in a list") {
       assert(pairs_of_a_closure(1) == 3)
+    }
+  }
+
+  describe("a generic struct has the type that its place gives it") {
+    test("in a function whose result alone has a type variable") {
+      numbered = (MixedLiteralTest.Handle.of(7) :: MixedLiteralTest.Handle(i64))
+      named = (MixedLiteralTest.Handle.of(8) :: MixedLiteralTest.Handle(String))
+      assert(numbered.raw == 7)
+      assert(named.raw == 8)
     }
   }
 

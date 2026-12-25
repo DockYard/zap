@@ -2547,7 +2547,7 @@ test "CLI script: main/1 uses a local protocol + impl in the same file" {
 
     var r = try runScriptInTmp(allocator, &tmp_dir, "proto.zap",
         \\pub protocol Describable {
-        \\  fn describe(value :: Self) -> String
+        \\  fn describe(value) -> String
         \\}
         \\
         \\pub struct Widget {
@@ -7340,7 +7340,7 @@ fn peakMemory(binary: []const u8, arguments: [2][]const u8) !usize {
         .argv = &.{ binary, arguments[0], arguments[1] },
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .inherit,
+        .stderr = .ignore,
         .request_resource_usage_statistics = true,
     });
     const term = try child.wait(getTestIo());
