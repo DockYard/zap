@@ -6212,6 +6212,9 @@ pub const IrBuilder = struct {
     /// instead of manufacturing multiple raw `param_get` owners for the same
     /// slot.
     current_param_locals: std.AutoHashMap(u32, LocalId),
+    /// The parameters whose value `lowerClausesSplitAtNil` has taken out, each with
+    /// its local that may be nil.
+    params_before_split: std.AutoHashMapUnmanaged(u32, LocalId) = .empty,
     /// Canonical `capture_get` local for each value captured by the function
     /// currently being lowered, by capture index (`emitCanonicalCaptureLocals`).
     current_capture_locals: std.ArrayListUnmanaged(LocalId) = .empty,
@@ -6499,6 +6502,7 @@ pub const IrBuilder = struct {
         self.borrowed_locals.deinit();
         self.term_tuple_locals.deinit();
         self.current_param_locals.deinit();
+        self.params_before_split.deinit(self.allocator);
         self.current_capture_locals.deinit(self.allocator);
         self.synthesized_type_defs.deinit(self.allocator);
         self.union_dispatches.deinit();
@@ -8836,6 +8840,7 @@ pub const IrBuilder = struct {
         const saved_current_param_hir_types = self.current_param_hir_types;
         const saved_current_param_unique_owners = self.current_param_unique_owners;
         const saved_current_param_locals = self.current_param_locals;
+        const saved_params_before_split = self.params_before_split;
         const saved_current_capture_locals = self.current_capture_locals;
         self.current_instrs = .empty;
         self.known_local_types = std.AutoHashMap(LocalId, ZigType).init(self.allocator);
@@ -8849,6 +8854,7 @@ pub const IrBuilder = struct {
         self.current_param_hir_types = .empty;
         self.current_param_unique_owners = .empty;
         self.current_param_locals = std.AutoHashMap(u32, LocalId).init(self.allocator);
+        self.params_before_split = .empty;
         self.current_capture_locals = .empty;
         defer {
             self.known_local_types.deinit();
@@ -8873,6 +8879,8 @@ pub const IrBuilder = struct {
             self.current_param_unique_owners = saved_current_param_unique_owners;
             self.current_param_locals.deinit();
             self.current_param_locals = saved_current_param_locals;
+            self.params_before_split.deinit(self.allocator);
+            self.params_before_split = saved_params_before_split;
             self.current_capture_locals.deinit(self.allocator);
             self.current_capture_locals = saved_current_capture_locals;
             // Restore the enclosing function's raise-effect context (see the
@@ -9008,10 +9016,13 @@ pub const IrBuilder = struct {
                 optional_payload_type = optional_candidate.payload_type;
                 optional_payload_type_id = optional_candidate.payload_type_id;
             } else if (try self.clauseParamTypesDiffer(group, i)) {
+                resolved_type_id = try self.commonClauseParamType(group, i);
+                const common_type: ZigType = if (resolved_type_id) |type_id| try typeIdToZigTypeWithStore(type_id, self.type_store) else .any;
                 deinitConstructedZigType(self.allocator, resolved_type);
-                resolved_type = .any;
-                resolved_type_id = null;
+                resolved_type = common_type;
             }
+            // Nil says nothing about what the other clauses take.
+            const known_type_id = resolved_type_id orelse if (param.type_id == types_mod.TypeStore.NIL) types_mod.TypeStore.UNKNOWN else param.type_id;
             const ir_param = Param{
                 .name = name,
                 .type_expr = resolved_type,
@@ -9021,7 +9032,7 @@ pub const IrBuilder = struct {
             };
             params.appendAssumeCapacity(ir_param);
             self.current_param_types.appendAssumeCapacity(resolved_type);
-            self.current_param_hir_types.appendAssumeCapacity(resolved_type_id orelse param.type_id);
+            self.current_param_hir_types.appendAssumeCapacity(known_type_id);
             self.current_param_unique_owners.appendAssumeCapacity(self.paramHasExplicitUniqueOwnershipUnit(.{
                 .name = name,
                 .type_expr = resolved_type,
@@ -10626,7 +10637,7 @@ pub const IrBuilder = struct {
                 },
             });
         } else {
-            try self.lowerClauseDecisionTree(group, group.clauses, null);
+            try self.lowerClauseDecisionTree(group, group.clauses, &.{});
         }
     }
 
@@ -10735,43 +10746,34 @@ pub const IrBuilder = struct {
 
         try self.current_param_locals.put(param_index, branch_local);
         defer _ = self.current_param_locals.remove(param_index);
-        try self.lowerClauseDecisionTree(group, branch_clauses, .{
-            .param_index = param_index,
-            .nil_literal_matches = parameter == .nil,
-        });
+        try self.lowerClauseDecisionTree(group, branch_clauses, if (parameter == .nil) &.{param_index} else &.{});
         return try frame.takeOwnedSliceAndRestore();
     }
-
-    /// The dispatch parameter a branch of a sum-parameter dispatch has
-    /// already narrowed: in the nil branch the `nil` literal pattern at its
-    /// column matches the branch's every value.
-    const NarrowedDispatchColumn = struct {
-        param_index: u32,
-        nil_literal_matches: bool,
-    };
 
     /// Lower the decision tree over `clauses` -- every parameter pattern and
     /// guard, first match in source order -- into `current_instrs`: each leaf
     /// binds its clause's patterns and returns its body; the fall-through
     /// ends in the clause no-match (`clauseNoMatchInstruction`). The tree's
     /// scrutinee for each column is the parameter's current local
-    /// (`parameterScrutineeMap`). Within a sum-dispatch branch, `narrowed`
-    /// names the column the branch already decided.
+    /// (`parameterScrutineeMap`). The parameters `nil_columns` are known to be
+    /// nil already, so the `nil` pattern there matches.
     fn lowerClauseDecisionTree(
         self: *IrBuilder,
         group: *const hir_mod.FunctionGroup,
         clauses: []const hir_mod.Clause,
-        narrowed: ?NarrowedDispatchColumn,
-    ) !void {
+        nil_columns: []const u32,
+    ) anyerror!void {
+        if (clauses.len == 0) return self.current_instrs.append(self.allocator, self.clauseNoMatchInstruction());
+        if (self.columnToSplitAtNil(clauses)) |param_index| {
+            return self.lowerClausesSplitAtNil(group, clauses, nil_columns, param_index);
+        }
         var pattern_rows: std.ArrayList(hir_mod.PatternRow) = .empty;
         for (clauses, 0..) |clause, clause_idx| {
             var pats: std.ArrayList(?*const hir_mod.MatchPattern) = .empty;
             for (clause.params, 0..) |param, param_index| {
-                const branch_matches_every_value = if (narrowed) |column|
-                    column.nil_literal_matches and column.param_index == param_index and isNilLiteralPattern(param.pattern)
-                else
-                    false;
-                try pats.append(self.allocator, if (branch_matches_every_value) null else param.pattern);
+                const matches_every_value = isNilLiteralPattern(param.pattern) and
+                    std.mem.indexOfScalar(u32, nil_columns, @intCast(param_index)) != null;
+                try pats.append(self.allocator, if (matches_every_value) null else param.pattern);
             }
             try pattern_rows.append(self.allocator, .{
                 .patterns = try pats.toOwnedSlice(self.allocator),
@@ -10804,6 +10806,58 @@ pub const IrBuilder = struct {
         defer scrutinee_map.deinit();
 
         try self.lowerDecisionTreeForDispatchWithSpan(decision, clauses, &scrutinee_map, patternMatrixSpanForFunctionGroup(group));
+    }
+
+    /// The first parameter that may be nil although one of `clauses` takes only a
+    /// value that is there.
+    fn columnToSplitAtNil(self: *const IrBuilder, clauses: []const hir_mod.Clause) ?u32 {
+        for (0..clauses[0].params.len) |param_index| {
+            const param_local = self.current_param_locals.get(@intCast(param_index)) orelse continue;
+            if (self.trueOptionalPayloadTypeIdForLocal(param_local) == null) continue;
+            for (clauses) |clause| if (self.takesOnlyAValue(clause.params[param_index])) return @intCast(param_index);
+        }
+        return null;
+    }
+
+    /// `lowerClauseDecisionTree` for a parameter that `columnToSplitAtNil` found: the
+    /// clauses that take nil first, for nil, and behind them the others, which get
+    /// the value taken out. A clause whose type has nil in it is among both.
+    fn lowerClausesSplitAtNil(
+        self: *IrBuilder,
+        group: *const hir_mod.FunctionGroup,
+        clauses: []const hir_mod.Clause,
+        nil_columns: []const u32,
+        param_index: u32,
+    ) anyerror!void {
+        var nil_clauses: std.ArrayListUnmanaged(hir_mod.Clause) = .empty;
+        defer nil_clauses.deinit(self.allocator);
+        var value_clauses: std.ArrayListUnmanaged(hir_mod.Clause) = .empty;
+        defer value_clauses.deinit(self.allocator);
+        for (clauses) |clause| {
+            const param = clause.params[param_index];
+            if (!self.takesOnlyAValue(param)) try nil_clauses.append(self.allocator, clause);
+            if (!isOptionalDispatchNilParam(param)) try value_clauses.append(self.allocator, clause);
+        }
+
+        const param_local = try self.parameterLocal(param_index);
+        const is_nil = try self.emitSubPatternCheck(param_local, .nil);
+        {
+            var frame = self.pushInstructionBuffer();
+            errdefer frame.discardAndRestore();
+            const columns = try std.mem.concat(self.allocator, u32, &.{ nil_columns, &.{param_index} });
+            defer self.allocator.free(columns);
+            try self.lowerClauseDecisionTree(group, nil_clauses.items, columns);
+            const nil_body = try frame.takeOwnedSliceAndRestore();
+            try self.current_instrs.append(self.allocator, .{ .guard_block = .{ .condition = is_nil, .body = nil_body } });
+        }
+
+        const value_local = (try self.takeOutOptionalPayload(param_local)).?;
+        if (self.owned_transfer_locals.contains(param_local)) try self.owned_transfer_locals.put(self.allocator, value_local, {});
+        try self.current_param_locals.put(param_index, value_local);
+        defer self.current_param_locals.putAssumeCapacity(param_index, param_local);
+        try self.params_before_split.put(self.allocator, param_index, param_local);
+        defer _ = self.params_before_split.remove(param_index);
+        try self.lowerClauseDecisionTree(group, value_clauses.items, nil_columns);
     }
 
     /// How `buildFunctionGroup` lowers the choice among `group`'s clauses.
@@ -10861,6 +10915,11 @@ pub const IrBuilder = struct {
             .optional_variant, .union_variant => |index| index,
             else => unreachable,
         };
+        for (0..group.arity) |other_index| {
+            if (other_index == param_index or !try self.clauseParamTypesDiffer(group, other_index)) continue;
+            // Nil may get to a clause that takes only a value there.
+            for (group.clauses) |clause| if (self.takesOnlyAValue(clause.params[other_index])) return true;
+        }
         for (group.clauses) |*clause| {
             const branch = try self.sumDispatchBranchOf(clause, dispatch);
             const branch_accepts_every_value = for (group.clauses) |*candidate| {
@@ -10889,6 +10948,29 @@ pub const IrBuilder = struct {
                 !std.mem.eql(u8, first_type.struct_ref, other_type.struct_ref)) return true;
         }
         return false;
+    }
+
+    /// One type for all values that the clauses of `group` take for parameter
+    /// `param_index`: `T | nil` where one head is nil and another one takes a `T`.
+    /// Null if there is none.
+    fn commonClauseParamType(self: *IrBuilder, group: *const hir_mod.FunctionGroup, param_index: usize) TypeWalkError!?types_mod.TypeId {
+        const store = @constCast(self.type_store orelse return null);
+        var common: types_mod.TypeId = types_mod.TypeStore.NEVER;
+        for (group.clauses) |clause| {
+            if (param_index >= clause.params.len) return null;
+            const param = clause.params[param_index];
+            const is_nil = isNilLiteralPattern(param.pattern) and store.optionalPayload(param.type_id) == null;
+            common = try store.commonType(common, if (is_nil) types_mod.TypeStore.NIL else param.type_id) orelse return null;
+        }
+        return common;
+    }
+
+    /// Whether the clause with the parameter `param` runs only for a value that is
+    /// there: the parameter is not nil, and its type has no nil in it.
+    fn takesOnlyAValue(self: *const IrBuilder, param: hir_mod.TypedParam) bool {
+        if (isOptionalDispatchNilParam(param)) return false;
+        if (param.type_id == types_mod.TypeStore.UNKNOWN or param.type_id == types_mod.TypeStore.ERROR) return false;
+        return self.trueOptionalPayloadTypeId(param.type_id) == null;
     }
 
     /// Check if multi-clause function can emit switch_return for integer literals.
@@ -11015,17 +11097,13 @@ pub const IrBuilder = struct {
         }
 
         if (!saw_nil) return null;
-        const declared_id = payload_type_id orelse return null;
-        // `f(nil)` and `f(t :: T | nil)`: what gets behind the first head is a `T`.
-        if (ts.optionalPayload(declared_id)) |payload_id| return .{
+        const payload_id = payload_type_id orelse return null;
+        // `f(nil)` and `f(t :: T | nil)`: the second clause takes nil as well.
+        if (ts.optionalPayload(payload_id) != null) return null;
+        return .{
             .payload_type = try typeIdToZigTypeWithStore(payload_id, ts),
             .payload_type_id = payload_id,
-            .optional_type_id = declared_id,
-        };
-        return .{
-            .payload_type = try typeIdToZigTypeWithStore(declared_id, ts),
-            .payload_type_id = declared_id,
-            .optional_type_id = findOptionalUnionTypeId(ts, declared_id),
+            .optional_type_id = findOptionalUnionTypeId(ts, payload_id),
         };
     }
 
@@ -15534,7 +15612,15 @@ pub const IrBuilder = struct {
                         if (source_scrutinee_id != parameter_index) return error.MalformedDecisionTree;
                         const canonical_local = self.current_param_locals.get(parameter_index) orelse
                             return error.MissingPatternBindingStorage;
-                        if (scrutinee_local != canonical_local) return error.MalformedDecisionTree;
+                        // Behind a check for nil a clause whose type has nil in it
+                        // still gets a value of that type.
+                        const named_local = if (self.takesOnlyAValue(clauses[storage.owner_index].params[parameter_index]))
+                            scrutinee_local
+                        else
+                            self.params_before_split.get(parameter_index) orelse scrutinee_local;
+                        try self.current_param_locals.put(parameter_index, named_local);
+                        defer self.current_param_locals.putAssumeCapacity(parameter_index, canonical_local);
+                        return self.lowerDecisionTreeForDispatch(bind_node.next, clauses, scrutinee_map);
                     },
                     .local => |binding_local| {
                         try self.emitLocalGet(binding_local, scrutinee_local);
