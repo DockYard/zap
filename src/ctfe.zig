@@ -207,9 +207,9 @@ pub const CtValue = union(enum) {
     /// `limbs[0..len]` is the normalized magnitude (a `std.math.big.int.Const`
     /// with `positive`); `limbs` is the full owned buffer, sized by the declared
     /// width, freed as one allocation. `bits`/`signedness` are retained for
-    /// re-export and serialization; equality/order/hash use only the numeric
-    /// value, so a wide value that fits `i64` compares and hashes exactly like
-    /// the corresponding `.int`.
+    /// re-export; equality/order/hash use only the numeric value, so a wide
+    /// value that fits `i64` compares and hashes exactly like the corresponding
+    /// `.int`.
     pub const CtWideInt = struct {
         limbs: []Limb,
         len: usize,
@@ -1306,7 +1306,7 @@ pub const ConstValue = union(enum) {
     struct_val: ConstStructValue,
     wide_int: ConstWideInt,
 
-    /// Serialized wide integer: the normalized sign-magnitude limbs plus the
+    /// Exported wide integer: the normalized sign-magnitude limbs plus the
     /// declared two's-complement width, owned by the `ConstValue` and freed by
     /// `deinitConstValue`.
     pub const ConstWideInt = struct {
@@ -11214,6 +11214,8 @@ test "two calls do not share a result when only the ends of their arguments' par
     const captured_nothing = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 0, .captures = &.{} } };
     const captured_one = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 0, .captures = &.{one} } };
     const none = CtValue{ .optional = .{ .value = null } };
+    const no_fields = CtValue{ .struct_val = .{ .alloc_id = 0, .type_name = "S", .fields = &.{} } };
+    const one_field = CtValue{ .struct_val = .{ .alloc_id = 0, .type_name = "S", .fields = &.{.{ .name = "b", .value = one }} } };
     const string_tag = [_]u8{@intFromEnum(std.meta.Tag(CtValue).string)};
     const atom_tag = [_]u8{@intFromEnum(std.meta.Tag(CtValue).atom)};
     const Calls = [2][2]CtValue;
@@ -11247,16 +11249,23 @@ test "two calls do not share a result when only the ends of their arguments' par
             .{ .{ .enum_val = .{ .type_name = "Color", .variant = "DarkRed" } }, one },
             .{ .{ .enum_val = .{ .type_name = "ColorDark", .variant = "Red" } }, one },
         },
+        .{
+            .{ .{ .struct_val = .{ .alloc_id = 0, .type_name = "S", .fields = &.{ .{ .name = "a", .value = no_fields }, .{ .name = "b", .value = one } } } }, one },
+            .{ .{ .struct_val = .{ .alloc_id = 0, .type_name = "S", .fields = &.{.{ .name = "a", .value = one_field }} } }, one },
+        },
     }) |calls| {
         for (calls) |arguments| {
             const result = try interp.evalFunction(0, &arguments);
             if (!try result.eql(arguments[0])) wrong_results += 1;
         }
     }
-    // A closure is equal to nothing, so here the number of items has to tell.
-    for ([_][]const CtValue{ &.{captured_one}, &.{ captured_nothing, one } }) |items| {
-        const result = try interp.evalFunction(0, &.{ .{ .list = .{ .alloc_id = 0, .elems = items } }, one });
-        if (result.list.elems.len != items.len) wrong_results += 1;
+    // A closure is equal to nothing, so here its captures have to tell.
+    const captured_closure = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 0, .captures = &.{captured_nothing} } };
+    const another_closure = CtValue{ .closure = .{ .alloc_id = 0, .function_id = 1, .captures = &.{} } };
+    for ([_][2]CtValue{ .{ captured_closure, one }, .{ captured_nothing, captured_one }, .{ another_closure, captured_one } }) |arguments| {
+        const result = try interp.evalFunction(0, &arguments);
+        const expected = arguments[0].closure;
+        if (result.closure.captures.len != expected.captures.len or result.closure.function_id != expected.function_id) wrong_results += 1;
     }
     try testing.expectEqual(@as(usize, 0), wrong_results);
 }
@@ -11264,6 +11273,8 @@ test "two calls do not share a result when only the ends of their arguments' par
 test "the hash of a manifest's result holds where each of its parts ends" {
     var hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer hashes.deinit(testing.allocator);
+    const string_tag = [_]u8{@intFromEnum(std.meta.Tag(ConstValue).string)};
+    const atom_tag = [_]u8{@intFromEnum(std.meta.Tag(ConstValue).atom)};
     const values = [_]ConstValue{
         .{ .string = "ab" },
         .{ .atom = "ab" },
@@ -11271,6 +11282,17 @@ test "the hash of a manifest's result holds where each of its parts ends" {
         .{ .list = &.{ .{ .string = "a" }, .{ .string = "b" } } },
         .{ .tuple = &.{ .{ .string = "a" }, .{ .string = "b" } } },
         .{ .list = &.{ .{ .list = &.{.{ .string = "a" }} }, .{ .string = "b" } } },
+        .{ .list = &.{.{ .list = &.{ .{ .string = "a" }, .{ .string = "b" } } }} },
+        .{ .tuple = &.{ .{ .tuple = &.{.{ .string = "a" }} }, .{ .string = "b" } } },
+        .{ .tuple = &.{.{ .tuple = &.{ .{ .string = "a" }, .{ .string = "b" } } }} },
+        .{ .map = &.{ .{ .key = .{ .string = "a" }, .value = .{ .map = &.{} } }, .{ .key = .{ .string = "b" }, .value = .nil } } },
+        .{ .map = &.{.{ .key = .{ .string = "a" }, .value = .{ .map = &.{.{ .key = .{ .string = "b" }, .value = .nil }} } }} },
+        .{ .struct_val = .{ .type_name = "S", .fields = &.{ .{ .name = "a", .value = .{ .struct_val = .{ .type_name = "S", .fields = &.{} } } }, .{ .name = "b", .value = .nil } } } },
+        .{ .struct_val = .{ .type_name = "S", .fields = &.{.{ .name = "a", .value = .{ .struct_val = .{ .type_name = "S", .fields = &.{.{ .name = "b", .value = .nil }} } } }} } },
+        .{ .list = &.{ .{ .string = "a" ++ string_tag ++ "b" }, .{ .string = "c" } } },
+        .{ .list = &.{ .{ .string = "a" }, .{ .string = "b" ++ string_tag ++ "c" } } },
+        .{ .list = &.{ .{ .atom = "a" ++ atom_tag ++ "b" }, .{ .atom = "c" } } },
+        .{ .list = &.{ .{ .atom = "a" }, .{ .atom = "b" ++ atom_tag ++ "c" } } },
         .{ .map = &.{.{ .key = .{ .string = "a" }, .value = .{ .string = "b" } }} },
         .{ .struct_val = .{ .type_name = "a", .fields = &.{.{ .name = "b", .value = .nil }} } },
         .{ .struct_val = .{ .type_name = "a", .fields = &.{.{ .name = "", .value = .{ .string = "b" } }} } },

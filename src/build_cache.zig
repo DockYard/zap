@@ -88,7 +88,9 @@ pub const PipelineRunStep = struct {
 
 pub const InvocationInputs = struct {
     build_source: []const u8,
-    project_root: []const u8,
+    /// The full path of the project, however the command names it. A copy of
+    /// the project has another one.
+    project_path: []const u8,
     target_name: []const u8,
     build_opts: []const BuildOpt = &.{},
     overrides: OverrideIdentity = .{},
@@ -528,7 +530,7 @@ pub fn hashInvocationIdentity(allocator: std.mem.Allocator, inputs: InvocationIn
     hashBytes(&hasher, std.mem.asBytes(&identity_magic));
     hashBytes(&hasher, std.mem.asBytes(&identity_version));
     hashBytes(&hasher, inputs.build_source);
-    hashBytes(&hasher, inputs.project_root);
+    hashBytes(&hasher, inputs.project_path);
     hashBytes(&hasher, inputs.target_name);
 
     const sorted_opts = try allocator.dupe(BuildOpt, inputs.build_opts);
@@ -1534,7 +1536,7 @@ test "manifest invocation identity sorts build opts deterministically" {
     };
     const base: InvocationInputs = .{
         .build_source = "pub struct App.Builder {}",
-        .project_root = "/tmp/project",
+        .project_path = "/tmp/project",
         .target_name = "test",
         .build_opts = &left_opts,
         .zig_lib_dir = "/tmp/zig/lib",
@@ -1553,7 +1555,7 @@ test "manifest invocation identity includes required build controls and tool ide
     const allocator = std.testing.allocator;
     const base: InvocationInputs = .{
         .build_source = "pub struct App.Builder {}",
-        .project_root = "/tmp/project",
+        .project_path = "/tmp/project",
         .target_name = "test",
         .overrides = .{
             .memory = "Memory.ARC",
@@ -2447,7 +2449,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
     const alloc = std.testing.allocator;
     const base: InvocationInputs = .{
         .build_source = "pub struct B {}",
-        .project_root = "/tmp/proj",
+        .project_path = "/tmp/proj",
         .target_name = "app",
         .build_opts = &.{ .{ .key = "zeta", .value = "1" }, .{ .key = "alpha", .value = "2" } },
         .zig_lib_dir = "/lib/zig",
@@ -2470,7 +2472,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
     // each must produce a DISTINCT key from the base.
     const deltas = [_]struct {
         build_source: ?[]const u8 = null,
-        project_root: ?[]const u8 = null,
+        project_path: ?[]const u8 = null,
         target_name: ?[]const u8 = null,
         opts: ?[]const BuildOpt = null,
         optimize: ?u8 = null,
@@ -2482,7 +2484,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
     }{
         .{ .build_source = "pub struct C {}" },
         .{ .build_source = "pub struct B { }" },
-        .{ .project_root = "/tmp/proj2" },
+        .{ .project_path = "/tmp/proj2" },
         .{ .target_name = "app2" },
         .{ .opts = &.{.{ .key = "zeta", .value = "1" }} },
         .{ .opts = &.{ .{ .key = "zeta", .value = "2" }, .{ .key = "alpha", .value = "2" } } },
@@ -2498,7 +2500,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
     for (deltas, 0..) |delta, i| {
         var variant = base;
         if (delta.build_source) |v| variant.build_source = v;
-        if (delta.project_root) |v| variant.project_root = v;
+        if (delta.project_path) |v| variant.project_path = v;
         if (delta.target_name) |v| variant.target_name = v;
         if (delta.opts) |v| variant.build_opts = v;
         if (delta.optimize) |v| variant.overrides.optimize = v;

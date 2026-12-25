@@ -865,13 +865,8 @@ fn relativePathUnderRoot(
     const canonical_root = canonicalPathOrSelf(allocator, reader, root_path) catch return error.OutOfMemory;
     defer allocator.free(canonical_root);
 
-    if (std.mem.eql(u8, canonical_file, canonical_root)) return null;
-
-    const root_with_sep = std.fmt.allocPrint(allocator, "{s}{c}", .{ canonical_root, std.fs.path.sep }) catch
-        return error.OutOfMemory;
-    defer allocator.free(root_with_sep);
-    if (!std.mem.startsWith(u8, canonical_file, root_with_sep)) return null;
-    return allocator.dupe(u8, canonical_file[root_with_sep.len..]) catch return error.OutOfMemory;
+    const relative_path = build_inputs.pathInDirectory(canonical_root, canonical_file) orelse return null;
+    return allocator.dupe(u8, relative_path) catch return error.OutOfMemory;
 }
 
 fn packageRootFromSourceRoot(allocator: std.mem.Allocator, reader: *build_inputs.Reader, source_root: []const u8) ![]const u8 {

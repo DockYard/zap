@@ -90,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.cache/zap/zig-lib` and `~/.cache/zap/embedded-zig-lib`, about 290 MB
   each. zap does not delete those, because an older zap may still compile from
   them. Delete them by hand once no such zap is left.
+- zap no longer keeps evaluated functions in `.zap-cache/ctfe`. Nothing reads
+  or deletes that directory any more, so an old one can be deleted by hand.
 
 ### Fixed
 
