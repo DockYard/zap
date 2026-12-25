@@ -2581,25 +2581,14 @@ const ConsumeSiteRewriter = struct {
         defer rewrite_share_to_cow.deinit(self.allocator);
         var drop_release: std.AutoHashMapUnmanaged(usize, void) = .empty;
         defer drop_release.deinit(self.allocator);
-        // A fresh `box_as_protocol` temporary passed DIRECTLY into an
-        // `.owned` slot (no `share_value` in between — the IR builder
-        // materializes existential boxes per call site, so the box local
-        // has exactly this one use). The box is a caller-owned `+1`, so
-        // V7's discipline is satisfied by moving it into the slot:
+        // A call gets a protocol value as it is, without a `share_value`. V7
+        // asks for a move all the same: of the value itself, or of a second
+        // reference to it if the caller only borrows it or reads it again.
         //
-        //     box_as_protocol{box <- value}
-        //     move_value{moved <- box}          # inserted
+        //     move_value{moved <- value}        # inserted
         //     call_x(..., moved, ...)           # arg slot rewired
-        //
-        // Without this, the arg producer classifies as `none` and the
-        // pre-drop verifier rejects the call site (the EnumTest
-        // `Enum.sum(1..10)` shape: boxed `Enumerable` into a promoted
-        // `.owned` receiver — a caller shape the FU-13/FU-38 share
-        // rewrites never see because no share exists).
-        var insert_move_after_box: std.AutoHashMapUnmanaged(usize, BoxedOwnedArgMove) = .empty;
-        defer insert_move_after_box.deinit(self.allocator);
-        var boxed_owned_slot_rewrites: std.ArrayListUnmanaged(BoxedOwnedSlotRewrite) = .empty;
-        defer boxed_owned_slot_rewrites.deinit(self.allocator);
+        var direct_arguments: std.ArrayListUnmanaged(DirectOwnedArgument) = .empty;
+        defer direct_arguments.deinit(self.allocator);
 
         var i: usize = 0;
         while (i < stream.len) : (i += 1) {
@@ -2618,27 +2607,10 @@ const ConsumeSiteRewriter = struct {
                 // — share_values are emitted strictly before the
                 // call.
                 var j: usize = i;
-                while (j > 0) {
+                const is_prepared = while (j > 0) {
                     j -= 1;
                     const prev = rebuilt_children.items[j] orelse stream[j];
-                    if (prev == .box_as_protocol and prev.box_as_protocol.dest == arg_local) {
-                        // Fresh existential box (see the table doc
-                        // above): transfer its `+1` into the slot via
-                        // an explicit move.
-                        const moved_local = try self.allocOwnedLocal();
-                        try propagateProtocolBoxLocal(self.allocator, self.function, moved_local, arg_local);
-                        try insert_move_after_box.put(self.allocator, j, .{
-                            .moved_local = moved_local,
-                            .source_local = arg_local,
-                        });
-                        try boxed_owned_slot_rewrites.append(self.allocator, .{
-                            .call_index = i,
-                            .slot = slot,
-                            .moved_local = moved_local,
-                        });
-                        any_change = true;
-                        break;
-                    }
+                    if (prev == .move_value and prev.move_value.dest == arg_local) break true;
                     if (prev == .share_value and prev.share_value.dest == arg_local) {
                         // FU-13/FU-38: choose move vs copy-on-write by
                         // BOTH ownership and liveness. A direct move is
@@ -2657,8 +2629,21 @@ const ConsumeSiteRewriter = struct {
                             try rewrite_share_to_cow.put(self.allocator, j, {});
                         }
                         any_change = true;
-                        break;
+                        break true;
                     }
+                } else false;
+                if (!is_prepared) {
+                    try direct_arguments.append(self.allocator, .{
+                        .call_index = i,
+                        .slot = slot,
+                        .source = arg_local,
+                        .moved_local = try self.allocOwnedLocal(),
+                        .goes_over = std.mem.count(ir.LocalId, args, &.{arg_local}) == 1 and
+                            try sourceOwnsForConsumeRewrite(self.allocator, self.function, arg_local) and
+                            self.sourceAtLastUse(arg_local, top_level_ids.items[i]),
+                    });
+                    any_change = true;
+                    continue;
                 }
                 // Walk forward (just past the call) to find the
                 // matching `release{value=arg_local}`. Stop at the
@@ -2771,19 +2756,20 @@ const ConsumeSiteRewriter = struct {
                     }
                 }
             } else {
-                // Rewire any `.owned` slots consuming a fresh box
-                // through their inserted move locals (table doc above).
                 var patched = effective;
-                for (boxed_owned_slot_rewrites.items) |rewrite| {
-                    if (rewrite.call_index != idx) continue;
-                    patched = try replaceCallArg(self.allocator, patched, rewrite.slot, rewrite.moved_local);
+                for (direct_arguments.items) |argument| {
+                    if (argument.call_index != idx) continue;
+                    const owner = if (argument.goes_over) argument.source else try self.allocOwnedLocal();
+                    if (!argument.goes_over) {
+                        try appendProtocolBoxAwareCopyValueWithPersistentRetain(self.allocator, self.function, &new_instrs, owner, argument.source);
+                    }
+                    try propagateProtocolBoxLocal(self.allocator, self.function, argument.moved_local, owner);
+                    try new_instrs.append(self.allocator, .{
+                        .move_value = .{ .dest = argument.moved_local, .source = owner },
+                    });
+                    patched = try replaceCallArg(self.allocator, patched, argument.slot, argument.moved_local);
                 }
                 try new_instrs.append(self.allocator, patched);
-            }
-            if (insert_move_after_box.get(idx)) |box_move| {
-                try new_instrs.append(self.allocator, .{
-                    .move_value = .{ .dest = box_move.moved_local, .source = box_move.source_local },
-                });
             }
         }
 
@@ -2870,20 +2856,16 @@ fn callArgs(instr: ir.Instruction) ?[]const ir.LocalId {
     };
 }
 
-/// A pending `move_value` insertion directly after a `box_as_protocol`
-/// whose fresh box feeds an `.owned` call slot (see the rewrite-table
-/// doc in `rewriteStream`).
-const BoxedOwnedArgMove = struct {
-    moved_local: ir.LocalId,
-    source_local: ir.LocalId,
-};
-
-/// A pending call-arg rewire pairing `BoxedOwnedArgMove`'s inserted
-/// move with the consuming call site's slot.
-const BoxedOwnedSlotRewrite = struct {
+/// An argument that stands in an `.owned` slot itself, without a `share_value`
+/// (see `ConsumeSiteRewriter.rewriteStream`).
+const DirectOwnedArgument = struct {
     call_index: usize,
     slot: usize,
+    source: ir.LocalId,
+    /// What stands there instead.
     moved_local: ir.LocalId,
+    /// Whether the reference of `source` goes over, which nothing reads any more.
+    goes_over: bool,
 };
 
 /// Rebuild a call-shaped instruction with `args[slot]` replaced by
