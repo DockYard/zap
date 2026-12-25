@@ -11171,9 +11171,11 @@ fn runRequiredArcOwnershipNormalization(
     // `classifyFunction` computes the table itself, for the instructions
     // that it walks.
     progressStage(options, "ARC: classifying ownership", .{});
+    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        zap.arc_ownership.classifyFunction(alloc, function, type_store, program) catch return error.OutOfMemory;
+        zap.arc_ownership.classifyFunction(alloc, function, type_store, program, &conventions) catch return error.OutOfMemory;
     }
 
     // `classifyFunction` can rewrite alias instructions
@@ -11198,7 +11200,7 @@ fn runRequiredArcOwnershipNormalization(
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = post_classify_ownership.get(function.id) orelse continue;
-        zap.arc_ownership.rewriteOwnedConsumeSites(alloc, function, program, fn_ownership) catch return error.OutOfMemory;
+        zap.arc_ownership.rewriteOwnedConsumeSites(alloc, function, &conventions, fn_ownership) catch return error.OutOfMemory;
     }
 }
 
@@ -11231,9 +11233,11 @@ fn runOptionalBorrowedPassThroughElision(
     // `local_ownership` and skips scope-exit releases for the now-
     // borrowed aliases.
     progressStage(options, "ARC: eliding borrowed pass-throughs", .{});
+    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        zap.arc_ownership.elideBorrowedPassThroughShares(alloc, function, program) catch return error.OutOfMemory;
+        zap.arc_ownership.elideBorrowedPassThroughShares(alloc, function, &conventions) catch return error.OutOfMemory;
     }
 }
 
