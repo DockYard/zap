@@ -228,6 +228,18 @@ pub struct NilBesideValueTest {
       assert(named_before_the_branch(3) == 20)
     }
 
+    test("has two names first") {
+      assert(second_name_before_the_branch(0) == 1)
+      assert(second_name_before_the_branch(3) == 84)
+      assert(second_name_in_the_branch(0) == 1)
+      assert(second_name_in_the_branch(3) == 84)
+    }
+
+    test("is a parameter") {
+      assert(parameter_is_missing(0))
+      reject(parameter_is_missing(3))
+    }
+
     test("stands in a field and in a list") {
       assert(applied(job(0).work) == 0)
       assert(applied(job(2).work) == 7)
@@ -366,6 +378,33 @@ pub struct NilBesideValueTest {
     add = fn(number :: i64) -> i64 { number + seed }
     work = if seed > 0 { add } else { nil }
     applied(work) + applied(add) + add(1)
+  }
+
+  fn second_name_before_the_branch(seed :: i64) -> i64 {
+    add = fn(number :: i64) -> i64 { number + seed }
+    same = add
+    work = if seed > 0 { same } else { nil }
+    applied(work) * 10 + add(1)
+  }
+
+  fn second_name_in_the_branch(seed :: i64) -> i64 {
+    add = fn(number :: i64) -> i64 { number + seed }
+    work = if seed > 0 {
+      same = add
+      same
+    } else {
+      nil
+    }
+    applied(work) * 10 + add(1)
+  }
+
+  fn missing_unless_positive(seed :: i64, change :: fn(i64) -> i64) -> Bool {
+    work = if seed > 0 { change } else { nil }
+    work == nil
+  }
+
+  fn parameter_is_missing(seed :: i64) -> Bool {
+    missing_unless_positive(seed, fn(number :: i64) -> i64 { number * seed })
   }
 
   fn adder_or_nil(seed :: i64) -> (fn(i64) -> i64) | nil {

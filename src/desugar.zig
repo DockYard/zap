@@ -4334,6 +4334,10 @@ test "a closure is boxed where it may be nil instead, and one that only helps th
         .{ 1, "add = " ++ closure ++ "\nadd(5)\ntold(add)" },
         .{ 1, "add = " ++ closure ++ "\ntwice = fn(number :: i64) -> Bool { told(add) }" },
         .{ 1, "add = " ++ closure ++ "\ndouble = " ++ plain ++ "\ndouble(add(5))\nall = [add]" },
+        // So does a second name for it.
+        .{ 1, "add = " ++ closure ++ "\nagain = add\nwork = case seed { 0 -> nil\n_ -> again }" },
+        .{ 1, "add = " ++ closure ++ "\nwork = case seed { 0 -> nil\n_ -> { again = add\nagain } }" },
+        .{ 1, "add = " ++ closure ++ "\nagain = add\nadd = seed\ntold(again)" },
         // Nothing asks for a box here.
         .{ 0, "work = case seed { 0 -> nil\n_ -> { double = " ++ plain ++ "\nseed } }" },
         .{ 0, "called(" ++ closure ++ ")" },
@@ -4341,6 +4345,7 @@ test "a closure is boxed where it may be nil instead, and one that only helps th
         .{ 0, "add = " ++ closure },
         .{ 0, "add = " ++ closure ++ "\ncalled(add)\nadd(5)" },
         .{ 0, "add = " ++ closure ++ "\nadd(5)\nadd = seed\nall = [add]" },
+        .{ 0, "add = " ++ closure ++ "\nagain = add\nagain(5)\nagain = seed\nwork = case seed { 0 -> nil\n_ -> again }" },
     }) |case| {
         const source = "type Work = (fn(i64) -> i64) | nil\n\npub struct Test {\n" ++
             "  pub fn told(work :: (fn(i64) -> i64) | nil) -> Bool { work == nil }\n" ++

@@ -28636,7 +28636,8 @@ test "a box that goes from a name into a struct gets one reference for it" {
 
 test "a nil that leaves an arm is the nil of what the branch yields" {
     // Without a type it would be the null of the list beside it, an empty list.
-    // The same for a nil under a name.
+    // The same for a nil under a name. Beside a function in no box nil has no type:
+    // a closure that captured something has a type of its own.
     const source =
         \\pub struct Shelf {
         \\  pub fn numbers(seed :: i64) -> [i64] | nil {
@@ -28647,6 +28648,14 @@ test "a nil that leaves an arm is the nil of what the branch yields" {
         \\      _ -> [seed]
         \\    }
         \\    found
+        \\  }
+        \\
+        \\  pub fn missing(seed :: i64, change :: fn(i64) -> i64) -> Bool {
+        \\    work = case seed {
+        \\      0 -> nil
+        \\      _ -> change
+        \\    }
+        \\    work == nil
         \\  }
         \\}
     ;
@@ -28660,17 +28669,24 @@ test "a nil that leaves an arm is the nil of what the branch yields" {
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
     const TypedNils = struct {
-        count: usize = 0,
+        of_lists: usize = 0,
+        of_functions: usize = 0,
 
         fn visit(self: *@This(), instruction: *const Instruction) void {
             if (instruction.* != .const_nil) return;
             const optional_type = instruction.const_nil.optional_type orelse return;
-            if (optional_type == .optional and optional_type.optional.* == .list) self.count += 1;
+            if (optional_type != .optional) return;
+            switch (optional_type.optional.*) {
+                .list => self.of_lists += 1,
+                .function => self.of_functions += 1,
+                else => {},
+            }
         }
     };
     var typed_nils = TypedNils{};
-    try forEachInstruction(alloc, &program.functions[0], &typed_nils, TypedNils.visit);
-    try std.testing.expectEqual(@as(usize, 2), typed_nils.count);
+    for (program.functions) |*function| try forEachInstruction(alloc, function, &typed_nils, TypedNils.visit);
+    try std.testing.expectEqual(@as(usize, 2), typed_nils.of_lists);
+    try std.testing.expectEqual(@as(usize, 0), typed_nils.of_functions);
 }
 
 test "a name of an arm or of a head is bound once" {
