@@ -333,6 +333,15 @@ pub struct NilBesideValueTest {
       assert(applied(rescued_given(0)) == 0)
     }
 
+    test("goes from a parameter into a tuple") {
+      kept = pair_given(3)
+      other = pair_given(4)
+      assert(applied(kept.0) == 11)
+      assert(applied(other.0) == 12)
+      assert(kept.1 == 3)
+      assert(applied(pair_given(0).0) == 0)
+    }
+
     test("goes from a parameter into a struct") {
       kept = job_given(3)
       other = job_given(4)
@@ -704,6 +713,16 @@ pub struct NilBesideValueTest {
 
   fn rescued_given(seed :: i64) -> (fn(i64) -> i64) | nil {
     given_or_rescued(adds_length(seed), seed)
+  }
+
+  fn pair_of(change :: fn(i64) -> i64, seed :: i64) -> {(fn(i64) -> i64) | nil, i64} {
+    chosen = if seed > 0 { change } else { nil }
+    made = {chosen, seed}
+    made
+  }
+
+  fn pair_given(seed :: i64) -> {(fn(i64) -> i64) | nil, i64} {
+    pair_of(adds_length(seed), seed)
   }
 
   fn job_of(change :: fn(i64) -> i64, seed :: i64) -> NilBesideValueTest.Job {
