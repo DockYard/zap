@@ -24161,6 +24161,11 @@ pub const Term = union(enum) {
     /// Accepts `[]const u8` slices and `*const [N:0]u8` string-literal
     /// pointers transparently — both fan in to the `.str` variant.
     pub fn to(comptime T: type, t: Term, default: T) T {
+        return as(T, t) orelse default;
+    }
+
+    /// The value in `t` if it is a `T`, or null.
+    fn as(comptime T: type, t: Term) ?T {
         if (T == Term) return t;
         // An inline-header collection cell target (`?*const List(_)` /
         // `*const List(_)` / `?*const Map(_,_)` / `*const Map(_,_)`) recovers
@@ -24170,61 +24175,57 @@ pub const Term = union(enum) {
         // reinterpret — ownership of the extracted cell is established by the
         // container's extract path (`ownEntryValue`/`ownElement`), not here.
         if (comptime termPointsToInlineHeaderCell(T)) {
-            return termCellFromBox(T, t, default);
+            return termCellFromBox(T, t);
         }
         const ti = @typeInfo(T);
         return switch (ti) {
-            .bool => if (t == .bool_val) t.bool_val else default,
+            .bool => if (t == .bool_val) t.bool_val else null,
             .int => |int_info| blk: {
                 if (int_info.signedness == .unsigned and T == u32) {
-                    break :blk if (t == .atom) t.atom else default;
+                    break :blk if (t == .atom) t.atom else null;
                 }
                 if (t == .int) {
                     break :blk @intCast(t.int);
                 }
-                break :blk default;
+                break :blk null;
             },
-            .float => if (t == .float) @floatCast(t.float) else default,
+            .float => if (t == .float) @floatCast(t.float) else null,
             .pointer => |ptr_info| blk: {
                 if (ptr_info.size == .slice and ptr_info.child == u8) {
-                    break :blk if (t == .str) t.str else default;
+                    break :blk if (t == .str) t.str else null;
                 }
                 if (ptr_info.size == .slice and ptr_info.child == Term) {
-                    break :blk if (t == .tuple) t.tuple else default;
+                    break :blk if (t == .tuple) t.tuple else null;
                 }
-                break :blk default;
+                break :blk null;
             },
             .optional => blk: {
-                if (t == .nil) break :blk null;
-                break :blk default;
+                if (t == .nil) break :blk @as(T, null);
+                break :blk null;
             },
             .void => {},
-            else => default,
+            else => null,
         };
     }
 
     /// Recover an inline-header collection cell pointer of static type `T`
     /// (satisfying `termPointsToInlineHeaderCell`) from a boxed `.list`/`.map`
-    /// `Term`. Returns `default` unless both the variant and the canonical
+    /// `Term`. Returns null unless both the variant and the canonical
     /// concrete-cell vtable witness match the requested type. Only then is the
     /// boxed `data_ptr` reinterpreted back to `*const Cell`; a `null` data
-    /// pointer (empty-collection sentinel) yields a null optional or `default`
-    /// for a non-optional target.
-    fn termCellFromBox(comptime T: type, t: Term, default: T) T {
+    /// pointer (empty-collection sentinel) is a value of an optional target and
+    /// none of any other.
+    fn termCellFromBox(comptime T: type, t: Term) ?T {
         const Cell = inlineHeaderCellType(T);
         const want_map = comptime termCellIsMap(Cell);
         const box: TermBox = blk: {
             if (want_map) {
-                break :blk if (t == .map) t.map else return default;
+                break :blk if (t == .map) t.map else return null;
             }
-            break :blk if (t == .list) t.list else return default;
+            break :blk if (t == .list) t.list else return null;
         };
-        if (box.vtable != termVTableFor(Cell)) return default;
-        if (@typeInfo(T) == .optional) {
-            const raw = box.data_ptr orelse return null;
-            return @as(*const Cell, @ptrCast(@alignCast(raw)));
-        }
-        const raw = box.data_ptr orelse return default;
+        if (box.vtable != termVTableFor(Cell)) return null;
+        const raw = box.data_ptr orelse return if (@typeInfo(T) == .optional) @as(T, null) else null;
         return @as(*const Cell, @ptrCast(@alignCast(raw)));
     }
 
@@ -24235,6 +24236,10 @@ pub const Term = union(enum) {
     /// declared `anytype` keep their argument's literal pointer-to-
     /// array type instead of coercing to `[]const u8`, which would
     /// otherwise force `Term.to` to compare incompatible target types.
+    ///
+    /// The result has the reference that came with `t`. Where `default` takes the
+    /// place of `t`, it is a second reference to `default`, whose owner keeps the
+    /// first one.
     pub fn toCoerced(t: Term, default: anytype) ToCoercedResult(@TypeOf(default)) {
         const D = @TypeOf(default);
         const dti = @typeInfo(D);
@@ -24245,7 +24250,7 @@ pub const Term = union(enum) {
                 return if (t == .str) t.str else @as([]const u8, default);
             }
         }
-        return Term.to(D, t, default);
+        return as(D, t) orelse ArcRuntime.shareAnyPersistent(default);
     }
 
     pub fn ToCoercedResult(comptime D: type) type {
