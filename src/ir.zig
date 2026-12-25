@@ -6971,6 +6971,10 @@ pub const IrBuilder = struct {
         args: []const hir_mod.CallArg,
     ) TypeWalkError!?types_mod.TypeId {
         const store_const = self.type_store orelse return self.callTargetReturnType(target, args.len);
+        if (target == .closure) {
+            const closure_type = store_const.getType(try self.typeOfPart(target.closure));
+            return if (closure_type == .function) closure_type.function.return_type else null;
+        }
         const clause = (try self.callTargetClause(target, args.len, args)) orelse return null;
         const return_type = clause.return_type;
         if (!try containsUnresolvedTypeVarForSpecialization(store_const, return_type)) return return_type;
@@ -19958,7 +19962,8 @@ pub const IrBuilder = struct {
 
                         const lowered_args = try args.toOwnedSlice(self.allocator);
                         const lowered_modes = try arg_modes.toOwnedSlice(self.allocator);
-                        const return_type = try self.closureReturnType(expr.type_id, callee_local);
+                        const result_type = try self.resolvedCallReturnType(call.target, call.args) orelse expr.type_id;
+                        const return_type = try self.closureReturnType(result_type, callee_local);
                         const closure_raises = self.closureCalleeRaises(callee);
                         const callee_bare_fn = self.closureCalleeIsMaterializedValue(callee, callee_local);
                         try self.current_instrs.append(self.allocator, .{
