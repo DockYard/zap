@@ -1769,6 +1769,14 @@ pub const FrontendIncrementalState = struct {
                         fallback_source_files.items,
                         invalidated_structs,
                     );
+                    // Nobody knows which declarations of these files have changed,
+                    // so the files have. Without a node for one, every struct is
+                    // invalidated, and the functions are selected from the structs
+                    // when there are no roots.
+                    for (fallback_source_files.items) |file_path| {
+                        const source_id = (try dependency_graph.getNode(frontendSourceFileNodeKey(file_path))) orelse return;
+                        try appendUniqueNodeId(alloc, &precise_roots, source_id);
+                    }
                 }
 
                 for (precise_roots.items) |root_id| {
