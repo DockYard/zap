@@ -19409,6 +19409,48 @@ test "a name in a head has the type that the instance of a generic struct has fo
     }
 }
 
+test "a literal of a generic struct is the instance that its fields tell" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub struct Crate(item) {{
+        \\  value :: item
+        \\  size :: i64
+        \\}}
+        \\
+        \\pub struct Test {{
+        \\  pub fn made(number :: i64, word :: String) -> {s} {{
+        \\    {s}
+        \\  }}
+        \\}}
+    ;
+    inline for (.{
+        .{ "%Crate{value: [number, 1], size: 1}", "Crate([i64])" },
+        .{ "%Crate{value: {word, [1]}, size: number}", "Crate({String, [i64]})" },
+        .{ "crate = %Crate{value: [word], size: number}\n    crate", "Crate([String])" },
+        .{ "crate = %Crate{value: [word], size: number}\n    crate.value", "[String]" },
+        .{ "%Crate{value: %Crate{value: word, size: 1}, size: 2}.value", "Crate(String)" },
+    }) |literal| {
+        const right = try std.fmt.allocPrint(arena.allocator(), source, .{ literal[1], literal[0] });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), right));
+        const wrong = try std.fmt.allocPrint(arena.allocator(), source, .{ "Atom", literal[0] });
+        const checker = try typeCheckSourceForTest(arena.allocator(), wrong);
+        try expectTypeErrorForTest(checker, "this function returns the wrong type");
+        for (checker.errors.items) |diagnostic| {
+            if (!isErrorSeverityForTest(diagnostic)) continue;
+            try std.testing.expectEqualStrings("expected `Atom`, got `" ++ literal[1] ++ "`", diagnostic.label.?);
+        }
+    }
+
+    // A plain number takes the type that the place asks for, if it fits.
+    inline for (.{ "%Crate{value: 7, size: 1}", "%Crate{value: 7, size: number}" }) |literal| {
+        const small = try std.fmt.allocPrint(arena.allocator(), source, .{ "Crate(u8)", literal });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), small));
+    }
+    const large = try std.fmt.allocPrint(arena.allocator(), source, .{ "Crate(u8)", "%Crate{value: 700, size: 1}" });
+    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), large), "this function returns the wrong type");
+}
+
 test "the value of a branch with nil in it can be used behind a check for nil" {
     // The type of the first arm says nothing about the others.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

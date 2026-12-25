@@ -122,6 +122,21 @@ pub struct PatternPartsTest {
     }
   }
 
+  describe("a literal of a generic struct without type arguments") {
+    test("holds what its fields say") {
+      assert(literal_without_arguments(1) == 213)
+      assert(literal_of_a_call(1) == 313)
+      assert(literal_in_a_tuple(1) == 215)
+      assert(literal_for_a_generic_function(1) == 21)
+    }
+
+    test("is what its place asks for") {
+      small = small_number()
+      assert(small.value == (7 :: u8))
+      assert(small.size == 1)
+    }
+  }
+
   describe("a map pattern binds") {
     test("a list in an arm") {
       rows = %{inner: [1, 2], outer: [3]}
@@ -294,6 +309,37 @@ pub struct PatternPartsTest {
     second = %PatternPartsTest.Crate([i64]){first | value: List.push(first.value, 9)}
     third = %PatternPartsTest.Crate([i64]){second | size: 5}
     List.length(third.value) * 1000 + List.length(second.value) * 100 + List.length(first.value) * 10 + third.size
+  }
+
+  fn literal_without_arguments(seed :: i64) -> i64 {
+    crate = %PatternPartsTest.Crate{value: [seed, 1], size: seed}
+    other = [9, 9, 9]
+    List.length(crate.value) * 100 + List.get(crate.value, 0) * 10 + List.length(other)
+  }
+
+  fn literal_of_a_call(seed :: i64) -> i64 {
+    items = [seed, 1]
+    crate = %PatternPartsTest.Crate{value: List.push(items, 2), size: seed}
+    longer = List.push(crate.value, 3)
+    List.length(crate.value) * 100 + (List.length(longer) - 3) * 10 + List.length(items) + 1
+  }
+
+  fn literal_in_a_tuple(seed :: i64) -> i64 {
+    items = [seed, 1]
+    {crate, number} = {%PatternPartsTest.Crate{value: items, size: seed}, 5}
+    longer = List.push(crate.value, 3)
+    List.length(items) * 100 + (List.length(longer) - 2) * 10 + number
+  }
+
+  fn literal_for_a_generic_function(seed :: i64) -> i64 {
+    items = [seed, 1]
+    value = any_in_an_arm(%PatternPartsTest.Crate{value: items, size: seed})
+    longer = List.push(value, 3)
+    List.length(items) * 10 + List.length(longer) - 2
+  }
+
+  fn small_number() -> PatternPartsTest.Crate(u8) {
+    %PatternPartsTest.Crate{value: 7, size: 1}
   }
 
   fn pair_in_a_crate(crate :: PatternPartsTest.Crate({[i64], i64})) -> i64 {
