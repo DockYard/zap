@@ -7,6 +7,16 @@ pub struct LiteralPlaceTest.Holder(held) {
   value :: held
 }
 
+pub struct LiteralPlaceTest.Same {
+  pub fn pass(value :: item) -> item { value }
+
+  pub fn first_of(pair :: {item, other}) -> item { pair.0 }
+
+  pub fn pick(first? :: Bool, one :: item, other :: item) -> item {
+    if first? { one } else { other }
+  }
+}
+
 pub struct LiteralPlaceTest {
   use Zest.Case
 
@@ -130,6 +140,57 @@ pub struct LiteralPlaceTest {
       open = if one() == 0 { raise "none" } else { {[], %{}} }
       assert(lines_of(open.0) == 0)
       assert(List.length(open.0) == 0)
+    }
+  }
+
+  describe("a generic function that gets empty lists and maps that nothing tells a type") {
+    test("in a list") {
+      last = List.last([[]])
+      assert(List.length(last) == 0)
+      assert(Map.size(List.last([%{}])) == 0)
+      assert(anything(List.last([[]])) == 1)
+    }
+
+    test("in a tuple in a list") {
+      pair = List.last([{[], 3}])
+      assert(pair.1 == 3)
+      assert(List.length(pair.0) == 0)
+    }
+
+    test("under a name") {
+      open = [[]]
+      last = List.last(open)
+      assert(List.length(last) == 0)
+      assert(List.length(open) == 1)
+    }
+
+    test("and whose result is a part of another value") {
+      shelves = %{a: ["one"], b: List.last([[]])}
+      assert(Map.size(shelves) == 2)
+      assert(Map.size(Map.put(shelves, :c, [])) == 3)
+      pair = {List.last([[]]), 1}
+      assert(pair.1 == 1)
+      lists = [List.last([[]])]
+      assert(List.length(lists) == 1)
+    }
+
+    test("from the same program") {
+      assert(List.length(LiteralPlaceTest.Same.pass([])) == 0)
+      assert(Map.size(LiteralPlaceTest.Same.pass(%{})) == 0)
+      pair = LiteralPlaceTest.Same.pass({[], 7})
+      assert(pair.1 == 7)
+      assert(List.length(pair.0) == 0)
+      assert(List.length(LiteralPlaceTest.Same.first_of({[], 7})) == 0)
+    }
+
+    test("takes the type that another argument tells") {
+      lists = List.push([[]], ["one"])
+      assert(List.length(lists) == 2)
+      assert(sizes_of([Map.get(%{a: %{"a" => "b"}}, :b, %{})]) == 0)
+      pair = LiteralPlaceTest.Same.pick(one() == 1, {[], 1}, {["one"], 2})
+      assert(lines_of(pair.0) == 0)
+      other = LiteralPlaceTest.Same.pick(one() == 0, {[], 1}, {["one"], 2})
+      assert(lines_of(other.0) == 1)
     }
   }
 
