@@ -4147,9 +4147,9 @@ test "CLI script flags: -Dmemory runs under each stdlib manager" {
 // field, so this exercises the vtable `__drop__`/release path on the
 // per-instantiation monomorph cell — the same seam the classifyTypeDef
 // dot-based nested/top-level fix routes through the single canonical
-// `@import("Mapper_i64_String")` type. Pre-fix this program did not even
-// compile (nominal `expected 'Mapper.Mapper_i64_String', found
-// 'Mapper_i64_String'` in the adapter). A surviving allocation prints a
+// `@import("Mapper(i64,String)")` type. Pre-fix this program did not even
+// compile (nominal `expected 'Mapper.Mapper(i64,String)', found
+// 'Mapper(i64,String)'` in the adapter). A surviving allocation prints a
 // `LEAK: ptr=…` line to stderr at exit (see `lib/memory/tracking.zap`), so
 // leak-freedom is a clean exit AND no `LEAK:` survivor line — a
 // process-exit assertion that cannot be expressed from Zap. Value

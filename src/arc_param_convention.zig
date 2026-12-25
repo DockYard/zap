@@ -5976,7 +5976,7 @@ test "arc_param_convention: side-channel stash forwarding promotes wrapper slot 
 /// (map, key)` / `Map.merge(map_a, map_b)` are two). The body mirrors
 /// the REAL pre-classifier IR the builder emits for `lib/list.zap` /
 /// `lib/map.zap`'s thin wrappers (verified against
-/// `FannkuchRedux__List_set__i64__3` at inference time), including
+/// `List:set(i64)` in `FannkuchRedux` at inference time), including
 /// the borrow-ABI plumbing the classifier later rebuilds: `local_get`
 /// alias + `retain .normal` + retained `share_value` feeding the
 /// builtin's receiver slot + post-call `release`. Returns the

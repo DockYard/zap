@@ -2,7 +2,7 @@
 #
 # Exercises the construction-side fix from round 2:
 #   1. `Option(i64).Some(42)` and `Option(i64).None` materialise as
-#      `@unionInit(Option_i64, "<Variant>", payload)` regardless of
+#      `@unionInit(Option(i64), "<Variant>", payload)` regardless of
 #      where the construction happens — non-return-position locals,
 #      call arguments, discard sites, etc.
 #   2. The destructure side observes the union's `activeTag` and

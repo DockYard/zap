@@ -13972,7 +13972,7 @@ fn remapExpr(alloc: std.mem.Allocator, expr: *ast.Expr, remap: []const ast.Strin
             // LOCAL interner — translate them to the global interner
             // alongside `mr.name`. Without this remap the type-args
             // resolve to wildly wrong strings in the global interner
-            // (the round-1 `Option_Any` / `Option_i8` symptom: a local
+            // (the round-1 `Option(any)` / `Option(i8)` symptom: a local
             // ID for "i64" lands in the global slot for "i8" or "any").
             if (mr.type_args.len > 0) {
                 const mutable_args = try alloc.alloc(*const ast.TypeExpr, mr.type_args.len);

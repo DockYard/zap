@@ -110,5 +110,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the release modes a call does all that the called function does when that
   function calls the runtime to change a list or map. In
   `:zig.List.set(values, index, value + 1)` the `+ 1` could be lost. (#571)
+- Types that differ only in the elements of a list or a map, in how their parts
+  are joined, in `usize` and `u64`, or in the tag of a tuple could count as one
+  type. A struct that called a generic function for two of them did not compile
+  (`List.push` for `[[i64]]` and for `[[String]]`), or both calls ran the
+  function of one. Leak reports now name an instance of a parametric type as it
+  is written, `Option(String)`.
 
 [Unreleased]: https://github.com/DockYard/zap/commits/main
