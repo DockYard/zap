@@ -184,6 +184,11 @@ pub struct MixedLiteralTest {
       assert(row_lengths(List.reverse(rows)) == 12)
     }
 
+    test("in an arm beside a list of its type") {
+      assert(row_lengths(rows_by_seed(0)) == 11)
+      assert(row_lengths(rows_by_seed(2)) == 21)
+    }
+
     test("in a map that is read with a default and goes on") {
       options = %{color: same(:red), size: :small}
       color = Map.get(options, :color, :none)
@@ -265,6 +270,15 @@ pub struct MixedLiteralTest {
 
   fn option_count(options :: %{Atom => Term}) -> i64 {
     Map.size(options)
+  }
+
+  fn plain_rows() -> [[i64]] {
+    [[1], [2]]
+  }
+
+  fn rows_by_seed(seed :: i64) -> [[i64]] {
+    rows = if seed > 1 { [same([1, seed]), [3]] } else { plain_rows() }
+    rows
   }
 
   fn row_length(row :: [i64]) -> i64 {

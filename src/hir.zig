@@ -8597,6 +8597,7 @@ pub const HirBuilder = struct {
                     try self.tellByParts(scrutinee);
                     break;
                 }
+                try self.askArms(arm_slice);
                 // The case's result type is the unified type of its
                 // arms. If one arm has a concrete element type (e.g.
                 // the for-comp's cont arm produces `[String]`) and
@@ -12167,6 +12168,22 @@ pub const HirBuilder = struct {
     /// of the literals in it have to tell their type.
     fn askForType(self: *HirBuilder, value: *const Expr, place_type: types_mod.TypeId) types_mod.TypeGraphError!void {
         if (try self.type_store.namesOpenPart(place_type, value.type_id)) try self.tellByParts(value);
+    }
+
+    /// All arms give their value to one place. So one whose type is known asks the others
+    /// for the types of their parts.
+    fn askArms(self: *HirBuilder, arms: []const CaseArm) types_mod.TypeGraphError!void {
+        const known_type = for (arms) |arm| {
+            const arm_type = arm.body.result_type;
+            if (arm_type == types_mod.TypeStore.UNKNOWN or arm_type == types_mod.TypeStore.NIL or arm_type == types_mod.TypeStore.NEVER) continue;
+            if (!try self.type_store.hasOpenPart(arm_type)) break arm_type;
+        } else return;
+        for (arms) |arm| {
+            const tail = arm.body.tail() orelse continue;
+            if (!try self.type_store.namesOpenPart(known_type, tail.type_id)) continue;
+            try self.tellByParts(tail);
+            @constCast(arm.body).result_type = tail.type_id;
+        }
     }
 
     /// Whether `pattern` takes a part apart that is a `Term` in a value of the type
