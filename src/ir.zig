@@ -798,8 +798,17 @@ fn typeOfNil(zig_type: ZigType) ?ZigType {
 
 /// Whether `zig_type` is a function, in a box or in none, that may be nil.
 pub fn isFunctionOrNil(zig_type: ZigType) bool {
-    return zig_type == .optional and
-        (zig_type.optional.* == .function or zigTypeIsBoxedCallable(zig_type.optional.*));
+    return zig_type == .optional and (holdsFunctionInNoBox(zig_type) or countsFunctions(zig_type));
+}
+
+/// Whether the values of `zig_type` are functions in no box, or may be nil besides.
+fn holdsFunctionInNoBox(zig_type: ZigType) bool {
+    return zig_type == .function or (zig_type == .optional and zig_type.optional.* == .function);
+}
+
+/// The same for functions in boxes, which are counted.
+fn countsFunctions(zig_type: ZigType) bool {
+    return zigTypeIsBoxedCallable(if (zig_type == .optional) zig_type.optional.* else zig_type);
 }
 
 fn zigTypeIsBoxedCallable(zig_type: ZigType) bool {
@@ -8225,19 +8234,13 @@ pub const IrBuilder = struct {
     /// the same, which belongs to somebody else. The place gets a reference of its own.
     /// Null if `function` goes there as it is.
     fn functionForPlace(self: *IrBuilder, function: LocalId, place_type: ?types_mod.TypeId, place_zig_type: ZigType) !?Instruction {
-        const name = if (zigTypeIsBoxedCallable(place_zig_type))
-            "Kernel.ownFunction"
-        else if (place_zig_type == .optional and zigTypeIsBoxedCallable(place_zig_type.optional.*))
-            "Kernel.ownFunctionOrNil"
-        else
-            return null;
-        if (!try self.isFunctionInNoBox(function)) return null;
+        if (!countsFunctions(place_zig_type) or !try self.isFunctionInNoBox(function)) return null;
         const owner = self.newLocal();
         if (place_type) |type_id| try self.local_hir_types.put(owner, type_id);
         try self.known_local_types.put(owner, place_zig_type);
         return .{ .call_builtin = .{
             .dest = owner,
-            .name = name,
+            .name = if (place_zig_type == .optional) "Kernel.ownFunctionOrNil" else "Kernel.ownFunction",
             .args = try self.allocator.dupe(LocalId, &.{function}),
             .arg_modes = try self.allocator.dupe(ValueMode, &.{.borrow}),
             .result_type = place_zig_type,
@@ -8246,12 +8249,45 @@ pub const IrBuilder = struct {
     }
 
     /// `value` as a place of the type `place_type` takes it: a function as
-    /// `functionForPlace` makes it, a struct in a box of the place's protocol.
-    fn valueForPlace(self: *IrBuilder, value: LocalId, place_type: ?types_mod.TypeId, place_zig_type: ZigType) !LocalId {
-        const function = (try self.functionForPlace(value, place_type, place_zig_type)) orelse
-            return self.maybeBoxAsProtocol(value, place_zig_type);
-        try self.current_instrs.append(self.allocator, function);
-        return primaryDefinedLocal(&function).?;
+    /// `functionForPlace` makes it, alone or in a tuple, and a struct in a box of the
+    /// place's protocol.
+    fn valueForPlace(self: *IrBuilder, value: LocalId, place_type: ?types_mod.TypeId, place_zig_type: ZigType) anyerror!LocalId {
+        if (try self.functionForPlace(value, place_type, place_zig_type)) |function| {
+            try self.current_instrs.append(self.allocator, function);
+            return primaryDefinedLocal(&function).?;
+        }
+        if (place_type) |type_id| if (try self.tupleForPlace(value, type_id)) |tuple| return tuple;
+        return self.maybeBoxAsProtocol(value, place_zig_type);
+    }
+
+    /// `tuple` made anew for a place of the type `place_type`, if a component of it is
+    /// a function in no box that the place counts. Null if it goes there as it is.
+    fn tupleForPlace(self: *IrBuilder, tuple: LocalId, place_type: types_mod.TypeId) anyerror!?LocalId {
+        const store = self.type_store orelse return null;
+        const tuple_type = self.local_hir_types.get(tuple) orelse return null;
+        if (store.getType(tuple_type) != .tuple or store.getType(place_type) != .tuple) return null;
+        const components = store.getType(tuple_type).tuple.elements;
+        const place_components = store.getType(place_type).tuple.elements;
+        if (components.len != place_components.len) return null;
+        for (components, place_components) |component, place_component| {
+            if (component == place_component) continue;
+            if (holdsFunctionInNoBox(try typeIdToZigTypeWithStore(component, store)) and
+                countsFunctions(try typeIdToZigTypeWithStore(place_component, store))) break;
+        } else return null;
+
+        const elements = try self.allocator.alloc(LocalId, components.len);
+        const element_types = try self.allocator.alloc(ZigType, components.len);
+        for (elements, element_types, place_components, 0..) |*element, *element_type, place_component, index| {
+            const taken_out = self.newLocal();
+            try self.takeOutTupleElement(taken_out, tuple, tuple_type, @intCast(index));
+            element.* = try self.valueForPlace(taken_out, place_component, try typeIdToZigTypeWithStore(place_component, store));
+            element_type.* = try self.zigTypeOfLocal(element.*);
+        }
+        const made = self.newLocal();
+        try self.current_instrs.append(self.allocator, .{ .tuple_init = .{ .dest = made, .elements = elements } });
+        try self.local_hir_types.put(made, place_type);
+        try self.known_local_types.put(made, .{ .tuple = element_types });
+        return made;
     }
 
     /// The type of `local` in the backend, `.any` if nothing is known about it.
@@ -8262,9 +8298,7 @@ pub const IrBuilder = struct {
 
     /// Whether `local` is a function in no box, or one that may be nil.
     fn isFunctionInNoBox(self: *const IrBuilder, local: LocalId) TypeWalkError!bool {
-        if (self.isArcManagedLocal(local)) return false;
-        const zig_type = try self.zigTypeOfLocal(local);
-        return zig_type == .function or (zig_type == .optional and zig_type.optional.* == .function);
+        return !self.isArcManagedLocal(local) and holdsFunctionInNoBox(try self.zigTypeOfLocal(local));
     }
 
     /// Whether `function` is a function, which never is nil, and `other` is nil. The
