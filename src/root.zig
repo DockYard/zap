@@ -35,6 +35,7 @@ pub const analysis_pipeline = @import("analysis_pipeline.zig");
 pub const contification_rewrite = @import("contification_rewrite.zig");
 pub const arc_optimizer = @import("arc_optimizer.zig");
 pub const arc_liveness = @import("arc_liveness.zig");
+pub const local_liveness = @import("local_liveness.zig");
 pub const arc_ownership = @import("arc_ownership.zig");
 pub const arc_param_convention = @import("arc_param_convention.zig");
 pub const arc_verifier = @import("arc_verifier.zig");
@@ -66,8 +67,10 @@ pub const builder = @import("builder.zig");
 pub const build_cache = @import("build_cache.zig");
 pub const build_inputs = @import("build_inputs.zig");
 pub const plain_value = @import("plain_value.zig");
+pub const zig_object_cache = @import("zig_object_cache.zig");
 pub const atomic_publication = @import("atomic_publication.zig");
 pub const file_lease = @import("file_lease.zig");
+pub const PrivateTree = @import("private_tree.zig");
 pub const running_executable = @import("running_executable.zig");
 /// Fresh-image child-process test runner. Exported so the CLI test target
 /// (`src/main.zig`, built as `main_tests`) can run process-level tests too.
@@ -165,6 +168,8 @@ test {
     _ = @import("contification_rewrite.zig");
     _ = @import("arc_optimizer.zig");
     _ = @import("arc_liveness.zig");
+    _ = @import("local_liveness.zig");
+    _ = @import("test_ownership_machine.zig");
     _ = @import("arc_ownership.zig");
     _ = @import("arc_param_convention.zig");
     _ = @import("arc_verifier.zig");
@@ -216,8 +221,10 @@ test {
     _ = @import("build_cache.zig");
     _ = @import("build_inputs.zig");
     _ = @import("plain_value.zig");
+    _ = @import("zig_object_cache.zig");
     _ = @import("atomic_publication.zig");
     _ = @import("file_lease.zig");
+    _ = @import("private_tree.zig");
     _ = @import("running_executable.zig");
     _ = @import("discovery.zig");
     _ = @import("glob.zig");

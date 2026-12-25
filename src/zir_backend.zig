@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const atomic_publication = @import("atomic_publication.zig");
+const build_inputs = @import("build_inputs.zig");
 const zir_builder = @import("zir_builder.zig");
 const ZirContext = zir_builder.ZirContext;
 const ir = @import("ir.zig");
@@ -84,6 +85,7 @@ extern "c" fn zir_compilation_create_v4(options: *const ZirCompilationOptions) ?
 
 extern "c" fn zir_compilation_update(ctx: *ZirContext) i32;
 extern "c" fn zir_compilation_update_with_progress(ctx: *ZirContext) i32;
+extern "c" fn zir_compilation_report_inputs(ctx: *ZirContext, receive: @TypeOf(&build_inputs.ZigReport.receive), context: ?*anyopaque) void;
 extern "c" fn zir_compilation_output_path_len(ctx: *ZirContext) usize;
 extern "c" fn zir_compilation_copy_output_path(ctx: *ZirContext, out: ?[*]u8, out_len: usize) usize;
 
@@ -281,12 +283,9 @@ pub const CompileOptions = struct {
     cpu: ?[]const u8 = null,
     /// Analysis results from the escape/region/ARC pipeline.
     analysis_context: ?*const @import("escape_lattice.zig").AnalysisContext = null,
-    /// Per-function ARC ownership tables produced by Phase 4 of the
-    /// k-nucleotide RSS gap implementation plan. The ZIR backend
-    /// reads each function's `return_source_locals` so it can mark
-    /// those locals in `arc_returned_locals` when lowering the
-    /// matching `share_value`/`ret` pair, suppressing the function's
-    /// scope-exit release on the returned local.
+    /// The ARC ownership table of each function, whose
+    /// `arc_managed_locals` tells the driver which locals hold counted
+    /// values.
     arc_ownership: ?*const @import("arc_liveness.zig").ProgramArcOwnership = null,
     /// Memory Manager ABI v1.0 capability bitmask declared by the
     /// active manager (`docs/memory-manager-abi.md` section 7). Read
@@ -389,6 +388,11 @@ pub const CompileOptions = struct {
     /// left untouched otherwise, so the boundary renders "no location"
     /// rather than inventing one. `null` — the default — opts out.
     failure_attribution: ?*?diagnostics.DeclarationAttribution = null,
+
+    /// Gets the files that the Zig compiler has read for the program, also
+    /// when it could not compile it: the sources of memory managers, and
+    /// whatever these import and embed.
+    zig_report: ?*build_inputs.ZigReport = null,
 };
 
 /// Per-mode debug-info policy. Mirrors the fork's `DebugInfoPolicy`
@@ -928,6 +932,7 @@ pub fn injectAndUpdate(allocator: std.mem.Allocator, program: ir.Program, ctx: *
         progress.handoffExternalOutput(.clear);
         break :blk zir_compilation_update_with_progress(ctx);
     } else zir_compilation_update(ctx);
+    if (options.zig_report) |report| zir_compilation_report_inputs(ctx, build_inputs.ZigReport.receive, report);
     if (update_result != 0) {
         if (options.progress) |progress| progress.handoffExternalOutput(.clear);
         zir_compilation_print_errors(ctx);
@@ -1141,6 +1146,7 @@ fn runPreparedUpdate(
         progress.handoffExternalOutput(.clear);
         break :blk zir_compilation_update_with_progress(ctx);
     } else zir_compilation_update(ctx);
+    if (options.zig_report) |report| zir_compilation_report_inputs(ctx, build_inputs.ZigReport.receive, report);
     if (update_result != 0) {
         if (options.progress) |progress| progress.handoffExternalOutput(.clear);
         zir_compilation_print_errors(ctx);

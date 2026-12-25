@@ -123,6 +123,24 @@ pub struct TypeNameTest.Shelf(item) {
 }
 
 @doc = """
+  Closures over the same numbers, joined in different ways.
+  """
+
+pub struct TypeNameTest.Sums {
+  of_pair :: fn({i64, i64}, i64) -> i64
+  of_three :: fn({i64, i64, i64}) -> i64
+}
+
+@doc = """
+  Closures over lists of different things.
+  """
+
+pub struct TypeNameTest.Counts {
+  numbers :: fn([i64]) -> i64
+  words :: fn([String]) -> i64
+}
+
+@doc = """
   Functions that are called for several types.
   """
 
@@ -312,6 +330,29 @@ pub struct TypeNameTest {
       middle = List.at(outer, 0)
       inner = List.at(middle, 0)
       assert(List.at(inner, 1) == 2)
+    }
+  }
+
+  describe("closures of different types have vtables of their own") {
+    test("over tuples that are nested differently") {
+      offset = 1
+      sums = %TypeNameTest.Sums{
+        of_pair: fn(pair :: {i64, i64}, last :: i64) -> i64 { pair.0 * 100 + pair.1 * 10 + last + offset },
+        of_three: fn(three :: {i64, i64, i64}) -> i64 { three.0 * 9 + three.1 * 3 + three.2 + offset }
+      }
+      assert(sums.of_pair({1, 2}, 3) == 124)
+      assert(sums.of_three({1, 2, 3}) == 19)
+      assert(sums.of_pair({4, 5}, 6) == 457)
+    }
+
+    test("over lists of different things") {
+      offset = 1
+      counts = %TypeNameTest.Counts{
+        numbers: fn(numbers :: [i64]) -> i64 { List.length(numbers) + List.at(numbers, 0) + offset },
+        words: fn(words :: [String]) -> i64 { List.length(words) * 10 + String.length(List.at(words, 0)) + offset }
+      }
+      assert(counts.numbers([5, 6]) == 8)
+      assert(counts.words(["abc"]) == 14)
     }
   }
 

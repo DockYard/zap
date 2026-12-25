@@ -16,7 +16,7 @@
 # This fixture aborts non-zero; it never reaches the `0` return.
 
 pub struct MatchCrash {
-  pub fn classify(value :: Integer) -> String {
+  pub fn classify(value :: i64) -> String {
     case value {
       1 -> "one"
       2 -> "two"

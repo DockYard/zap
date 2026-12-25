@@ -116,8 +116,8 @@ pub struct List {
 
   pub fn pop(list :: List(t)) -> {List(t), t} {
     value = List.last(list)
-    next = :zig.List.pop(list)
-    {next, value}
+    rest = (:zig.List.pop(list) :: List(t))
+    {rest, value}
   }
 
   @doc = """

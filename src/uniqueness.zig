@@ -1023,7 +1023,7 @@ const Analyzer = struct {
                 try self.define(tail.dest, uniqueness_contract.always);
             },
             // There is no cell behind `nil`.
-            .const_nil => |dest| try self.define(dest, uniqueness_contract.always),
+            .const_nil => |nil| try self.define(nil.dest, uniqueness_contract.always),
 
             // ---- tuples, which hold the references to their components ----
             .tuple_init => |init_tuple| try self.makeTuple(init_tuple.dest, init_tuple.elements),
@@ -1101,7 +1101,7 @@ const Analyzer = struct {
             },
             .map_get => |read| {
                 // The result can be the default.
-                try self.handOver(read.default);
+                if (read.default) |default| try self.handOver(default);
                 try self.define(read.dest, null);
             },
 

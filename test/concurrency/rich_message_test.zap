@@ -1,3 +1,12 @@
+@doc = """
+  A struct that has its content's type as an argument.
+  """
+
+pub struct Concurrency.RichMessageTest.Crate(content) {
+  content :: content
+  size :: i64
+}
+
 pub struct Concurrency.RichMessageTest {
   use Zest.Case
 
@@ -102,6 +111,21 @@ pub struct Concurrency.RichMessageTest {
       assert(List.get(received.numbers, 0) == 11)
       assert(List.get(received.numbers, 1) == 22)
       assert(Map.get(received.lookup, :seven, 0) == 70)
+    }
+
+    test("the pattern of an arm takes a struct with a type argument apart") {
+      original = %Concurrency.RichMessageTest.Crate([i64]){content: [11, 22], size: 5}
+      self_pid = (Pid.of(Process.self().raw) :: Pid(Concurrency.RichMessageTest.Crate([i64])))
+      _sent = Process.send(self_pid, original)
+      received = receive Concurrency.RichMessageTest.Crate([i64]) {
+        %Concurrency.RichMessageTest.Crate{content: content, size: size} -> {List.push(content, 33), size}
+      }
+      {numbers, size} = received
+      assert(size == 5)
+      assert(List.length(numbers) == 3)
+      assert(List.get(numbers, 1) == 22)
+      assert(List.get(numbers, 2) == 33)
+      assert(List.length(original.content) == 2)
     }
   }
 

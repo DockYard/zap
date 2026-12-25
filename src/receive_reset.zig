@@ -481,7 +481,7 @@ const Walker = struct {
             .const_float => |x| self.recordDef(x.dest, position, false),
             .const_bool => |x| self.recordDef(x.dest, position, false),
             .const_atom => |x| self.recordDef(x.dest, position, false),
-            .const_nil => |dest| self.recordDef(dest, position, false),
+            .const_nil => |nil| self.recordDef(nil.dest, position, false),
             // A string LITERAL is static rodata, never a process-heap
             // allocation — safe to hold across a receive.
             .const_string => |x| self.recordDef(x.dest, position, false),

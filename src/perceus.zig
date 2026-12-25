@@ -758,13 +758,15 @@ pub const PerceusAnalyzer = struct {
     ) !void {
         const con_type = extractConstructionType(&instr);
         if (con_type) |ct| {
-            // Only tuple / struct / union construction instructions
-            // have a `reuse_token` field in IR and a reuse-aware
-            // lowering path in `zir_builder` (the
-            // `emitReuseAllocCall` helper assumes a struct-like
-            // layout where field-by-field stores via `field_ptr`
-            // and `zir_builder_emit_store` populate the reused
-            // allocation). `.list_init` and `.map_init` use
+            // Only struct / union construction instructions have a
+            // `reuse_token` field in IR and a reuse-aware lowering
+            // path in `zir_builder` (the `emitReuseAllocCall` helper
+            // assumes a struct-like layout where field-by-field
+            // stores via `field_ptr` and `zir_builder_emit_store`
+            // populate the reused allocation). A tuple is a value
+            // without a cell of its own, also when it owns counted
+            // parts, so there is nothing that another tuple could be
+            // built in. `.list_init` and `.map_init` use
             // accumulator/builder patterns (`List.empty.push(...)`,
             // `Map.empty.insert(...)`) that cannot write into a
             // pre-allocated buffer at all, so generating reuse
@@ -774,8 +776,8 @@ pub const PerceusAnalyzer = struct {
             // time; the corresponding deconstructions still hit the
             // normal drop-insertion path.
             const supports_reuse = switch (ct.kind) {
-                .struct_type, .tuple_type, .union_type => true,
-                .list_type, .map_type => false,
+                .struct_type, .union_type => true,
+                .tuple_type, .list_type, .map_type => false,
             };
             if (supports_reuse and areTypesReuseCompatible(&decon.scrutinee_type, &ct)) {
                 const alloc_id = self.nextAllocSiteId();
@@ -1153,13 +1155,9 @@ pub const PerceusAnalyzer = struct {
     /// genuine heap allocation with a refcount header AND is owned by
     /// this function:
     ///
-    ///   * `.trivial` — a by-value / non-ARC value (e.g. the
-    ///     `std.meta.Tuple{u32, T, ?*const List}` that `List.next`
-    ///     returns by value). It has no allocation and no `ArcHeader`,
-    ///     so `resetAny` would read a non-existent header. Reusing it is
-    ///     meaningless and unsound; the scrutinee's ARC contents are
-    ///     instead extracted (`index_get`) and released individually by
-    ///     the consumer. This is also exactly the shape ARC verifier V11
+    ///   * `.trivial` — a by-value / non-ARC value. It has no allocation
+    ///     and no `ArcHeader`, so `resetAny` would read a non-existent
+    ///     header. This is also exactly the shape ARC verifier V11
     ///     rejects: a `.reset` whose source local is classified
     ///     `.trivial` is skipped by the `arc_liveness.identifyArcLocals`
     ///     seed walk, breaking `arc_managed_locals` completeness.
@@ -1860,10 +1858,12 @@ test "struct deconstruction + same-type construction yields reuse pair" {
 }
 
 // ============================================================
-// Test 2: Tuple deconstruction + same-arity construction
+// Test 2: Tuples have nothing to reuse
 // ============================================================
 
-test "tuple deconstruction + same-arity construction yields reuse pair" {
+test "no tuple is built in the place of another one" {
+    // A tuple with counted parts is an owned value, but it has no cell of its
+    // own whose count `resetAny` could read.
     const allocator = testing.allocator;
 
     const cond_instrs = [_]ir.Instruction{
@@ -1898,7 +1898,11 @@ test "tuple deconstruction + same-arity construction yields reuse pair" {
         } },
     };
     const blocks = [_]ir.Block{makeBlock(0, &block_instrs)};
-    const functions = [_]ir.Function{makeFunction(0, "transform_tuple", &blocks)};
+    var local_ownership = [_]ir.OwnershipClass{.trivial} ** 31;
+    local_ownership[1] = .owned;
+    var function = makeFunction(0, "transform_tuple", &blocks);
+    function.local_ownership = &local_ownership;
+    const functions = [_]ir.Function{function};
     var program = try makeTestProgram(&functions);
     _ = &program;
 
@@ -1908,17 +1912,16 @@ test "tuple deconstruction + same-arity construction yields reuse pair" {
     const result = try analyzer.analyze();
     defer result.deinit(allocator);
 
-    try testing.expectEqual(@as(usize, 1), result.reuse_pairs.len);
-    try testing.expectEqual(lattice.ReuseKind.dynamic_reuse, result.reuse_pairs[0].kind);
+    try testing.expectEqual(@as(usize, 0), result.reuse_pairs.len);
 }
 
-test "nested case pre-instructions tuple reconstruction yields reuse pair" {
+test "nested case pre-instructions reconstruction yields reuse pair" {
     const allocator = testing.allocator;
 
     const guard_body = [_]ir.Instruction{
-        .{ .index_get = .{ .dest = 11, .object = 1, .index = 0 } },
-        .{ .index_get = .{ .dest = 12, .object = 1, .index = 1 } },
-        .{ .tuple_init = .{ .dest = 20, .elements = &.{ 11, 12 } } },
+        .{ .field_get = .{ .dest = 11, .object = 1, .field = "left" } },
+        .{ .field_get = .{ .dest = 12, .object = 1, .field = "right" } },
+        .{ .struct_init = .{ .dest = 20, .type_name = "Pair", .fields = &.{ .{ .name = "left", .value = 11 }, .{ .name = "right", .value = 12 } } } },
         .{ .case_break = .{ .value = 20 } },
     };
     const pre_instrs = [_]ir.Instruction{
@@ -1929,7 +1932,7 @@ test "nested case pre-instructions tuple reconstruction yields reuse pair" {
         .{ .case_block = .{ .dest = 30, .pre_instrs = &pre_instrs, .arms = &.{}, .default_instrs = &.{}, .default_result = null } },
     };
     const blocks = [_]ir.Block{makeBlock(0, &block_instrs)};
-    const functions = [_]ir.Function{makeFunction(0, "transform_tuple_nested", &blocks)};
+    const functions = [_]ir.Function{makeFunction(0, "transform_nested", &blocks)};
     var program = try makeTestProgram(&functions);
     _ = &program;
 
@@ -1944,26 +1947,23 @@ test "nested case pre-instructions tuple reconstruction yields reuse pair" {
 }
 
 test "trivial (by-value) scrutinee yields NO reuse pair" {
-    // Regression for task #320 (ARC ReleaseFast V11 on the FCC
-    // `for f <- ops` combinator). The deconstruction scrutinee is the
-    // by-value `std.meta.Tuple{u32, T, ?*const List}` returned by
-    // `List.next` — classified `.trivial` in `local_ownership` because
-    // it is NOT a heap-allocated ARC cell. Even though the `:cont`
-    // guard reconstructs a same-arity tuple (a type-compatible reuse
-    // target), Perceus must NOT emit a reuse pair: `resetAny` on a
-    // by-value tuple would read a non-existent `ArcHeader`, and the
-    // resulting `.reset` source classified `.trivial` is exactly what
-    // ARC verifier V11 rejects. The same shape as the
-    // "nested case pre-instructions tuple reconstruction yields reuse
-    // pair" test above — the ONLY difference is the scrutinee's
-    // ownership class — so this proves the gate keys on ownership, not
-    // on IR shape.
+    // Regression for task #320. The scrutinee is a value without any
+    // counted part, classified `.trivial` in `local_ownership` because
+    // it is NOT a heap-allocated ARC cell. Even though the guard
+    // builds a value of the same type (a type-compatible reuse
+    // target), Perceus must NOT emit a reuse pair: `resetAny` would
+    // read a non-existent `ArcHeader`, and the resulting `.reset`
+    // source classified `.trivial` is exactly what ARC verifier V11
+    // rejects. The same shape as the "nested case pre-instructions
+    // reconstruction yields reuse pair" test above — the ONLY
+    // difference is the scrutinee's ownership class — so this proves
+    // the gate keys on ownership, not on IR shape.
     const allocator = testing.allocator;
 
     const guard_body = [_]ir.Instruction{
-        .{ .index_get = .{ .dest = 11, .object = 1, .index = 0 } },
-        .{ .index_get = .{ .dest = 12, .object = 1, .index = 1 } },
-        .{ .tuple_init = .{ .dest = 20, .elements = &.{ 11, 12 } } },
+        .{ .field_get = .{ .dest = 11, .object = 1, .field = "left" } },
+        .{ .field_get = .{ .dest = 12, .object = 1, .field = "right" } },
+        .{ .struct_init = .{ .dest = 20, .type_name = "Pair", .fields = &.{ .{ .name = "left", .value = 11 }, .{ .name = "right", .value = 12 } } } },
         .{ .case_break = .{ .value = 20 } },
     };
     const pre_instrs = [_]ir.Instruction{
@@ -1974,9 +1974,9 @@ test "trivial (by-value) scrutinee yields NO reuse pair" {
         .{ .case_block = .{ .dest = 30, .pre_instrs = &pre_instrs, .arms = &.{}, .default_instrs = &.{}, .default_result = null } },
     };
     const blocks = [_]ir.Block{makeBlock(0, &block_instrs)};
-    // Scrutinee %1 is `.trivial` (a by-value `List.next` tuple).
+    // Scrutinee %1 is `.trivial`.
     var local_ownership = [_]ir.OwnershipClass{.trivial} ** 31;
-    var function = makeFunction(0, "trivial_tuple_scrutinee", &blocks);
+    var function = makeFunction(0, "trivial_scrutinee", &blocks);
     function.local_ownership = &local_ownership;
     const functions = [_]ir.Function{function};
     var program = try makeTestProgram(&functions);
@@ -2000,9 +2000,9 @@ test "borrowed scrutinee yields NO reuse pair" {
     const allocator = testing.allocator;
 
     const guard_body = [_]ir.Instruction{
-        .{ .index_get = .{ .dest = 11, .object = 1, .index = 0 } },
-        .{ .index_get = .{ .dest = 12, .object = 1, .index = 1 } },
-        .{ .tuple_init = .{ .dest = 20, .elements = &.{ 11, 12 } } },
+        .{ .field_get = .{ .dest = 11, .object = 1, .field = "left" } },
+        .{ .field_get = .{ .dest = 12, .object = 1, .field = "right" } },
+        .{ .struct_init = .{ .dest = 20, .type_name = "Pair", .fields = &.{ .{ .name = "left", .value = 11 }, .{ .name = "right", .value = 12 } } } },
         .{ .case_break = .{ .value = 20 } },
     };
     const pre_instrs = [_]ir.Instruction{
@@ -2031,7 +2031,7 @@ test "borrowed scrutinee yields NO reuse pair" {
 }
 
 test "owned scrutinee with same-arity construction yields reuse pair" {
-    // Positive control: the SAME nested-pre-instructions tuple shape as
+    // Positive control: the SAME nested-pre-instructions shape as
     // the two negative tests above, but with the scrutinee classified
     // `.owned` (a heap ARC cell this function uniquely owns). Reuse is
     // sound here, so the pair must still be generated — proving the gate
@@ -2039,9 +2039,9 @@ test "owned scrutinee with same-arity construction yields reuse pair" {
     const allocator = testing.allocator;
 
     const guard_body = [_]ir.Instruction{
-        .{ .index_get = .{ .dest = 11, .object = 1, .index = 0 } },
-        .{ .index_get = .{ .dest = 12, .object = 1, .index = 1 } },
-        .{ .tuple_init = .{ .dest = 20, .elements = &.{ 11, 12 } } },
+        .{ .field_get = .{ .dest = 11, .object = 1, .field = "left" } },
+        .{ .field_get = .{ .dest = 12, .object = 1, .field = "right" } },
+        .{ .struct_init = .{ .dest = 20, .type_name = "Pair", .fields = &.{ .{ .name = "left", .value = 11 }, .{ .name = "right", .value = 12 } } } },
         .{ .case_break = .{ .value = 20 } },
     };
     const pre_instrs = [_]ir.Instruction{
@@ -2054,7 +2054,7 @@ test "owned scrutinee with same-arity construction yields reuse pair" {
     const blocks = [_]ir.Block{makeBlock(0, &block_instrs)};
     var local_ownership = [_]ir.OwnershipClass{.trivial} ** 31;
     local_ownership[1] = .owned;
-    var function = makeFunction(0, "owned_tuple_scrutinee", &blocks);
+    var function = makeFunction(0, "owned_scrutinee", &blocks);
     function.local_ownership = &local_ownership;
     const functions = [_]ir.Function{function};
     var program = try makeTestProgram(&functions);
@@ -2070,26 +2070,26 @@ test "owned scrutinee with same-arity construction yields reuse pair" {
     try testing.expectEqual(@as(ir.LocalId, 20), result.reuse_pairs[0].reuse.dest);
 }
 
-test "source-like tuple case pre-instructions yield reuse pair" {
+test "source-like case pre-instructions yield reuse pair" {
     const allocator = testing.allocator;
 
     const inner_guard_ok = [_]ir.Instruction{
         .{ .local_get = .{ .dest = 7, .source = 5 } },
         .{ .const_atom = .{ .dest = 8, .value = "ok" } },
         .{ .local_get = .{ .dest = 9, .source = 6 } },
-        .{ .tuple_init = .{ .dest = 10, .elements = &.{ 8, 9 } } },
+        .{ .struct_init = .{ .dest = 10, .type_name = "Pair", .fields = &.{ .{ .name = "left", .value = 8 }, .{ .name = "right", .value = 9 } } } },
         .{ .case_break = .{ .value = 10 } },
     };
     const inner_guard_err = [_]ir.Instruction{
         .{ .local_get = .{ .dest = 11, .source = 5 } },
         .{ .const_atom = .{ .dest = 12, .value = "error" } },
         .{ .local_get = .{ .dest = 13, .source = 6 } },
-        .{ .tuple_init = .{ .dest = 14, .elements = &.{ 12, 13 } } },
+        .{ .struct_init = .{ .dest = 14, .type_name = "Pair", .fields = &.{ .{ .name = "left", .value = 12 }, .{ .name = "right", .value = 13 } } } },
         .{ .case_break = .{ .value = 14 } },
     };
     const outer_guard_body = [_]ir.Instruction{
-        .{ .index_get = .{ .dest = 5, .object = 3, .index = 0 } },
-        .{ .index_get = .{ .dest = 6, .object = 3, .index = 1 } },
+        .{ .field_get = .{ .dest = 5, .object = 3, .field = "left" } },
+        .{ .field_get = .{ .dest = 6, .object = 3, .field = "right" } },
         .{ .match_atom = .{ .dest = 15, .scrutinee = 5, .atom_name = "ok" } },
         .{ .guard_block = .{ .condition = 15, .body = &inner_guard_ok } },
         .{ .match_atom = .{ .dest = 16, .scrutinee = 5, .atom_name = "error" } },
@@ -2097,7 +2097,7 @@ test "source-like tuple case pre-instructions yield reuse pair" {
         .{ .match_fail = .{ .message = "no match" } },
     };
     const pre_instrs = [_]ir.Instruction{
-        .{ .match_type = .{ .dest = 4, .scrutinee = 3, .expected_type = .{ .tuple = &.{ .atom, .any } }, .expected_arity = 2 } },
+        .{ .match_type = .{ .dest = 4, .scrutinee = 3, .expected_type = .{ .struct_ref = "Pair" }, .expected_arity = 2 } },
         .{ .guard_block = .{ .condition = 4, .body = &outer_guard_body } },
         .{ .match_fail = .{ .message = "no match" } },
     };
@@ -2119,26 +2119,26 @@ test "source-like tuple case pre-instructions yield reuse pair" {
     try testing.expectEqual(@as(usize, 2), result.reuse_pairs.len);
 }
 
-test "observed source-lowered tuple case pre-instructions yield reuse pair" {
+test "observed source-lowered case pre-instructions yield reuse pair" {
     const allocator = testing.allocator;
 
     const inner_ok = [_]ir.Instruction{
         .{ .local_get = .{ .dest = 7, .source = 5 } },
         .{ .const_atom = .{ .dest = 8, .value = "ok" } },
         .{ .local_get = .{ .dest = 9, .source = 6 } },
-        .{ .tuple_init = .{ .dest = 10, .elements = &.{ 8, 9 } } },
+        .{ .struct_init = .{ .dest = 10, .type_name = "Pair", .fields = &.{ .{ .name = "left", .value = 8 }, .{ .name = "right", .value = 9 } } } },
         .{ .case_break = .{ .value = 10 } },
     };
     const inner_err = [_]ir.Instruction{
         .{ .local_get = .{ .dest = 11, .source = 5 } },
         .{ .const_atom = .{ .dest = 12, .value = "error" } },
         .{ .local_get = .{ .dest = 13, .source = 6 } },
-        .{ .tuple_init = .{ .dest = 14, .elements = &.{ 12, 13 } } },
+        .{ .struct_init = .{ .dest = 14, .type_name = "Pair", .fields = &.{ .{ .name = "left", .value = 12 }, .{ .name = "right", .value = 13 } } } },
         .{ .case_break = .{ .value = 14 } },
     };
     const outer_guard = [_]ir.Instruction{
-        .{ .index_get = .{ .dest = 5, .object = 3, .index = 0 } },
-        .{ .index_get = .{ .dest = 6, .object = 3, .index = 1 } },
+        .{ .field_get = .{ .dest = 5, .object = 3, .field = "left" } },
+        .{ .field_get = .{ .dest = 6, .object = 3, .field = "right" } },
         .{ .match_atom = .{ .dest = 15, .scrutinee = 5, .atom_name = "ok" } },
         .{ .guard_block = .{ .condition = 15, .body = &inner_ok } },
         .{ .match_atom = .{ .dest = 16, .scrutinee = 5, .atom_name = "error" } },
@@ -2146,7 +2146,7 @@ test "observed source-lowered tuple case pre-instructions yield reuse pair" {
         .{ .match_fail = .{ .message = "no match" } },
     };
     const pre = [_]ir.Instruction{
-        .{ .match_type = .{ .dest = 4, .scrutinee = 3, .expected_type = .{ .tuple = &.{ .atom, .any } }, .expected_arity = 2 } },
+        .{ .match_type = .{ .dest = 4, .scrutinee = 3, .expected_type = .{ .struct_ref = "Pair" }, .expected_arity = 2 } },
         .{ .guard_block = .{ .condition = 4, .body = &outer_guard } },
         .{ .match_fail = .{ .message = "no match" } },
     };
@@ -2578,7 +2578,7 @@ const LinkCountOptionalDispatchFixture = struct {
             .{ .name = "Link", .kind = .{ .struct_def = .{ .fields = &self.link_fields } } },
         };
         self.nil_instrs = .{
-            .{ .const_nil = 9 },
+            .{ .const_nil = .{ .dest = 9 } },
             .{ .borrow_value = .{ .dest = 10, .source = 0 } },
             .{ .ret = .{ .value = 10 } },
         };
@@ -2899,7 +2899,7 @@ test "list deconstruction + list construction does NOT yield a reuse pair" {
     // into a pre-allocated buffer. The reuse-aware lowering path
     // (`emitReuseAllocCall` + per-field `zir_builder_emit_store`)
     // can only target IR kinds that perform direct field writes —
-    // tuple_init / struct_init / union_init. Generating a reuse
+    // struct_init / union_init. Generating a reuse
     // pair for a list construction would emit a `.reset` IR that
     // consumes the scrutinee's storage without any downstream
     // consumer, leaking the freed slot. `scanInstructionForConstructions`

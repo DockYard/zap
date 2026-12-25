@@ -1981,8 +1981,13 @@ const MonomorphContext = struct {
         // object was bound from a then-unresolved generic call), recover
         // through the same effective-type machinery the local/param
         // recoveries use — `effectiveExprType`'s `.field_get` arm resolves
-        // the object and reads the field's declared type off the struct.
-        if (!(try self.isConcreteRuntimeType(arg_type)) and arg.expr.kind == .field_get) {
+        // the object and reads the field's declared type off the struct. The
+        // same holds for a part of a tuple that such a call returned, and for
+        // a tuple, a list or a `case` made with it.
+        if (!(try self.isConcreteRuntimeType(arg_type)) and switch (arg.expr.kind) {
+            .field_get, .tuple_index_get, .tuple_init, .list_init, .case, .branch, .block => true,
+            else => false,
+        }) {
             const recovered = try self.effectiveExprType(arg.expr);
             if (recovered != types_mod.TypeStore.UNKNOWN) {
                 arg_type = recovered;
@@ -2150,30 +2155,6 @@ const MonomorphContext = struct {
                     }
                 }
             },
-            .field_get => |fg| {
-                // A field read whose own stamp never resolved: its OBJECT
-                // was bound from a then-unresolved generic call (`tracked =
-                // List.at(handlers, index)` — return type still a type var
-                // when HIR stamped the nodes), so the checker stamped the
-                // read UNKNOWN. Recover through the object's EFFECTIVE type
-                // (which consults the local/param/call tracking above,
-                // recursively), then read the field's declared type off the
-                // resolved struct. Without this arm a generic call whose
-                // argument is a DIRECT field access —
-                // `Process.kill(tracked.pid)` — binds no type arguments:
-                // the call site is left unrewritten, the un-instantiated
-                // generic is dropped, and the dangling `call_named`
-                // misroutes through the ZIR builtin fallback as
-                // `zap_runtime.<Struct>.<fn>` (a Sema "no member" failure).
-                if (!(try self.isConcreteRuntimeType(type_id))) {
-                    const object_type = try self.effectiveExprType(fg.object);
-                    if (object_type != types_mod.TypeStore.UNKNOWN) {
-                        if (try self.structFieldDeclaredType(object_type, fg.field)) |field_type| {
-                            type_id = field_type;
-                        }
-                    }
-                }
-            },
             .block => |block_value| {
                 // A macro expansion in binding position — e.g.
                 // `task = Task.async(...)` (P5-J4), whose expansion is a
@@ -2187,61 +2168,42 @@ const MonomorphContext = struct {
                 // untracked, the call keeps its unspecialized generic
                 // target, and the ZIR backend binds every instantiation to
                 // one arbitrary concrete parameter type.
-                if (block_value.stmts.len > 0) {
-                    const last_stmt = block_value.stmts[block_value.stmts.len - 1];
-                    if (last_stmt == .expr) {
-                        const inner_type = try self.effectiveExprType(last_stmt.expr);
-                        if (inner_type != types_mod.TypeStore.UNKNOWN) {
-                            type_id = inner_type;
-                        }
+                if (block_value.tail()) |tail| {
+                    const inner_type = try self.effectiveExprType(tail);
+                    if (inner_type != types_mod.TypeStore.UNKNOWN) {
+                        type_id = inner_type;
                     }
                 }
             },
-            else => {},
+            else => if (!try self.isResolvedType(type_id)) {
+                if (try hir.typeFromParts(TypeWalkError, self.store, expr, self)) |resolved| type_id = resolved;
+            },
         }
 
         return type_id;
     }
 
-    /// The declared type of field `field_name` on `object_type`, resolved
-    /// through the store: a plain `struct_type` reads the field directly;
-    /// an `applied` instantiation substitutes the struct's formal type
-    /// parameters with the application's arguments before answering.
-    /// Returns null when the object is not a struct or carries no such
-    /// field — callers then keep their conservative UNKNOWN.
-    fn structFieldDeclaredType(
-        self: *const MonomorphContext,
-        object_type: TypeId,
-        field_name: ast.StringId,
-    ) TypeWalkError!?TypeId {
-        switch (self.store.getType(object_type)) {
-            .struct_type => |struct_type| {
-                for (struct_type.fields) |field| {
-                    if (field.name == field_name) return field.type_id;
-                }
-                return null;
-            },
-            .applied => |applied| {
-                const base = self.store.getType(applied.base);
-                if (base != .struct_type) return null;
-                const struct_type = base.struct_type;
-                var subs = SubstitutionMap.init(self.allocator);
-                defer subs.deinit();
-                for (struct_type.type_params, 0..) |param_type, index| {
-                    if (index >= applied.args.len) break;
-                    const param = self.store.getType(param_type);
-                    if (param != .type_var) continue;
-                    try subs.bind(param.type_var, applied.args[index]);
-                }
-                for (struct_type.fields) |field| {
-                    if (field.name == field_name) {
-                        return try subs.applyToType(self.store, field.type_id);
-                    }
-                }
-                return null;
-            },
-            else => return null,
-        }
+    /// Makes the literal of a generic struct the instance that its fields tell, now that
+    /// the functions that they call are made. If the fields do not tell it, the literal is
+    /// one of the struct as it is declared.
+    fn settleInstance(self: *const MonomorphContext, literal: *const hir.Expr) TypeWalkError!void {
+        // The body of a generic function is walked before it is made for any type.
+        if (self.current_scan_is_generic) return;
+        const struct_type = self.store.getType(literal.kind.struct_init.type_id);
+        if (struct_type != .applied or try self.isResolvedType(literal.kind.struct_init.type_id)) return;
+        const instance = try hir.typeFromParts(TypeWalkError, self.store, literal, self) orelse struct_type.applied.base;
+        const settled = @constCast(literal);
+        settled.type_id = instance;
+        settled.kind.struct_init.type_id = instance;
+    }
+
+    /// What `hir.typeFromParts` asks about a part of an expression.
+    pub fn typeOfPart(self: *const MonomorphContext, expr: *const hir.Expr) TypeWalkError!TypeId {
+        return self.effectiveExprType(expr);
+    }
+
+    pub fn isResolvedType(self: *const MonomorphContext, type_id: TypeId) TypeWalkError!bool {
+        return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
     }
 
     fn recordCaseBindingType(
@@ -3136,6 +3098,7 @@ const MonomorphContext = struct {
                 for (si.fields) |field| {
                     try self.scanExprBudgeted(field.value, budget, depth + 1);
                 }
+                try self.settleInstance(expr);
             },
             .field_get => |fg| try self.scanExprBudgeted(fg.object, budget, depth + 1),
             .tuple_index_get => |tig| try self.scanExprBudgeted(tig.object, budget, depth + 1),
