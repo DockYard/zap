@@ -443,7 +443,7 @@ run_acceptance() {
     export ZAP_LONG_COMMAND=yes
     set -- script_mode_acceptance optimize_propagation_acceptance compile_failure_report_acceptance \
       manifest_daemon_identity_acceptance cached_program_inputs_acceptance relocation_domain_proof \
-      root_exit_status_proof new_project_acceptance two_manager_proof
+      root_exit_status_proof new_project_acceptance two_manager_proof kept_values
   fi
   printf '%s\n' "$@" | xargs -P "$slot_count" -n 1 bash "$worker" --acceptance-script
 }
