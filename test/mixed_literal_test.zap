@@ -37,6 +37,23 @@ pub struct MixedLiteralTest.Couple(left, right) {
   second :: right
 }
 
+@doc = """
+  A struct with a list.
+  """
+
+pub struct MixedLiteralTest.Basket {
+  items :: [i64]
+}
+
+@doc = """
+  A union with a list in one of its variants.
+  """
+
+pub union MixedLiteralTest.Cargo {
+  Full :: [i64],
+  Empty
+}
+
 pub struct MixedLiteralTest {
   use Zest.Case
 
@@ -150,6 +167,26 @@ pub struct MixedLiteralTest {
 
     test("in a tuple in a list") {
       assert(pairs_of_a_closure(1) == 3)
+    }
+  }
+
+  # The other values of these maps are structs, unions and tuples. Such a map does
+  # not hold them yet (#103), so nothing here reads them.
+  describe("the default for a map of any values stays with its owner") {
+    test("when it is a struct with a list") {
+      assert(default_basket(1) == 22)
+    }
+
+    test("when it is a union with a list") {
+      assert(default_cargo(1) == 22)
+    }
+
+    test("when it is a tuple with a list") {
+      assert(default_pair(1) == 225)
+    }
+
+    test("when it is a list") {
+      assert(default_list(1) == 22)
     }
   }
 
@@ -272,6 +309,42 @@ pub struct MixedLiteralTest {
   fn pairs_of_a_closure(seed :: i64) -> i64 {
     give = fn(number :: i64) -> [i64] { [number, 2] }
     List.length([{:first, give(seed)}, {:second, same(:red)}, {:third, give(2)}])
+  }
+
+  fn default_basket(seed :: i64) -> i64 {
+    basket = %MixedLiteralTest.Basket{items: [seed, 2]}
+    baskets = %{first: same(basket), second: %MixedLiteralTest.Basket{items: [3]}}
+    found = Map.get(baskets, :third, basket)
+    List.length(found.items) * 10 + List.length(basket.items)
+  }
+
+  fn loaded(cargo :: MixedLiteralTest.Cargo) -> i64 {
+    case cargo {
+      MixedLiteralTest.Cargo.Full(items) -> List.length(items)
+      MixedLiteralTest.Cargo.Empty -> 0
+    }
+  }
+
+  fn default_cargo(seed :: i64) -> i64 {
+    cargo = MixedLiteralTest.Cargo.Full([seed, 2])
+    cargos = %{first: same(cargo), second: MixedLiteralTest.Cargo.Full([3])}
+    found = Map.get(cargos, :third, cargo)
+    loaded(found) * 10 + loaded(cargo)
+  }
+
+  fn default_pair(seed :: i64) -> i64 {
+    pair = {[seed, 2], 5}
+    pairs = %{first: same(pair), second: {[3], 6}}
+    {found, count} = Map.get(pairs, :third, pair)
+    {items, _count} = pair
+    List.length(found) * 100 + List.length(items) * 10 + count
+  }
+
+  fn default_list(seed :: i64) -> i64 {
+    items = [seed, 2]
+    lists = %{first: same(items), second: [3]}
+    found = Map.get(lists, :third, items)
+    List.length(found) * 10 + List.length(items)
   }
 
   fn turned(pairs :: [{Atom, Term}]) -> [{Atom, Term}] {

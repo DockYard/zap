@@ -33591,6 +33591,29 @@ test "P0-07 Term aggregate extraction rejects mismatched concrete cell types" {
     );
 }
 
+test "a default that comes back in place of a Term gets a reference of its own" {
+    const ListI64 = List(i64);
+    const Basket = struct { items: ?*const ListI64 };
+    const Cargo = union(enum) { full: ?*const ListI64, empty };
+
+    const items = ListI64.push(null, 5) orelse @panic("push failed");
+    defer ListI64.release(items);
+    // A `Term` holds none of these, and the list is of another type.
+    const number = Term.from(@as(i64, 7));
+    inline for (.{ Basket{ .items = items }, Cargo{ .full = items }, @as(?*const ListI64, items) }) |default| {
+        const found = Term.toCoerced(number, default);
+        try std.testing.expectEqual(@as(u32, 2), items.header.count());
+        try std.testing.expect(std.meta.eql(found, default));
+        ArcRuntime.releaseAny(std.testing.allocator, found);
+        try std.testing.expectEqual(@as(u32, 1), items.header.count());
+    }
+
+    // What the `Term` does hold goes to the caller as it is.
+    const held = Term.toCoerced(Term.from(@as(?*const ListI64, items)), @as(?*const ListI64, null));
+    try std.testing.expectEqual(@as(?*const ListI64, items), held);
+    try std.testing.expectEqual(@as(u32, 1), items.header.count());
+}
+
 test "Term boxing a List into Map(K, Term) keeps the cell alive and frees it once (runtime-3--02 ownership)" {
     // Ownership/refcount correctness under the host REFCOUNTED model: a List
     // value stored into a heterogeneous `Map(atom, Term)` must be retained by
