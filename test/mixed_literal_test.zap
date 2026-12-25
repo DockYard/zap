@@ -180,6 +180,20 @@ pub struct MixedLiteralTest {
         [one, other] -> assert(List.length(one) * 10 + List.length(other) == 21)
         _ -> assert(false)
       }
+      assert(row_lengths([same([1, 2]), [3]]) == 21)
+      assert(row_lengths(List.reverse(rows)) == 12)
+    }
+
+    test("in a list of lists that goes through something to a list of any values") {
+      rows = [same([1, 2]), [3]]
+      assert(cells_in(List.reverse(rows)) == 2)
+      assert(cells_in(List.append(rows, rows)) == 4)
+      later = fn(number :: i64) -> i64 { cells_in(rows) + number }
+      assert(later(1) == 3)
+      picked = if List.length(rows) > 1 { rows } else { [] }
+      assert(cells_in(picked) == 2)
+      pair = {rows, 1}
+      assert(cells_in(pair.0) == 2)
     }
   }
 
@@ -237,6 +251,18 @@ pub struct MixedLiteralTest {
 
   fn turned(pairs :: [{Atom, Term}]) -> [{Atom, Term}] {
     List.reverse(pairs)
+  }
+
+  fn cells_in(cells :: [Term]) -> i64 {
+    row = %MixedLiteralTest.Row{cells: cells}
+    List.length(row.cells)
+  }
+
+  fn row_lengths(rows :: [[i64]]) -> i64 {
+    case rows {
+      [one, other] -> List.length(one) * 10 + List.length(other)
+      _ -> 0
+    }
   }
 
   fn named_rows(groups :: [[String]]) -> [Term] {

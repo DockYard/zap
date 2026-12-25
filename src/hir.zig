@@ -781,6 +781,9 @@ pub const CaseBinding = struct {
     local_index: u32,
     kind: CaseBindKind,
     element_index: u32, // only used for binary_element
+    /// The value that was taken apart, if its type is still open
+    /// (`AssignmentBinding.open_value`).
+    open_value: ?*const Expr = null,
 };
 
 pub const CaseBindKind = enum {
@@ -8550,6 +8553,9 @@ pub const HirBuilder = struct {
                     if (pattern) |pat| {
                         try self.collectCasePatternBindings(pat, true, clause.pattern.getMeta().span);
                     }
+                    if (try self.type_store.containsTypeVars(scrutinee.type_id)) {
+                        for (self.current_case_bindings.items[start_idx..]) |*binding| binding.open_value = scrutinee;
+                    }
 
                     // Switch into the clause's scope while building the
                     // guard and body so var_refs to pattern-bound names
@@ -12215,13 +12221,15 @@ pub const HirBuilder = struct {
                     @constCast(expr).mixed_type = types_mod.TypeStore.UNKNOWN;
                     for (entries) |entry| try pending.appendSlice(self.allocator, &.{ entry.key, entry.value });
                 },
-                .local_get => |local| for (self.current_assignment_bindings.items) |*binding| {
-                    if (binding.local_index != local) continue;
-                    const named = binding.open_value orelse break;
+                .local_get => |local| {
+                    const open_value: *?*const Expr = for (self.current_assignment_bindings.items) |*binding| {
+                        if (binding.local_index == local) break &binding.open_value;
+                    } else for (self.current_case_bindings.items) |*binding| {
+                        if (binding.local_index == local) break &binding.open_value;
+                    } else continue;
                     // Nobody has to ask it twice.
-                    binding.open_value = null;
-                    try pending.append(self.allocator, named);
-                    break;
+                    if (open_value.*) |named| try pending.append(self.allocator, named);
+                    open_value.* = null;
                 },
                 .tuple_init => |elements| try pending.appendSlice(self.allocator, elements),
                 .list_cons => |cons| try pending.appendSlice(self.allocator, &.{ cons.head, cons.tail }),
