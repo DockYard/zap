@@ -212,9 +212,10 @@ All new ids are non-exhaustive `enum(u32) { _ }`, not bare `u32`, so that an `Im
     backend errors and symbols, and the protocol of an instance is what stands before its `(`.
   - `List` and `Map` have their element types, integers and floats their width, and `usize` and `isize` their own names.
   - The name of a type definition leaves out the literal tag of a tuple, because `{:ok, i64}` is a `{Atom, i64}` at run
-    time and the checker takes one for the other. A union of tagged tuples keeps the tags: its definition has a variant
-    for each. The name of a specialized function (`types.specializedFunctionName`) keeps every tag, because overloads
-    are selected by them.
+    time and the checker takes one for the other. A union of tagged tuples keeps every tag in it: each such union has a
+    definition of its own, with a variant for each tag. The name of a specialized function
+    (`types.specializedFunctionName`) keeps every tag, because a call in its body that names its struct selects its
+    clause in each specialization.
 
   A decoder exists only in tests, for the round-trip property. `build_cache.zig` `identity_version` is 9 since then.
 - **Fingerprint.** The first 16 bytes of SHA-256 over the encoder's bytes, stored as `[2]u64` so 32-bit targets keep
@@ -1000,6 +1001,8 @@ CP11 cannot claim the performance gate until the W0 baselines are captured (F11)
   with the same functions.
 - **F2.** `structToImportName` and several emitters use 256-byte stack buffers and fall back to the original name on
   overflow (`zir_builder.zig:3238`, `:3332`, `:4223-4226`). This is P1-02-A RESIDUAL-03's long-name fixtures.
+  *Done with the module naming (c54cbf62):* these buffers are gone. A name can have any length, and
+  `test/type_name_test.zap` has a type whose name is longer than a file's name can be.
 - **F3.** The P1-02-A emission barrier reports `DuplicateNativeSymbol` through `std.debug.print`, with no span
   (`zir_builder.zig:6455-6461`). This is P1-02-A RESIDUAL-06.
 - **F4.** HIR builds an `ImplInfo` for every graph impl in every per-struct pass, and `compiler.zig:6899` and `:7162` merge

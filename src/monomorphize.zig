@@ -7072,6 +7072,59 @@ test "monomorphizer specializes generic helper on distinct parametric struct arg
     try std.testing.expect(found_string);
 }
 
+test "calls with values of different types get functions with different names" {
+    // Of two functions with one name the program has only one, and both calls
+    // run it.
+    const calls = [_][]const u8{
+        "[1]",
+        "[\"a\"]",
+        "[[1]]",
+        "[[\"a\"]]",
+        "[{1, 2}]",
+        "[{1, \"a\"}]",
+        "%{a: 1}",
+        "%{a: \"b\"}",
+        "%{1 => \"b\"}",
+        "Kind.succeeded()",
+        "Kind.failed()",
+        "1 :: u64",
+        "1 :: usize",
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    try source.appendSlice(alloc,
+        \\pub struct Kind {
+        \\  pub fn succeeded() -> {:ok, i64} { {:ok, 1} }
+        \\  pub fn failed() -> {:error, i64} { {:error, 1} }
+        \\  pub fn pass(value :: item) -> item { value }
+        \\  pub fn run() -> i64 {
+        \\
+    );
+    for (calls) |argument| try source.print(alloc, "    Kind.pass({s})\n", .{argument});
+    try source.appendSlice(alloc,
+        \\    0
+        \\  }
+        \\}
+        \\
+    );
+    var built = try buildHirForTest(alloc, source.items);
+    const result = try monomorphizeForTest(alloc, &built);
+    try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var specialization_count: usize = 0;
+    for (result.program.structs[0].functions) |group| {
+        const name = built.interner.get(group.name);
+        if (!std.mem.startsWith(u8, name, "Kind:pass")) continue;
+        specialization_count += 1;
+        if ((try names.getOrPut(alloc, name)).found_existing) std.debug.print("two functions are named `{s}`\n", .{name});
+    }
+    try std.testing.expectEqual(calls.len, specialization_count);
+    try std.testing.expectEqual(calls.len, names.count());
+}
+
 test "monomorphizer dedupes specializations for identical parametric args" {
     // Two call sites passing `Box(i64)` must produce one
     // specialization, not two — the hashInstantiation key is the
