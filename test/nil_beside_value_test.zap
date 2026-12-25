@@ -239,8 +239,8 @@ pub struct NilBesideValueTest {
     }
 
     test("keeps the list that it captured") {
-      assert(counted_by_closure(0) == 200)
-      assert(counted_by_closure(3) == 277)
+      assert(counted_by_closure(0) == 2300)
+      assert(counted_by_closure(3) == 2359)
     }
   }
 
@@ -405,7 +405,7 @@ pub struct NilBesideValueTest {
       nil -> 0
       there -> there(5) + there(10) + there(4)
     }
-    List.length(items) * 100 + called + List.length(others) - 3 + (if called > 0 { 18 } else { 0 })
+    List.length(items) * 1000 + List.length(others) * 100 + called
   }
 
   fn crate_by_if(seed :: i64) -> NilBesideValueTest.Crate {
