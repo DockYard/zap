@@ -102,6 +102,33 @@ pub struct LiteralPlaceTest {
     }
   }
 
+  describe("empty lists and maps that nothing tells a type") {
+    test("in a tuple with a name") {
+      open = {[], %{}}
+      assert(List.length(open.0) == 0)
+      assert(lines_of(open.0) == 0)
+      assert(Map.size(open.1) == 0)
+      assert(words_of(open.1) == 0)
+      assert(anything(open) == 1)
+    }
+
+    test("in a tuple from a pattern") {
+      {open, number} = {{[], %{}}, 1}
+      assert(number == 1)
+      assert(List.length(open.0) == 0)
+      assert(lines_of(open.0) == 0)
+      assert(words_of(open.1) == 0)
+      {lines, more} = {[], 3}
+      assert(lines_of(lines) + more == 3)
+    }
+
+    test("behind a way that raises") {
+      open = if one() == 0 { raise "none" } else { {[], %{}} }
+      assert(lines_of(open.0) == 0)
+      assert(List.length(open.0) == 0)
+    }
+  }
+
   describe("beside a way that raises") {
     test("an empty map is the map that is wanted") {
       assert(Map.size(some_words(1)) == 0)
@@ -187,6 +214,8 @@ pub struct LiteralPlaceTest {
   fn words_of(words :: %{String => String}) -> i64 { Map.size(words) }
 
   fn lines_of(lines :: [String]) -> i64 { List.length(lines) }
+
+  fn anything(_value :: Term) -> i64 { 1 }
 
   fn parts_of(parts :: {[String], %{String => String}}) -> i64 { List.length(parts.0) + Map.size(parts.1) }
 
