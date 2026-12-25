@@ -12144,9 +12144,6 @@ pub const IrBuilder = struct {
     const ActiveDecisionBindingStorage = struct {
         source: DecisionBindingStorageSource,
         storage: *const DecisionBindingStorageMap,
-        /// The scrutinee ids of the elements of each tuple that the function
-        /// clauses' decision tree has taken apart, by the tuple's scrutinee id.
-        tuple_elements: ?*std.AutoHashMapUnmanaged(u32, []const u32) = null,
     };
 
     /// Resolves a binary segment `size(name)` reference to the local that
@@ -14717,18 +14714,8 @@ pub const IrBuilder = struct {
 
         switch (decision.*) {
             .success => |leaf| {
-                const arm = case_arms[leaf.body_index];
-                // Emit only scrutinee bindings (whole-value binds like `v -> v`).
-                // Extracted bindings (tuple/list/struct/map elements) are handled
-                // by bind nodes in the decision tree path, which resolve to the
-                // correct decomposed locals.
-                for (arm.bindings) |binding| {
-                    if (binding.kind == .scrutinee) {
-                        const scr_local = scrutinee_map.get(0) orelse return error.UnresolvedScrutinee;
-                        try self.emitLocalGet(binding.local_index, scr_local);
-                    }
-                }
-                const body_result = try self.lowerBlock(arm.body);
+                // The `bind` nodes on the way here have bound the arm's names.
+                const body_result = try self.lowerBlock(case_arms[leaf.body_index].body);
                 try self.current_instrs.append(self.allocator, .{
                     .case_break = .{ .value = body_result },
                 });
@@ -15170,14 +15157,11 @@ pub const IrBuilder = struct {
                 .function_clauses = clauses,
             });
             defer storage.deinit();
-            var tuple_elements: std.AutoHashMapUnmanaged(u32, []const u32) = .empty;
-            defer tuple_elements.deinit(self.allocator);
 
             const saved_storage = self.active_decision_binding_storage;
             self.active_decision_binding_storage = .{
                 .source = .{ .function_clauses = clauses },
                 .storage = &storage,
-                .tuple_elements = &tuple_elements,
             };
             defer self.active_decision_binding_storage = saved_storage;
 
@@ -15196,62 +15180,9 @@ pub const IrBuilder = struct {
 
         switch (decision.*) {
             .success => |leaf| {
+                // Everything that the head asks for has been checked on the way
+                // here, and the `bind` nodes there have bound its names.
                 const clause = &clauses[leaf.body_index];
-                // The check that led here has taken the tuple apart already.
-                const tuple_elements = self.active_decision_binding_storage.?.tuple_elements.?;
-                for (clause.tuple_bindings) |binding| {
-                    const element_ids = tuple_elements.get(binding.param_index) orelse return error.MalformedDecisionTree;
-                    if (binding.element_index >= element_ids.len) return error.MalformedDecisionTree;
-                    const element_local = scrutinee_map.get(element_ids[binding.element_index]) orelse return error.UnresolvedScrutinee;
-                    try self.emitLocalGet(binding.local_index, element_local);
-                }
-                // Emit list element bindings
-                for (clause.list_bindings) |binding| {
-                    if (self.known_local_types.contains(binding.local_index)) continue;
-                    const list_local = scrutinee_map.get(binding.param_index) orelse blk: {
-                        const pl = self.next_local;
-                        self.next_local += 1;
-                        try self.current_instrs.append(self.allocator, .{
-                            .param_get = .{ .dest = pl, .index = binding.param_index },
-                        });
-                        // Track fallback param's type so listElementTypeForLocal works
-                        if (binding.param_index < clause.params.len) {
-                            const param_type = try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store);
-                            if (param_type != .any) {
-                                try self.known_local_types.put(pl, param_type);
-                            }
-                            // Propagate the param's HIR type so downstream
-                            // chains (local_get, share_value, release) see
-                            // the correct ARC-managed status. Without this,
-                            // the fallback-param local's hir type stays
-                            // unset and any reuse of `binding.local_index`
-                            // via local_get below cannot inherit the
-                            // expected list HIR type.
-                            try self.local_hir_types.put(pl, clause.params[binding.param_index].type_id);
-                        }
-                        break :blk pl;
-                    };
-                    try self.takeOutListElement(binding.local_index, list_local, binding.element_index, false);
-                }
-                // Emit cons tail bindings: copy decision tree tail locals to binding locals
-                for (clause.cons_tail_bindings) |binding| {
-                    if (self.known_local_types.contains(binding.local_index)) continue;
-                    // The tail was extracted by check_list_cons and stored in scrutinee_map.
-                    // Find the tail local and copy it to the binding's local_index.
-                    // The scrutinee_map maps scrutinee IDs → locals, but we need to find
-                    // the tail by param_index. Look for the list param's tail local.
-                    const list_local = scrutinee_map.get(binding.param_index) orelse continue;
-                    // The tail is the list local itself (after head extraction, the remaining
-                    // scrutinee entries represent tails). Search for a tail scrutinee.
-                    // For simplicity, use list_tail on the original list to get the tail.
-                    try self.takeOutListTail(binding.local_index, list_local, binding.start_index, false);
-                }
-                // Every structural condition and binary extraction on this
-                // route has already executed in its decision node. Rechecking
-                // the selected clause here would create a competing dispatch
-                // path and could turn an impossible second check into a
-                // match_fail instead of following the compiled continuation.
-                // The fields of a struct have their names, too.
                 const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
                 try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
             },
@@ -15384,11 +15315,6 @@ pub const IrBuilder = struct {
                     if (i >= ct.element_scrutinee_ids.len) return error.MalformedDecisionTree;
                     try scrutinee_map.put(ct.element_scrutinee_ids[i], elem_local);
                 }
-                try self.active_decision_binding_storage.?.tuple_elements.?.put(
-                    self.allocator,
-                    decisionScrutineeId(ct.scrutinee) orelse return error.UnresolvedScrutinee,
-                    ct.element_scrutinee_ids,
-                );
                 try self.lowerDecisionTreeForDispatch(ct.success, clauses, scrutinee_map);
                 const success_body = try frame.takeOwnedSliceAndRestore();
                 try self.current_instrs.append(self.allocator, .{
