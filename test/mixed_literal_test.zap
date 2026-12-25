@@ -38,6 +38,14 @@ pub struct MixedLiteralTest.Couple(left, right) {
 }
 
 @doc = """
+  A struct whose fields say nothing about its type argument.
+  """
+
+pub struct MixedLiteralTest.Handle(message) {
+  raw :: i64
+}
+
+@doc = """
   A struct with a list.
   """
 
@@ -167,6 +175,24 @@ pub struct MixedLiteralTest {
 
     test("in a tuple in a list") {
       assert(pairs_of_a_closure(1) == 3)
+    }
+  }
+
+  describe("a generic struct has the type that its place gives it") {
+    test("in a function whose result alone has a type variable") {
+      numbered = (handle_of(7) :: MixedLiteralTest.Handle(i64))
+      named = (handle_of(8) :: MixedLiteralTest.Handle(String))
+      assert(numbered.raw == 7)
+      assert(named.raw == 8)
+    }
+
+    test("as an argument beside one that tells it") {
+      assert(handle_with(%MixedLiteralTest.Handle{raw: 7}, 5) == 7)
+      assert(handle_with(%MixedLiteralTest.Handle{raw: 8}, "x") == 8)
+    }
+
+    test("when only its place tells what a generic function returns") {
+      assert(slot_of_a_size(3) == 1)
     }
   }
 
@@ -309,6 +335,24 @@ pub struct MixedLiteralTest {
   fn pairs_of_a_closure(seed :: i64) -> i64 {
     give = fn(number :: i64) -> [i64] { [number, 2] }
     List.length([{:first, give(seed)}, {:second, same(:red)}, {:third, give(2)}])
+  }
+
+  fn handle_of(raw :: i64) -> MixedLiteralTest.Handle(message) {
+    %MixedLiteralTest.Handle{raw: raw}
+  }
+
+  fn handle_with(handle :: MixedLiteralTest.Handle(message), _value :: message) -> i64 {
+    handle.raw
+  }
+
+  fn empty_slot(size :: i64) -> MixedLiteralTest.Slot([member]) {
+    %MixedLiteralTest.Slot{value: List.new_empty(size)}
+  }
+
+  fn slot_of_a_size(size :: i64) -> i64 {
+    slot = (empty_slot(size) :: MixedLiteralTest.Slot([i64]))
+    longer = List.push(slot.value, 4)
+    List.length(slot.value) * 10 + List.length(longer)
   }
 
   fn default_basket(seed :: i64) -> i64 {

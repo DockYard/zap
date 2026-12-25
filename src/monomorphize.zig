@@ -6103,6 +6103,54 @@ test "a call runs the generic function of the struct its qualifier names in full
     }
 }
 
+test "a struct literal keeps the type that its place gives it" {
+    // Nothing in `%Handle{raw: raw}` tells its type argument. Only the result of `of`
+    // has a type variable, so `of` is generic, and each copy of it makes a handle of
+    // its own type. For `taken` the other argument tells it.
+    const source =
+        \\pub struct Handle(message) {
+        \\  raw :: i64
+        \\}
+        \\
+        \\pub struct Desk {
+        \\  pub fn of(raw :: i64) -> Handle(message) {
+        \\    %Handle{raw: raw}
+        \\  }
+        \\
+        \\  pub fn taken(handle :: Handle(message), _value :: message) -> i64 {
+        \\    handle.raw
+        \\  }
+        \\
+        \\  pub fn numbered() -> Handle(i64) {
+        \\    (Desk.of(7) :: Handle(i64))
+        \\  }
+        \\
+        \\  pub fn given() -> i64 {
+        \\    Desk.taken(%Handle{raw: 7}, 5)
+        \\  }
+        \\}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var built = try buildHirForTest(arena.allocator(), source);
+    const result = try monomorphizeForTest(arena.allocator(), &built);
+    try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    const numbered = try lastCallOfGroupForTest(built.program, built.interner, "numbered");
+    const copy = for (result.program.structs[1].functions) |*group| {
+        if (group.id == numbered.kind.call.target.direct.function_group_id) break group;
+    } else return error.TestGroupNotFound;
+    const returned = copy.clauses[0].body.tail() orelse return error.TestLiteralNotFound;
+    const returned_type = built.store.getType(returned.kind.struct_init.type_id);
+    try std.testing.expect(returned_type == .applied);
+    try std.testing.expectEqualSlices(TypeId, &.{TypeStore.I64}, returned_type.applied.args);
+
+    const given = try lastCallOfGroupForTest(built.program, built.interner, "given");
+    const argument = given.kind.call.args[0].expr;
+    try std.testing.expect(built.store.getType(argument.kind.struct_init.type_id) == .applied);
+}
+
 test "specializations of two structs' generic functions never share a name" {
     // One struct calls both functions for the same type, so both
     // specializations go to that struct. Under one name only one of them is
