@@ -844,6 +844,12 @@ pub const ProgramMaker = struct {
         \\  Load :: [i64]
         \\}
         },
+        .{ .name = "Crate", .source =
+        \\pub struct Crate(item) {
+        \\  value :: item
+        \\  size :: i64
+        \\}
+        },
     };
 
     fn typeOf(kind: Kind) []const u8 {
@@ -1670,6 +1676,24 @@ const known_programs = [_]ProgramMaker.Unit{
     \\    first = ClausesTakeAStructApart.first(holder)
     \\    second = ClausesTakeAStructApart.second(holder)
     \\    L.length(first) * 100 + second * 10 + L.length(holder.items)
+    \\  }
+    \\}
+    },
+    .{ .name = "HeadTakesAGenericStructApart", .source =
+    \\pub struct HeadTakesAGenericStructApart {
+    \\  pub fn opened(%Crate{value: value} :: Crate(anything)) -> anything {
+    \\    value
+    \\  }
+    \\
+    \\  pub fn longer(%Crate{value: value, size: size} :: Crate([i64])) -> [i64] {
+    \\    L.push(value, size)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    crate = %Crate([i64]){value: [seed, 2], size: 3}
+    \\    first = HeadTakesAGenericStructApart.opened(crate)
+    \\    second = HeadTakesAGenericStructApart.longer(crate)
+    \\    L.length(first) * 100 + L.length(second) * 10 + L.length(crate.value)
     \\  }
     \\}
     },
