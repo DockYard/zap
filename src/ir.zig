@@ -10979,11 +10979,17 @@ pub const IrBuilder = struct {
         }
 
         if (!saw_nil) return null;
-        const payload_id = payload_type_id orelse return null;
-        return .{
+        const declared_id = payload_type_id orelse return null;
+        // `f(nil)` and `f(t :: T | nil)`: what gets behind the first head is a `T`.
+        if (ts.optionalPayload(declared_id)) |payload_id| return .{
             .payload_type = try typeIdToZigTypeWithStore(payload_id, ts),
             .payload_type_id = payload_id,
-            .optional_type_id = findOptionalUnionTypeId(ts, payload_id),
+            .optional_type_id = declared_id,
+        };
+        return .{
+            .payload_type = try typeIdToZigTypeWithStore(declared_id, ts),
+            .payload_type_id = declared_id,
+            .optional_type_id = findOptionalUnionTypeId(ts, declared_id),
         };
     }
 
