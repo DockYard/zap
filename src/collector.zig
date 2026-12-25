@@ -301,7 +301,7 @@ pub const Collector = struct {
     /// function-reference eta wrapper (`__fnref_eta_{N}_{fn}`); desugar
     /// marks both declarations `.compiler_generated`, which is what admits
     /// them.
-    fn isGeneratedNamespaceName(text: []const u8) bool {
+    pub fn isGeneratedNamespaceName(text: []const u8) bool {
         if (std.mem.indexOf(u8, text, "__clause_") != null) return true;
         const generated_prefixes = [_][]const u8{ ast.anonymous_function_name_prefix, "__fnref_eta_", "__closure_", "__for_" };
         for (generated_prefixes) |prefix| {

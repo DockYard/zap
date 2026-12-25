@@ -7548,6 +7548,18 @@ fn compileStructByStructIncrementalFinal(
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, changed_declaration_structs, &affected_functions);
         try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
     }
+    // Everything below takes a function of the last build for the one that has its
+    // number now, and the last program for this one if nothing is affected.
+    if (!hasSameFunctions(pre_final.program, cached_program, &affected_functions)) {
+        incrementalTrace("frontend-final scope=all reason=function-layout-or-identity-change", .{});
+        incrementalTrace(
+            "frontend-final-summary scope=all reason=function-layout-or-identity-change affected_functions={d} total_functions={d} force_full=true",
+            .{ affected_functions.count(), pre_final.program.functions.len },
+        );
+        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
+        result.incremental_backend_force_full = true;
+        return result;
+    }
     if (try addFunctionsUsedInAnotherWay(alloc, pre_final.program, cached_program, policy, &affected_functions)) {
         try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
     }
@@ -7610,18 +7622,6 @@ fn compileStructByStructIncrementalFinal(
         return result;
     }
 
-    if (!finalFunctionLayoutStable(pre_final.program, cached_program) or
-        !unaffectedFunctionIdentitiesStable(pre_final.program, cached_program, &affected_functions))
-    {
-        incrementalTrace("frontend-final scope=all reason=function-layout-or-identity-change", .{});
-        incrementalTrace(
-            "frontend-final-summary scope=all reason=function-layout-or-identity-change affected_functions={d} total_functions={d} force_full=true",
-            .{ affected_functions.count(), pre_final.program.functions.len },
-        );
-        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
-        result.incremental_backend_force_full = true;
-        return result;
-    }
     if (!typeDefinitionsStable(pre_final.program.type_defs, cached_program.type_defs)) {
         incrementalTrace("frontend-final scope=all reason=type-definitions-changed", .{});
         incrementalTrace(
@@ -7662,23 +7662,22 @@ fn compileStructByStructIncrementalFinal(
     };
 }
 
-fn finalFunctionLayoutStable(current: ir.Program, cached: ir.Program) bool {
-    if (current.functions.len != cached.functions.len) return false;
-    for (current.functions, cached.functions) |current_function, cached_function| {
-        if (current_function.id != cached_function.id) return false;
-    }
-    return true;
-}
-
-fn unaffectedFunctionIdentitiesStable(
+/// Whether `current` has the functions of `cached`, each under its number. One
+/// that has gone or has another name can change what a call means that nobody has
+/// edited. Only the helpers that the compiler makes for a struct get a new number
+/// in their names each time the struct is expanded: such a one may have another
+/// name if it is finished again.
+fn hasSameFunctions(
     current: ir.Program,
     cached: ir.Program,
     affected_functions: *const std.AutoHashMap(ir.FunctionId, void),
 ) bool {
     if (current.functions.len != cached.functions.len) return false;
     for (current.functions, cached.functions) |current_function, cached_function| {
-        if (affected_functions.contains(current_function.id)) continue;
         if (current_function.id != cached_function.id) return false;
+        if (affected_functions.contains(current_function.id) and
+            zap.Collector.isGeneratedNamespaceName(current_function.source_name) and
+            zap.Collector.isGeneratedNamespaceName(cached_function.source_name)) continue;
         if (!std.mem.eql(u8, current_function.name, cached_function.name)) return false;
         if (!optionalStringEql(current_function.struct_name, cached_function.struct_name)) return false;
         if (!std.mem.eql(u8, current_function.local_name, cached_function.local_name)) return false;
