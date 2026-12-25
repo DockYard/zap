@@ -1096,12 +1096,11 @@ pub const TypeStore = struct {
         return try self.addType(.{ .type_var = var_id });
     }
 
-    /// Resolve a type name string to a TypeId
     /// Resolve the fixed builtin, macro-category, and `any` type names -- every
     /// name whose identity is independent of the store's contents. Const and
-    /// allocation-free, so it is shared by the publishing `resolveTypeName` and
-    /// the read-only `lookupTypeName`. Returns null for a canonical
-    /// arbitrary-width spelling, which both callers then handle differently.
+    /// allocation-free, so that `resolveTypeName`, which publishes new types,
+    /// shares it with callers that only read the store. Returns null for a
+    /// canonical arbitrary-width spelling, which the callers handle differently.
     fn resolveBuiltinOrMetaTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
         _ = self;
         // `Term` is the surface name for the dynamic-value type that
@@ -1151,19 +1150,6 @@ pub const TypeStore = struct {
         if (self.resolveBuiltinOrMetaTypeName(name)) |type_id| return type_id;
         if (parseCanonicalIntegerTypeName(name)) |int_type| {
             return try self.resolveIntegerTypeName(int_type, name);
-        }
-        return null;
-    }
-
-    /// Read-only type-name resolution for consumers holding a `*const` store
-    /// (IR lowering runs after publication). Identical to `resolveTypeName`
-    /// except a canonical width that has not yet been published resolves to
-    /// null instead of being published.
-    pub fn lookupTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
-        if (self.resolveBuiltinOrMetaTypeName(name)) |type_id| return type_id;
-        if (parseCanonicalIntegerTypeName(name)) |_| {
-            const name_id = self.interner.lookupExisting(name) orelse return null;
-            return self.name_to_type.get(name_id);
         }
         return null;
     }
@@ -19864,6 +19850,14 @@ test "a function that may give nil has to say so" {
         const declared = try std.fmt.allocPrint(arena.allocator(), source, .{ "[i64] | nil", arms[0], arms[1] });
         try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
         const undeclared = try std.fmt.allocPrint(arena.allocator(), source, .{ "[i64]", arms[0], arms[1] });
+        try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
+    }
+
+    // The way that such a branch does not name gives nil.
+    inline for (.{ "if seed > 0 { [seed] }", "cond {\n seed > 0 -> [seed]\n }" }) |body| {
+        const declared = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] | nil {\n    " ++ body ++ "\n  }\n}\n";
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
+        const undeclared = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] {\n    " ++ body ++ "\n  }\n}\n";
         try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
     }
 }

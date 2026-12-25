@@ -12847,10 +12847,6 @@ pub const ArcRuntime = struct {
         return typeHasCountedChildren(T, .in_terms_too);
     }
 
-    fn fieldTypeHasArcChild(comptime FieldType: type) bool {
-        return fieldTypeHasCountedChild(FieldType, .in_terms_too);
-    }
-
     /// Whether the compiler has to count the references in a value of type `T`.
     /// It does not count what a `Term` holds yet (#9).
     fn compilerCountsType(comptime T: type) bool {

@@ -92,7 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them. Delete them by hand once no such zap is left.
 - A function that gives nil on one way has to say so in its result. With
   `-> [i64]`, the body `case seed { 0 -> nil  _ -> [seed] }` is an error now.
-  Write `-> [i64] | nil`; the function returned an empty list for nil. (#608)
+  Write `-> [i64] | nil`; the function returned an empty list for nil. The same
+  holds for an `if` without `else` and a `cond` without `true ->`, which give nil
+  when nothing fits. (#608)
 - A program built with ReleaseSafe looks at the reference count before a list or
   map changes in place because the compiler said that nothing else refers to it.
   If something does, the program stops and reports a compiler bug, instead of
