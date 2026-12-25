@@ -695,7 +695,8 @@ pub struct NilBesideValueTest {
 
   fn given_or_rescued(change :: fn(i64) -> i64, seed :: i64) -> (fn(i64) -> i64) | nil {
     try {
-      if seed > 0 { change } else { raise "too small" }
+      _found = checked(seed)
+      change
     } rescue {
       _ -> nil
     }
