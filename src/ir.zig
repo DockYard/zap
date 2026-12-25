@@ -28527,6 +28527,42 @@ test "what a call through a box returns in a tuple has an owner" {
     try std.testing.expectEqual(OwnershipClass.owned, owner);
 }
 
+test "what a runtime call makes of a list or a map is counted like that one" {
+    // Nothing declares the type of these names.
+    const source =
+        \\pub struct Longer {
+        \\  pub fn twice(values :: [i64], value :: i64) -> [i64] {
+        \\    longer = :zig.List.push(values, value)
+        \\    longest = :zig.List.push(longer, value)
+        \\    longest
+        \\  }
+        \\
+        \\  pub fn unused(counts :: %{i64 => i64}) -> %{i64 => i64} {
+        \\    _more = :zig.Map.put(counts, 1, 2)
+        \\    counts
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var calls: usize = 0;
+    for (program.functions) |func| {
+        for (func.body[0].instructions) |instruction| {
+            if (instruction != .call_builtin) continue;
+            try std.testing.expectEqual(OwnershipClass.owned, func.local_ownership[instruction.call_builtin.dest]);
+            calls += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), calls);
+}
+
 test "a box that goes from a name into a struct gets one reference for it" {
     // Reading the name gives the box a reference of its own. Nobody would give
     // a second one back.
