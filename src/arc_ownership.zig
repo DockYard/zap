@@ -6566,7 +6566,7 @@ test "arc_ownership: rewriteOwnedConsumeSites converts share_value to move_value
     const functions = try arena.alloc(ir.Function, 2);
     functions[0] = target_func;
     functions[1] = caller_func;
-    const callable_protocol_name = "Callable_Tuple_i64_i64";
+    const callable_protocol_name = "Callable({i64},i64)";
     try functions[1].protocol_box_locals.put(arena, 0, callable_protocol_name);
     try functions[1].protocol_box_locals.put(arena, 1, callable_protocol_name);
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
@@ -6679,7 +6679,7 @@ test "arc_ownership: rewriteOwnedConsumeSites clones owned sources that are not 
     const functions = try arena.alloc(ir.Function, 2);
     functions[0] = target_func;
     functions[1] = caller_func;
-    const callable_protocol_name = "Callable_Tuple_i64_i64";
+    const callable_protocol_name = "Callable({i64},i64)";
     try functions[1].protocol_box_locals.put(arena, 0, callable_protocol_name);
     try functions[1].protocol_box_locals.put(arena, 1, callable_protocol_name);
     const program = ir.Program{ .functions = functions, .type_defs = &.{}, .entry = null };
@@ -8887,7 +8887,7 @@ test "arc_ownership: rewriteOwnedConsumeBuiltinSites copies direct borrowed List
         .local_ownership = local_ownership,
         .result_convention = .owned,
     };
-    const callable_protocol_name = "Callable_Tuple_i64_i64";
+    const callable_protocol_name = "Callable({i64},i64)";
     try function.protocol_box_locals.put(arena, 0, callable_protocol_name);
     try function.protocol_box_locals.put(arena, 1, callable_protocol_name);
 

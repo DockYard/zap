@@ -2193,7 +2193,8 @@ test "module-naming: nativeModuleName is one injective encoding for every module
         .{ .type_name = "Socket.StreamVTable", .module_name = "Socket.StreamVTable" },
         .{ .type_name = "Socket_StreamVTable", .module_name = "Socket__StreamVTable" },
         .{ .type_name = "LabelVTable_for_Foo.Bar", .module_name = "LabelVTable__for__Foo.Bar" },
-        .{ .type_name = "Option_Socket.Error", .module_name = "Option__Socket.Error" },
+        .{ .type_name = "Option(Socket.Error)", .module_name = "Option(Socket.Error)" },
+        .{ .type_name = "Option(Foo_Bar)", .module_name = "Option(Foo__Bar)" },
     };
     for (cases) |case| {
         const module_name = try nativeModuleName(allocator, case.type_name);

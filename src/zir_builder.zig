@@ -2276,7 +2276,7 @@ pub const ZirDriver = struct {
     /// without allocating.
     ///
     /// EVERY type_def is a top-level module: a concrete struct, a monomorph
-    /// specialization (`M2_i64_String`, `Option_i64`) or a namespaced
+    /// specialization (`M2(i64,String)`, `Option(i64)`) or a namespaced
     /// declaration (`Socket.Recv`) emitted as its own file by Steps 3 / 3.5
     /// / 3.6 — never a member of a namespace prefix's module (the prefix
     /// may not even be a struct: `Stage` is a protocol). So the only
@@ -2285,14 +2285,14 @@ pub const ZirDriver = struct {
     /// are rejected) or not (`.foreign`, reached via `@import`).
     ///
     /// A name that merely shares the primary's underscore prefix
-    /// (`M2_i64_String` while emitting the parametric head `M2`, or
+    /// (`M2(i64,String)` while emitting the parametric head `M2`, or
     /// `Socket.Recv` while emitting `Socket`) must NOT be treated as a
     /// nested decl of the current emission: nesting emits a DUPLICATE
-    /// nominal type (`M2.M2_i64_String`) distinct from the module's own
-    /// top-level type — a nominal `expected 'M2.M2_i64_String', found
-    /// 'M2_i64_String'` mismatch in the synthesized vtable adapter.
+    /// nominal type (`M2.M2(i64,String)`) distinct from the module's own
+    /// top-level type — a nominal `expected 'M2.M2(i64,String)', found
+    /// 'M2(i64,String)'` mismatch in the synthesized vtable adapter.
     /// `.foreign` routes every seam through the single canonical
-    /// `@import("M2_i64_String")` type.
+    /// `@import("M2(i64,String)")` type.
     fn classifyTypeDef(name: []const u8, current_struct: []const u8) TypeDefClass {
         if (ast.isNativeModuleNameOf(current_struct, name)) return .primary;
         return .foreign;
@@ -2842,7 +2842,7 @@ pub const ZirDriver = struct {
         // recovered via `@ptrCast(@alignCast(...))` and accessed by named
         // field), and the fn-pointer slots must stay default-convention
         // because a C convention cannot return a slice (`[]const u8`) or
-        // a bare union (`Option_Error`).
+        // a bare union (`Option(Error)`).
         if (zir_builder_begin_named_struct_decl(module_handle, module_name.ptr, @intCast(module_name.len)) != 0)
             return error.EmitFailed;
 
@@ -4226,17 +4226,17 @@ pub const ZirDriver = struct {
 
             // ── Step 3.6: Emit per-instantiation union/enum specializations ───
             // The IR layer emits one `union_def` / `enum_def` TypeDef per
-            // parametric specialization (`Option_i64`, `Result_i64_String`,
+            // parametric specialization (`Option(i64)`, `Result(i64,String)`,
             // etc.). These have no Zap struct ownership — they're derived
             // names produced by `populateAppliedSpecializations`. The
             // file-IS-the-struct architecture means a Zig file is always a
-            // struct, so we can't make `@import("Option_i64")` *be* the
+            // struct, so we can't make `@import("Option(i64)")` *be* the
             // union directly; instead we inject a stub source file
-            // `Option_i64.zig` containing
+            // `Option(i64).zig` containing
             //
-            //     pub const Option_i64 = union(enum) { Some: i64, None };
+            //     pub const Option(i64) = union(enum) { Some: i64, None };
             //
-            // and the consumer resolves `@import("Option_i64").Option_i64`
+            // and the consumer resolves `@import("Option(i64)").Option(i64)`
             // to the union type. The same shape works for unit-only
             // tagged unions (enum_def): `pub const Color = enum { Red, Blue };`.
             //
@@ -5211,12 +5211,12 @@ pub const ZirDriver = struct {
     /// type, so the compiler must emit it exactly. If a new type is added
     /// to Zap without a case here, the build fails loudly.
     fn emitComplexReturnType(self: *ZirDriver, return_type: ir.ZigType) !void {
-        // Every named union (a parametric specialization, `Option_i64`, or
+        // Every named union (a parametric specialization, `Option(i64)`, or
         // a declaration, `Socket.Recv`) is a declaration of its own module
         // (Step 3.6). A function returns exactly that nominal type:
         // re-declaring the union inline (`set_union_return_type`) makes a
         // structurally identical but nominally distinct anonymous union per
-        // function, which Sema flags ("expected 'Option_i64.Option_i64',
+        // function, which Sema flags ("expected 'Option(i64).Option(i64)',
         // found ...") the first time anyone uses the returned value as the
         // module's union.
         if (self.zigTypeIsRecursiveStruct(return_type) or self.zigTypeIsUnion(return_type)) {
@@ -7652,9 +7652,11 @@ pub const ZirDriver = struct {
 
                 // Handle generic container calls: "List:StructName.method"
                 // These are emitted by the IR builder for struct element lists.
+                // The method is behind the last `.`: a type's name can have
+                // some of its own (`Net.Error`).
                 const generic_handled = if (std.mem.startsWith(u8, cb.name, "List:")) blk: {
                     const after_prefix = cb.name["List:".len..];
-                    const dot_idx = std.mem.findScalar(u8, after_prefix, '.') orelse return error.EmitFailed;
+                    const dot_idx = std.mem.findScalarLast(u8, after_prefix, '.') orelse return error.EmitFailed;
                     const type_name = after_prefix[0..dot_idx];
                     const method_name = after_prefix[dot_idx + 1 ..];
                     const type_ref = try self.emitRequiredEncodedContainerElementTypeRef(type_name);
@@ -7673,7 +7675,7 @@ pub const ZirDriver = struct {
                     const colon_idx = std.mem.findScalar(u8, after_prefix, ':') orelse return error.EmitFailed;
                     const key_type_name = after_prefix[0..colon_idx];
                     const rest = after_prefix[colon_idx + 1 ..];
-                    const dot_idx = std.mem.findScalar(u8, rest, '.') orelse return error.EmitFailed;
+                    const dot_idx = std.mem.findScalarLast(u8, rest, '.') orelse return error.EmitFailed;
                     const value_struct_name = rest[0..dot_idx];
                     const method_name = rest[dot_idx + 1 ..];
                     const key_ref = try self.emitRequiredEncodedContainerElementTypeRef(key_type_name);
@@ -7717,7 +7719,7 @@ pub const ZirDriver = struct {
                 } else if (std.mem.startsWith(u8, cb.name, "ListNested:")) blk3: {
                     // Handle "ListNested:inner_type.method" for nested list dispatch
                     const after_prefix = cb.name["ListNested:".len..];
-                    const dot_idx = std.mem.findScalar(u8, after_prefix, '.') orelse return error.EmitFailed;
+                    const dot_idx = std.mem.findScalarLast(u8, after_prefix, '.') orelse return error.EmitFailed;
                     const inner_type_name = after_prefix[0..dot_idx];
                     const method_name = after_prefix[dot_idx + 1 ..];
                     const inner_type_ref = try self.emitRequiredEncodedContainerElementTypeRef(inner_type_name);
@@ -7745,7 +7747,7 @@ pub const ZirDriver = struct {
                     const colon_idx = std.mem.findScalar(u8, after_prefix, ':') orelse return error.EmitFailed;
                     const key_type_name = after_prefix[0..colon_idx];
                     const rest = after_prefix[colon_idx + 1 ..];
-                    const dot_idx = std.mem.findScalar(u8, rest, '.') orelse return error.EmitFailed;
+                    const dot_idx = std.mem.findScalarLast(u8, rest, '.') orelse return error.EmitFailed;
                     const val_type_name = rest[0..dot_idx];
                     const method_name = rest[dot_idx + 1 ..];
                     if (!self.encodedContainerElementNameIsKnown(key_type_name)) return error.EmitFailed;
@@ -8912,7 +8914,7 @@ pub const ZirDriver = struct {
             .union_init => |ui| {
                 // Consistent threading rule (Round 2 Blocker A): the
                 // IR's `union_type` field carries the per-instantiation
-                // mangled name (e.g. `Option_i64`) populated from HIR's
+                // mangled name (e.g. `Option(i64)`) populated from HIR's
                 // `.applied { base, args }` literal type. Resolve that
                 // name to a ZIR union-type ref via the same dispatcher
                 // every struct construction uses (`emitStructTypeRef`),
@@ -8936,7 +8938,7 @@ pub const ZirDriver = struct {
                 // `null` → `void` coercion failure. Detect the void-
                 // payload case via the IR-emitted `union_def` variant
                 // payload type and substitute `void_value` so
-                // `@unionInit(Option_i64, "None", {})` lowers cleanly.
+                // `@unionInit(Option(i64), "None", {})` lowers cleanly.
                 const variant_is_void = blk: {
                     if (self.findUnionDef(ui.union_type)) |udef| {
                         for (udef.variants) |variant| {
@@ -11858,10 +11860,10 @@ test "stale-symbols: a vtable adapter names a concrete impl method by the IR's p
     try std.testing.expectEqualStrings("display__label__1", concrete_symbol);
 
     var parametric = concrete;
-    parametric.impl_local_symbol = "List_colonnext____i64__1";
+    parametric.impl_local_symbol = "List_colonnext(i64)__1";
     const parametric_symbol = try parametric.implLocalSymbol(allocator);
     defer allocator.free(parametric_symbol);
-    try std.testing.expectEqualStrings("List_colonnext____i64__1", parametric_symbol);
+    try std.testing.expectEqualStrings("List_colonnext(i64)__1", parametric_symbol);
 }
 
 test "module-naming: a dotted and an underscored struct own distinct type modules, each its functions' module" {
@@ -12062,8 +12064,8 @@ test "D1: a cross-struct specialization's symbol row names its declaring struct 
     };
     const cases = [_]Case{
         .{
-            .mangled = "UseSite.Pick__Mapper__pick__first__i64__2",
-            .function = .{ .id = 1, .name = "UseSite__Pick__Mapper__pick__first__i64__2", .struct_name = "UseSite", .declaring_struct_name = "Util.Pick__Mapper", .local_name = "Pick__Mapper__pick__first__i64__2", .source_name = "pick_first", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .mangled = "UseSite.Pick__Mapper_colonpick__first(i64)__2",
+            .function = .{ .id = 1, .name = "UseSite__Pick__Mapper_colonpick__first(i64)__2", .struct_name = "UseSite", .declaring_struct_name = "Util.Pick__Mapper", .local_name = "Pick__Mapper_colonpick__first(i64)__2", .source_name = "pick_first", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
             .zap_module = "UseSite",
             .zap_struct = "Util.Pick_Mapper",
         },
@@ -16170,12 +16172,12 @@ test "P0-08 typed declaration C-ABI surface is linked" {
 }
 
 test "P0-08 typed family emissions: specialization union typedef sequence" {
-    // Family 1 shape: `pub const Option_i64 = union(enum) { Some: i64, None: void }`
+    // Family 1 shape: `pub const Option(i64) = union(enum) { Some: i64, None: void }`
     // plus a compound-payload variant built through a field-type body.
     const handle = zir_builder_create() orelse return error.Unexpected;
     defer zir_builder_destroy(handle);
 
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(handle, "Option_i64".ptr, "Option_i64".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(handle, "Option(i64)".ptr, "Option(i64)".len));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, "Some".ptr, "Some".len, @intFromEnum(Zir.Inst.Ref.i64_type)));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, "None".ptr, "None".len, @intFromEnum(Zir.Inst.Ref.void_type)));
 

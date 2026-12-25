@@ -99,6 +99,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Option(user-struct)` values miscompiled (or crashed the compiler) in
   gate-on builds; option specialization payloads are now importable across
   struct boundaries.
+- Types that differ only in the elements of a list or a map, in how their parts
+  are joined, in `usize` and `u64`, or in the tag of a tuple could count as one
+  type. A struct that called a generic function for two of them did not compile
+  (`List.push` for `[[i64]]` and for `[[String]]`), or both calls ran the
+  function of one. Leak reports now name an instance of a parametric type as it
+  is written, `Option(String)`.
 - Lists, maps and strings stay as they are while a program can still use them,
   and are released when it no longer can. Some were changed or freed too early,
   and others stayed for good:

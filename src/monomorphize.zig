@@ -520,9 +520,18 @@ const MonomorphContext = struct {
     /// Current function params during scan — used to resolve param_get types
     /// in specialized copies where cloneExpr may not have fully substituted types.
     current_scan_params: ?[]const hir.TypedParam = null,
-    /// Tracks concrete types for local variables during scanning.
-    /// When a local_set assigns from a call that was specialized, the local
-    /// gets the concrete return type. Later local_get references can use this.
+    /// True while the body of a generic function is scanned, also inside of a
+    /// function nested in it: a parameter of the outermost one has a free type
+    /// variable. Each specialization of that body is scanned again with concrete
+    /// types. So an argument whose type is not known here is no error yet, and an
+    /// empty literal is not taken for one of `i64`.
+    current_scan_is_generic: bool = false,
+    /// Concrete types of the locals of the clause that is scanned
+    /// (`scanClauseBudgeted`). When a local_set assigns from a call that was
+    /// specialized, the local gets the concrete return type. Later local_get
+    /// references can use this. HIR gives every local of a clause a number of
+    /// its own (`HirBuilder.next_local`), so what an arm of a `case` or a
+    /// `rescue` records needs no undoing when the arm ends.
     local_types: std.AutoHashMap(u32, TypeId),
     /// Active substitution map during cloning. Set by cloneGroupWithSubs,
     /// used by cloneExpr/cloneDecision to substitute type_ids.
@@ -568,7 +577,7 @@ const MonomorphContext = struct {
     /// the specialization as non-raising, codegen drops its `error{ZapRaise}!T`
     /// return ABI, and a caller that catches the raise fails to compile
     /// (`expected T, found error{ZapRaise}`). Single-arity stdlib generics like
-    /// `List.head!` were the trigger: the instance `List:head!__i64`
+    /// `List.head!` were the trigger: the instance `List:head!(i64)`
     /// lost the row.
     ///
     /// The owning struct is needed (not just a precomputed key) because a
@@ -1932,21 +1941,6 @@ const MonomorphContext = struct {
         return self.runtimeTypePredicate(type_id, .monomorphization_ready);
     }
 
-    /// True when the function body currently being scanned is itself generic
-    /// — at least one of its parameters still carries a free type variable.
-    /// The empty-literal `i64` fallback in `resolveCallArgumentType` keys off
-    /// this: that guess is only sound once the surrounding body is concrete
-    /// (the transitive pass), never during the single generic pass over the
-    /// original body. `current_scan_params` is null outside a scan, in which
-    /// case there is no generic context to worry about.
-    fn currentScanIsGeneric(self: *const MonomorphContext) TypeWalkError!bool {
-        const params = self.current_scan_params orelse return false;
-        for (params) |param| {
-            if (try containsTypeVar(self.store, param.type_id, self.allocator)) return true;
-        }
-        return false;
-    }
-
     fn resolveCallArgumentType(
         self: *const MonomorphContext,
         arg: hir.CallArg,
@@ -2070,7 +2064,7 @@ const MonomorphContext = struct {
                 // poisons every downstream call's element type. Suppress the
                 // fallback here and let the concrete transitive pass infer the
                 // element from the real argument.
-                const allow_empty_default = allow_default_empty_protocol_list and !(try self.currentScanIsGeneric());
+                const allow_empty_default = allow_default_empty_protocol_list and !self.current_scan_is_generic;
                 const effective_param_type = if (subs) |active_subs| try active_subs.applyToType(self.store, pt) else pt;
                 const param_typ = self.store.getType(effective_param_type);
                 switch (param_typ) {
@@ -2196,21 +2190,6 @@ const MonomorphContext = struct {
 
     pub fn isResolvedType(self: *const MonomorphContext, type_id: TypeId) TypeWalkError!bool {
         return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
-    }
-
-    fn cloneLocalTypes(self: *const MonomorphContext) !std.AutoHashMap(u32, TypeId) {
-        var snapshot = std.AutoHashMap(u32, TypeId).init(self.allocator);
-        var it = self.local_types.iterator();
-        while (it.next()) |entry| {
-            try snapshot.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
-        return snapshot;
-    }
-
-    fn restoreLocalTypes(self: *MonomorphContext, snapshot: *std.AutoHashMap(u32, TypeId)) void {
-        self.local_types.deinit();
-        self.local_types = snapshot.*;
-        snapshot.* = std.AutoHashMap(u32, TypeId).init(self.allocator);
     }
 
     fn recordCaseBindingType(
@@ -2452,7 +2431,7 @@ const MonomorphContext = struct {
         for (args, arg_types) |arg, *arg_type| {
             arg_type.* = try self.resolveCallArgumentType(arg, null, null, false);
             if (try self.typeArgIsMonomorphizationReady(arg_type.*)) continue;
-            if (!(try self.currentScanIsGeneric())) {
+            if (!self.current_scan_is_generic) {
                 try self.appendError(span, "cannot choose a clause of `{s}/{d}`: the type of an argument is not known here", .{ self.interner.get(group.name), group.arity });
             }
             return null;
@@ -2592,11 +2571,41 @@ const MonomorphContext = struct {
     /// Scan one clause for calls to specialize: its guard, then its body, with
     /// its parameters in scope. A call in a guard is a call like any other.
     fn scanClause(self: *MonomorphContext, clause: hir.Clause) error{OutOfMemory}!void {
+        var budget = HirWalkBudget{};
+        self.scanClauseBudgeted(clause, &budget, 0) catch |err| {
+            try self.appendWalkBudgetError(blockSpan(clause.body), "HIR scan", err);
+        };
+    }
+
+    /// A closure or a named function in the body of another one is a function of
+    /// its own: it numbers its parameters and locals from 0 again. So what is
+    /// known about those of the function around it is set aside for the scan.
+    fn scanClauseBudgeted(
+        self: *MonomorphContext,
+        clause: hir.Clause,
+        budget: *HirWalkBudget,
+        depth: u32,
+    ) MonomorphWalkError!void {
+        const params_around = self.current_scan_params;
+        const is_generic_around = self.current_scan_is_generic;
+        const local_types_around = self.local_types;
+        self.local_types = std.AutoHashMap(u32, TypeId).init(self.allocator);
+        defer {
+            self.current_scan_params = params_around;
+            self.current_scan_is_generic = is_generic_around;
+            self.local_types.deinit();
+            self.local_types = local_types_around;
+        }
+
         self.current_scan_params = clause.params;
-        defer self.current_scan_params = null;
-        self.local_types.clearRetainingCapacity();
-        if (clause.refinement) |refinement| try self.scanExpr(refinement);
-        try self.scanBlock(clause.body);
+        // Only the outermost function is scanned again, for each of its
+        // specializations. A nested one can have a type variable as well, that
+        // of a parameter for a function, but it waits for nothing.
+        if (params_around == null) for (clause.params) |param| {
+            if (try containsTypeVar(self.store, param.type_id, self.allocator)) self.current_scan_is_generic = true;
+        };
+        if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth);
+        try self.scanBlockBudgeted(clause.body, budget, depth);
     }
 
     fn scanBlock(self: *MonomorphContext, block: *const hir.Block) error{OutOfMemory}!void {
@@ -2631,27 +2640,8 @@ const MonomorphContext = struct {
                         }
                     }
                 },
-                .function_group => |fg| {
-                    // Nested function groups (anonymous closures, named
-                    // inner fns) have their own local index space — they
-                    // reset HIR's `next_local` counter on entry. Without
-                    // isolating the `local_types` map across that
-                    // boundary, a nested `local_set idx=N` overwrites the
-                    // outer scope's `local_types[N]`, corrupting type
-                    // information for the caller's locals (e.g., the
-                    // outer `pairs` at idx=0 gets clobbered by the
-                    // closure's destructure-assigned `value_local` also
-                    // at idx=0). Snapshot and restore around each clause
-                    // so each function's local-type tracking stays
-                    // isolated.
-                    for (fg.clauses) |clause| {
-                        var snapshot = try self.cloneLocalTypes();
-                        defer snapshot.deinit();
-                        self.local_types.clearRetainingCapacity();
-                        if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth + 1);
-                        try self.scanBlockBudgeted(clause.body, budget, depth + 1);
-                        self.restoreLocalTypes(&snapshot);
-                    }
+                .function_group => |group| {
+                    for (group.clauses) |clause| try self.scanClauseBudgeted(clause, budget, depth + 1);
                 },
             }
         }
@@ -2896,7 +2886,7 @@ const MonomorphContext = struct {
                 if (selected_clause.bounded_variables.len > 0) {
                     if (self.store.violatedTypeBound(selected_clause.bounded_variables, &subs, self.interner)) |violation| {
                         const binding_is_concrete = if (violation.binding) |binding| try self.typeArgIsMonomorphizationReady(binding) else false;
-                        if (!binding_is_concrete and try self.currentScanIsGeneric()) return;
+                        if (!binding_is_concrete and self.current_scan_is_generic) return;
                         if (binding_is_concrete) {
                             try self.appendError(expr.span, "no clause of `{s}/{d}` accepts this call's argument types", .{ self.interner.get(generic_group.name), generic_group.arity });
                         } else {
@@ -3132,9 +3122,6 @@ const MonomorphContext = struct {
                 try self.scanExprBudgeted(cd.scrutinee, budget, depth + 1);
                 const scrutinee_type = try self.effectiveExprType(cd.scrutinee);
                 for (cd.arms) |arm| {
-                    var local_type_snapshot = try self.cloneLocalTypes();
-                    defer local_type_snapshot.deinit();
-
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
                         self.recordCasePatternLocalTypesBudgeted(pattern, scrutinee_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
@@ -3144,7 +3131,6 @@ const MonomorphContext = struct {
                     }
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
-                    self.restoreLocalTypes(&local_type_snapshot);
                 }
             },
             .try_rescue => |tr| {
@@ -3153,8 +3139,6 @@ const MonomorphContext = struct {
                 try self.scanExprBudgeted(tr.take_raise_call, budget, depth + 1);
                 const error_type = try self.effectiveExprType(tr.take_raise_call);
                 for (tr.arms) |arm| {
-                    var local_type_snapshot = try self.cloneLocalTypes();
-                    defer local_type_snapshot.deinit();
                     if (arm.pattern) |pattern| {
                         var binding_index: usize = 0;
                         self.recordCasePatternLocalTypesBudgeted(pattern, error_type, arm.bindings, &binding_index, budget, depth + 1) catch |err| {
@@ -3164,7 +3148,6 @@ const MonomorphContext = struct {
                     }
                     if (arm.guard) |g| try self.scanExprBudgeted(g, budget, depth + 1);
                     try self.scanBlockBudgeted(arm.body, budget, depth + 1);
-                    self.restoreLocalTypes(&local_type_snapshot);
                 }
                 if (tr.after_block) |cleanup| try self.scanBlockBudgeted(cleanup, budget, depth + 1);
             },
@@ -5473,29 +5456,13 @@ fn hashInstantiation(group_id: u32, type_args: []const TypeId) u64 {
     return hasher.final();
 }
 
-/// Generate a mangled name for a specialized function.
-/// E.g. "length" with type args [String] → "length__String"
+/// The name of the specialization of `base_name` for `type_args`: `length` for
+/// `String` is `length(String)` (`types.specializedFunctionName`).
 fn mangleName(allocator: Allocator, base_name: []const u8, store: *const TypeStore, type_args: []const TypeId) NameMangleError![]u8 {
     for (type_args) |concrete_type| {
         try typeStructureWithinMangleBudget(allocator, store, concrete_type);
     }
-
-    var parts: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer parts.deinit(allocator);
-
-    try parts.appendSlice(allocator, base_name);
-    if (type_args.len > 0) {
-        try parts.appendSlice(allocator, "__");
-    }
-
-    for (type_args, 0..) |concrete_type, i| {
-        if (i > 0) try parts.append(allocator, '_');
-        const type_name = try typeIdToMangledName(allocator, store, concrete_type);
-        defer allocator.free(type_name);
-        try parts.appendSlice(allocator, type_name);
-    }
-
-    return try parts.toOwnedSlice(allocator);
+    return types_mod.specializedFunctionName(allocator, store, base_name, type_args);
 }
 
 fn typeStructureWithinMangleBudget(allocator: Allocator, store: *const TypeStore, root: TypeId) TypeWalkError!void {
@@ -5785,8 +5752,8 @@ test "a boxed instantiation of a type-only impl specializes the one clause its b
     var integer_clause = false;
     for (result.boxed_impl_specs) |spec| {
         for (spec.methods) |method| {
-            if (std.mem.find(u8, method.local_symbol, "kind____clause__1____f64") != null) float_clause = true;
-            if (std.mem.find(u8, method.local_symbol, "kind____clause__0____i64") != null) integer_clause = true;
+            if (std.mem.find(u8, method.local_symbol, "kind____clause__1(f64)__") != null) float_clause = true;
+            if (std.mem.find(u8, method.local_symbol, "kind____clause__0(i64)__") != null) integer_clause = true;
         }
     }
     try std.testing.expect(float_clause);
@@ -6219,64 +6186,6 @@ test "cloneGroupWithSubs propagates source-qualified name allocation OOM" {
         error.OutOfMemory,
         ctx.cloneGroupWithSubs(&functions[0], functions[0].clauses, &subs, &.{}, &type_args, next_group_id, 0),
     );
-}
-
-test "typeIdToMangledName propagates allocation failure instead of T" {
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-
-    var store = try TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        typeIdToMangledName(failing_allocator.allocator(), &store, TypeStore.I64),
-    );
-}
-
-test "typeIdToMangledName includes anonymous union member identities" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var interner = ast.StringInterner.init(alloc);
-    defer interner.deinit();
-
-    var store = try TypeStore.init(alloc, &interner);
-    defer store.deinit();
-
-    const union_members = [_]TypeId{ TypeStore.I64, TypeStore.STRING };
-    const union_type = try store.addType(.{ .union_type = .{ .members = &union_members } });
-
-    const union_name = try typeIdToMangledName(alloc, &store, union_type);
-    try std.testing.expectEqualStrings("Union_i64_String", union_name);
-}
-
-test "typeIdToMangledName includes type variable identities" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var interner = ast.StringInterner.init(alloc);
-    defer interner.deinit();
-    const box_name = try interner.intern("Box");
-
-    var store = try TypeStore.init(alloc, &interner);
-    defer store.deinit();
-
-    const box_decl = try store.addType(.{ .struct_type = .{
-        .name = box_name,
-        .fields = &.{},
-        .type_params = &.{},
-    } });
-    const type_var = try store.freshVar();
-    const applied_args = try alloc.alloc(TypeId, 1);
-    applied_args[0] = type_var;
-    const box_type_var = try store.addType(.{ .applied = .{ .base = box_decl, .args = applied_args } });
-
-    const box_type_var_name = try typeIdToMangledName(alloc, &store, box_type_var);
-    try std.testing.expectEqualStrings("Box_TypeVar0", box_type_var_name);
 }
 
 test "mangleName rejects oversized type arguments before emitting partial names" {
@@ -7091,27 +7000,77 @@ test "monomorphizer specializes generic helper on distinct parametric struct arg
     // `unbox` is specialized once per concrete instantiation of the
     // type variable `t` (the parametric `Box(t)` parameter type
     // unifies through to its inner `t`, which is the binding the
-    // monomorphizer keys off). The mangled clone names contain the
-    // type-arg encoding chosen by `typeIdToMangledName` — `i64` for
-    // i64 and `String` for String — and the calling-struct prefix
-    // (`Demo_`) is what `compileStructByStruct` puts in front of
-    // cross-struct specializations.
+    // monomorphizer keys off), and the clones are named after it:
+    // `Demo:unbox(i64)` and `Demo:unbox(String)`.
     var unbox_specializations: usize = 0;
     var found_i64 = false;
     var found_string = false;
     for (result.program.structs) |demo| {
         for (demo.functions) |group| {
             const name = parser.interner.get(group.name);
-            if (std.mem.indexOf(u8, name, "unbox__") != null) {
+            if (std.mem.indexOf(u8, name, "unbox(") != null) {
                 unbox_specializations += 1;
-                if (std.mem.endsWith(u8, name, "__i64")) found_i64 = true;
-                if (std.mem.endsWith(u8, name, "__String")) found_string = true;
+                if (std.mem.endsWith(u8, name, "unbox(i64)")) found_i64 = true;
+                if (std.mem.endsWith(u8, name, "unbox(String)")) found_string = true;
             }
         }
     }
     try std.testing.expect(unbox_specializations >= 2);
     try std.testing.expect(found_i64);
     try std.testing.expect(found_string);
+}
+
+test "calls with values of different types get functions with different names" {
+    // Of two functions with one name the program has only one, and both calls
+    // run it.
+    const calls = [_][]const u8{
+        "[1]",
+        "[\"a\"]",
+        "[[1]]",
+        "[[\"a\"]]",
+        "[{1, 2}]",
+        "[{1, \"a\"}]",
+        "%{a: 1}",
+        "%{a: \"b\"}",
+        "%{1 => \"b\"}",
+        "Kind.succeeded()",
+        "Kind.failed()",
+        "1 :: u64",
+        "1 :: usize",
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    try source.appendSlice(alloc,
+        \\pub struct Kind {
+        \\  pub fn succeeded() -> {:ok, i64} { {:ok, 1} }
+        \\  pub fn failed() -> {:error, i64} { {:error, 1} }
+        \\  pub fn pass(value :: item) -> item { value }
+        \\  pub fn run() -> i64 {
+        \\
+    );
+    for (calls) |argument| try source.print(alloc, "    Kind.pass({s})\n", .{argument});
+    try source.appendSlice(alloc,
+        \\    0
+        \\  }
+        \\}
+        \\
+    );
+    var built = try buildHirForTest(alloc, source.items);
+    const result = try monomorphizeForTest(alloc, &built);
+    try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var specialization_count: usize = 0;
+    for (result.program.structs[0].functions) |group| {
+        const name = built.interner.get(group.name);
+        if (!std.mem.startsWith(u8, name, "Kind:pass")) continue;
+        specialization_count += 1;
+        if ((try names.getOrPut(alloc, name)).found_existing) std.debug.print("two functions are named `{s}`\n", .{name});
+    }
+    try std.testing.expectEqual(calls.len, specialization_count);
+    try std.testing.expectEqual(calls.len, names.count());
 }
 
 test "monomorphizer dedupes specializations for identical parametric args" {
@@ -7166,7 +7125,7 @@ test "monomorphizer dedupes specializations for identical parametric args" {
     for (result.program.structs) |demo| {
         for (demo.functions) |group| {
             const name = parser.interner.get(group.name);
-            if (std.mem.indexOf(u8, name, "unbox__") != null) unbox_specializations += 1;
+            if (std.mem.indexOf(u8, name, "unbox(") != null) unbox_specializations += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 1), unbox_specializations);
@@ -7478,7 +7437,7 @@ test "monomorphizer substitutes field-access type through cloned body" {
     for (result.program.structs) |demo| {
         for (demo.functions) |group| {
             const name = parser.interner.get(group.name);
-            if (std.mem.indexOf(u8, name, "unbox__") == null) continue;
+            if (std.mem.indexOf(u8, name, "unbox(") == null) continue;
             const clause = group.clauses[0];
             if (clause.return_type == types_mod.TypeStore.I64) int_return_seen = true;
             if (clause.return_type == types_mod.TypeStore.STRING) string_return_seen = true;
@@ -7493,61 +7452,6 @@ test "monomorphizer substitutes field-access type through cloned body" {
     }
     try std.testing.expect(int_return_seen);
     try std.testing.expect(string_return_seen);
-}
-
-test "typeIdToMangledName encodes applied parametric types" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var interner = ast.StringInterner.init(alloc);
-    defer interner.deinit();
-    const box_name = try interner.intern("Box");
-    const pair_name = try interner.intern("Pair");
-
-    var store = try TypeStore.init(alloc, &interner);
-    defer store.deinit();
-
-    const box_decl = try store.addType(.{ .struct_type = .{
-        .name = box_name,
-        .fields = &.{},
-        .type_params = &.{},
-    } });
-    const pair_decl = try store.addType(.{ .struct_type = .{
-        .name = pair_name,
-        .fields = &.{},
-        .type_params = &.{},
-    } });
-
-    const i64_args = try alloc.alloc(TypeId, 1);
-    i64_args[0] = TypeStore.I64;
-    const box_i64 = try store.addType(.{ .applied = .{ .base = box_decl, .args = i64_args } });
-    const box_i64_name = try typeIdToMangledName(alloc, &store, box_i64);
-    try std.testing.expectEqualStrings("Box_i64", box_i64_name);
-
-    const string_args = try alloc.alloc(TypeId, 1);
-    string_args[0] = TypeStore.STRING;
-    const box_string = try store.addType(.{ .applied = .{ .base = box_decl, .args = string_args } });
-    const box_string_name = try typeIdToMangledName(alloc, &store, box_string);
-    try std.testing.expectEqualStrings("Box_String", box_string_name);
-
-    const pair_args = try alloc.alloc(TypeId, 2);
-    pair_args[0] = TypeStore.I64;
-    pair_args[1] = TypeStore.STRING;
-    const pair_i64_string = try store.addType(.{ .applied = .{ .base = pair_decl, .args = pair_args } });
-    const pair_i64_string_name = try typeIdToMangledName(alloc, &store, pair_i64_string);
-    try std.testing.expectEqualStrings("Pair_i64_String", pair_i64_string_name);
-}
-
-/// Convert a TypeId to a short mangled name for function
-/// specialization. Delegates to the canonical `types.typeIdMangledName`
-/// so the monomorphizer's specialization keys and the IR/ZIR
-/// per-instantiation struct/union names stay in lockstep.
-///
-/// The caller owns the returned slice. Allocation failure is propagated
-/// instead of being collapsed to a placeholder type name.
-fn typeIdToMangledName(allocator: Allocator, store: *const TypeStore, type_id: TypeId) TypeMangleError![]u8 {
-    return try types_mod.typeIdMangledName(allocator, store, type_id);
 }
 
 // =============================================================================

@@ -425,7 +425,7 @@ test "a crash trace and zap addr2line name the struct that declares a generic fu
     defer crash.deinit();
     try expectResolves(crash, &.{ "Mapper.refuse_first/2 at ", "UseSite.run/0 at " });
 
-    const addr = (try staticAddressOf(allocator, binary, "UseSite.Mapper_colonrefuse__first____i64__2")) orelse {
+    const addr = (try staticAddressOf(allocator, binary, "UseSite.Mapper_colonrefuse__first(i64)__2")) orelse {
         std.debug.print("skip: nm unavailable (binary={s})\n", .{binary});
         return error.SkipZigTest;
     };
