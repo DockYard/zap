@@ -47,7 +47,7 @@ pub struct PatternPartsTest {
     }
 
     test("lists in tuples in a list") {
-      assert(told_of_one(1) == 372)
+      assert(told_of_one(1) == 473)
       assert(told_of_two(1) == 412)
     }
 
@@ -249,10 +249,10 @@ pub struct PatternPartsTest {
   # These lists are no parameters: an arm with a fixed number of elements does
   # not compile for a parameter with lists in its tuples (#688).
   fn told_of_one(seed :: i64) -> i64 {
-    items = [seed, 2]
-    pairs = [{List.push(items, 3), 7}]
+    items = [seed, 2, 3]
+    pairs = [{items, 7}]
     case pairs {
-      [{list, count}] -> List.length(list) * 100 + count * 10 + List.length(items)
+      [{list, count}] -> List.length(List.push(list, 9)) * 100 + count * 10 + List.length(items)
       _ -> 0
     }
   }
