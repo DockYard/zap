@@ -97,6 +97,9 @@ pub const Machine = struct {
     program: *const ir.Program,
     sharing: Sharing = .counted,
     cells: std.ArrayListUnmanaged(*Cell) = .empty,
+    /// How often a runtime function was to change a list or a map that somebody
+    /// else had, too, and changed a copy of it.
+    copies_to_change: usize = 0,
     steps_left: usize = 200_000,
     depth: usize = 0,
     /// Where the program is.
@@ -280,6 +283,7 @@ pub const Machine = struct {
         if (unchecked) return self.fail("{f} changes in place what {f} made, which has {d} references", .{ self.place, cell.made_by, cell.count });
         const items = try self.shareAll(cell.items);
         cell.count -= 1;
+        self.copies_to_change += 1;
         return .{ .cell = null, .items = items };
     }
 
@@ -2742,6 +2746,96 @@ test "ownership machine: a slot of a loop belongs to whoever can give its value 
         return err;
     };
     try std.testing.expectEqual(1 + 5 + 3 + 4 + 1 + 2 + 6, sum.int);
+}
+
+test "ownership machine: a loop changes a list in place that is in its state" {
+    // Each function has its state in one value, takes a list or a map out of it
+    // and starts the next round with a new state. Nobody else has the list, so
+    // that no round copies it.
+    const program: ProgramMaker.Unit = .{ .name = "States", .source =
+        \\pub struct States {
+        \\  pub fn assigned(state :: {[i64], i64}) -> i64 {
+        \\    {items, count} = state
+        \\    case count {
+        \\      0 -> L.length(items)
+        \\      _ -> States.assigned({L.push(items, count), count - 1})
+        \\    }
+        \\  }
+        \\
+        \\  pub fn headed({items, count} :: {[i64], i64}) -> i64 {
+        \\    case count {
+        \\      0 -> L.length(items)
+        \\      _ -> States.headed({L.push(items, count), count - 1})
+        \\    }
+        \\  }
+        \\
+        \\  pub fn in_arms(state :: {[i64], i64}) -> i64 {
+        \\    case state {
+        \\      {items, 0} -> L.length(items)
+        \\      {items, count} -> States.in_arms({L.push(items, count), count - 1})
+        \\    }
+        \\  }
+        \\
+        \\  pub fn with_a_map(state :: {%{i64 => i64}, i64}) -> i64 {
+        \\    {counts, count} = state
+        \\    case count {
+        \\      0 -> M.size(counts)
+        \\      _ -> States.with_a_map({M.put(counts, count, 1), count - 1})
+        \\    }
+        \\  }
+        \\
+        \\  pub fn in_a_union(cargo :: Cargo, count :: i64) -> i64 {
+        \\    case cargo {
+        \\      Cargo.Load(items) -> case count {
+        \\        0 -> L.length(items)
+        \\        _ -> States.in_a_union(Cargo.Load(L.push(items, count)), count - 1)
+        \\      }
+        \\      Cargo.Nothing -> 0
+        \\    }
+        \\  }
+        \\
+        \\  pub fn beside_nil(maybe :: [i64] | nil, count :: i64) -> i64 {
+        \\    case maybe {
+        \\      nil -> 0
+        \\      items -> case count {
+        \\        0 -> L.length(items)
+        \\        _ -> States.beside_nil(L.push(items, count), count - 1)
+        \\      }
+        \\    }
+        \\  }
+        \\
+        \\  pub fn run(seed :: i64) -> i64 {
+        \\    case seed {
+        \\      1 -> States.assigned({[seed], 5})
+        \\      2 -> States.headed({[seed], 5})
+        \\      3 -> States.in_arms({[seed], 5})
+        \\      4 -> States.with_a_map({%{9 => 9}, 5})
+        \\      5 -> States.in_a_union(Cargo.Load([seed]), 5)
+        \\      _ -> States.beside_nil([seed], 5)
+        \\    }
+        \\  }
+        \\}
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_]compiler.FrontendOptimizeMode{ .debug, .release_fast }) |mode| {
+        const compiled = try compilePrograms(arena_state.allocator(), &.{program}, .{
+            .declared_caps = elision.canonicalCaps(.refcounted),
+            .frontend_optimize_mode = mode,
+        });
+        for ([_][]const u8{ "assigned", "headed", "in_arms", "with_a_map", "in_a_union", "beside_nil" }, 1..) |function, seed| {
+            var machine = Machine{ .arena = arena_state.allocator(), .program = &compiled };
+            const length = machine.run("States__run__1", &.{.{ .int = @intCast(seed) }}) catch |err| {
+                std.debug.print("{s}, {t}: {s}\n", .{ function, mode, machine.fault });
+                return err;
+            };
+            try std.testing.expectEqual(6, length.int);
+            std.testing.expectEqual(0, machine.copies_to_change) catch |err| {
+                std.debug.print("{s}, {t}: copied\n", .{ function, mode });
+                return err;
+            };
+        }
+    }
 }
 
 test "ownership machine: programs that went wrong once" {
