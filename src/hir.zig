@@ -8786,6 +8786,8 @@ pub const HirBuilder = struct {
                     // formal type params) are unaffected.
                     if (self.inferAppliedFromExpectedType(declaration_type_id)) |inferred| {
                         literal_type_id = inferred;
+                    } else if (self.type_store.literal_instances.get(expr)) |told_by_fields| {
+                        literal_type_id = told_by_fields;
                     }
                 }
                 // Build field expressions. For each field, push the

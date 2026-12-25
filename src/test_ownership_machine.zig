@@ -1282,16 +1282,24 @@ pub const ProgramMaker = struct {
     }
 
     /// How far a pattern goes into a value, and how far it gives names. The head
-    /// of a function names a parameter and its parts, but not the parts of these.
+    /// of a function names a parameter and its parts, but not the parts of these,
+    /// nor what is in a union.
     const Reach = struct {
         parts: usize,
         names: usize = std.math.maxInt(usize),
+        names_in_union: bool = true,
 
-        const head: Reach = .{ .parts = 2, .names = 2 };
+        const head: Reach = .{ .parts = 2, .names = 2, .names_in_union = false };
         const arm: Reach = .{ .parts = 2 };
 
         fn inside(self: Reach) Reach {
-            return .{ .parts = self.parts -| 1, .names = self.names -| 1 };
+            return .{ .parts = self.parts -| 1, .names = self.names -| 1, .names_in_union = self.names_in_union };
+        }
+
+        fn insideUnion(self: Reach) Reach {
+            var reach = self.inside();
+            if (!self.names_in_union) reach.names = 0;
+            return reach;
         }
     };
 
@@ -1390,7 +1398,7 @@ pub const ProgramMaker = struct {
             .maybe => try self.write("nil", .{}),
             .cargo => if (self.below(3) == 0) try self.write("Cargo.Nothing", .{}) else {
                 try self.write("Cargo.Load(", .{});
-                try self.pattern(.list, if (self.random.boolean()) .all else .some, inside);
+                try self.pattern(.list, if (self.random.boolean()) .all else .some, reach.insideUnion());
                 try self.write(")", .{});
             },
             .closure, .boxed, .source => unreachable,

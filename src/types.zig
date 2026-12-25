@@ -380,6 +380,11 @@ pub const TypeStore = struct {
     /// lowers such a call to exactly this clause, so a `where` bound -- which
     /// only the checker judges -- can never be bypassed by a second selection.
     call_clause_selections: std.AutoHashMapUnmanaged(*const ast.Expr, CallClauseSelection) = .empty,
+    /// The instance that each literal of a generic struct without type
+    /// arguments is, as its fields tell it: `%Crate{value: [1]}` is a
+    /// `Crate([i64])`. The type checker records it. The HIR builder takes it
+    /// where the place of the literal does not ask for another instance.
+    literal_instances: std.AutoHashMapUnmanaged(*const ast.Expr, TypeId) = .empty,
     /// Whole-program `raises` call graph: caller row-key → the set of
     /// callee row-keys it invokes (both keyed by the same stable
     /// `"<Struct>.<method>/<arity>"` string as `inferred_raises`). Recorded
@@ -502,6 +507,7 @@ pub const TypeStore = struct {
         self.inferred_signatures.deinit();
         self.variable_bounds.deinit(self.allocator);
         self.call_clause_selections.deinit(self.allocator);
+        self.literal_instances.deinit(self.allocator);
         var raises_it = self.inferred_raises.valueIterator();
         while (raises_it.next()) |row| self.allocator.free(row.*);
         self.inferred_raises.deinit();
@@ -3364,15 +3370,7 @@ pub const TypeChecker = struct {
                     return;
                 }
                 for (sp.fields) |field| {
-                    var field_type: TypeId = TypeStore.UNKNOWN;
-                    if (parent_typ == .struct_type) {
-                        for (parent_typ.struct_type.fields) |sf| {
-                            if (sf.name == field.name) {
-                                field_type = sf.type_id;
-                                break;
-                            }
-                        }
-                    }
+                    const field_type = try self.store.structFieldType(parent_type, field.name) orelse TypeStore.UNKNOWN;
                     try self.recordAssignmentBindingTypesWithOwnership(field.pattern, field_type, parent_ownership, source_span);
                 }
             },
@@ -3487,51 +3485,11 @@ pub const TypeChecker = struct {
                     }
                     return;
                 }
-                // For a parametric receiver — `case b { %Box{value: v} -> v }`
-                // where `b :: Box(i64)` — look through `.applied { base, args }`
-                // to the underlying struct_type and build the per-
-                // instantiation substitution. Each bound field's
-                // declared type is then rewritten through that
-                // substitution so the pattern variable's binding type
-                // carries the concrete instantiation (`v :: i64`) rather
-                // than the raw type variable that lives on the
-                // declaration. Without this the binding records
-                // UNKNOWN and any body expression depending on `v`'s
-                // concrete type falls back to unconstrained dispatch.
-                const struct_shape, const subs_opt = blk: {
-                    if (parent_typ == .struct_type) {
-                        break :blk .{ parent_typ.struct_type, @as(?SubstitutionMap, null) };
-                    }
-                    if (parent_typ == .applied) {
-                        const base_typ = self.store.getType(parent_typ.applied.base);
-                        if (base_typ != .struct_type) break :blk .{ Type.StructType{ .name = 0, .fields = &.{} }, @as(?SubstitutionMap, null) };
-                        const decl_struct = base_typ.struct_type;
-                        var subs = SubstitutionMap.init(self.allocator);
-                        const pair_count = @min(decl_struct.type_params.len, parent_typ.applied.args.len);
-                        for (decl_struct.type_params[0..pair_count], parent_typ.applied.args[0..pair_count]) |formal_id, arg_id| {
-                            const formal_typ = self.store.getType(formal_id);
-                            if (formal_typ != .type_var) continue;
-                            try subs.bind(formal_typ.type_var, arg_id);
-                        }
-                        break :blk .{ decl_struct, @as(?SubstitutionMap, subs) };
-                    }
-                    break :blk .{ Type.StructType{ .name = 0, .fields = &.{} }, @as(?SubstitutionMap, null) };
-                };
-                var subs_mut = subs_opt;
-                defer if (subs_mut) |*owned| owned.deinit();
+                // The fields of an instance of a parametric struct have the
+                // types of the instance: `v :: i64` in `case b { %Box{value: v}
+                // -> v }` with `b :: Box(i64)`.
                 for (sp.fields) |field| {
-                    var field_type: TypeId = TypeStore.UNKNOWN;
-                    for (struct_shape.fields) |sf| {
-                        if (sf.name == field.name) {
-                            field_type = sf.type_id;
-                            break;
-                        }
-                    }
-                    if (subs_mut) |*subs| {
-                        if (field_type != TypeStore.UNKNOWN) {
-                            field_type = try subs.applyToType(self.store, field_type);
-                        }
-                    }
+                    const field_type = try self.store.structFieldType(parent_type, field.name) orelse TypeStore.UNKNOWN;
                     try self.recordCasePatternBindingTypesWithOwnership(field.pattern, field_type, parent_ownership, source_span);
                 }
             },
@@ -4170,6 +4128,22 @@ pub const TypeChecker = struct {
             },
             .block => |block_expr| {
                 return try self.classifyBlockTailAdoption(block_expr.stmts, expected);
+            },
+            // A literal of a generic struct without type arguments is the
+            // instance that is wanted, if its fields fit there.
+            .struct_expr => |struct_expr| {
+                if (expected_type != .applied or struct_expr.type_args.len > 0) return .not_a_literal;
+                if (self.store.name_to_type.get(try self.structTypeName(struct_expr.struct_name)) != expected_type.applied.base) return .not_a_literal;
+                var any_adopts = false;
+                for (struct_expr.fields) |field| {
+                    const field_expected = try self.store.structFieldType(expected, field.name) orelse return .not_a_literal;
+                    switch (try self.classifyArgLiteralAdoption(field.value, field_expected)) {
+                        .adopts => any_adopts = true,
+                        .overflow => |o| return .{ .overflow = o },
+                        .not_a_literal => if (!(try self.nonLiteralSiblingSatisfies(field.value, field_expected))) return .not_a_literal,
+                    }
+                }
+                return if (any_adopts) .adopts else .not_a_literal;
             },
             // No value comes from here, so none is left that does not fit.
             .raise_expr, .panic_expr => return .adopts,
@@ -8243,6 +8217,48 @@ pub const TypeChecker = struct {
         return instantiation;
     }
 
+    /// The name under which the type of a struct is known: its full name, or the
+    /// last part of it.
+    fn structTypeName(self: *TypeChecker, name: ast.StructName) !ast.StringId {
+        const full_name = try self.internDottedStructName(name);
+        if (self.store.name_to_type.get(full_name) != null) return full_name;
+        return name.parts[name.parts.len - 1];
+    }
+
+    /// The instance that the literal `expr` of the generic struct `declaration`
+    /// is, if it has no type arguments and its fields tell all of them. Null
+    /// otherwise, and for a struct whose parameters have defaults: they stand for
+    /// what a literal leaves out.
+    fn instanceToldByFields(
+        self: *TypeChecker,
+        expr: *const ast.Expr,
+        struct_type: Type.StructType,
+        type_name: ast.StringId,
+        declaration: TypeId,
+    ) !?TypeId {
+        const literal = expr.struct_expr;
+        if (struct_type.type_params.len == 0 or literal.type_args.len > 0 or literal.type_args_parens_present) return null;
+        if (try self.defaultedAppliedForBareName(type_name, declaration) != null) return null;
+        var told = SubstitutionMap.init(self.allocator);
+        defer told.deinit();
+        for (literal.fields) |field| {
+            const declared_type = for (struct_type.fields) |declared| {
+                if (declared.name == field.name) break declared.type_id;
+            } else continue;
+            if (!(try self.store.unify(declared_type, try self.inferExpr(field.value), &told))) return null;
+        }
+        const args = try self.allocator.alloc(TypeId, struct_type.type_params.len);
+        for (struct_type.type_params, args) |param, *arg| {
+            const variable = self.store.getType(param);
+            if (variable != .type_var) return null;
+            arg.* = told.resolve(variable.type_var) orelse return null;
+            if (arg.* == TypeStore.UNKNOWN or arg.* == TypeStore.NIL or try self.store.containsTypeVars(arg.*)) return null;
+        }
+        const instance = try self.store.addType(.{ .applied = .{ .base = declaration, .args = args } });
+        try self.store.literal_instances.put(self.store.allocator, expr, instance);
+        return instance;
+    }
+
     /// Diagnostic for `Plain(i64)` when `Plain` has no type
     /// parameters declared.
     fn reportNonParametricInstantiation(
@@ -10939,12 +10955,7 @@ pub const TypeChecker = struct {
             .struct_expr => |se| {
                 // Resolve struct type from struct name annotation
                 if (se.struct_name.parts.len > 0) {
-                    const full_type_name_id = try self.internDottedStructName(se.struct_name);
-                    const simple_type_name_id = se.struct_name.parts[se.struct_name.parts.len - 1];
-                    const type_name_id = if (self.store.name_to_type.get(full_type_name_id) != null)
-                        full_type_name_id
-                    else
-                        simple_type_name_id;
+                    const type_name_id = try self.structTypeName(se.struct_name);
                     if (self.store.name_to_type.get(type_name_id)) |tid| {
                         const typ = self.store.getType(tid);
                         if (typ == .struct_type) {
@@ -11154,6 +11165,9 @@ pub const TypeChecker = struct {
                             // structs keep returning the declaration
                             // TypeId so existing call-sites are
                             // unchanged.
+                            if (try self.instanceToldByFields(expr, st, type_name_id, instantiation.literal_type_id)) |instance| {
+                                return instance;
+                            }
                             return instantiation.literal_type_id;
                         }
                     }
@@ -19432,6 +19446,71 @@ test "only a function or nil fits where a function may be missing" {
         const text = try std.fmt.allocPrint(arena.allocator(), source, .{ case[0], case[1], case[2] });
         try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), text), case[3]);
     }
+}
+
+test "a name in a head has the type that the instance of a generic struct has for the field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub struct Crate(item) {{
+        \\  value :: item
+        \\  size :: i64
+        \\}}
+        \\
+        \\pub struct Test {{
+        \\  pub fn total(%Crate{{value: value, size: size}} :: Crate([i64])) -> {s} {{
+        \\    {s}
+        \\  }}
+        \\}}
+    ;
+    inline for (.{ .{ "value", "[i64]" }, .{ "size", "i64" } }) |part| {
+        const right = try std.fmt.allocPrint(arena.allocator(), source, .{ part[1], part[0] });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), right));
+        const wrong = try std.fmt.allocPrint(arena.allocator(), source, .{ "String", part[0] });
+        try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), wrong), "this function returns the wrong type");
+    }
+}
+
+test "a literal of a generic struct is the instance that its fields tell" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub struct Crate(item) {{
+        \\  value :: item
+        \\  size :: i64
+        \\}}
+        \\
+        \\pub struct Test {{
+        \\  pub fn made(number :: i64, word :: String) -> {s} {{
+        \\    {s}
+        \\  }}
+        \\}}
+    ;
+    inline for (.{
+        .{ "%Crate{value: [number, 1], size: 1}", "Crate([i64])" },
+        .{ "%Crate{value: {word, [1]}, size: number}", "Crate({String, [i64]})" },
+        .{ "crate = %Crate{value: [word], size: number}\n    crate", "Crate([String])" },
+        .{ "crate = %Crate{value: [word], size: number}\n    crate.value", "[String]" },
+        .{ "outer = %Crate{value: %Crate{value: word, size: 1}, size: 2}\n    outer.value", "Crate(String)" },
+    }) |literal| {
+        const right = try std.fmt.allocPrint(arena.allocator(), source, .{ literal[1], literal[0] });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), right));
+        const wrong = try std.fmt.allocPrint(arena.allocator(), source, .{ "Atom", literal[0] });
+        const checker = try typeCheckSourceForTest(arena.allocator(), wrong);
+        try expectTypeErrorForTest(checker, "this function returns the wrong type");
+        for (checker.errors.items) |diagnostic| {
+            if (!isErrorSeverityForTest(diagnostic)) continue;
+            try std.testing.expectEqualStrings("expected `Atom`, got `" ++ literal[1] ++ "`", diagnostic.label.?);
+        }
+    }
+
+    // A plain number takes the type that the place asks for, if it fits.
+    inline for (.{ "%Crate{value: 7, size: 1}", "%Crate{value: 7, size: number}" }) |literal| {
+        const small = try std.fmt.allocPrint(arena.allocator(), source, .{ "Crate(u8)", literal });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), small));
+    }
+    const large = try std.fmt.allocPrint(arena.allocator(), source, .{ "Crate(u8)", "%Crate{value: 700, size: 1}" });
+    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), large), "this function returns the wrong type");
 }
 
 test "the value of a branch with nil in it can be used behind a check for nil" {
