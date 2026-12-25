@@ -9488,6 +9488,84 @@ test "incremental frontend finishes a function again that relied on what its cal
     }
 }
 
+test "a protocol's method may rely on its callers until a value of its type is boxed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state = FrontendIncrementalState.init(std.testing.allocator);
+    defer state.deinit();
+
+    const structs = [_][]const u8{ "Change", "Counter", "Caller" };
+    const paths = [_][]const u8{ "lib/change.zap", "lib/counter.zap", "lib/caller.zap" };
+    var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+    for (paths, 0..) |path, index| try file_to_structs.put(path, structs[index..][0..1]);
+    var file_imported_by = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_globs = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_files = std.StringHashMap([]const []const u8).init(alloc);
+    const graph = FrontendDependencyGraph{
+        .file_to_structs = &file_to_structs,
+        .file_imported_by = &file_imported_by,
+        .file_compile_after_globs = &file_compile_after_globs,
+        .file_compile_after_files = &file_compile_after_files,
+    };
+    const options = CompileOptions{
+        .show_progress = false,
+        .struct_order = &structs,
+        .frontend_optimize_mode = .release_fast,
+    };
+
+    const change_source =
+        \\pub protocol Change {
+        \\  fn change(changer, values :: [i64]) -> [i64]
+        \\}
+        \\
+    ;
+    const counter_source =
+        \\pub struct Counter {
+        \\  number :: i64
+        \\}
+        \\
+        \\pub impl Change for Counter {
+        \\  pub fn change(changer :: Counter, values :: [i64]) -> [i64] {
+        \\    :zig.List.set(values, 0, changer.number)
+        \\  }
+        \\}
+        \\
+    ;
+    // Both versions have the same functions. Only the second one boxes a
+    // `Counter`, and it does so in a function that has nothing to do with `run`.
+    const direct_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    :zig.List.get(Change.change(%Counter{number: first}, [first, 2, 3]), 0)
+        \\  }
+        \\
+        \\  pub fn through(changer :: Change) -> i64 {
+        \\    :zig.List.get(Change.change(changer, [1, 2, 3]), 0)
+        \\  }
+        \\
+        \\  pub fn other(first :: i64) -> i64 {
+        \\    first
+        \\  }
+        \\}
+        \\
+    ;
+    const boxed_source = try std.mem.replaceOwned(u8, alloc, direct_source, "    first\n", "    Caller.through(%Counter{number: first})\n");
+    try std.testing.expect(!std.mem.eql(u8, direct_source, boxed_source));
+
+    for ([_][]const u8{ direct_source, boxed_source, direct_source }, [_]usize{ 1, 0, 1 }) |source, unchecked| {
+        var units: [structs.len]SourceUnit = undefined;
+        for (&units, paths, structs, [_][]const u8{ change_source, counter_source, source }) |*unit, path, struct_name, text| {
+            unit.* = .{ .file_path = path, .source = text, .primary_struct_name = struct_name };
+        }
+        var prepared = try state.prepare(alloc, &units, graph, options);
+        defer prepared.deinit();
+        try std.testing.expectEqual(unchecked, try uncheckedChangesIn(alloc, prepared.result.ir_program, "Counter__change__2"));
+        try prepared.commit();
+    }
+}
+
 test "incremental frontend commit stores durable source and struct graph nodes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
