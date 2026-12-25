@@ -9136,7 +9136,7 @@ pub const IrBuilder = struct {
             self.local_hir_types.clearRetainingCapacity();
             self.materialized_closure_locals.clearRetainingCapacity();
             self.boxed_existential_locals.clearRetainingCapacity();
-                self.owned_transfer_locals.clearRetainingCapacity();
+            self.owned_transfer_locals.clearRetainingCapacity();
             self.param_backed_locals.clearRetainingCapacity();
             self.borrowed_locals.clearRetainingCapacity();
             self.term_tuple_locals.clearRetainingCapacity();
