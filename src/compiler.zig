@@ -3890,6 +3890,7 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
     alloc: std.mem.Allocator,
     dependency_graph: *zap.incremental_graph.Graph,
     program: ir.Program,
+    cached_final_program: ?ir.Program,
     policy: FrontendPassPolicy,
 ) CompileError!void {
     var callers_by_callee = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId)).init(alloc);
@@ -3915,7 +3916,9 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
     var callee_iter = callers_by_callee.iterator();
     while (callee_iter.next()) |entry| {
         const callee = functionById(program, entry.key_ptr.*) orelse continue;
-        if (!calleeBodyMayAffectCallerFinalIr(callee.*, policy)) continue;
+        const flows_to_callers = calleeBodyMayAffectCallerFinalIr(callee.*, policy);
+        const flows_from_callers = cachedCodeReliesOnCallers(cached_final_program, callee.id, policy);
+        if (!flows_to_callers and !flows_from_callers) continue;
 
         const callee_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(alloc, callee.*));
         for (entry.value_ptr.items) |caller_id| {
@@ -3924,7 +3927,8 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
             // These edges are deliberately separate from `.call_edge`: normal
             // calls depend on signatures, while body-derived analysis summaries
             // only flow to callers for passes whose summaries can change caller IR.
-            try dependency_graph.addEdge(caller_body_id, callee_body_id, .analysis_summary);
+            if (flows_to_callers) try dependency_graph.addEdge(caller_body_id, callee_body_id, .analysis_summary);
+            if (flows_from_callers) try dependency_graph.addEdge(callee_body_id, caller_body_id, .analysis_summary);
         }
     }
 }
@@ -3959,10 +3963,18 @@ fn addAnalysisSummaryEdgesFromInstructions(
             }
         }
 
+        fn addDispatchTargets(self: *@This(), group_id: ir.FunctionId) void {
+            if (self.err != null) return;
+            addReverseDispatchCallEdges(self.alloc, self.program, self.caller_id, group_id, self.callers_by_callee) catch |err| {
+                self.err = err;
+            };
+        }
+
         fn visit(self: *@This(), instruction: *const ir.Instruction) void {
             if (self.err != null) return;
             switch (instruction.*) {
                 .call_direct => |call| self.addTarget(call.function),
+                .call_dispatch => |call| self.addDispatchTargets(call.group_id),
                 .call_named => |call| self.addNamedTarget(call.name),
                 .tail_call => |call| self.addNamedTarget(call.name),
                 .try_call_named => |call| self.addNamedTarget(call.name),
@@ -3985,6 +3997,18 @@ fn addAnalysisSummaryEdgesFromInstructions(
     };
     try ir.forEachInstructionInStream(alloc, instructions, &context, Context.visit);
     if (context.err) |err| return err;
+}
+
+/// Whether the final code of a function that is not compiled again can be
+/// wrong because one of its callers has changed. A function that owns a
+/// parameter changes it in place without a look at its count if every caller
+/// passes a value that nothing else refers to
+/// (`uniqueness_interprocedural.ProgramUniqueness.uniqueOnEntry`). A caller
+/// that passes another value now, or takes the function as a value, ends that.
+fn cachedCodeReliesOnCallers(cached_final_program: ?ir.Program, function_id: ir.FunctionId, policy: FrontendPassPolicy) bool {
+    if (!policy.rewrite_unchecked_uniqueness) return false;
+    const cached = functionById(cached_final_program orelse return false, function_id) orelse return false;
+    return std.mem.indexOfScalar(ir.ParamConvention, cached.param_conventions, .owned) != null;
 }
 
 fn calleeBodyMayAffectCallerFinalIr(function: ir.Function, policy: FrontendPassPolicy) bool {
@@ -7508,13 +7532,15 @@ fn compileStructByStructIncrementalFinal(
     changed_struct_names: []const []const u8,
     dependency_graph: *zap.incremental_graph.Graph,
 ) CompileError!CompileResult {
+    const policy = options.frontend_optimize_mode.passPolicy();
     const pre_final = try compileStructsToPreFinalIr(alloc, ctx, struct_order, options);
     try augmentFrontendGraphWithFunctions(alloc, dependency_graph, pre_final.program);
     try augmentFrontendGraphWithAnalysisSummaryEdges(
         alloc,
         dependency_graph,
         pre_final.program,
-        options.frontend_optimize_mode.passPolicy(),
+        cached_final_program,
+        policy,
     );
     const cached_program = cached_final_program orelse {
         incrementalTrace("function-selection skipped reason=no-cached-final-program", .{});
@@ -7535,7 +7561,7 @@ fn compileStructByStructIncrementalFinal(
         incrementalTrace("function-selection fallback reason={s}", .{@tagName(graph_selection)});
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, invalidated_structs, &affected_functions);
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, changed_declaration_structs, &affected_functions);
-        try expandAffectedFunctionsToCallers(alloc, pre_final.program, &affected_functions);
+        try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
     }
     incrementalTrace(
         "function-selection mode={s} invalidated_structs={d} changed_declaration_structs={d} changed_roots={d} affected_functions={d}",
@@ -8093,21 +8119,36 @@ fn addCallEdgesFromInstructions(
     if (context.err) |err| return err;
 }
 
-fn expandAffectedFunctionsToCallers(
+/// Adds the functions whose final code can depend on an affected one: those
+/// that call it, and those that it calls and whose cached code relies on their
+/// callers.
+fn expandAffectedFunctions(
     alloc: std.mem.Allocator,
     program: ir.Program,
+    cached_final_program: ?ir.Program,
+    policy: FrontendPassPolicy,
     affected_functions: *std.AutoHashMap(ir.FunctionId, void),
 ) CompileError!void {
-    var callers_by_callee = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId)).init(alloc);
-    defer {
-        var lists = callers_by_callee.valueIterator();
+    const FunctionLists = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId));
+    var callers_by_callee = FunctionLists.init(alloc);
+    var reliant_callees_by_caller = FunctionLists.init(alloc);
+    defer for ([_]*FunctionLists{ &callers_by_callee, &reliant_callees_by_caller }) |dependents| {
+        var lists = dependents.valueIterator();
         while (lists.next()) |list| list.deinit(alloc);
-        callers_by_callee.deinit();
-    }
+        dependents.deinit();
+    };
 
     for (program.functions) |function| {
         for (function.body) |block| {
             try addCallEdgesFromInstructions(alloc, program, function.id, block.instructions, &callers_by_callee);
+        }
+    }
+    var callees = callers_by_callee.iterator();
+    while (callees.next()) |entry| {
+        if (!cachedCodeReliesOnCallers(cached_final_program, entry.key_ptr.*, policy)) continue;
+        for (entry.value_ptr.items) |caller_id| {
+            const reliant = try reliant_callees_by_caller.getOrPutValue(caller_id, .empty);
+            try reliant.value_ptr.append(alloc, entry.key_ptr.*);
         }
     }
 
@@ -8118,12 +8159,13 @@ fn expandAffectedFunctionsToCallers(
 
     var cursor: usize = 0;
     while (cursor < queue.items.len) : (cursor += 1) {
-        const function_id = queue.items[cursor];
-        const callers = callers_by_callee.get(function_id) orelse continue;
-        for (callers.items) |caller_id| {
-            if (affected_functions.contains(caller_id)) continue;
-            try affected_functions.put(caller_id, {});
-            try queue.append(alloc, caller_id);
+        for ([_]*const FunctionLists{ &callers_by_callee, &reliant_callees_by_caller }) |dependents_by_function| {
+            const dependents = dependents_by_function.get(queue.items[cursor]) orelse continue;
+            for (dependents.items) |dependent_id| {
+                if (affected_functions.contains(dependent_id)) continue;
+                try affected_functions.put(dependent_id, {});
+                try queue.append(alloc, dependent_id);
+            }
         }
     }
 }
@@ -8219,7 +8261,7 @@ test "incremental caller expansion follows dispatch group changes" {
     defer affected_functions.deinit();
     try affected_functions.put(1, {});
 
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
 
     try std.testing.expect(affected_functions.contains(0));
 }
@@ -8286,7 +8328,7 @@ test "incremental caller expansion follows dispatch source clause changes" {
     defer affected_functions.deinit();
     try affected_functions.put(2, {});
 
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
 
     try std.testing.expect(affected_functions.contains(0));
 }
@@ -8665,6 +8707,7 @@ test "incremental graph analysis summary edges select callers for callee body-de
         std.testing.allocator,
         &dependency_graph,
         program,
+        null,
         FrontendOptimizeMode.debug.passPolicy(),
     );
 
@@ -8945,13 +8988,82 @@ test "incremental backend affected ids use changed structs and caller closure" {
     var affected_functions = std.AutoHashMap(ir.FunctionId, void).init(std.testing.allocator);
     defer affected_functions.deinit();
     try seedAffectedFunctionsFromStructNames(std.testing.allocator, program, &[_][]const u8{"Bool"}, &affected_functions);
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
     const affected_ids = try affectedFunctionIdsInProgramOrder(std.testing.allocator, program, &affected_functions);
     defer std.testing.allocator.free(affected_ids);
 
     try std.testing.expectEqual(@as(usize, 2), affected_ids.len);
     try std.testing.expectEqual(@as(ir.FunctionId, 0), affected_ids[0]);
     try std.testing.expectEqual(@as(ir.FunctionId, 1), affected_ids[1]);
+}
+
+test "an edited function's callees are finished again if their code relies on their callers" {
+    const alloc = std.testing.allocator;
+    // Each function reaches the next one, and each in another way.
+    const names = [_][]const u8{ "First__run__1", "Second__run__1", "Third__run__1", "Fourth__run__1", "Fifth__run__1" };
+    const bodies = [names.len][1]ir.Instruction{
+        .{.{ .call_direct = .{ .dest = 0, .function = 1, .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .call_named = .{ .dest = 0, .name = "Third__run__1", .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .call_dispatch = .{ .dest = 0, .group_id = 3, .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .make_closure = .{ .dest = 0, .function = 4, .captures = &.{} } }},
+        .{.{ .const_nil = 0 }},
+    };
+    const Case = struct { mode: FrontendOptimizeMode, owned: [names.len]bool, affected: []const ir.FunctionId };
+    for ([_]Case{
+        .{ .mode = .release_fast, .owned = .{ false, true, true, true, true }, .affected = &.{ 0, 1, 2, 3, 4 } },
+        .{ .mode = .release_fast, .owned = .{ false, true, true, false, true }, .affected = &.{ 0, 1, 2 } },
+        .{ .mode = .release_fast, .owned = .{ false, false, true, true, true }, .affected = &.{0} },
+        // In Debug every change of a list or map asks the reference count.
+        .{ .mode = .debug, .owned = .{ false, true, true, true, true }, .affected = &.{0} },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var blocks: [names.len][1]ir.Block = undefined;
+        var functions: [names.len]ir.Function = undefined;
+        for (&functions, &blocks, &bodies, names, case.owned, 0..) |*function, *block, *body, name, owned, id| {
+            block.* = .{.{ .label = 0, .instructions = body }};
+            function.* = .{
+                .id = @intCast(id),
+                .name = name,
+                .struct_name = name[0 .. name.len - "__run__1".len],
+                .local_name = "run__1",
+                .scope_id = 0,
+                .arity = 1,
+                .params = &.{},
+                .return_type = .void,
+                .body = block,
+                .is_closure = false,
+                .captures = &.{},
+                .param_conventions = if (owned) &.{.owned} else &.{.borrowed},
+            };
+        }
+        const program = ir.Program{ .functions = &functions, .type_defs = &.{}, .entry = null };
+
+        var by_graph = std.AutoHashMap(ir.FunctionId, void).init(alloc);
+        defer by_graph.deinit();
+        var dependency_graph = zap.incremental_graph.Graph.init(alloc);
+        defer dependency_graph.deinit();
+        try augmentFrontendGraphWithFunctions(alloc, &dependency_graph, program);
+        try augmentFrontendGraphWithAnalysisSummaryEdges(alloc, &dependency_graph, program, program, case.mode.passPolicy());
+        const edited = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, functions[0]))).?;
+        var no_structs = std.StringHashMap(void).init(alloc);
+        defer no_structs.deinit();
+        try std.testing.expectEqual(
+            GraphFunctionSelection.graph,
+            try selectAffectedFunctionsFromGraph(alloc, &dependency_graph, program, &no_structs, &.{edited}, &by_graph),
+        );
+
+        // Without the graph, as in a build that cannot use it.
+        var by_calls = std.AutoHashMap(ir.FunctionId, void).init(alloc);
+        defer by_calls.deinit();
+        try by_calls.put(0, {});
+        try expandAffectedFunctions(alloc, program, program, case.mode.passPolicy(), &by_calls);
+
+        for ([_]*std.AutoHashMap(ir.FunctionId, void){ &by_graph, &by_calls }) |affected_functions| {
+            const affected_ids = try affectedFunctionIdsInProgramOrder(alloc, program, affected_functions);
+            defer alloc.free(affected_ids);
+            try std.testing.expectEqualSlices(ir.FunctionId, case.affected, affected_ids);
+        }
+    }
 }
 
 test "incremental frontend invalidates dispatch callers when callee clauses change" {
@@ -17501,6 +17613,7 @@ test "P4J2: analysis summary graph handles deep guard and if child streams" {
         alloc,
         &dependency_graph,
         program,
+        null,
         FrontendOptimizeMode.debug.passPolicy(),
     );
 
