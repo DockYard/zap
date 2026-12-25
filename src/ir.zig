@@ -4548,6 +4548,8 @@ pub fn forEachChildStreamWithSlot(
 ///     `Function` whose `source_group_id` is the group).
 ///   * `call_dispatch.group_id` — runtime dispatch over a clause group;
 ///     the same group-id → `Function`(s) resolution applies.
+///   * a method slot of a vtable — a call through a box. Its adapter hands
+///     on what the caller only lent.
 ///   * `program.entry` — the program entry point, invoked by the
 ///     runtime with arguments from outside the analyzed program.
 ///
@@ -4601,8 +4603,55 @@ pub fn collectValueEscapingFunctions(
             try collectEscapingInStream(allocator, program, block.instructions, &result);
         }
     }
+    try markVTableMethodsEscaping(allocator, program, &result);
 
     return result;
+}
+
+/// Mark the functions behind the method slots of the program's vtables.
+fn markVTableMethodsEscaping(
+    allocator: std.mem.Allocator,
+    program: *const Program,
+    result: *ValueEscapingFunctions,
+) error{OutOfMemory}!void {
+    // By the module and the local symbol that the adapter calls them by.
+    const Published = struct { module: []const u8, symbol: []const u8 };
+    const Context = struct {
+        pub fn hash(_: @This(), published: Published) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(published.module);
+            hasher.update(&.{0});
+            hasher.update(published.symbol);
+            return hasher.final();
+        }
+
+        pub fn eql(_: @This(), left: Published, right: Published) bool {
+            return std.mem.eql(u8, left.module, right.module) and std.mem.eql(u8, left.symbol, right.symbol);
+        }
+    };
+    var methods: std.HashMapUnmanaged(Published, void, Context, std.hash_map.default_max_load_percentage) = .empty;
+    defer {
+        var published = methods.keyIterator();
+        while (published.next()) |method| allocator.free(method.symbol);
+        methods.deinit(allocator);
+    }
+    for (program.type_defs) |type_def| {
+        if (type_def.kind != .protocol_vtable_instance_def) continue;
+        const instance = type_def.kind.protocol_vtable_instance_def;
+        const module = instance.impl_module orelse continue;
+        for (instance.methods) |method| {
+            const symbol = try method.implLocalSymbol(allocator);
+            errdefer allocator.free(symbol);
+            const entry = try methods.getOrPut(allocator, .{ .module = module, .symbol = symbol });
+            if (entry.found_existing) allocator.free(symbol);
+        }
+    }
+    if (methods.count() == 0) return;
+    for (program.functions) |function| {
+        const module = function.struct_name orelse continue;
+        if (!methods.contains(.{ .module = module, .symbol = function.local_name })) continue;
+        try markGroupEscaping(allocator, program, function.source_group_id orelse function.id, result);
+    }
 }
 
 fn collectEscapingInStream(
