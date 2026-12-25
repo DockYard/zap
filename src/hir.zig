@@ -827,9 +827,6 @@ pub const MapEntry = struct {
 pub const StructInit = struct {
     type_id: TypeId,
     fields: []const StructFieldInit,
-    /// Whether the fields told `type_id` with type variables of the functions that
-    /// they call (`HirBuilder.openInstance`).
-    is_open: bool = false,
 };
 
 pub const StructFieldInit = struct {
@@ -8919,19 +8916,14 @@ pub const HirBuilder = struct {
                 }
                 if (se.update_source == null) {
                     try self.appendStructDefaults(&hir_fields, declaration_type_id);
+                    if (literal_type_id == declaration_type_id) literal_type_id = try self.openInstance(declaration_type_id, hir_fields.items) orelse literal_type_id;
                 }
-                const open_instance = if (se.update_source == null and literal_type_id == declaration_type_id)
-                    try self.openInstance(declaration_type_id, hir_fields.items)
-                else
-                    null;
-                if (open_instance) |instance| literal_type_id = instance;
                 // The struct of a closure is only what its box holds: the value
                 // is a `Callable`, as the type checker says too.
                 return try self.create(Expr, .{
                     .kind = .{ .struct_init = .{
                         .type_id = literal_type_id,
                         .fields = try hir_fields.toOwnedSlice(self.allocator),
-                        .is_open = open_instance != null,
                     } },
                     .type_id = try self.redirectClosureStructToCallable(literal_type_id),
                     .span = se.meta.span,
