@@ -30290,6 +30290,50 @@ test "collectValueEscapingFunctions: make_closure / call_dispatch / entry escape
     try std.testing.expect(!escaping.contains(50));
 }
 
+test "collectValueEscapingFunctions: a method in a vtable is called through boxes" {
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    const slot = ProtocolVTableMethod{ .name = "amount", .arity = 1, .extra_param_types = &.{}, .return_type = .i64 };
+    const slot_symbol = try qualifiedFunctionSymbol(arena, .{ .function_name = "amount", .arity = 1 });
+    var functions: [4]Function = undefined;
+    for (&functions, 1.., [_]struct { module: []const u8, symbol: []const u8 }{
+        .{ .module = "Holder", .symbol = slot_symbol },
+        // Another function of the target, and another module's `amount`.
+        .{ .module = "Holder", .symbol = "weight__1" },
+        .{ .module = "Crate", .symbol = slot_symbol },
+        // The impl of a parametric target has a symbol of its own.
+        .{ .module = "List", .symbol = "List_colonamount____i64__1" },
+    }) |*function, id, published| {
+        function.* = try buildEscapeTestFunction(arena, @intCast(id), published.symbol, null, &.{});
+        function.struct_name = published.module;
+        function.local_name = published.symbol;
+    }
+    const type_defs = [_]TypeDef{
+        .{ .name = "GrowingVTable_for_Holder", .kind = .{ .protocol_vtable_instance_def = .{
+            .protocol_name = "Growing",
+            .target_type_name = "Holder",
+            .impl_module = "Holder",
+            .methods = &.{.{ .slot = slot }},
+        } } },
+        .{ .name = "GrowingVTable_for_List", .kind = .{ .protocol_vtable_instance_def = .{
+            .protocol_name = "Growing",
+            .target_type_name = "List(i64)",
+            .impl_module = "List",
+            .methods = &.{.{ .slot = slot, .impl_local_symbol = "List_colonamount____i64__1" }},
+        } } },
+    };
+    const program = Program{ .functions = &functions, .type_defs = &type_defs, .entry = null };
+
+    var escaping = try collectValueEscapingFunctions(std.testing.allocator, &program);
+    defer escaping.deinit(std.testing.allocator);
+
+    for ([_]bool{ true, false, false, true }, 1..) |through_a_box, id| {
+        try std.testing.expectEqual(through_a_box, escaping.contains(@intCast(id)));
+    }
+}
+
 test "collectValueEscapingFunctions handles 16k nested child streams without native recursion" {
     var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_obj.deinit();

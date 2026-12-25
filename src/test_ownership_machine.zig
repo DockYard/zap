@@ -33,11 +33,22 @@ pub const Value = union(enum) {
     aggregate: []const Field,
     variant: struct { name: []const u8, payload: *const Value },
     closure: struct { function: ir.FunctionId, captures: []const Value },
+    /// A value of the type `target` behind a protocol. It has a cell of its own.
+    box: struct { inner: Reference, target: []const u8 },
 
     pub const Field = struct { name: []const u8 = "", value: Value };
+
+    /// What has a count of its own in this value, if it is no aggregate.
+    fn reference(self: Value) ?Reference {
+        return switch (self) {
+            .counted => |counted| counted,
+            .box => |box| box.inner,
+            else => null,
+        };
+    }
 };
 
-/// One name's view of a list or a map.
+/// One name's view of a list, a map or what is in a box.
 pub const Reference = struct {
     /// Null for an empty one, which needs no memory.
     cell: ?*Cell,
@@ -49,7 +60,8 @@ pub const Cell = struct {
     /// The instruction that made it.
     made_by: Place,
     count: usize = 1,
-    /// The elements of a list, or key, value, key, value, ... of a map.
+    /// The elements of a list, or key, value, key, value, ... of a map, or the
+    /// one value in a box.
     items: []const Value,
 };
 
@@ -128,6 +140,18 @@ pub const Machine = struct {
         return null;
     }
 
+    /// The method that the vtable of `target` for the protocol has in the slot
+    /// `method_index`.
+    fn functionBehind(self: *const Machine, protocol_name: []const u8, target: []const u8, method_index: u32) Error!?*const ir.Function {
+        for (self.program.type_defs) |type_def| {
+            if (type_def.kind != .protocol_vtable_instance_def) continue;
+            const instance = type_def.kind.protocol_vtable_instance_def;
+            if (!std.mem.eql(u8, instance.protocol_name, protocol_name) or !std.mem.eql(u8, instance.target_type_name, target)) continue;
+            return self.program.functionOfVTableMethod(self.arena, instance, instance.methods[method_index]);
+        }
+        return null;
+    }
+
     // ------------------------------------------------------------
     // References
     // ------------------------------------------------------------
@@ -152,9 +176,9 @@ pub const Machine = struct {
             .int => |int| int == expected.int,
             .bool => |boolean| boolean == expected.bool,
             .text => |text| std.mem.eql(u8, text, expected.text),
-            .counted => |reference| blk: {
-                const contents = expected.counted.contents;
-                const cell = reference.cell orelse break :blk contents.len == 0;
+            .counted, .box => blk: {
+                const contents = expected.reference().?.contents;
+                const cell = value.reference().?.cell orelse break :blk contents.len == 0;
                 if (cell.count == 0) return self.fail("{f} reads what {f} made after its last reference is gone", .{ self.place, cell.made_by });
                 if (cell.items.len != contents.len) return self.fail("{f} reads what {f} made, which had {d} items under this name and now has {d}", .{ self.place, cell.made_by, contents.len, cell.items.len });
                 for (cell.items, contents) |item, content| try self.compare(item, content);
@@ -179,8 +203,8 @@ pub const Machine = struct {
     fn retain(self: *Machine, value: Value) Error!void {
         switch (value) {
             .nil, .int, .bool, .text, .closure => {},
-            .counted => |reference| {
-                const cell = reference.cell orelse return;
+            .counted, .box => {
+                const cell = value.reference().?.cell orelse return;
                 if (cell.count == 0) return self.fail("{f} retains what {f} made after its last reference is gone", .{ self.place, cell.made_by });
                 cell.count += 1;
             },
@@ -192,8 +216,8 @@ pub const Machine = struct {
     fn release(self: *Machine, value: Value) Error!void {
         switch (value) {
             .nil, .int, .bool, .text, .closure => {},
-            .counted => |reference| {
-                const cell = reference.cell orelse return;
+            .counted, .box => {
+                const cell = value.reference().?.cell orelse return;
                 if (cell.count == 0) return self.fail("{f} releases what {f} made after its last reference is gone", .{ self.place, cell.made_by });
                 cell.count -= 1;
                 if (cell.count == 0) for (cell.items) |item| try self.release(item);
@@ -211,10 +235,11 @@ pub const Machine = struct {
         }
         return switch (value) {
             .nil, .int, .bool, .text, .closure => value,
-            .counted => |reference| blk: {
-                const cell = reference.cell orelse break :blk value;
+            .counted, .box => blk: {
+                const cell = value.reference().?.cell orelse break :blk value;
                 if (cell.count == 0) return self.fail("{f} copies what {f} made after its last reference is gone", .{ self.place, cell.made_by });
-                break :blk try self.newCell(try self.shareAll(cell.items));
+                const copy = try self.newCell(try self.shareAll(cell.items));
+                break :blk if (value == .box) .{ .box = .{ .inner = copy.counted, .target = value.box.target } } else copy;
             },
             .aggregate => |fields| blk: {
                 const copies = try self.arena.dupe(Value.Field, fields);
@@ -363,13 +388,11 @@ pub const Machine = struct {
             .retain => |x| {
                 const value = try self.get(frame, x.value);
                 switch (x.kind) {
-                    .normal => if (self.sharing == .counted) try self.retain(value),
-                    .persistent => try self.set(frame, x.value, try self.share(value)),
-                    else => return self.unsupported("a boxed value", .{}),
+                    .normal, .protocol_box_retain => if (self.sharing == .counted) try self.retain(value),
+                    .persistent, .protocol_box_share => try self.set(frame, x.value, try self.share(value)),
                 }
             },
             .release => |x| {
-                if (x.kind == .protocol_box_drop) return self.unsupported("a boxed value", .{});
                 if (self.sharing == .copied and frame.lent.contains(x.value)) return .end;
                 try self.release(try self.get(frame, x.value));
             },
@@ -485,6 +508,21 @@ pub const Machine = struct {
                 try self.set(frame, x.dest, try self.call(function, try self.operands(frame, x.args), callee.closure.captures));
             },
             .call_builtin => |x| try self.set(frame, x.dest, try self.runtimeCall(x.name, try self.operands(frame, x.args))),
+            .box_as_protocol => |x| {
+                const inner = try self.newCell(try self.arena.dupe(Value, &.{try self.operand(frame, x.value)}));
+                try self.set(frame, x.dest, .{ .box = .{ .inner = inner.counted, .target = x.target_type_name } });
+            },
+            .protocol_dispatch => |x| {
+                const receiver = try self.operand(frame, x.receiver);
+                if (x.receiver_consuming) return self.unsupported("a method that takes its box over", .{});
+                const function = try self.functionBehind(x.protocol_name, receiver.box.target, x.method_index) orelse
+                    return self.unsupported("no {s} for {s}", .{ x.method_name, receiver.box.target });
+                // The adapter in the vtable lends the method what it was lent.
+                const args = try self.arena.alloc(Value, x.args.len + 1);
+                args[0] = receiver.box.inner.contents[0];
+                @memcpy(args[1..], try self.operands(frame, x.args));
+                try self.set(frame, x.dest, try self.call(function, args, &.{}));
+            },
             .tail_call => |x| return .{ .tail_call = try self.operands(frame, x.args) },
             .ret => |x| return .{ .returned = if (x.value) |local| try self.operand(frame, local) else .nil },
             .case_break => |x| return .{ .case_break = if (x.value) |local| try self.operand(frame, local) else .nil },
@@ -703,7 +741,7 @@ pub const ProgramMaker = struct {
     /// The kinds of values that the program uses.
     kinds: []const Kind = std.enums.values(Kind),
 
-    pub const Kind = enum { number, list, rows, map, pair, nest, maybe, holder, cargo, closure };
+    pub const Kind = enum { number, list, rows, map, pair, nest, maybe, holder, cargo, boxed, closure };
     const Name = struct { text: []const u8, kind: Kind };
     /// A loop has the number of its rounds as one more parameter.
     const Function = struct { name: []const u8, params: []const Kind, result: Kind, is_loop: bool = false };
@@ -819,6 +857,31 @@ pub const ProgramMaker = struct {
         \\  pub fn holder(value :: Holder) -> i64 {
         \\    L.length(value.items) + value.count
         \\  }
+        \\
+        \\  pub fn boxed(value :: Growing) -> i64 {
+        \\    Growing.amount(value)
+        \\  }
+        \\}
+        },
+        .{ .name = "B", .source =
+        \\pub struct B {
+        \\  pub fn boxed(value :: Holder) -> Growing {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn filled(items :: [i64], count :: i64) -> [i64] {
+        \\    case L.length(items) {
+        \\      4 -> items
+        \\      _ if L.length(items) > 4 -> items
+        \\      _ -> B.filled(L.push(items, count), count)
+        \\    }
+        \\  }
+        \\}
+        },
+        .{ .name = "Growing", .source =
+        \\pub protocol Growing {
+        \\  fn amount(value) -> i64
+        \\  fn grown(value, items :: [i64]) -> [i64]
         \\}
         },
         .{ .name = "G", .source =
@@ -836,6 +899,16 @@ pub const ProgramMaker = struct {
         \\pub struct Holder {
         \\  items :: [i64]
         \\  count :: i64
+        \\}
+        \\
+        \\pub impl Growing for Holder {
+        \\  pub fn amount(value :: Holder) -> i64 {
+        \\    L.length(value.items) + value.count
+        \\  }
+        \\
+        \\  pub fn grown(value :: Holder, items :: [i64]) -> [i64] {
+        \\    B.filled(items, value.count)
+        \\  }
         \\}
         },
         .{ .name = "Cargo", .source =
@@ -857,6 +930,7 @@ pub const ProgramMaker = struct {
             .maybe => "[i64] | nil",
             .holder => "Holder",
             .cargo => "Cargo",
+            .boxed => "Growing",
             .closure => "fn(i64) -> i64",
         };
     }
@@ -941,7 +1015,7 @@ pub const ProgramMaker = struct {
     /// the value apart, or a function gets it.
     fn look(self: *ProgramMaker, name: []const u8, kind: Kind) OutOfMemory!void {
         switch (kind) {
-            .pair, .nest, .maybe, .holder, .cargo => if (self.random.boolean()) {
+            .pair, .nest, .maybe, .holder, .cargo, .boxed => if (self.random.boolean()) {
                 return self.write("S.{t}({s})", .{ kind, name });
             },
             else => {},
@@ -956,6 +1030,7 @@ pub const ProgramMaker = struct {
             .maybe => try self.write("(case {s} {{ nil -> 0  items -> L.length(items) }})", .{name}),
             .holder => try self.write("L.length({s}.items) + {s}.count", .{ name, name }),
             .cargo => try self.write("(case {s} {{ Cargo.Load(items) -> L.length(items)  Cargo.Nothing -> 0 }})", .{name}),
+            .boxed => try self.write("Growing.amount({s})", .{name}),
             .closure => try self.write("{s}(1)", .{name}),
         }
     }
@@ -1157,8 +1232,13 @@ pub const ProgramMaker = struct {
                     try self.write(")", .{});
                 },
             },
-            .list => switch (self.below(5)) {
+            .list => switch (self.below(6)) {
                 0 => try self.leaf(.list),
+                5 => if (self.pick(.boxed)) |name| {
+                    try self.write("Growing.grown({s}, ", .{name});
+                    try self.expression(.list, depth - 1);
+                    try self.write(")", .{});
+                } else try self.leaf(.list),
                 1 => {
                     try self.write("L.append(", .{});
                     try self.expression(.list, depth - 1);
@@ -1236,6 +1316,7 @@ pub const ProgramMaker = struct {
                 try self.expression(.list, depth - 1);
                 try self.write(")", .{});
             },
+            .boxed => try self.write("B.boxed({s})", .{try self.expressionText(.holder, depth - 1)}),
             .closure => unreachable,
         }
     }
@@ -1268,6 +1349,7 @@ pub const ProgramMaker = struct {
             .maybe => if (self.random.boolean()) try self.write("P.kept([{d}])", .{self.below(9)}) else try self.write("P.none()", .{}),
             .holder => try self.write("%Holder{{items: [{d}], count: {d}}}", .{ self.below(9), self.below(9) }),
             .cargo => if (self.random.boolean()) try self.write("Cargo.Nothing", .{}) else try self.write("Cargo.Load([{d}])", .{self.below(9)}),
+            .boxed => try self.write("B.boxed(%Holder{{items: [{d}], count: {d}}})", .{ self.below(9), self.below(9) }),
             .closure => unreachable,
         }
     }
@@ -1670,6 +1752,52 @@ const known_programs = [_]ProgramMaker.Unit{
     \\    first = ClausesTakeAStructApart.first(holder)
     \\    second = ClausesTakeAStructApart.second(holder)
     \\    L.length(first) * 100 + second * 10 + L.length(holder.items)
+    \\  }
+    \\}
+    },
+    .{ .name = "BoxLendsItsArgument", .source =
+    \\pub struct BoxLendsItsArgument {
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    box = B.boxed(%Holder{items: [seed], count: 3})
+    \\    items = [seed]
+    \\    first = Growing.grown(box, items)
+    \\    second = Growing.grown(box, items)
+    \\    third = Growing.grown(%Holder{items: [seed], count: 2}, [seed])
+    \\    L.length(first) * 1000 + L.length(second) * 100 + L.length(third) * 10 + L.length(items)
+    \\  }
+    \\}
+    },
+    .{ .name = "ClosureLeavesItsArm", .source =
+    \\pub struct ClosureLeavesItsArm {
+    \\  pub fn apply(callback :: fn(i64) -> i64, times :: i64) -> i64 {
+    \\    case times {
+    \\      0 -> 0
+    \\      _ -> callback(times) + ClosureLeavesItsArm.apply(callback, times - 1)
+    \\    }
+    \\  }
+    \\
+    \\  pub fn over_box(seed :: i64) -> i64 {
+    \\    reader = case {seed, 5} {
+    \\      {first, second} -> {
+    \\        box = B.boxed(%Holder{items: [first, second], count: 3})
+    \\        fn(number :: i64) -> i64 { number + Growing.amount(box) }
+    \\      }
+    \\    }
+    \\    ClosureLeavesItsArm.apply(reader, 2)
+    \\  }
+    \\
+    \\  pub fn over_list(seed :: i64) -> i64 {
+    \\    reader = case {seed, 5} {
+    \\      {first, second} -> {
+    \\        items = [first, second]
+    \\        fn(number :: i64) -> i64 { number + L.length(items) }
+    \\      }
+    \\    }
+    \\    ClosureLeavesItsArm.apply(reader, 2)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    ClosureLeavesItsArm.over_box(seed) * 10 + ClosureLeavesItsArm.over_list(seed)
     \\  }
     \\}
     },
