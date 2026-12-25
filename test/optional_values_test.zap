@@ -358,9 +358,10 @@ pub struct OptionalValuesTest {
   fn given_away(number :: i64) -> i64 {
     nothing = nil
     first = with_one_more(nil, number)
+    before = length(first)
     second = with_one_more(first, 2)
     third = with_one_more(nothing, 3)
-    length(first) * 100 + length(second) * 10 + length(third)
+    before * 100 + length(second) * 10 + length(third)
   }
 
   fn branch(value :: i64, left :: OptionalValuesTest.Tree | nil, right :: OptionalValuesTest.Tree | nil) -> OptionalValuesTest.Tree {

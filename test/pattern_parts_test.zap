@@ -537,13 +537,11 @@ pub struct PatternPartsTest {
 
   fn second_name_of_a_part(shelf :: PatternPartsTest.Shelf) -> i64 {
     case shelf {
-      %PatternPartsTest.Shelf{items: items, counts: counts} -> {
-        case items {
-          same -> {
-            longer = List.push(items, 7)
-            more = Map.put(counts, 2, 6)
-            List.length(same) * 100 + List.length(longer) * 10 + Map.size(more)
-          }
+      %PatternPartsTest.Shelf{items: items, counts: counts} -> case items {
+        same -> {
+          longer = List.push(items, 7)
+          more = Map.put(counts, 2, 6)
+          List.length(same) * 100 + List.length(longer) * 10 + Map.size(more)
         }
       }
     }

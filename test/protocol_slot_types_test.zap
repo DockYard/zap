@@ -255,7 +255,7 @@ pub struct ProtocolSlotTypesTest {
   }
 
   fn emptied(shelf :: SlotShelf) -> SlotShelf {
-    %{shelf | channel: nil}
+    %SlotShelf{shelf | channel: nil}
   }
 
   fn shelved(shelf :: SlotShelf) -> i64 {

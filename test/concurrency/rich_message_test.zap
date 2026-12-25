@@ -1,3 +1,12 @@
+@doc = """
+  A struct that has its content's type as an argument.
+  """
+
+pub struct Concurrency.RichMessageTest.Crate(content) {
+  content :: content
+  size :: i64
+}
+
 pub struct Concurrency.RichMessageTest {
   use Zest.Case
 
@@ -10,12 +19,6 @@ pub struct Concurrency.RichMessageTest {
     label :: String
     numbers :: [i64]
     lookup :: %{Atom => i64}
-  }
-
-  # A struct that has its content's type as an argument.
-  pub struct Crate(content) {
-    content :: content
-    size :: i64
   }
 
   describe("rich message deep-copy send/receive") {
@@ -111,12 +114,13 @@ pub struct Concurrency.RichMessageTest {
     }
 
     test("the pattern of an arm takes a struct with a type argument apart") {
-      original = %Crate([i64]){content: [11, 22], size: 5}
-      self_pid = (Pid.of(Process.self().raw) :: Pid(Crate([i64])))
+      original = %Concurrency.RichMessageTest.Crate([i64]){content: [11, 22], size: 5}
+      self_pid = (Pid.of(Process.self().raw) :: Pid(Concurrency.RichMessageTest.Crate([i64])))
       _sent = Process.send(self_pid, original)
-      {numbers, size} = receive Crate([i64]) {
-        %Crate{content: content, size: size} -> {List.push(content, 33), size}
+      received = receive Concurrency.RichMessageTest.Crate([i64]) {
+        %Concurrency.RichMessageTest.Crate{content: content, size: size} -> {List.push(content, 33), size}
       }
+      {numbers, size} = received
       assert(size == 5)
       assert(List.length(numbers) == 3)
       assert(List.get(numbers, 1) == 22)

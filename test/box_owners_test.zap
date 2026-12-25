@@ -390,7 +390,7 @@ pub struct BoxOwnersTest {
 
   fn both_in_an_arm(tickers :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
     case tickers {
-      [one, two] -> stepped(one) * 100 + stepped(two)
+      [one, two] -> stepped(same(one)) * 100 + stepped(same(two))
       _ -> 0
     }
   }
@@ -412,7 +412,7 @@ pub struct BoxOwnersTest {
   }
 
   fn both_in_a_head([one, two] :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
-    stepped(one) * 100 + stepped(two)
+    stepped(same(one)) * 100 + stepped(same(two))
   }
 
   fn both_in_a_head(_ :: [BoxOwnersTest.Ticker(i64)]) -> i64 {
@@ -428,7 +428,7 @@ pub struct BoxOwnersTest {
 
   fn first_of_a_row(%BoxOwnersTest.Row{tickers: tickers} :: BoxOwnersTest.Row) -> i64 {
     case tickers {
-      [first | _] -> stepped(first)
+      [first | _] -> stepped(same(first))
       _ -> 0
     }
   }
