@@ -10966,9 +10966,13 @@ pub const IrBuilder = struct {
     }
 
     /// Whether the clause with the parameter `param` runs only for a value that is
-    /// there: the parameter is not nil, and its type has no nil in it.
+    /// there: its pattern is one for a value, or its type has no nil in it.
     fn takesOnlyAValue(self: *const IrBuilder, param: hir_mod.TypedParam) bool {
         if (isOptionalDispatchNilParam(param)) return false;
+        if (param.pattern) |pattern| switch (pattern.*) {
+            .wildcard, .fresh_bind, .repeated_bind, .lexical_pin => {},
+            .literal, .tuple, .list, .list_cons, .struct_match, .map_match, .binary_match, .tagged_variant_match => return true,
+        };
         if (param.type_id == types_mod.TypeStore.UNKNOWN or param.type_id == types_mod.TypeStore.ERROR) return false;
         return self.trueOptionalPayloadTypeId(param.type_id) == null;
     }
@@ -11070,6 +11074,7 @@ pub const IrBuilder = struct {
     ///  - fewer than two clauses
     ///  - no `TypeStore` (unit-test path with raw IR)
     ///  - more than one distinct non-nil payload type
+    ///  - a clause takes nil besides a value
     ///  - all clauses are nil (degenerate) or all payload (no optional)
     fn canOptionalDispatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup, param_idx: u32) TypeWalkError!?OptionalDispatchCandidate {
         if (group.clauses.len < 2) return null;
@@ -11089,6 +11094,8 @@ pub const IrBuilder = struct {
             }
 
             if (tid == types_mod.TypeStore.UNKNOWN or tid == types_mod.TypeStore.ERROR) return null;
+            // `f(nil)` and `f(t :: T | nil)`: the second clause takes nil as well.
+            if (ts.optionalPayload(tid) != null) return null;
             if (payload_type_id) |existing| {
                 if (!ts.typeEquals(existing, tid)) return null;
             } else {
@@ -11098,8 +11105,6 @@ pub const IrBuilder = struct {
 
         if (!saw_nil) return null;
         const payload_id = payload_type_id orelse return null;
-        // `f(nil)` and `f(t :: T | nil)`: the second clause takes nil as well.
-        if (ts.optionalPayload(payload_id) != null) return null;
         return .{
             .payload_type = try typeIdToZigTypeWithStore(payload_id, ts),
             .payload_type_id = payload_id,
