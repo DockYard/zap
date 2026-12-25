@@ -81,6 +81,46 @@ pub impl BoxOwnersTest.Ticker(i64) for BoxOwnersTest.Around {
 }
 
 @doc = """
+  Something with coins in it. This protocol has no type parameter.
+  """
+
+pub protocol BoxOwnersTest.Purse {
+  @doc = """
+    All coins and one more, for the last time.
+    """
+
+  fn emptied(purse :: unique BoxOwnersTest.Purse) -> [i64]
+
+  @doc = """
+    How many coins there are.
+    """
+
+  fn size(purse :: BoxOwnersTest.Purse) -> i64
+}
+
+@doc = """
+  A purse that is a list of coins.
+  """
+
+pub struct BoxOwnersTest.Wallet {
+  coins :: [i64]
+}
+
+@doc = """
+  Gives the list away that the wallet has.
+  """
+
+pub impl BoxOwnersTest.Purse for BoxOwnersTest.Wallet {
+  pub fn emptied(wallet :: unique BoxOwnersTest.Wallet) -> [i64] {
+    List.push(wallet.coins, 9)
+  }
+
+  pub fn size(wallet :: BoxOwnersTest.Wallet) -> i64 {
+    List.length(wallet.coins)
+  }
+}
+
+@doc = """
   A struct with a ticker beside something else.
   """
 
@@ -152,6 +192,10 @@ pub struct BoxOwnersTest {
     test("when it is finished instead of advanced") {
       assert(finished(ticker(3)) == 3131)
       assert(finished(wrapped(3)) == 3131)
+    }
+
+    test("when its protocol has no type parameter") {
+      assert(emptied_beside(purse(1)) == 332)
     }
   }
 
@@ -302,6 +346,18 @@ pub struct BoxOwnersTest {
     second = first
     left = BoxOwnersTest.Ticker.finish(first)
     left * 100 + BoxOwnersTest.Ticker.finish(second) + others()
+  }
+
+  fn purse(coin :: i64) -> BoxOwnersTest.Purse {
+    %BoxOwnersTest.Wallet{coins: [coin, 5]}
+  }
+
+  fn emptied_beside(first :: unique BoxOwnersTest.Purse) -> i64 {
+    second = first
+    third = first
+    left = List.length(BoxOwnersTest.Purse.emptied(first))
+    right = List.length(BoxOwnersTest.Purse.emptied(second))
+    left * 100 + right * 10 + BoxOwnersTest.Purse.size(third) + others()
   }
 
   fn inner(pocket :: BoxOwnersTest.Pocket) -> BoxOwnersTest.Ticker(i64) {
