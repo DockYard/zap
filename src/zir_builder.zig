@@ -4645,14 +4645,10 @@ pub const ZirDriver = struct {
         return switch (zig_type) {
             .struct_ref => |name| {
                 // Enums: use u32 atom ID representation (no decl_val needed)
-                const short_name = if (std.mem.lastIndexOf(u8, name, ".")) |dot_idx|
-                    name[dot_idx + 1 ..]
-                else
-                    name;
-                if (self.findEnumDef(name) or self.findEnumDef(short_name)) {
+                if (self.findEnumDef(name)) {
                     return enum_value_type;
                 }
-                if (self.findStructDef(name) != null or self.findStructDef(short_name) != null) {
+                if (self.findStructDef(name) != null) {
                     return try self.emitStructTypeRef(name);
                 }
                 // Generic-union specializations (`Result(i64, String)`,
@@ -4669,7 +4665,7 @@ pub const ZirDriver = struct {
                 // unions register as `enum_def`s and are handled by the
                 // `findEnumDef` arm above; only payload-carrying unions reach
                 // here.)
-                if (self.findUnionDef(name) != null or self.findUnionDef(short_name) != null) {
+                if (self.findUnionDef(name) != null) {
                     return try self.emitStructTypeRef(name);
                 }
                 return null;

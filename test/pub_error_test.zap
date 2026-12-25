@@ -67,6 +67,17 @@ error InternalIce {
   message :: String = "internal"
 }
 
+## `ReadFault` is also how the name `PubErrorTest.ReadFault` ends.
+@code Z7404
+pub error PubErrorTest.ReadFault {
+  attempts :: i64
+}
+
+@code Z7405
+pub error ReadFault {
+  attempts :: i64
+}
+
 pub struct PubErrorHolder {
   cause :: Option(Error) = Option.None
 }
@@ -153,6 +164,41 @@ pub struct PubErrorTest {
       holder = %PubErrorHolder{cause: Option.Some(%NotConnected{})}
 
       assert(Option.is_some?(holder.cause))
+    }
+  }
+
+  describe("errors whose names end in the same word") {
+    test("a pattern of a rescue arm catches the error of its full name") {
+      assert(caught_by_pattern(true) == "PubErrorTest.ReadFault: dotted, 3")
+      assert(caught_by_pattern(false) == "ReadFault: plain, 4")
+    }
+
+    test("the type of a rescue arm catches the error of its full name") {
+      assert(caught_by_type(true) == "PubErrorTest.ReadFault: dotted, 3")
+      assert(caught_by_type(false) == "ReadFault: plain, 4")
+    }
+  }
+
+  fn read_fault(dotted :: Bool) -> String {
+    if dotted {
+      raise %PubErrorTest.ReadFault{message: "dotted", attempts: 3}
+    } else {
+      raise %ReadFault{message: "plain", attempts: 4}
+    }
+  }
+
+  # The arm for the other error comes first in one of the two functions.
+  fn caught_by_pattern(dotted :: Bool) -> String {
+    try { read_fault(dotted) } rescue {
+      %ReadFault{message: text, attempts: attempts} -> "ReadFault: " <> text <> ", " <> Integer.to_string(attempts)
+      %PubErrorTest.ReadFault{message: text, attempts: attempts} -> "PubErrorTest.ReadFault: " <> text <> ", " <> Integer.to_string(attempts)
+    }
+  }
+
+  fn caught_by_type(dotted :: Bool) -> String {
+    try { read_fault(dotted) } rescue {
+      fault :: PubErrorTest.ReadFault -> "PubErrorTest.ReadFault: " <> fault.message <> ", " <> Integer.to_string(fault.attempts)
+      fault :: ReadFault -> "ReadFault: " <> fault.message <> ", " <> Integer.to_string(fault.attempts)
     }
   }
 

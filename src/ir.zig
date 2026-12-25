@@ -9857,7 +9857,7 @@ pub const IrBuilder = struct {
 
     /// A self-call of the function being rewritten, found in tail position:
     /// its arguments and the name its `tail_call` carries.
-    const SelfTailCall = struct {
+    pub const SelfTailCall = struct {
         args: []const LocalId,
         name: []const u8,
     };
@@ -9870,22 +9870,25 @@ pub const IrBuilder = struct {
     /// check alone, and rewriting a sibling-function call (e.g. `add_ten(0)`
     /// in a `case` arm of `compute`) into `tail_call name=compute` would
     /// recurse without end.
-    ///
-    /// Null too when an argument is a closure over values of this frame. A
-    /// tail call ends the frame, and the frame releases those values, before
-    /// the callee runs.
-    fn selfTailCall(self: *const IrBuilder, instruction: Instruction, func_name: []const u8, enclosing_function_id: FunctionId, expected_dest: LocalId) ?SelfTailCall {
-        const self_call: SelfTailCall = switch (instruction) {
+    pub fn selfCall(instruction: Instruction, func_name: []const u8, enclosing_function_id: FunctionId, expected_dest: LocalId) ?SelfTailCall {
+        return switch (instruction) {
             .call_named => |call| if (std.mem.eql(u8, call.name, func_name) and call.dest == expected_dest)
                 .{ .args = call.args, .name = call.name }
             else
-                return null,
+                null,
             .call_direct => |call| if (call.function == enclosing_function_id and call.dest == expected_dest)
                 .{ .args = call.args, .name = func_name }
             else
-                return null,
-            else => return null,
+                null,
+            else => null,
         };
+    }
+
+    /// The `selfCall` that `instruction` is, if it can become a tail call. Null
+    /// when an argument is a closure over values of this frame. A tail call ends
+    /// the frame, and the frame releases those values, before the callee runs.
+    fn selfTailCall(self: *const IrBuilder, instruction: Instruction, func_name: []const u8, enclosing_function_id: FunctionId, expected_dest: LocalId) ?SelfTailCall {
+        const self_call = selfCall(instruction, func_name, enclosing_function_id, expected_dest) orelse return null;
         for (self_call.args) |arg| {
             if (self.closures_over_frame_values.contains(arg)) return null;
         }
@@ -16533,7 +16536,7 @@ pub const IrBuilder = struct {
         const graph = self.scope_graph orelse return false;
         for (graph.protocols.items) |proto_entry| {
             if (proto_entry.decl.type_params.len != 0) continue;
-            if (self.protocolNameEqualsText(proto_entry.name, protocol_name_text)) return true;
+            if (proto_entry.name.dottedEquals(self.interner, protocol_name_text)) return true;
         }
         return false;
     }
@@ -17571,11 +17574,6 @@ pub const IrBuilder = struct {
         return .{ .owned = try name.joinedWith(self.allocator, self.interner, ".") };
     }
 
-    fn protocolNameEqualsText(self: *const IrBuilder, name: ast.StructName, text: []const u8) bool {
-        const matched_len = self.protocolNamePrefixLengthInText(name, text) orelse return false;
-        return matched_len == text.len;
-    }
-
     fn protocolNameFamilyPrefixLength(
         self: *const IrBuilder,
         name: ast.StructName,
@@ -17820,7 +17818,7 @@ pub const IrBuilder = struct {
         for (graph.protocols.items) |*proto_entry| {
             // `protocol_name_text` is the protocol's type name
             // (`declarationTypeName`), as `.protocol_box` names carry it.
-            if (!self.protocolNameEqualsText(proto_entry.name, protocol_name_text)) continue;
+            if (!proto_entry.name.dottedEquals(self.interner, protocol_name_text)) continue;
 
             // Concrete type arguments carried by the receiver existential
             // (`Callable({i64}, i64)` -> `[{i64}, i64]`), used to resolve
@@ -22151,9 +22149,13 @@ fn maxBindingLocalForClauses(
             updateMaxLocalFromIndex(&max_local, binding.local_index);
         }
         // Walk the clause body for `local_set` indices (assignment
-        // bindings allocated via HIR's per-clause `next_local`).
+        // bindings allocated via HIR's per-clause `next_local`), and the
+        // guard, which a macro can give variables of its own.
         const body_max = try maxLocalSetIndexInBlock(allocator, clause.body);
         max_local = @max(max_local, body_max);
+        if (clause.refinement) |guard| {
+            max_local = @max(max_local, try maxLocalSetIndexInExpr(allocator, guard));
+        }
     }
     return max_local;
 }
@@ -36441,6 +36443,49 @@ fn findIrFunctionByNamePrefixForTest(program: Program, prefix: []const u8) ?*con
         if (std.mem.startsWith(u8, func.name, prefix)) return func;
     }
     return null;
+}
+
+test "a for owns the state that it goes through" {
+    // The collection is still needed after the loop. A state that the helper
+    // only borrowed would be left behind at every step (#111), and `next` could
+    // not move a list's cursor on in its place.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const checked = try @import("desugar.zig").desugarAndCheckForTest(alloc,
+        \\@native_type = "list"
+        \\pub struct List(t) {
+        \\  pub fn push(list :: List(t), value :: t) -> List(t) { :zig.List.push(list, value) }
+        \\  pub fn length(list :: List(t)) -> i64 { :zig.List.length(list) }
+        \\}
+        \\
+        \\pub protocol Enumerable(element) {
+        \\  fn next(state :: unique Enumerable(element)) -> {Atom, element, Enumerable(element)}
+        \\  fn dispose(state :: unique Enumerable(element)) -> Nil
+        \\}
+        \\
+        \\pub impl Enumerable(member) for List(member) {
+        \\  pub fn next(list :: unique List(member)) -> {Atom, member, List(member)} { :zig.List.next(list) }
+        \\  pub fn dispose(_list :: unique List(member)) -> Nil { nil }
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn run(values :: [i64]) -> i64 {
+        \\    copied = for value <- values { value }
+        \\    List.length(copied) + List.length(values)
+        \\  }
+        \\}
+    );
+    try std.testing.expectEqual(@as(usize, 0), checked.checker.errors.items.len);
+
+    var hir_builder = hir_mod.HirBuilder.init(alloc, checked.interner, checked.checker.graph, checked.checker.store);
+    const hir_program = try hir_builder.buildProgram(&checked.desugared);
+    var ir_builder = IrBuilder.init(alloc, checked.interner);
+    ir_builder.type_store = checked.checker.store;
+    const program = try ir_builder.buildProgram(&hir_program);
+
+    const helper = findIrFunctionByNamePrefixForTest(program, "Probe______for__0") orelse return error.TestFunctionNotFound;
+    try std.testing.expectEqual(ParamConvention.owned, helper.param_conventions[0]);
 }
 
 test "bodyContainsTailCall sees tail calls in nested dispatch streams" {

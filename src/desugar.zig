@@ -487,7 +487,7 @@ pub const Desugarer = struct {
                     .value = default_msg_id,
                 },
             });
-            const string_type_id = try self.nativeStringTypeName();
+            const string_type_id = try self.nativeTypeName(.string, "String");
             const string_type = try self.create(ast.TypeExpr, .{
                 .name = .{
                     .meta = .{ .span = err_decl.meta.span },
@@ -766,7 +766,7 @@ pub const Desugarer = struct {
     fn buildErrorImplReturnType(self: *Desugarer, method_name_text: []const u8, meta: ast.NodeMeta) !*const ast.TypeExpr {
         const interner_mut: *ast.StringInterner = self.interner;
         if (std.mem.eql(u8, method_name_text, "message")) {
-            const string_type_id = try self.nativeStringTypeName();
+            const string_type_id = try self.nativeTypeName(.string, "String");
             return try self.create(ast.TypeExpr, .{
                 .name = .{
                     .meta = .{ .span = meta.span },
@@ -1037,7 +1037,7 @@ pub const Desugarer = struct {
             statements[index] = .{ .expr = expr };
         }
 
-        const string_type_name = try self.nativeStringTypeName();
+        const string_type_name = try self.nativeTypeName(.string, "String");
         const return_type = try self.create(ast.TypeExpr, .{
             .name = .{
                 .meta = mod.meta,
@@ -1075,11 +1075,13 @@ pub const Desugarer = struct {
         return false;
     }
 
-    fn nativeStringTypeName(self: *Desugarer) !ast.StringId {
+    /// The name of the struct that provides the native type `kind`, or
+    /// `default_name` in a program without the library that declares it.
+    fn nativeTypeName(self: *Desugarer, kind: scope_mod.NativeTypeKind, default_name: []const u8) !ast.StringId {
         if (self.graph) |graph| {
-            if (graph.nativeTypeStructName(.string)) |name| return name;
+            if (graph.nativeTypeStructName(kind)) |name| return name;
         }
-        return self.interner.intern("String");
+        return self.interner.intern(default_name);
     }
 
     fn desugarTopItem(self: *Desugarer, item: ast.TopItem) !ast.TopItem {
@@ -1317,24 +1319,7 @@ pub const Desugarer = struct {
                 // membership call wrapped in `not`. Note arg order:
                 // collection first, then value.
                 if (bo.op == .in_op or bo.op == .not_in_op) {
-                    const interner_mut: *ast.StringInterner = @constCast(self.interner);
-                    const proto_name = try interner_mut.intern("Membership");
-                    const fn_name = try interner_mut.intern("member?");
-                    const parts = try self.allocator.alloc(ast.StringId, 1);
-                    parts[0] = proto_name;
-                    const mod_ref = try self.create(ast.Expr, .{
-                        .struct_ref = .{ .meta = bo.meta, .name = .{ .parts = parts, .span = bo.meta.span } },
-                    });
-                    const callee = try self.create(ast.Expr, .{
-                        .field_access = .{ .meta = bo.meta, .object = mod_ref, .field = fn_name },
-                    });
-                    const membership_call = try self.create(ast.Expr, .{
-                        .call = .{
-                            .meta = bo.meta,
-                            .callee = callee,
-                            .args = try self.allocSlice(*const ast.Expr, &.{ new_rhs, new_lhs }),
-                        },
-                    });
+                    const membership_call = try self.buildStructCall("Membership", "member?", &.{ new_rhs, new_lhs }, bo.meta);
                     if (bo.op == .in_op) return membership_call;
                     return try self.create(ast.Expr, .{
                         .unary_op = .{
@@ -1599,33 +1584,16 @@ pub const Desugarer = struct {
             .map => |me| {
                 if (me.update_source) |source| {
                     var result = try self.desugarExpr(source);
-                    const interner_mut: *ast.StringInterner = @constCast(self.interner);
-                    const proto_name = try interner_mut.intern("Updatable");
-                    const fn_name = try interner_mut.intern("update");
                     for (me.fields) |field| {
-                        const parts = try self.allocator.alloc(ast.StringId, 1);
-                        parts[0] = proto_name;
-                        const mod_ref = try self.create(ast.Expr, .{
-                            .struct_ref = .{ .meta = me.meta, .name = .{ .parts = parts, .span = me.meta.span } },
-                        });
-                        const callee = try self.create(ast.Expr, .{
-                            .field_access = .{ .meta = me.meta, .object = mod_ref, .field = fn_name },
-                        });
-                        result = try self.create(ast.Expr, .{
-                            .call = .{
-                                .meta = me.meta,
-                                .callee = callee,
-                                .args = try self.allocSlice(*const ast.Expr, &.{
-                                    result,
-                                    try self.desugarExpr(field.key),
-                                    // A map VALUE is a boxed-`Callable` slot:
-                                    // an inline closure literal there boxes
-                                    // regardless of capture (same rule as a
-                                    // struct field / collection element).
-                                    try self.desugarExprEscapingBoxedSlot(field.value),
-                                }),
-                            },
-                        });
+                        result = try self.buildStructCall("Updatable", "update", &.{
+                            result,
+                            try self.desugarExpr(field.key),
+                            // A map VALUE is a boxed-`Callable` slot:
+                            // an inline closure literal there boxes
+                            // regardless of capture (same rule as a
+                            // struct field / collection element).
+                            try self.desugarExprEscapingBoxedSlot(field.value),
+                        }, me.meta);
                     }
                     return result;
                 }
@@ -2860,76 +2828,47 @@ pub const Desugarer = struct {
         }
     }
 
+    /// Write an update (`%Name{source | field: value}`) out as a literal that
+    /// sets every field of the struct: the new values as they are written, which
+    /// is the order they run in, then copies of the source's other fields. An
+    /// update of a struct that is not found stays an update, which the type
+    /// checker refuses.
     fn desugarStructUpdate(
         self: *Desugarer,
         original: ast.StructExpr,
         source: *const ast.Expr,
         override_fields: []const ast.StructField,
     ) anyerror!*const ast.Expr {
-        // Look up the struct definition from the scope graph
-        const struct_decl = self.findStructDecl(original.struct_name) orelse {
-            // Can't find the struct definition — pass through unchanged.
-            // The HIR builder will report the proper error.
-            return try self.create(ast.Expr, .{
-                .struct_expr = .{
-                    .meta = original.meta,
-                    .struct_name = original.struct_name,
-                    .update_source = source,
-                    .fields = override_fields,
-                },
-            });
+        var literal = original;
+        const struct_decl = (try self.findStructDecl(original.struct_name)) orelse {
+            literal.update_source = source;
+            literal.fields = override_fields;
+            return try self.create(ast.Expr, .{ .struct_expr = literal });
         };
 
-        // Build a complete field list including inherited fields.
-        // For each field, either use the override value or generate
-        // a field_access on the source.
+        const declared = try self.collectAllStructFields(struct_decl);
+        defer declared.deinit(self.allocator);
+
         var all_fields: std.ArrayList(ast.StructField) = .empty;
         errdefer all_fields.deinit(self.allocator);
-        const all_def_fields = try self.collectAllStructFields(struct_decl);
-        defer all_def_fields.deinit(self.allocator);
-
-        for (all_def_fields.fields) |def_field| {
-            // Check if this field is overridden
-            var override_value: ?*const ast.Expr = null;
-            for (override_fields) |of| {
-                if (of.name == def_field.name) {
-                    override_value = of.value;
-                    break;
-                }
-            }
-
-            if (override_value) |value| {
-                try all_fields.append(self.allocator, .{
-                    .name = def_field.name,
-                    .value = value,
-                });
-            } else {
-                // Generate source.field_name
-                const field_access = try self.create(ast.Expr, .{
-                    .field_access = .{
-                        .meta = original.meta,
-                        .object = source,
-                        .field = def_field.name,
-                    },
-                });
-                try all_fields.append(self.allocator, .{
-                    .name = def_field.name,
-                    .value = field_access,
-                });
-            }
+        try all_fields.appendSlice(self.allocator, override_fields);
+        for (declared.fields) |field| {
+            const is_set = for (override_fields) |override| {
+                if (override.name == field.name) break true;
+            } else false;
+            if (is_set) continue;
+            try all_fields.append(self.allocator, .{
+                .name = field.name,
+                .value = try self.create(ast.Expr, .{
+                    .field_access = .{ .meta = original.meta, .object = source, .field = field.name },
+                }),
+            });
         }
 
-        const fields = try all_fields.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(fields);
-
-        return try self.create(ast.Expr, .{
-            .struct_expr = .{
-                .meta = original.meta,
-                .struct_name = original.struct_name,
-                .update_source = null,
-                .fields = fields,
-            },
-        });
+        literal.update_source = null;
+        literal.fields = try all_fields.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(literal.fields);
+        return try self.create(ast.Expr, .{ .struct_expr = literal });
     }
 
     const CollectedStructFields = struct {
@@ -2949,57 +2888,37 @@ pub const Desugarer = struct {
         }
     };
 
-    /// Find a struct declaration by struct name from the scope graph.
-    fn findStructDecl(self: *const Desugarer, struct_name: ast.StructName) ?*const ast.StructDecl {
+    /// The declaration of the struct that source means by `struct_name`.
+    fn findStructDecl(self: *const Desugarer, struct_name: ast.StructName) !?*const ast.StructDecl {
         const graph = self.graph orelse return null;
-        if (struct_name.parts.len == 0) return null;
-        const struct_name_id = struct_name.parts[struct_name.parts.len - 1];
-
-        if (graph.resolveTypeByName(struct_name_id)) |type_id| {
-            if (type_id < graph.types.items.len) {
-                const entry = graph.types.items[type_id];
-                if (entry.kind == .struct_type) return entry.kind.struct_type;
-            }
-        }
-
-        const name_str = self.interner.get(struct_name_id);
-        for (graph.types.items) |entry| {
-            if (entry.kind == .struct_type) {
-                if (std.mem.eql(u8, self.interner.get(entry.name), name_str))
-                    return entry.kind.struct_type;
-            }
-        }
-        return null;
+        const type_id = (try graph.resolveTypeByStructName(self.allocator, self.interner, struct_name)) orelse return null;
+        return switch (graph.types.items[type_id].kind) {
+            .struct_type => |struct_decl| struct_decl,
+            else => null,
+        };
     }
 
     /// Collect ALL fields for a struct, including inherited fields from
     /// the extends chain. Returns fields in order: parent fields first,
-    /// then own fields (matching the TypeStore's field ordering).
+    /// then own fields (matching the TypeStore's field ordering). A field that
+    /// the struct declares again is the parent's.
     fn collectAllStructFields(self: *const Desugarer, decl: *const ast.StructDecl) !CollectedStructFields {
         const graph = self.graph orelse return CollectedStructFields.borrowed(decl.fields);
+        const parent_decl = (try graph.parentStruct(self.allocator, self.interner, decl)) orelse
+            return CollectedStructFields.borrowed(decl.fields);
 
-        if (decl.parent) |parent_name_id| {
-            // Find parent struct
-            if (graph.resolveTypeByName(parent_name_id)) |parent_type_id| {
-                if (parent_type_id < graph.types.items.len) {
-                    const parent_entry = graph.types.items[parent_type_id];
-                    if (parent_entry.kind == .struct_type) {
-                        const parent_decl = parent_entry.kind.struct_type;
-                        const parent_fields = try self.collectAllStructFields(parent_decl);
-                        defer parent_fields.deinit(self.allocator);
-
-                        // Merge: parent fields + own fields
-                        const total_field_count = parent_fields.fields.len + decl.fields.len;
-                        const all_fields = try self.allocator.alloc(ast.StructFieldDecl, total_field_count);
-                        @memcpy(all_fields[0..parent_fields.fields.len], parent_fields.fields);
-                        @memcpy(all_fields[parent_fields.fields.len..], decl.fields);
-                        return CollectedStructFields.owned(all_fields);
-                    }
-                }
-            }
+        const inherited = try self.collectAllStructFields(parent_decl);
+        defer inherited.deinit(self.allocator);
+        var fields: std.ArrayList(ast.StructFieldDecl) = .empty;
+        errdefer fields.deinit(self.allocator);
+        try fields.appendSlice(self.allocator, inherited.fields);
+        for (decl.fields) |field| {
+            const is_inherited = for (inherited.fields) |inherited_field| {
+                if (inherited_field.name == field.name) break true;
+            } else false;
+            if (!is_inherited) try fields.append(self.allocator, field);
         }
-
-        return CollectedStructFields.borrowed(decl.fields);
+        return CollectedStructFields.owned(try fields.toOwnedSlice(self.allocator));
     }
 
     // ============================================================
@@ -3083,31 +3002,7 @@ pub const Desugarer = struct {
                     // name is the only stdlib name the desugarer
                     // hardcodes here, mirroring how `for` desugars
                     // through `Enumerable.next`.
-                    const interner_mut: *ast.StringInterner = @constCast(self.interner);
-                    const proto_name = try interner_mut.intern("Stringable");
-                    const fn_name = try interner_mut.intern("to_string");
-                    const proto_parts = try self.allocator.alloc(ast.StringId, 1);
-                    proto_parts[0] = proto_name;
-                    const proto_ref = try self.create(ast.Expr, .{
-                        .struct_ref = .{
-                            .meta = si.meta,
-                            .name = .{ .parts = proto_parts, .span = si.meta.span },
-                        },
-                    });
-                    const callee = try self.create(ast.Expr, .{
-                        .field_access = .{
-                            .meta = si.meta,
-                            .object = proto_ref,
-                            .field = fn_name,
-                        },
-                    });
-                    break :blk try self.create(ast.Expr, .{
-                        .call = .{
-                            .meta = si.meta,
-                            .callee = callee,
-                            .args = try self.allocSlice(*const ast.Expr, &.{desugared}),
-                        },
-                    });
+                    break :blk try self.buildStructCall("Stringable", "to_string", &.{desugared}, si.meta);
                 },
             };
 
@@ -3139,13 +3034,13 @@ pub const Desugarer = struct {
     // for x <- iterable { body }
     // →
     // {
-    //   fn __for_N(__state) {
-    //     case Enumerable.next(__state) {
-    //       {:done, _, _} -> []
-    //       {:cont, x, __next} -> [body | __for_N(__next)]
+    //   fn __for_N(state, built) {
+    //     case Enumerable.next(state) {
+    //       {:cont, x, next_state} -> __for_N(next_state, List.push(built, body))
+    //       {:done, _, _} -> built
     //     }
     //   }
-    //   __for_N(iterable)
+    //   __for_N(iterable, [])
     // }
     //
     // The `Enumerable.next/1` call is rewritten to the matching impl's
@@ -3174,7 +3069,7 @@ pub const Desugarer = struct {
 
     fn buildLoopBind(self: *Desugarer, fe: *const ast.ForExpr, meta: ast.NodeMeta) !LoopBind {
         if (fe.var_type_annotation) |ta| {
-            const raw_name = try self.interner.intern("__loop_raw");
+            const raw_name = try self.internLoopVariable("element");
             const raw_pat = try self.create(ast.Pattern, .{
                 .bind = .{ .meta = meta, .name = raw_name },
             });
@@ -3248,21 +3143,35 @@ pub const Desugarer = struct {
         return self.desugarForEnumerable(fe);
     }
 
+    /// The name of a variable that the helper of a `for` has for itself. It has a
+    /// space in it, so no program can write it: the body of the `for` stands in
+    /// the helper and sees the variables around the `for`, whatever their names.
+    fn internLoopVariable(self: *Desugarer, comptime name: []const u8) !ast.StringId {
+        return self.interner.intern("__for " ++ name);
+    }
+
     /// Desugar for comprehension via the Enumerable protocol. Generates
-    /// a recursive helper that scrutinises `Enumerable.next(state)` and
-    /// branches on the `{:done, _, _}` / `{:cont, val, next_state}`
-    /// shape:
+    /// a recursive helper that scrutinises `Enumerable.next(state)`,
+    /// branches on the `{:cont, val, next_state}` / `{:done, _, _}`
+    /// shape and carries the list that it has built so far:
     ///
-    ///   fn __for_N(__state) {
-    ///     case Enumerable.next(__state) {
-    ///       {:done, _, _} -> []
-    ///       {:cont, x, __next_state} -> [body | __for_N(__next_state)]
+    ///   fn __for_N(state :: unique, built) {
+    ///     case Enumerable.next(state) {
+    ///       {:cont, x, next_state} -> __for_N(next_state, List.push(built, body))
+    ///       {:done, _, _} -> built
     ///     }
     ///   }
     ///
+    ///   __for_N(iterable, [])
+    ///
+    /// Every call of itself is in tail position, so it runs as a loop and an
+    /// iteration of any length needs no more stack than a short one. The
+    /// `:cont` arm comes first: only its call of the helper tells the type
+    /// checker what the list holds, which the `:done` arm then returns.
+    ///
     /// The `Enumerable.next/1` invocation lowers to the matching impl's
     /// `T.next/1` at HIR build time (`HirBuilder.protocolDispatchStruct`),
-    /// based on `__state`'s inferred type. This keeps the desugar pass
+    /// based on the state's inferred type. This keeps the desugar pass
     /// type-agnostic — list, range, map, and user-defined Enumerables all
     /// share the same generated shape.
     fn desugarForEnumerable(self: *Desugarer, fe: *const ast.ForExpr) !*const ast.Expr {
@@ -3270,61 +3179,53 @@ pub const Desugarer = struct {
 
         const name_str = try std.fmt.allocPrint(self.allocator, "__for_{d}", .{takeNextIndex(&self.counters().for_comprehension)});
         const helper_name = try self.interner.intern(name_str);
-        const state_name = try self.interner.intern("__state");
-        const next_state_name = try self.interner.intern("__next_state");
+        const state_name = try self.internLoopVariable("state");
+        const next_state_name = try self.internLoopVariable("next state");
+        const built_name = try self.internLoopVariable("built");
 
         const state_ref = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = state_name } });
-
-        // Build `Enumerable.next(__state)`. The HIR builder rewrites this
-        // protocol call to the concrete impl's `T.next(state)` based on
-        // `__state`'s inferred type.
-        const enum_id = try self.interner.intern("Enumerable");
-        const enum_parts = try self.allocator.alloc(ast.StringId, 1);
-        enum_parts[0] = enum_id;
-        const mod_ref = try self.create(ast.Expr, .{
-            .struct_ref = .{ .meta = meta, .name = .{ .parts = enum_parts, .span = .{ .start = 0, .end = 0 } } },
-        });
-        const next_field = try self.interner.intern("next");
-        const next_callee = try self.create(ast.Expr, .{
-            .field_access = .{ .meta = meta, .object = mod_ref, .field = next_field },
-        });
-        const next_call = try self.create(ast.Expr, .{
-            .call = .{ .meta = meta, .callee = next_callee, .args = try self.allocSlice(*const ast.Expr, &.{state_ref}) },
-        });
-
-        // Recursive call: __for_N(__next_state)
         const next_state_ref = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = next_state_name } });
-        const rec_call = try self.create(ast.Expr, .{
-            .call = .{ .meta = meta, .callee = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = helper_name } }), .args = try self.allocSlice(*const ast.Expr, &.{next_state_ref}) },
+        const helper_ref = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = helper_name } });
+
+        // Build `Enumerable.next(state)`. The HIR builder rewrites this
+        // protocol call to the concrete impl's `T.next(state)` based on
+        // the state's inferred type.
+        const next_call = try self.buildStructCall("Enumerable", "next", &.{state_ref}, meta);
+
+        // Step: __for_N(next_state, List.push(built, body(x)))
+        const body = try self.desugarExpr(fe.body);
+        const list_struct = self.interner.get(try self.nativeTypeName(.list, "List"));
+        const pushed_on = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = built_name } });
+        const pushed = try self.buildStructCall(list_struct, "push", &.{ pushed_on, body }, meta);
+        var step = try self.create(ast.Expr, .{
+            .call = .{ .meta = meta, .callee = helper_ref, .args = try self.allocSlice(*const ast.Expr, &.{ next_state_ref, pushed }) },
         });
 
-        // Body: [body(x) | __for_N(__next_state)]
-        const body_d = try self.desugarExpr(fe.body);
-        var cons_expr = try self.create(ast.Expr, .{
-            .list_cons_expr = .{ .meta = meta, .head = body_d, .tail = rec_call },
-        });
-
-        // Filter
+        // Filter: an element that it refuses leaves the list as it is.
         if (fe.filter) |filter| {
             const fd = try self.desugarExpr(filter);
-            cons_expr = try self.create(ast.Expr, .{
+            const unchanged = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = built_name } });
+            const skip = try self.create(ast.Expr, .{
+                .call = .{ .meta = meta, .callee = helper_ref, .args = try self.allocSlice(*const ast.Expr, &.{ next_state_ref, unchanged }) },
+            });
+            step = try self.create(ast.Expr, .{
                 .case_expr = .{ .meta = meta, .scrutinee = fd, .clauses = try self.allocSlice(ast.CaseClause, &.{
-                    .{ .meta = meta, .pattern = try self.create(ast.Pattern, .{ .literal = .{ .bool_lit = .{ .meta = meta, .value = true } } }), .type_annotation = null, .guard = null, .body = try self.allocSlice(ast.Stmt, &.{.{ .expr = cons_expr }}) },
-                    .{ .meta = meta, .pattern = try self.create(ast.Pattern, .{ .literal = .{ .bool_lit = .{ .meta = meta, .value = false } } }), .type_annotation = null, .guard = null, .body = try self.allocSlice(ast.Stmt, &.{.{ .expr = rec_call }}) },
+                    .{ .meta = meta, .pattern = try self.create(ast.Pattern, .{ .literal = .{ .bool_lit = .{ .meta = meta, .value = true } } }), .type_annotation = null, .guard = null, .body = try self.allocSlice(ast.Stmt, &.{.{ .expr = step }}) },
+                    .{ .meta = meta, .pattern = try self.create(ast.Pattern, .{ .literal = .{ .bool_lit = .{ .meta = meta, .value = false } } }), .type_annotation = null, .guard = null, .body = try self.allocSlice(ast.Stmt, &.{.{ .expr = skip }}) },
                 }) },
             });
         }
 
-        // Tuple pattern: {:done, _, _} -> []
+        // Tuple pattern: {:done, _, _} -> built
+        const result = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = built_name } });
         const done_atom = try self.create(ast.Pattern, .{ .literal = .{ .atom = .{ .meta = meta, .value = try self.interner.intern("done") } } });
         const wildcard1 = try self.create(ast.Pattern, .{ .wildcard = .{ .meta = meta } });
         const wildcard2 = try self.create(ast.Pattern, .{ .wildcard = .{ .meta = meta } });
         const done_pat = try self.create(ast.Pattern, .{
             .tuple = .{ .meta = meta, .elements = try self.allocSlice(*const ast.Pattern, &.{ done_atom, wildcard1, wildcard2 }) },
         });
-        const empty_list = try self.create(ast.Expr, .{ .list = .{ .meta = meta, .elements = &.{} } });
 
-        // Tuple pattern: {:cont, <user-pattern>, __next_state} -> [body | rec]
+        // Tuple pattern: {:cont, <user-pattern>, next_state} -> step
         // When no annotation is present, the user's pattern slots
         // directly into the second tuple element. With `:: T`, the slot
         // becomes an internal bind and the cont-arm body opens with a
@@ -3338,14 +3239,13 @@ pub const Desugarer = struct {
             .tuple = .{ .meta = meta, .elements = try self.allocSlice(*const ast.Pattern, &.{ cont_atom, val_bind, next_bind }) },
         });
 
-        // case Enumerable.next(state) { {:done, _, _} -> []; {:cont, x, next} -> [body | rec] }
         const case_expr = try self.create(ast.Expr, .{
             .case_expr = .{
                 .meta = meta,
                 .scrutinee = next_call,
                 .clauses = try self.allocSlice(ast.CaseClause, &.{
-                    .{ .meta = meta, .pattern = done_pat, .type_annotation = null, .guard = null, .body = try self.allocSlice(ast.Stmt, &.{.{ .expr = empty_list }}) },
-                    .{ .meta = meta, .pattern = cont_pat, .type_annotation = null, .guard = null, .body = try self.loopArmBody(loop_bind.pre_body, cons_expr) },
+                    .{ .meta = meta, .pattern = cont_pat, .type_annotation = null, .guard = null, .body = try self.loopArmBody(loop_bind.pre_body, step) },
+                    .{ .meta = meta, .pattern = done_pat, .type_annotation = null, .guard = null, .body = try self.allocSlice(ast.Stmt, &.{.{ .expr = result }}) },
                 }),
             },
         });
@@ -3356,7 +3256,16 @@ pub const Desugarer = struct {
         const clause = ast.FunctionClause{
             .meta = meta,
             .params = try self.allocSlice(ast.Param, &.{
-                .{ .meta = meta, .pattern = try self.create(ast.Pattern, .{ .bind = .{ .meta = meta, .name = state_name } }), .type_annotation = null },
+                // `next` consumes the state and returns the next one, so the
+                // helper owns it: nothing else would release it between two steps.
+                .{
+                    .meta = meta,
+                    .pattern = try self.create(ast.Pattern, .{ .bind = .{ .meta = meta, .name = state_name } }),
+                    .type_annotation = null,
+                    .ownership = .unique,
+                    .ownership_explicit = true,
+                },
+                .{ .meta = meta, .pattern = try self.create(ast.Pattern, .{ .bind = .{ .meta = meta, .name = built_name } }), .type_annotation = null },
             }),
             .return_type = null,
             .refinement = null,
@@ -3376,10 +3285,11 @@ pub const Desugarer = struct {
         });
         try self.pending_helpers.append(self.allocator, func_decl);
 
-        // Call: __for_N(iterable)
+        // Call: __for_N(iterable, [])
         const iterable = try self.desugarExpr(fe.iterable);
+        const nothing_built = try self.create(ast.Expr, .{ .list = .{ .meta = meta, .elements = &.{} } });
         return try self.create(ast.Expr, .{
-            .call = .{ .meta = fe.meta, .callee = try self.create(ast.Expr, .{ .var_ref = .{ .meta = meta, .name = helper_name } }), .args = try self.allocSlice(*const ast.Expr, &.{iterable}) },
+            .call = .{ .meta = fe.meta, .callee = helper_ref, .args = try self.allocSlice(*const ast.Expr, &.{ iterable, nothing_built }) },
         });
     }
 
@@ -3590,27 +3500,31 @@ pub const Desugarer = struct {
     /// value and aborts non-zero. Constructed in desugar so the call is
     /// type-checked and monomorphized through the normal path.
     fn buildDoRaiseCall(self: *Desugarer, error_value: *const ast.Expr, meta: ast.NodeMeta) !*const ast.Expr {
-        const kernel_name = try self.interner.intern("Kernel");
-        const do_raise_name = try self.interner.intern("do_raise");
+        return self.buildStructCall("Kernel", "do_raise", &.{error_value}, meta);
+    }
 
-        // `Kernel` is a struct (type) name — it must be a `struct_ref`, not
-        // a `var_ref`, so call resolution treats
-        // `field_access(struct_ref(Kernel), do_raise)` as a static struct
-        // function call rather than a dynamic field access (which would
-        // lower to a `call_closure` and fail to emit).
-        const kernel_parts = try self.allocSlice(ast.StringId, &.{kernel_name});
-        const kernel_ref = try self.create(ast.Expr, .{
-            .struct_ref = .{
-                .meta = meta,
-                .name = .{ .parts = kernel_parts, .span = meta.span },
-            },
+    /// Build `Name.function(args...)` for the struct or protocol `struct_name`,
+    /// a name of one word.
+    fn buildStructCall(
+        self: *Desugarer,
+        struct_name: []const u8,
+        function_name: []const u8,
+        args: []const *const ast.Expr,
+        meta: ast.NodeMeta,
+    ) !*const ast.Expr {
+        // The name must be a `struct_ref`, not a `var_ref`, so call
+        // resolution treats the call as a static struct function call
+        // rather than a dynamic field access (which would lower to a
+        // `call_closure` and fail to emit).
+        const parts = try self.allocSlice(ast.StringId, &.{try self.interner.intern(struct_name)});
+        const struct_ref = try self.create(ast.Expr, .{
+            .struct_ref = .{ .meta = meta, .name = .{ .parts = parts, .span = meta.span } },
         });
         const callee = try self.create(ast.Expr, .{
-            .field_access = .{ .meta = meta, .object = kernel_ref, .field = do_raise_name },
+            .field_access = .{ .meta = meta, .object = struct_ref, .field = try self.interner.intern(function_name) },
         });
-        const args = try self.allocSlice(*const ast.Expr, &.{error_value});
         return try self.create(ast.Expr, .{
-            .call = .{ .meta = meta, .callee = callee, .args = args },
+            .call = .{ .meta = meta, .callee = callee, .args = try self.allocSlice(*const ast.Expr, args) },
         });
     }
 
@@ -5135,13 +5049,13 @@ test "collectAllStructFields includes inherited fields in parent-first order" {
     const parent_decl = ast.StructDecl{
         .meta = meta,
         .name = .{ .parts = parent_parts[0..], .span = meta.span },
-        .parent = root_name,
+        .parent = root_decl.name,
         .fields = parent_fields[0..],
     };
     const child_decl = ast.StructDecl{
         .meta = meta,
         .name = .{ .parts = child_parts[0..], .span = meta.span },
-        .parent = parent_name,
+        .parent = parent_decl.name,
         .fields = child_fields[0..],
     };
 
@@ -5198,7 +5112,7 @@ test "struct update propagates OOM while collecting inherited fields" {
     const child_decl = ast.StructDecl{
         .meta = meta,
         .name = .{ .parts = child_parts[0..], .span = meta.span },
-        .parent = parent_name,
+        .parent = parent_decl.name,
         .fields = child_fields[0..],
     };
 
@@ -5223,4 +5137,218 @@ test "struct update propagates OOM while collecting inherited fields" {
         desugarer.desugarStructUpdate(original, &source_expr, &.{}),
     );
     try std.testing.expect(failing_allocator.has_induced_failure);
+}
+
+/// A program that is desugared and type-checked. All of it lives in the
+/// allocator of `desugarAndCheckForTest`.
+const CheckedSourceForTest = struct {
+    source: []const u8,
+    interner: *ast.StringInterner,
+    desugared: ast.Program,
+    checker: *@import("types.zig").TypeChecker,
+
+    /// Expects exactly one error, `message`, reported at the text `location`.
+    fn expectOnlyError(self: CheckedSourceForTest, message: []const u8, location: []const u8) !void {
+        const errors = self.checker.errors.items;
+        if (errors.len != 1 or !std.mem.eql(u8, message, errors[0].message)) {
+            std.debug.print("expected the one error \"{s}\", got {d}:\n", .{ message, errors.len });
+            for (errors) |err| std.debug.print("  {s}\n", .{err.message});
+            return error.TestExpectedDiagnostic;
+        }
+        try std.testing.expectEqualStrings(location, self.source[errors[0].span.start..errors[0].span.end]);
+    }
+};
+
+pub fn desugarAndCheckForTest(arena: std.mem.Allocator, source: []const u8) !CheckedSourceForTest {
+    const Collector = @import("collector.zig").Collector;
+    const TypeChecker = @import("types.zig").TypeChecker;
+
+    const parser = try arena.create(Parser);
+    parser.* = try Parser.init(arena, source);
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var surface = try Collector.init(arena, parser.interner, null);
+    try surface.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), surface.errors.items.len);
+    var desugarer = Desugarer.init(arena, parser.interner, &surface.graph);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    const collector = try arena.create(Collector);
+    collector.* = try Collector.init(arena, parser.interner, null);
+    try collector.collectProgram(&desugared);
+    try collector.registerImplFunctionsInTargetScopes();
+    const checker = try arena.create(TypeChecker);
+    checker.* = try TypeChecker.init(arena, parser.interner, &collector.graph);
+    try checker.checkProgram(&desugared);
+    return .{ .source = source, .interner = parser.interner, .desugared = desugared, .checker = checker };
+}
+
+const struct_update_declarations_for_test =
+    \\pub struct Shapes.Box {
+    \\  width :: i64
+    \\  height :: i64
+    \\}
+    \\
+    \\pub struct Box {
+    \\  height :: i64
+    \\  weight :: i64
+    \\}
+    \\
+    \\pub struct Child extends Box {
+    \\  weight :: i64
+    \\  age :: i64
+    \\}
+    \\
+    \\pub struct Shapes.Slot(content) {
+    \\  value :: content
+    \\  step :: i64
+    \\}
+    \\
+    \\pub struct Shapes.Only {
+    \\  size :: i64
+    \\}
+    \\
+    \\pub struct Outer {
+    \\  struct Inner {
+    \\    left :: i64
+    \\    right :: i64
+    \\  }
+    \\}
+    \\
+    \\pub struct Shape {
+    \\  sides :: i64
+    \\}
+    \\
+    \\pub struct Shape.Square extends Shape {
+    \\  sides :: i64 = 4
+    \\}
+    \\
+    \\pub struct Circle extends Shape {
+    \\  radius :: i64
+    \\}
+    \\
+    \\
+;
+
+/// `struct_update_declarations_for_test` and a function that binds
+/// `expression`, which can use a parameter `base` of the type `base_type`.
+fn structUpdateSourceForTest(arena: std.mem.Allocator, base_type: []const u8, expression: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}pub struct Test {{\n  pub fn run(base :: {s}) -> Nil {{\n    _value = {s}\n    nil\n  }}\n}}\n", .{
+        struct_update_declarations_for_test, base_type, expression,
+    });
+}
+
+test "a struct update sets every field of the struct that its full name names" {
+    const cases = [_]struct { base_type: []const u8, update: []const u8, copied: []const []const u8, set: []const u8 }{
+        .{ .base_type = "Shapes.Box", .update = "%Shapes.Box{base | height: 3}", .copied = &.{"width"}, .set = "height" },
+        .{ .base_type = "Shapes.Box", .update = "(%{base | width: 3} :: Shapes.Box)", .copied = &.{"height"}, .set = "width" },
+        .{ .base_type = "Box", .update = "%Box{base | height: 3}", .copied = &.{"weight"}, .set = "height" },
+        .{ .base_type = "Inner", .update = "%Inner{base | right: 3}", .copied = &.{"left"}, .set = "right" },
+        .{ .base_type = "Inner", .update = "%Outer.Inner{base | right: 3}", .copied = &.{"left"}, .set = "right" },
+        // The child repeats a field of its parent, which is one field.
+        .{ .base_type = "Child", .update = "%Child{base | age: 3}", .copied = &.{ "height", "weight" }, .set = "age" },
+        .{ .base_type = "Shapes.Slot(i64)", .update = "%Shapes.Slot(i64){base | value: 3}", .copied = &.{"step"}, .set = "value" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in {s}\n", .{case.update});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const checked = try desugarAndCheckForTest(arena.allocator(), try structUpdateSourceForTest(arena.allocator(), case.base_type, case.update));
+        try std.testing.expectEqual(@as(usize, 0), checked.checker.errors.items.len);
+
+        const structs = checked.desugared.structs;
+        const update = structs[structs.len - 1].items[0].function.clauses[0].body.?[0].assignment.value.struct_expr;
+        try std.testing.expectEqual(@as(?*const ast.Expr, null), update.update_source);
+        try std.testing.expectEqual(case.copied.len + 1, update.fields.len);
+        for (update.fields) |field| {
+            const name = checked.interner.get(field.name);
+            if (std.mem.eql(u8, name, case.set)) {
+                try std.testing.expectEqual(@as(i64, 3), field.value.int_literal.value);
+                continue;
+            }
+            try std.testing.expectEqualStrings(name, checked.interner.get(field.value.field_access.field));
+            try std.testing.expectEqualStrings("base", checked.interner.get(field.value.field_access.object.var_ref.name));
+            for (case.copied) |copied| {
+                if (std.mem.eql(u8, name, copied)) break;
+            } else return error.TestUnexpectedField;
+        }
+    }
+}
+
+test "a struct update sets its new values as they are written and copies the other fields after them" {
+    const cases = [_]struct { base_type: []const u8, update: []const u8, order: []const []const u8 }{
+        .{ .base_type = "Box", .update = "%Box{base | weight: 3, height: 4}", .order = &.{ "weight", "height" } },
+        .{ .base_type = "Shapes.Box", .update = "%Shapes.Box{base | height: 3, width: 4}", .order = &.{ "height", "width" } },
+        .{ .base_type = "Shapes.Box", .update = "(%{base | height: 3, width: 4} :: Shapes.Box)", .order = &.{ "height", "width" } },
+        .{ .base_type = "Child", .update = "%Child{base | age: 3, height: 4}", .order = &.{ "age", "height", "weight" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in {s}\n", .{case.update});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const checked = try desugarAndCheckForTest(arena.allocator(), try structUpdateSourceForTest(arena.allocator(), case.base_type, case.update));
+        try std.testing.expectEqual(@as(usize, 0), checked.checker.errors.items.len);
+
+        const structs = checked.desugared.structs;
+        const fields = structs[structs.len - 1].items[0].function.clauses[0].body.?[0].assignment.value.struct_expr.fields;
+        try std.testing.expectEqual(case.order.len, fields.len);
+        for (case.order, fields) |name, field| try std.testing.expectEqualStrings(name, checked.interner.get(field.name));
+    }
+}
+
+test "a struct update or literal that names no struct is refused where the name is written" {
+    // `Nope.Box`, `Box.Box`, `Outer.Box` and `Shapes.Inner` end in the name of
+    // a struct, and `Only` is how the name of one ends.
+    const names = [_][]const u8{ "Nope", "Nope.Box", "Box.Box", "Outer.Box", "Shapes.Inner", "Only" };
+    for (names) |name| {
+        for ([_]enum { update, annotated_update, literal }{ .update, .annotated_update, .literal }) |form| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const expression = switch (form) {
+                .update => try std.fmt.allocPrint(alloc, "%{s}{{base | size: 3}}", .{name}),
+                .annotated_update => try std.fmt.allocPrint(alloc, "(%{{base | size: 3}} :: {s})", .{name}),
+                .literal => try std.fmt.allocPrint(alloc, "%{s}{{size: 3}}", .{name}),
+            };
+            errdefer std.debug.print("in {s}\n", .{expression});
+            const checked = try desugarAndCheckForTest(alloc, try structUpdateSourceForTest(alloc, "Shapes.Only", expression));
+            try checked.expectOnlyError(try std.fmt.allocPrint(alloc, "I cannot find a type named `{s}`", .{name}), name);
+            if (std.mem.eql(u8, name, "Only")) try std.testing.expectEqualStrings("did you mean `Shapes.Only`?", checked.checker.errors.items[0].help orelse "");
+        }
+    }
+}
+
+test "a rescue arm that names no error is refused where the name is written" {
+    const names = [_][]const u8{ "Nope", "Nope.Box", "Outer.Box", "Shapes.Inner", "Only", "String" };
+    for (names) |name| {
+        errdefer std.debug.print("in {s}\n", .{name});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const attempt = try std.fmt.allocPrint(alloc, "try {{ base.size }} rescue {{ %{s}{{size: size}} -> size }}", .{name});
+        const checked = try desugarAndCheckForTest(alloc, try structUpdateSourceForTest(alloc, "Shapes.Only", attempt));
+        try checked.expectOnlyError(try std.fmt.allocPrint(alloc, "I cannot find a type named `{s}`", .{name}), name);
+        if (std.mem.eql(u8, name, "Only")) try std.testing.expectEqualStrings("did you mean `Shapes.Only`?", checked.checker.errors.items[0].help orelse "");
+    }
+}
+
+test "a struct update is held to the struct's fields and type parameters like a literal" {
+    const cases = [_]struct { base_type: []const u8, expression: []const u8, message: []const u8, location: []const u8 }{
+        .{ .base_type = "Box", .expression = "%Box{base | depth: 3}", .message = "unknown field `depth` in struct `Box`", .location = "3" },
+        .{ .base_type = "Box", .expression = "%Box{base | height: 3, height: 4}", .message = "field `height` of struct `Box` is set twice", .location = "4" },
+        .{ .base_type = "Box", .expression = "%Box{height: 3, weight: 5, height: 4}", .message = "field `height` of struct `Box` is set twice", .location = "4" },
+        // `Shape.Square` has a default for the field, its parent has none.
+        .{ .base_type = "Circle", .expression = "%Circle{radius: 3}", .message = "missing required field `sides` in struct `Circle`", .location = "%Circle{radius: 3}" },
+        .{ .base_type = "Shapes.Slot(i64)", .expression = "%Shapes.Slot(i64){base | value: \"text\"}", .message = "field `value` expects `i64`, got `String`", .location = "\"text\"" },
+        .{ .base_type = "Shapes.Slot(i64)", .expression = "%Shapes.Slot(i64, i64){base | value: 3}", .message = "`Shapes.Slot` expects 1 type parameter, got 2", .location = "%Shapes.Slot(i64, i64){base | value: 3}" },
+        .{ .base_type = "Shapes.Slot(i64)", .expression = "%Shapes.Slot(){base | value: 3}", .message = "`Shapes.Slot` expects 1 type parameter, got 0", .location = "%Shapes.Slot(){base | value: 3}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in {s}\n", .{case.expression});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const checked = try desugarAndCheckForTest(arena.allocator(), try structUpdateSourceForTest(arena.allocator(), case.base_type, case.expression));
+        try checked.expectOnlyError(case.message, case.location);
+    }
 }

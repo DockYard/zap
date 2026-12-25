@@ -4278,29 +4278,18 @@ pub const HirBuilder = struct {
 
     fn resolveImplTargetTypePattern(self: *HirBuilder, impl_d: *const ast.ImplDecl) !TypeId {
         if (impl_d.target_type.parts.len == 0) return types_mod.TypeStore.UNKNOWN;
-        const target_name = impl_d.target_type.parts[impl_d.target_type.parts.len - 1];
+        const target_name = try self.internDottedStructName(impl_d.target_type);
         const target_text = self.interner.get(target_name);
-        const full_target_name = try self.internDottedStructName(impl_d.target_type);
-        const full_target_text = self.interner.get(full_target_name);
 
-        // The native `List`/`Map` shortcuts key on the target's SINGLE
-        // unqualified name — a NAMESPACED target whose last part merely
-        // spells the same word (`Stage.Map(input, output)`) is an ordinary
-        // user struct, never the native container. Without the parts-len
-        // gate, `impl Stage(...) for Stage.Map(input, output)` produced a
-        // native `.map{key, value}` target pattern that could never unify
-        // with the concrete `Stage.Map(i64, i64)` argument, so the
-        // protocol's type-args stayed unbound and the monomorph clone was
-        // skipped as generic — a dangling `call_direct` id at ZIR emission.
-        const target_is_unqualified = impl_d.target_type.parts.len == 1;
-
-        if (target_is_unqualified and self.isNativeTypeName(.list, target_name) and impl_d.type_params.len == 1) {
+        // The native `List`/`Map` shortcuts key on the whole name:
+        // `Stage.Map(input, output)` is an ordinary user struct.
+        if (self.isNativeTypeName(.list, target_name) and impl_d.type_params.len == 1) {
             const element_name = self.interner.get(impl_d.type_params[0]);
             const element_type = self.hir_type_var_scope.get(element_name) orelse types_mod.TypeStore.UNKNOWN;
             return try self.type_store.addType(.{ .list = .{ .element = element_type } });
         }
 
-        if (target_is_unqualified and self.isNativeTypeName(.map, target_name) and impl_d.type_params.len == 2) {
+        if (self.isNativeTypeName(.map, target_name) and impl_d.type_params.len == 2) {
             const key_name = self.interner.get(impl_d.type_params[0]);
             const value_name = self.interner.get(impl_d.type_params[1]);
             const key_type = self.hir_type_var_scope.get(key_name) orelse types_mod.TypeStore.UNKNOWN;
@@ -4309,9 +4298,7 @@ pub const HirBuilder = struct {
         }
 
         if (impl_d.type_params.len > 0) {
-            const base = self.type_store.name_to_type.get(full_target_name) orelse
-                self.type_store.name_to_type.get(target_name) orelse
-                try self.type_store.resolveTypeName(full_target_text) orelse
+            const base = try self.resolveNominalStructRefType(impl_d.target_type) orelse
                 try self.type_store.resolveTypeName(target_text) orelse
                 types_mod.TypeStore.UNKNOWN;
             const args = try self.allocator.alloc(TypeId, impl_d.type_params.len);
@@ -4322,10 +4309,8 @@ pub const HirBuilder = struct {
             return try self.type_store.addType(.{ .applied = .{ .base = base, .args = args } });
         }
 
-        if (self.type_store.name_to_type.get(full_target_name)) |type_id| return type_id;
-        if (try self.type_store.resolveTypeName(full_target_text)) |type_id| return type_id;
+        if (try self.resolveNominalStructRefType(impl_d.target_type)) |type_id| return type_id;
         if (try self.type_store.resolveTypeName(target_text)) |type_id| return type_id;
-        if (self.type_store.name_to_type.get(target_name)) |type_id| return type_id;
         return types_mod.TypeStore.UNKNOWN;
     }
 
@@ -5336,9 +5321,9 @@ pub const HirBuilder = struct {
                 if (type_id != types_mod.TypeStore.UNKNOWN) return dotted_name;
             }
         }
-        if (self.type_store.name_to_type.get(dotted_name) != null) return dotted_name;
-        if (struct_name.parts.len == 1 and self.type_store.name_to_type.get(struct_name.parts[0]) != null) {
-            return struct_name.parts[0];
+        if (self.graph.resolveTypeByWrittenName(self.interner, dotted_name)) |scope_type_id| {
+            const declared_name = self.graph.types.items[scope_type_id].name;
+            if (self.type_store.name_to_type.contains(declared_name)) return declared_name;
         }
         if (self.graph.findStructScope(struct_name) != null) return dotted_name;
         if (self.allow_external_static_references) return dotted_name;
@@ -8364,7 +8349,7 @@ pub const HirBuilder = struct {
                     // nested case (e.g. the filter-case the desugarer
                     // emits inside a for-comp's cont arm) still needs the
                     // outer arm's bindings — the user's loop variable and
-                    // `__next_state` — visible while building its own
+                    // the next state — visible while building its own
                     // clause bodies. Save the start index, append this
                     // clause's pattern bindings, build the body, snapshot
                     // just this clause's slice for the lowered arm, then
@@ -8730,6 +8715,9 @@ pub const HirBuilder = struct {
                 unreachable;
             },
             .struct_expr => |se| {
+                // Desugaring writes every update out as a literal, and the type
+                // checker refuses one whose struct it could not find.
+                if (se.update_source != null) return try self.reportUnloweredExpression(expr);
                 // Resolve struct type from struct name (e.g., %Point{x: 1, y: 2}).
                 // `declaration_type_id` is the bare struct/union TypeId
                 // (the type checker registered under `name_to_type`).
@@ -8739,14 +8727,8 @@ pub const HirBuilder = struct {
                 // bare declaration TypeId for concrete struct literals.
                 var declaration_type_id = types_mod.TypeStore.UNKNOWN;
                 var literal_type_id = types_mod.TypeStore.UNKNOWN;
-                if (se.struct_name.parts.len > 0) {
-                    const full_type_name_id = try self.internDottedStructName(se.struct_name);
-                    const simple_type_name_id = se.struct_name.parts[se.struct_name.parts.len - 1];
-                    const type_name_id = if (self.type_store.name_to_type.get(full_type_name_id) != null)
-                        full_type_name_id
-                    else
-                        simple_type_name_id;
-                    if (self.type_store.name_to_type.get(type_name_id)) |tid| {
+                if (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), se.struct_name)) |scope_type_id| {
+                    if (self.type_store.name_to_type.get(self.graph.types.items[scope_type_id].name)) |tid| {
                         declaration_type_id = tid;
                         literal_type_id = tid;
                     }
@@ -8806,9 +8788,7 @@ pub const HirBuilder = struct {
                         .value = value,
                     });
                 }
-                if (se.update_source == null) {
-                    try self.appendStructDefaults(&hir_fields, declaration_type_id);
-                }
+                try self.appendStructDefaults(&hir_fields, declaration_type_id);
                 return try self.create(Expr, .{
                     .kind = .{ .struct_init = .{
                         .type_id = literal_type_id,
@@ -8848,11 +8828,7 @@ pub const HirBuilder = struct {
 
                     // Check if this is an enum variant access (e.g. Color.Red
                     // or IO.Mode.Raw for a dotted-name union)
-                    const mod_parts = fa.object.struct_ref.name.parts;
-
-                    // Try to resolve as a union type. For dotted names like IO.Mode,
-                    // build the full dotted name and look it up.
-                    const resolved_tid = try self.resolveFieldAccessQualifierTypeId(mod_parts);
+                    const resolved_tid = try self.resolveNominalStructRefType(fa.object.struct_ref.name);
 
                     if (resolved_tid) |tid| {
                         const typ = self.type_store.getType(tid);
@@ -8934,6 +8910,11 @@ pub const HirBuilder = struct {
                 });
             },
             .block => |blk| {
+                // The functions and the imports of a block are found from its
+                // own scope, and only from there.
+                const enclosing_scope = self.current_clause_scope;
+                defer self.current_clause_scope = enclosing_scope;
+                if (blk.meta.scope_id != 0) self.current_clause_scope = blk.meta.scope_id;
                 const inner = try self.buildBlock(blk.stmts);
                 return try self.create(Expr, .{
                     .kind = .{ .block = inner.* },
@@ -9278,7 +9259,7 @@ pub const HirBuilder = struct {
                 .body = arm_body,
                 .bindings = bindings,
             });
-            const discriminator = self.rescueDiscriminatorForClause(clause);
+            const discriminator = try self.rescueDiscriminatorForClause(clause);
             // A guard makes even a catch-all-shaped arm conditional, so it
             // can never be the total fallback; only an unguarded catch-all
             // discharges the re-raise obligation.
@@ -9388,16 +9369,18 @@ pub const HirBuilder = struct {
     ///     checker, which types `e` as `ConcreteError`.
     ///   * `%ConcreteError{...}` struct pattern                 -> concrete,
     ///     needs_unbox (its fields are read off the downcast concrete value).
-    fn rescueDiscriminatorForClause(self: *HirBuilder, clause: ast.CaseClause) RescueDiscriminator {
+    fn rescueDiscriminatorForClause(self: *HirBuilder, clause: ast.CaseClause) !RescueDiscriminator {
         // A struct pattern always names a concrete type and binds fields off
         // the concrete value, so it requires the downcast.
         if (clause.pattern.* == .struct_pattern) {
             const sp = clause.pattern.struct_pattern;
-            if (sp.struct_name.parts.len > 0) {
-                const target = self.interner.get(sp.struct_name.parts[sp.struct_name.parts.len - 1]);
-                return .{ .concrete = .{ .target_type_name = target, .needs_unbox = true } };
-            }
-            return .catch_all;
+            if (sp.struct_name.parts.len == 0) return .catch_all;
+            // The type checker refused a name that no type has.
+            const target = if (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), sp.struct_name)) |scope_type_id|
+                self.graph.types.items[scope_type_id].name
+            else
+                try self.internDottedStructName(sp.struct_name);
+            return .{ .concrete = .{ .target_type_name = self.interner.get(target), .needs_unbox = true } };
         }
 
         // A wildcard `_` matches any box.
@@ -10096,68 +10079,6 @@ pub const HirBuilder = struct {
     // Allocation helper
     // ============================================================
 
-    /// Find the scope-graph type entry registered for `name` whose kind is
-    /// a `type` alias. Returns the scope-graph `TypeId` of the first such
-    /// entry, or null. Mirrors `TypeChecker.findTypeAliasEntry`; nominal
-    /// types resolve via `name_to_type` earlier in the `.name` arm, so only
-    /// aliases reach this lookup.
-    fn findTypeAliasEntry(self: *const HirBuilder, name: ast.StringId) ?scope_mod.TypeId {
-        // Same-scope aliases FIRST — mirrors TypeChecker.findTypeAliasEntry
-        // (two structs may declare same-named aliases; bare refs resolve
-        // in their own struct before any global name match).
-        if (self.current_struct_scope) |current_scope| {
-            for (self.graph.types.items, 0..) |type_entry, idx| {
-                if (type_entry.name != name) continue;
-                if (type_entry.scope_id != current_scope) continue;
-                if (type_entry.kind == .type_alias) return @intCast(idx);
-            }
-        }
-        for (self.graph.types.items, 0..) |type_entry, idx| {
-            if (type_entry.name != name) continue;
-            if (type_entry.kind == .type_alias) return @intCast(idx);
-        }
-        // QUALIFIED reference (`Server.Next`): split at the LAST dot,
-        // resolve the prefix to a struct, and find the alias declared in
-        // THAT struct's scope. Bare same-scope references resolve above;
-        // this is what lets user structs name stdlib verdict aliases
-        // (`-> Server.Next(state)`, docs/server-design.md).
-        const name_text = self.interner.get(name);
-        const last_dot = std.mem.lastIndexOfScalar(u8, name_text, '.') orelse return null;
-        if (last_dot == 0 or last_dot + 1 >= name_text.len) return null;
-        const struct_prefix = name_text[0..last_dot];
-        const alias_base = name_text[last_dot + 1 ..];
-        const alias_base_id = self.interner.lookupExisting(alias_base) orelse return null;
-        for (self.graph.structs.items) |struct_entry| {
-            var prefix_index: usize = 0;
-            var matches = true;
-            for (struct_entry.name.parts, 0..) |part, part_index| {
-                const part_text = self.interner.get(part);
-                if (prefix_index + part_text.len > struct_prefix.len or
-                    !std.mem.eql(u8, struct_prefix[prefix_index .. prefix_index + part_text.len], part_text))
-                {
-                    matches = false;
-                    break;
-                }
-                prefix_index += part_text.len;
-                if (part_index + 1 < struct_entry.name.parts.len) {
-                    if (prefix_index >= struct_prefix.len or struct_prefix[prefix_index] != '.') {
-                        matches = false;
-                        break;
-                    }
-                    prefix_index += 1;
-                }
-            }
-            if (!matches or prefix_index != struct_prefix.len) continue;
-            for (self.graph.types.items, 0..) |type_entry, idx| {
-                if (type_entry.name != alias_base_id) continue;
-                if (type_entry.scope_id != struct_entry.scope_id) continue;
-                if (type_entry.kind == .type_alias) return @intCast(idx);
-            }
-            return null;
-        }
-        return null;
-    }
-
     /// HIR-side `type` alias substitution, mirroring
     /// `TypeChecker.resolveTypeAliasRef`. Substitutes the alias body in
     /// place of the name so the lowered type matches what the type-checker
@@ -10267,13 +10188,7 @@ pub const HirBuilder = struct {
     /// `defaultedAppliedForBareName`.
     fn structDeclForTypeName(self: *const HirBuilder, name: ast.StringId) ?*const ast.StructDecl {
         for (self.graph.structs.items) |entry| {
-            if (entry.name.parts.len == 1) {
-                if (entry.name.parts[0] == name) return entry.decl;
-                continue;
-            }
-            const dotted = entry.name.joinedWith(self.allocator, self.interner, ".") catch continue;
-            defer self.allocator.free(dotted);
-            if (std.mem.eql(u8, dotted, self.interner.get(name))) return entry.decl;
+            if (entry.name.dottedEquals(self.interner, self.interner.get(name))) return entry.decl;
         }
         return null;
     }
@@ -10335,9 +10250,11 @@ pub const HirBuilder = struct {
                 // First check builtins
                 if (try self.type_store.resolveTypeName(name_str)) |id| return id;
                 // Then check user-defined types (struct/enum) from scope graph
-                if (self.graph.resolveTypeByName(n.name)) |scope_type_id| {
+                const declared_type = self.graph.resolveTypeByWrittenName(self.interner, n.name);
+                if (declared_type) |scope_type_id| {
                     // Resolve scope TypeId to TypeStore TypeId via name_to_type map
-                    if (self.type_store.name_to_type.get(n.name)) |ts_id| {
+                    const declared_name = self.graph.types.items[scope_type_id].name;
+                    if (self.type_store.name_to_type.get(declared_name)) |ts_id| {
                         // Parametric user types in type position: build
                         // the canonical `.applied { base, args }` form
                         // so monomorphization sees `Box(i64)` rather
@@ -10367,18 +10284,16 @@ pub const HirBuilder = struct {
                         // type: substitute the defaults and build the
                         // `.applied` instantiation (`Pid` = `Pid(Pid.Any)`).
                         if (n.args.len == 0) {
-                            if (try self.defaultedAppliedForBareName(n.name, ts_id, budget)) |applied_id| {
+                            if (try self.defaultedAppliedForBareName(declared_name, ts_id, budget)) |applied_id| {
                                 return applied_id;
                             }
                         }
                         return ts_id;
                     }
-                    // If not in TypeStore yet, it may be a forward reference
-                    _ = scope_type_id;
                 }
                 // Check if this is a protocol name — create a protocol_constraint type
                 for (self.graph.protocols.items) |proto| {
-                    if (proto.name.parts.len > 0 and (try self.structNameMatchesText(proto.name, name_str))) {
+                    if (proto.name.parts.len > 0 and proto.name.dottedEquals(self.interner, name_str)) {
                         // Resolve type parameters (e.g., Enumerable(member) → [type_var_for_member])
                         var type_params: std.ArrayList(types_mod.TypeId) = .empty;
                         errdefer type_params.deinit(self.allocator);
@@ -10401,8 +10316,10 @@ pub const HirBuilder = struct {
                 // builtin/nominal/protocol checks so an alias never shadows
                 // them; before the UNKNOWN fall-through so a registered
                 // alias resolves instead of degrading to void.
-                if (self.findTypeAliasEntry(n.name)) |alias_entry_id| {
-                    return self.resolveTypeAliasRef(alias_entry_id, n, budget);
+                if (declared_type) |scope_type_id| {
+                    if (self.graph.types.items[scope_type_id].kind == .type_alias) {
+                        return self.resolveTypeAliasRef(scope_type_id, n, budget);
+                    }
                 }
 
                 return types_mod.TypeStore.UNKNOWN;
@@ -10656,17 +10573,6 @@ pub const HirBuilder = struct {
     /// builder's `structNameToPrefix` uses (`ast.StructName.symbolPrefix`).
     fn structNameToString(self: *const HirBuilder, name: ast.StructName) ![]const u8 {
         return name.symbolPrefix(self.allocator, self.interner);
-    }
-
-    fn structNameMatchesText(self: *const HirBuilder, name: ast.StructName, text: []const u8) !bool {
-        if (name.parts.len == 0) return false;
-        if (name.parts.len == 1) {
-            return std.mem.eql(u8, self.interner.get(name.parts[0]), text);
-        }
-
-        const dotted = try name.joinedWith(self.allocator, self.interner, ".");
-        defer self.allocator.free(dotted);
-        return std.mem.eql(u8, dotted, text);
     }
 
     /// Build the canonical `.applied { base, args }` TypeId for a
@@ -11112,49 +11018,24 @@ pub const HirBuilder = struct {
         return try self.internDottedNameParts(name.parts);
     }
 
-    fn resolveFieldAccessQualifierTypeId(self: *HirBuilder, mod_parts: []const ast.StringId) !?types_mod.TypeId {
-        if (mod_parts.len >= 2) {
-            const full_name_id = try self.internDottedNameParts(mod_parts);
-            if (self.type_store.name_to_type.get(full_name_id)) |tid| return tid;
-            return self.type_store.name_to_type.get(mod_parts[mod_parts.len - 1]);
-        }
-        if (mod_parts.len == 1) {
-            return self.type_store.name_to_type.get(mod_parts[0]);
-        }
-        return null;
-    }
-
+    /// The type whose variant `parts` name: `Shapes.Color` for `Shapes.Color.Red`.
     fn resolveStructRefVariantOwnerTypeId(self: *HirBuilder, parts: []const ast.StringId) !?types_mod.TypeId {
         if (parts.len < 2) return null;
-
-        // The FULL dotted owner wins: `Telemetry.Reading.Sample` names the
-        // namespaced union `Telemetry.Reading`, never a bare top-level
-        // `Reading` that happens to coexist (the last-part name-seam bug
-        // class — a simple-name-first order silently rebinds every 3-part
-        // construction the moment any file declares the bare leaf name).
-        if (parts.len >= 3) {
-            const full_name_id = try self.internDottedNameParts(parts[0 .. parts.len - 1]);
-            if (self.type_store.name_to_type.get(full_name_id)) |tid| return tid;
-        }
-
-        const simple_name = parts[parts.len - 2];
-        if (self.type_store.name_to_type.get(simple_name)) |tid| return tid;
-
-        return null;
+        return self.resolveNominalStructRefType(.{ .parts = parts[0 .. parts.len - 1], .span = .{ .start = 0, .end = 0 } });
     }
 
     fn hasImpl(self: *const HirBuilder, protocol_name: ast.StructName, target_name: []const u8) !?ast.StructName {
         for (self.graph.impls.items) |entry| {
             if (!self.structNamesEqual(entry.protocol_name, protocol_name)) continue;
-            if (try self.structNameMatchesText(entry.target_type, target_name)) return entry.target_type;
+            if (entry.target_type.dottedEquals(self.interner, target_name)) return entry.target_type;
         }
         return null;
     }
 
     fn hasImplByText(self: *const HirBuilder, protocol_name: []const u8, target_name: []const u8) !?ast.StructName {
         for (self.graph.impls.items) |entry| {
-            if (!(try self.structNameMatchesText(entry.protocol_name, protocol_name))) continue;
-            if (try self.structNameMatchesText(entry.target_type, target_name)) return entry.target_type;
+            if (!entry.protocol_name.dottedEquals(self.interner, protocol_name)) continue;
+            if (entry.target_type.dottedEquals(self.interner, target_name)) return entry.target_type;
         }
         return null;
     }
@@ -11373,17 +11254,10 @@ pub const HirBuilder = struct {
         return try self.hasImpl(protocol_name, target_struct);
     }
 
+    /// The struct, union or opaque type that source means by `struct_name`.
     fn resolveNominalStructRefType(self: *HirBuilder, struct_name: ast.StructName) !?types_mod.TypeId {
-        if (struct_name.parts.len == 0) return null;
-
-        const full_name = try self.internDottedStructName(struct_name);
-        if (self.type_store.name_to_type.get(full_name)) |type_id| return type_id;
-
-        if (struct_name.parts.len == 1) {
-            if (self.type_store.name_to_type.get(struct_name.parts[0])) |type_id| return type_id;
-        }
-
-        return null;
+        const scope_type_id = (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), struct_name)) orelse return null;
+        return self.type_store.name_to_type.get(self.graph.types.items[scope_type_id].name);
     }
 
     fn appendStructDefaults(self: *HirBuilder, fields: *std.ArrayList(StructFieldInit), struct_type_id: types_mod.TypeId) !void {
@@ -13013,36 +12887,6 @@ test "resolveProtocolParamOwnerships distinguishes no match from OutOfMemory" {
     );
 }
 
-test "multi-segment struct matching distinguishes no match from OutOfMemory" {
-    const meta = makeHirTestMeta();
-
-    var interner = ast.StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    var store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
-    defer store.deinit();
-    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
-    defer graph.deinit();
-
-    const outer_name_id = try interner.intern("Outer");
-    const inner_name_id = try interner.intern("Inner");
-    const parts = [_]ast.StringId{ outer_name_id, inner_name_id };
-    const struct_name = makeHirTestStructName(&parts, meta.span);
-
-    var builder = HirBuilder.init(std.testing.allocator, &interner, &graph, &store);
-    defer builder.deinit();
-
-    try std.testing.expect(!(try builder.structNameMatchesText(struct_name, "Outer.Other")));
-    try std.testing.expect(try builder.structNameMatchesText(struct_name, "Outer.Inner"));
-
-    var text_failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var text_failing_builder = HirBuilder.init(text_failing_allocator.allocator(), &interner, &graph, &store);
-    defer text_failing_builder.deinit();
-    try std.testing.expectError(
-        error.OutOfMemory,
-        text_failing_builder.structNameMatchesText(struct_name, "Outer.Inner"),
-    );
-}
-
 test "callable accessor recovery distinguishes no accessor from buildExpr failure" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -13454,13 +13298,13 @@ test "HIR dotted union lookup preserves OutOfMemory while assembling dotted name
     const io_name = try interner.intern("IO");
     const mode_name = try interner.intern("Mode");
     const raw_name = try interner.intern("Raw");
-    const field_access_parts = [_]ast.StringId{ io_name, mode_name };
+    const union_name = ast.StructName{ .parts = &.{ io_name, mode_name }, .span = .{ .start = 0, .end = 0 } };
     const variant_parts = [_]ast.StringId{ io_name, mode_name, raw_name };
 
     failing_allocator.arm();
     try std.testing.expectError(
         error.OutOfMemory,
-        builder.resolveFieldAccessQualifierTypeId(&field_access_parts),
+        builder.resolveNominalStructRefType(union_name),
     );
     try std.testing.expect(failing_allocator.failed);
 
@@ -18240,6 +18084,31 @@ test "an error-pipe step calling a closure-valued parameter keeps calling the pa
     const step = tail.expr.kind.error_pipe.steps[1].expr;
     try std.testing.expect(step.kind == .call);
     try std.testing.expect(step.kind.call.target == .closure);
+}
+
+test "a rescue arm catches a nested struct by its own and by its qualified name" {
+    const source =
+        \\pub struct Shelf {
+        \\  struct Fault {
+        \\    number :: i64 = 1
+        \\  }
+        \\
+        \\  pub fn read(number :: i64) -> i64 {
+        \\    try {
+        \\      number
+        \\    } rescue {
+        \\      %Shelf.Fault{number: found} -> found
+        \\      %Fault{number: found} -> found
+        \\    }
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const built = try hirBuildForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), built.builder.errors.items.len);
+    const arms = built.program.structs[0].functions[0].clauses[0].body.stmts[0].expr.kind.try_rescue.arm_discriminators;
+    for (arms[0..2]) |arm| try std.testing.expectEqualStrings("Fault", arm.concrete.target_type_name);
 }
 
 test "a local function's later clause calls a sibling declared between its clauses by group" {

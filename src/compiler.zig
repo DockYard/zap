@@ -2512,7 +2512,7 @@ fn fingerprintStructSurface(
     hasher.appendBool(struct_decl.is_private);
     appendStructName(&hasher, struct_decl.name, interner);
     hasher.appendBool(struct_decl.parent != null);
-    if (struct_decl.parent) |parent| hasher.appendBytes(interner.get(parent));
+    if (struct_decl.parent) |parent| appendStructName(&hasher, parent, interner);
 
     hasher.appendInt(u64, struct_decl.fields.len);
     for (struct_decl.fields) |field| {
@@ -11734,44 +11734,6 @@ fn mergeArcOwnership(
     src.by_function.deinit(src.allocator);
 }
 
-/// Extract a single-struct ast.Program from the merged program.
-fn extractStructProgram(
-    alloc: std.mem.Allocator,
-    merged: *const ast.Program,
-    mod_name: []const u8,
-    interner: *const ast.StringInterner,
-) ?ast.Program {
-    for (merged.structs) |mod| {
-        // Build struct name string from parts
-        if (mod.name.parts.len == 1) {
-            if (std.mem.eql(u8, interner.get(mod.name.parts[0]), mod_name)) {
-                const mods = alloc.alloc(ast.StructDecl, 1) catch return null;
-                mods[0] = mod;
-                return .{ .structs = mods, .top_items = &.{} };
-            }
-        } else {
-            var buf: [256]u8 = undefined;
-            var pos: usize = 0;
-            for (mod.name.parts, 0..) |part, i| {
-                if (i > 0 and pos < buf.len) {
-                    buf[pos] = '.';
-                    pos += 1;
-                }
-                const s = interner.get(part);
-                const end = @min(pos + s.len, buf.len);
-                @memcpy(buf[pos..end], s[0 .. end - pos]);
-                pos = end;
-            }
-            if (std.mem.eql(u8, buf[0..pos], mod_name)) {
-                const mods = alloc.alloc(ast.StructDecl, 1) catch return null;
-                mods[0] = mod;
-                return .{ .structs = mods, .top_items = &.{} };
-            }
-        }
-    }
-    return null;
-}
-
 fn buildStructPrograms(
     alloc: std.mem.Allocator,
     program: *const ast.Program,
@@ -11795,7 +11757,7 @@ fn buildStructPrograms(
                 .priv_impl_decl => |id| id,
                 else => continue,
             };
-            if (structNameMatchesString(impl.target_type, name, interner)) {
+            if (impl.target_type.dottedEquals(interner, name)) {
                 try struct_top_items.append(alloc, item);
             }
         }
@@ -11846,7 +11808,7 @@ fn residualTopItems(
         };
         var claimed = false;
         for (struct_names.items) |name| {
-            if (structNameMatchesString(impl.target_type, name, interner)) {
+            if (impl.target_type.dottedEquals(interner, name)) {
                 claimed = true;
                 break;
             }
@@ -11854,22 +11816,6 @@ fn residualTopItems(
         if (!claimed) try residual.append(alloc, item);
     }
     return try residual.toOwnedSlice(alloc);
-}
-
-/// Compare an AST StructName against a dotted string like "Integer" or "Foo.Bar".
-fn structNameMatchesString(name: ast.StructName, target: []const u8, interner: *const ast.StringInterner) bool {
-    var idx: usize = 0;
-    for (name.parts, 0..) |part, part_idx| {
-        const part_str = interner.get(part);
-        if (idx + part_str.len > target.len) return false;
-        if (!std.mem.eql(u8, target[idx .. idx + part_str.len], part_str)) return false;
-        idx += part_str.len;
-        if (part_idx + 1 < name.parts.len) {
-            if (idx >= target.len or target[idx] != '.') return false;
-            idx += 1;
-        }
-    }
-    return idx == target.len;
 }
 
 fn buildCompilationUnits(
@@ -13237,7 +13183,7 @@ fn remapStructName(alloc: std.mem.Allocator, name: *ast.StructName, remap: []con
 
 fn remapStructDecl(alloc: std.mem.Allocator, mod: *ast.StructDecl, remap: []const ast.StringId) RemapError!void {
     try remapStructName(alloc, &mod.name, remap);
-    if (mod.parent) |p| mod.parent = remap[p];
+    if (mod.parent) |*parent| try remapStructName(alloc, parent, remap);
     // Parametric type parameters on `pub struct Foo(T)` carry the
     // formal type-var names. Their interner IDs come from the unit's
     // LOCAL interner — remap to the global interner alongside the
@@ -14858,7 +14804,7 @@ test "residualTopItems excludes impls claimed by struct programs" {
             else => continue,
         };
         residual_impls += 1;
-        try std.testing.expect(structNameMatchesString(impl.target_type, "Gadget", parser.interner));
+        try std.testing.expect(impl.target_type.dottedEquals(parser.interner, "Gadget"));
     }
     try std.testing.expectEqual(@as(usize, 1), residual_impls);
 }
@@ -16506,6 +16452,44 @@ test "compileStructByStruct isolates per-struct diagnostics" {
     }
     try std.testing.expect(found_clean_a);
     try std.testing.expect(found_clean_b);
+}
+
+test "compileStructByStruct refuses an unknown type in the signature of a protocol" {
+    // Each struct is checked by itself, and a protocol belongs to none of them.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/counted.zap",
+            .source = "pub protocol Counted(item) {\n" ++
+                "  fn first(value, among :: Missing) -> item\n" ++
+                "  fn every(value) -> [Absent]\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/first.zap",
+            .source = "pub struct First {\n" ++
+                "  pub fn one() -> i64 { 1 }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/second.zap",
+            .source = "pub struct Second {\n" ++
+                "  pub fn two() -> i64 { 2 }\n" ++
+                "}\n",
+        },
+    };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, .{ .show_progress = false });
+    _ = compileStructByStruct(alloc, &ctx, &.{ "First", "Second" }, .{ .show_progress = false }) catch {};
+
+    // Once each, however many structs there are.
+    const diagnostics = ctx.diag_engine.diagnostics.items;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.len);
+    try std.testing.expectEqualStrings("I cannot find a type named `Missing`", diagnostics[0].message);
+    try std.testing.expectEqualStrings("I cannot find a type named `Absent`", diagnostics[1].message);
 }
 
 test "compileStructByStruct dedupes a struct that appears twice in struct_order" {

@@ -1578,7 +1578,6 @@ fn topologicalSort(alloc: std.mem.Allocator, graph: *FileGraph) DiscoveryError!v
 /// references when used after `::`.
 pub const BUILTIN_TYPE_NAMES = [_][]const u8{
     "Nil",
-    "Expr",
     "Never",
 };
 
@@ -2716,6 +2715,36 @@ test "discoverWithSourceFiles keeps structless source files in graph" {
     try std.testing.expect(graph.known_files.contains(impl_path));
     try std.testing.expect(graph.structForFile(impl_path) == null);
     try std.testing.expectEqual(@as(usize, 2), graph.topo_order.items.len);
+}
+
+test "a type that has the name of a kind of syntax has a file like any other" {
+    for ([_][]const u8{ "Expr", "Pat", "Type", "Decl", "Ident", "Block", "Shape" }) |name| {
+        errdefer std.debug.print("a struct called {s}\n", .{name});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var tmp_dir = std.testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+
+        const file_name = try structNameToRelPath(alloc, name);
+        try tmp_dir.dir.writeFile(std.Options.debug_io, .{
+            .sub_path = "app.zap",
+            .data = try std.fmt.allocPrint(alloc, "pub struct App {{\n  pub fn main() -> i64 {{\n    %{s}{{}}.width\n  }}\n}}\n", .{name}),
+        });
+        try tmp_dir.dir.writeFile(std.Options.debug_io, .{
+            .sub_path = file_name,
+            .data = try std.fmt.allocPrint(alloc, "pub struct {s} {{\n  width :: i64 = 1\n}}\n", .{name}),
+        });
+
+        const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
+        const roots = &[_]SourceRoot{.{ .name = "project", .path = tmp_path }};
+        var graph = try discoverForTest(alloc, "App", roots, &.{});
+        defer graph.deinit();
+
+        const users = graph.file_imported_by.get(try std.fs.path.join(alloc, &.{ tmp_path, file_name })) orelse return error.TestExpectedDependency;
+        try std.testing.expectEqual(@as(usize, 1), users.items.len);
+        try std.testing.expect(std.mem.endsWith(u8, users.items[0], "app.zap"));
+    }
 }
 
 test "compile_after_glob is order-only and not an import dependent" {
