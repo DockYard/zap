@@ -12563,7 +12563,7 @@ pub const HirBuilder = struct {
             .struct_pattern => |sp| {
                 for (sp.fields) |field| {
                     if (field.pattern.* == .wildcard or field.pattern.* == .literal) continue;
-                    const field_type = self.resolveStructFieldType(parent_type, field.name);
+                    const field_type = try self.resolveStructFieldType(parent_type, field.name);
                     const field_local = try self.emitDestructureStep(.{ .field = .{
                         .object = try self.create(Expr, .{ .kind = .{ .local_get = parent_local }, .type_id = parent_type, .span = span }),
                         .field = field.name,
@@ -12638,13 +12638,9 @@ pub const HirBuilder = struct {
         return dest_local;
     }
 
-    fn resolveStructFieldType(self: *const HirBuilder, struct_type: TypeId, field_name: ast.StringId) TypeId {
-        const typ = self.type_store.getType(struct_type);
-        if (typ != .struct_type) return types_mod.TypeStore.UNKNOWN;
-        for (typ.struct_type.fields) |f| {
-            if (f.name == field_name) return f.type_id;
-        }
-        return types_mod.TypeStore.UNKNOWN;
+    fn resolveStructFieldType(self: *const HirBuilder, struct_type: TypeId, field_name: ast.StringId) !TypeId {
+        const store: *types_mod.TypeStore = @constCast(self.type_store);
+        return (try store.structFieldType(struct_type, field_name)) orelse types_mod.TypeStore.UNKNOWN;
     }
 };
 

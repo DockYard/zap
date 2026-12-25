@@ -404,8 +404,73 @@ pub fn classifyAndNormalizeWithProgram(
     program: ?*const ir.Program,
 ) !void {
     _ = type_store;
+    var use_summary: UseSummary = .{};
+    defer use_summary.deinit(allocator);
+    try findBorrowedNames(allocator, function, program, &use_summary);
+    try rewriteNames(allocator, function, ownership, &use_summary, &.empty);
+}
 
+/// Classifies and normalizes `function` with an ownership table of its own.
+///
+/// A name that only looks at a value keeps the value in use. The table counts
+/// all names of a value as the value, so it is made once these names are known.
+/// An instruction that was there before can give the value away all the same,
+/// while such a name is read later. Then the name gets a reference.
+pub fn classifyFunction(
+    allocator: std.mem.Allocator,
+    function: *ir.Function,
+    type_store: *const types_mod.TypeStore,
+    program: *const ir.Program,
+) !void {
+    var use_summary: UseSummary = .{};
+    defer use_summary.deinit(allocator);
+    try findBorrowedNames(allocator, function, program, &use_summary);
+
+    var owning_names: arc_liveness.ArcLocalSet = .empty;
+    defer owning_names.deinit(allocator);
+    while (true) {
+        var ownership = try arc_liveness.computeArcOwnershipWithProgram(
+            allocator,
+            function,
+            type_store,
+            arc_liveness.defaultArcManagedTypeId,
+            program,
+        );
+        defer ownership.deinit(allocator);
+        if (ownership.arc_managed_locals.count() == 0) return;
+        if (ownership.names_of_a_lost_value.count() == 0) {
+            return rewriteNames(allocator, function, &ownership, &use_summary, &owning_names);
+        }
+        var names = ownership.names_of_a_lost_value.keyIterator();
+        while (names.next()) |name| {
+            function.local_ownership[name.*] = .owned;
+            try owning_names.put(allocator, name.*, {});
+        }
+    }
+}
+
+/// Finds out what every local of `function` is used for, and marks the names
+/// that only look at a value (`shouldBorrow`).
+fn findBorrowedNames(
+    allocator: std.mem.Allocator,
+    function: *ir.Function,
+    program: ?*const ir.Program,
+    use_summary: *UseSummary,
+) !void {
     try refineParamGetOwnership(allocator, function);
+    try collectUseSummaryWithProgram(allocator, function, use_summary, program);
+    try preclassifyBorrowedAliases(allocator, function, use_summary);
+}
+
+/// Rewrites every name of a value for what `use_summary` says about it. The
+/// names in `owning_names` get a reference even if they only look at the value.
+fn rewriteNames(
+    allocator: std.mem.Allocator,
+    function: *ir.Function,
+    ownership: *const arc_liveness.ArcOwnership,
+    use_summary: *const UseSummary,
+    owning_names: *const arc_liveness.ArcLocalSet,
+) !void {
 
     // Two-pass strategy mirrors `arc_drop_insertion.zig`:
     //   1. Pre-pass: collect, across every instruction stream in
@@ -420,11 +485,6 @@ pub fn classifyAndNormalizeWithProgram(
     // Both passes recurse into the same nested-region set as
     // `ir.forEachInstruction` (if_expr, case_block, switch_*,
     // optional_dispatch handled by reusing the helper).
-    var use_summary: UseSummary = .{};
-    defer use_summary.deinit(allocator);
-    try collectUseSummaryWithProgram(allocator, function, &use_summary, program);
-
-    try preclassifyBorrowedAliases(allocator, function, &use_summary);
 
     // arc-own-1--02: the move gates below (`shouldMove`,
     // `shouldMoveIntoAggregate`, `shouldMoveIntoOwnedConsume`) key
@@ -441,12 +501,13 @@ pub fn classifyAndNormalizeWithProgram(
 
     var self_tail_info: SelfTailBorrowThroughInfo = .{};
     defer self_tail_info.deinit(allocator);
-    try collectSelfTailBorrowThroughInfo(allocator, function, &use_summary, &self_tail_info);
+    try collectSelfTailBorrowThroughInfo(allocator, function, use_summary, &self_tail_info);
 
     var rewriter = StreamRewriter{
         .allocator = allocator,
         .function = function,
-        .use_summary = &use_summary,
+        .use_summary = use_summary,
+        .owning_names = owning_names,
         .ownership = ownership,
         .self_tail_info = &self_tail_info,
     };
@@ -2359,6 +2420,8 @@ const StreamRewriter = struct {
     allocator: std.mem.Allocator,
     function: *ir.Function,
     use_summary: *const UseSummary,
+    /// Names that get a reference of their own in any case.
+    owning_names: *const arc_liveness.ArcLocalSet,
     /// Live-set side table. Used by `shouldMoveIntoOwnedConsume` to
     /// answer the path-sensitive "is the source at last-use here?"
     /// question via `ArcOwnership.isLastUseAt`. Without this signal,
@@ -2376,6 +2439,10 @@ const StreamRewriter = struct {
     /// `ownership.last_use_sites` use the same id space the analyzer
     /// recorded.
     next_id: arc_liveness.InstructionId = 0,
+
+    fn onlyLooks(self: *const StreamRewriter, name: ir.LocalId) bool {
+        return !self.owning_names.contains(name) and shouldBorrow(self.function, self.use_summary, name);
+    }
 
     /// Rewrite one instruction stream. Returns `null` when no
     /// rewriting was needed. Otherwise returns a freshly-allocated
@@ -2438,7 +2505,7 @@ const StreamRewriter = struct {
                         try new_instrs.append(self.allocator, .{
                             .move_value = .{ .dest = lg.dest, .source = lg.source },
                         });
-                    } else if (shouldBorrow(self.function, self.use_summary, lg.dest)) {
+                    } else if (self.onlyLooks(lg.dest)) {
                         try new_instrs.append(self.allocator, .{
                             .borrow_value = .{ .dest = lg.dest, .source = lg.source },
                         });
@@ -2558,7 +2625,7 @@ const StreamRewriter = struct {
                     }
                 },
                 .borrow_value => |bv| {
-                    if (shouldBorrow(self.function, self.use_summary, bv.dest) or
+                    if (self.onlyLooks(bv.dest) or
                         shouldBorrowThroughSelfTailArg(self.use_summary, self.self_tail_info, bv.dest, bv.source))
                     {
                         try new_instrs.append(self.allocator, effective);

@@ -7141,21 +7141,49 @@ pub const IrBuilder = struct {
         return self.trueOptionalPayloadTypeId(local_type_id);
     }
 
-    /// The (substituted) payload HIR TypeId of `variant_name` on the union
-    /// the scrutinee local carries — resolved from `local_hir_types`: a
+    /// A part that a value is put together from and taken apart into. The
+    /// fields of a struct go by the struct's name
+    /// (`lookupStructFieldHirTypeByName`).
+    const Part = union(enum) {
+        /// Of a tuple.
+        component: usize,
+        /// Of a list.
+        element,
+        /// Of a map.
+        key,
+        value,
+        /// Of a variant of a union.
+        payload: ast.StringId,
+    };
+
+    /// The type that a value of the type `whole` has for one of its parts. Null
+    /// if that is not known, or if it has no such part.
+    fn partType(self: *const IrBuilder, whole: ?types_mod.TypeId, part: Part) ?types_mod.TypeId {
+        const store = self.type_store orelse return null;
+        const type_id = whole orelse return null;
+        if (type_id >= store.types.items.len) return null;
+        const typ = store.getType(type_id);
+        return switch (part) {
+            .component => |index| if (typ == .tuple and index < typ.tuple.elements.len) typ.tuple.elements[index] else null,
+            .element => if (typ == .list) typ.list.element else null,
+            .key => if (typ == .map) typ.map.key else null,
+            .value => if (typ == .map) typ.map.value else null,
+            .payload => |variant_name| self.variantPayloadType(type_id, variant_name),
+        };
+    }
+
+    /// The (substituted) payload HIR TypeId of `variant_name` on a union: a
     /// concrete `.tagged_union` reads the variant directly; an `.applied`
     /// instantiation reads the pre-substituted payload from its
-    /// `AppliedSpecialization`. Returns null for unit variants and
-    /// untracked/non-union scrutinees. Internal to
-    /// `buildUnionSwitchFromVariantNode`.
-    fn unionVariantPayloadHirType(
+    /// `AppliedSpecialization`. Returns null for unit variants and for other
+    /// types.
+    fn variantPayloadType(
         self: *const IrBuilder,
-        scrutinee_local: LocalId,
+        union_type_id: types_mod.TypeId,
         variant_name: ast.StringId,
     ) ?types_mod.TypeId {
         const store = self.type_store orelse return null;
-        const scrutinee_type_id = self.local_hir_types.get(scrutinee_local) orelse return null;
-        switch (store.getType(scrutinee_type_id)) {
+        switch (store.getType(union_type_id)) {
             .tagged_union => |tagged_union_type| {
                 for (tagged_union_type.variants) |variant| {
                     if (variant.name == variant_name) return variant.type_id;
@@ -7165,7 +7193,7 @@ pub const IrBuilder = struct {
             .applied => |applied_type| {
                 const base_type = store.getType(applied_type.base);
                 if (base_type != .tagged_union) return null;
-                const spec_index = self.applied_id_to_spec.get(scrutinee_type_id) orelse return null;
+                const spec_index = self.applied_id_to_spec.get(union_type_id) orelse return null;
                 const spec = self.applied_specializations.items[spec_index];
                 for (base_type.tagged_union.variants, 0..) |variant, variant_index| {
                     if (variant.name != variant_name) continue;
@@ -13033,33 +13061,7 @@ pub const IrBuilder = struct {
             const param_type = try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store);
             const struct_name = if (param_type == .struct_ref) param_type.struct_ref else self.interner.get(binding.struct_type);
             try self.known_local_types.put(struct_local, .{ .struct_ref = struct_name });
-            const field_name = self.interner.get(binding.field_name);
-            const info = try self.fieldZigTypeAndStorage(struct_name, field_name);
-            // Plumb the field's HIR type onto the destructured local so
-            // `emitArcRetainOnAggregateExtract` can detect an ARC-managed
-            // extraction. Mirrors the equivalent plumbing for tuple
-            // bindings.
-            if (self.lookupStructFieldHirTypeByName(struct_name, field_name)) |field_hir_type| {
-                try self.local_hir_types.put(binding.local_index, field_hir_type);
-            }
-            try self.current_instrs.append(self.allocator, .{
-                .field_get = .{
-                    .dest = binding.local_index,
-                    .object = struct_local,
-                    .field = field_name,
-                    .struct_type = struct_name,
-                },
-            });
-            // Retain the extracted ARC value: a plain struct's
-            // `field_get` lowers to `field_val`, which never bumps the
-            // cell's refcount. Without this retain, multiple struct
-            // destructures of distinct parents that share the same
-            // underlying ARC pointer would each fire a scope-exit
-            // release against a single +1.
-            try self.emitArcRetainOnAggregateExtract(binding.local_index);
-            if (info) |i| {
-                try self.known_local_types.put(binding.local_index, i.type_expr);
-            }
+            try self.takeOutStructField(binding.local_index, struct_local, struct_name, self.interner.get(binding.field_name));
         }
     }
 
@@ -13079,63 +13081,16 @@ pub const IrBuilder = struct {
                 try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store)
             else
                 ZigType.any;
-            const key_type: ZigType = if (param_type == .map) param_type.map.key.* else .atom;
-            const value_type: ZigType = if (param_type == .map) param_type.map.value.* else .i64;
-            // Track the binding's value type so `var_ref` lookups against
-            // the destructured local emit correctly-typed downstream
-            // instructions (e.g. string concat, arithmetic).
-            try self.known_local_types.put(binding.local_index, value_type);
             // Track the param's map type so subsequent `map_get` locals
             // resolved through this same param_get path see the right
             // K/V (e.g. for `Map.get` calls in the body).
             if (param_type != .any) {
                 try self.known_local_types.put(map_local, param_type);
             }
+            const map_type_id = if (binding.param_index < clause.params.len) clause.params[binding.param_index].type_id else null;
             // Lower the key expression to get the key local
             const key_local = try self.lowerExpr(binding.key_expr);
-            // Create a default value matching the map's value type. The
-            // pattern destructure semantically assumes the key exists,
-            // so the default is unreachable at runtime — but the
-            // compiler still type-checks it against the runtime
-            // `Map(K, V).get` signature, so we must produce a value of
-            // the right Zig type or the call won't typecheck.
-            const default_local = try self.emitDefaultValueForType(value_type);
-            // Plumb the map's value HIR type onto the destructured
-            // local so `emitArcRetainOnAggregateExtract` can detect an
-            // ARC-managed extraction. Without this, an extracted map
-            // value of an ARC-managed type (List, Map, recursive
-            // struct, etc.) reaches `arc_managed_locals` only via
-            // `local_ownership` derived from `local_hir_types` — and
-            // the latter would be unset, classifying the local as
-            // `.trivial` and silencing every downstream retain/release
-            // emission. This is the same bug shape that produced the
-            // binarytrees ~12 GB leak (commit 122bf73).
-            if (binding.param_index < clause.params.len) {
-                const param_hir_type = clause.params[binding.param_index].type_id;
-                if (self.type_store) |ts| {
-                    if (ts.getType(param_hir_type) == .map) {
-                        const value_hir_type = ts.getType(param_hir_type).map.value;
-                        try self.local_hir_types.put(binding.local_index, value_hir_type);
-                    }
-                }
-            }
-            // Extract the value via map_get
-            try self.current_instrs.append(self.allocator, .{
-                .map_get = .{
-                    .dest = binding.local_index,
-                    .map = map_local,
-                    .key = key_local,
-                    .default = default_local,
-                    .key_type = key_type,
-                    .value_type = value_type,
-                },
-            });
-            // Retain the extracted ARC value at the IR level. The
-            // matching scope-exit `.release` is inserted by
-            // `arc_drop_insertion` once the binding's local enters
-            // `arc_managed_locals` (via the `local_hir_types`
-            // plumbing above).
-            try self.emitArcRetainOnAggregateExtract(binding.local_index);
+            try self.takeOutMapValue(binding.local_index, map_local, key_local, self.mapTypes(param_type, map_type_id));
         }
     }
 
@@ -14998,8 +14953,7 @@ pub const IrBuilder = struct {
                 // is read from `@TypeOf(list)` instead of the stale declared
                 // element type.
                 const dispatch_via_helper = self.localBackedByParam(scrutinee_local);
-                const elem_type = self.listElementTypeForLocal(scrutinee_local) orelse
-                    if (dispatch_via_helper) ZigType.any else return error.ListElementTypeUnavailable;
+                const elem_type = try self.elementTypeToRead(scrutinee_local, dispatch_via_helper);
                 const len_check_local = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
@@ -15011,10 +14965,7 @@ pub const IrBuilder = struct {
                 while (i < cl.expected_length) : (i += 1) {
                     const elem_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{ .dest = elem_local, .list = scrutinee_local, .index = i, .element_type = elem_type, .via_helper = dispatch_via_helper },
-                    });
-                    try self.known_local_types.put(elem_local, elem_type);
+                    try self.takeOutListElement(elem_local, scrutinee_local, i, dispatch_via_helper);
                     // When the list is param-backed AND its declared element
                     // type is a tuple, the actual runtime element is a tuple
                     // whose components may have been Term-promoted (the param
@@ -15040,13 +14991,11 @@ pub const IrBuilder = struct {
             },
             .check_list_cons => |clc| {
                 const scrutinee_local = try self.resolveScrutinee(clc.scrutinee, scrutinee_map);
-                const scrutinee_list_type = self.known_local_types.get(scrutinee_local) orelse .any;
                 // Same param-backed dispatch shim as check_list — route
                 // through the type-derived list helpers when the scrutinee
                 // came from a param so the runtime element type is honored.
                 const dispatch_via_helper = self.localBackedByParam(scrutinee_local);
-                const elem_type = self.listElementTypeForLocal(scrutinee_local) orelse
-                    if (dispatch_via_helper) ZigType.any else return error.ListElementTypeUnavailable;
+                const elem_type = try self.elementTypeToRead(scrutinee_local, dispatch_via_helper);
                 const len_check_local = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
@@ -15065,27 +15014,12 @@ pub const IrBuilder = struct {
                 while (i < clc.head_count) : (i += 1) {
                     const head_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{ .dest = head_local, .list = scrutinee_local, .index = i, .element_type = elem_type, .via_helper = dispatch_via_helper },
-                    });
-                    try self.known_local_types.put(head_local, elem_type);
-                    // Phase H.1: propagate the HIR element type so any
-                    // downstream local_get/share_value chain that flows
-                    // from this head into a function argument sees a
-                    // consistent ARC-managed status. Without this, the
-                    // chain falls back to `.trivial` and the verifier's
-                    // V2 invariant rejects the matching post-call
-                    // release once `.list` joins the ARC-managed set.
-                    try self.recordListChildHirType(scrutinee_local, head_local, .element);
+                    try self.takeOutListElement(head_local, scrutinee_local, i, dispatch_via_helper);
                     try scrutinee_map.put(clc.head_scrutinee_ids[i], head_local);
                 }
                 const tail_local = self.next_local;
                 self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .list_tail = .{ .dest = tail_local, .list = scrutinee_local, .element_type = elem_type, .start_index = clc.head_count, .via_helper = dispatch_via_helper },
-                });
-                try self.known_local_types.put(tail_local, scrutinee_list_type);
-                try self.recordListChildHirType(scrutinee_local, tail_local, .list);
+                try self.takeOutListTail(tail_local, scrutinee_local, clc.head_count, dispatch_via_helper);
                 try scrutinee_map.put(clc.tail_scrutinee_id, tail_local);
                 try self.lowerDecisionTreeForCaseNode(clc.success, case_arms, scrutinee_map, dest, span);
                 const success_body = try frame.takeOwnedSliceAndRestore();
@@ -15175,48 +15109,7 @@ pub const IrBuilder = struct {
                 for (es.fields) |fe| {
                     const field_local = self.next_local;
                     self.next_local += 1;
-                    const field_name = self.interner.get(fe.field_name);
-                    const field_info = if (struct_type) |sname|
-                        try self.fieldZigTypeAndStorage(sname, field_name)
-                    else
-                        null;
-                    // Plumb the field's HIR type onto the destructured
-                    // local so the matching `emitArcRetainOnAggregateExtract`
-                    // call below can detect ARC-managed extractions
-                    // (boxed-recursive struct types like `Tree | nil`
-                    // included). Without this, the field-extracted
-                    // local has no recorded HIR type,
-                    // `isArcManagedLocal` returns its conservative-
-                    // false default, and no `.retain` IR is emitted —
-                    // leaving the runtime's `retainAnyOpt` (formerly
-                    // emitted from the ZIR backend) without a matching
-                    // IR-level release. This is the binarytrees-class
-                    // leak: ~610M tree nodes never freed because the
-                    // field-extracted child locals never reached
-                    // `arc_managed_locals` and never got a scope-exit
-                    // `.release`.
-                    if (struct_type) |sname| {
-                        if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                            try self.local_hir_types.put(field_local, field_hir_type);
-                        }
-                    }
-                    try self.current_instrs.append(self.allocator, .{
-                        .field_get = .{
-                            .dest = field_local,
-                            .object = scrutinee_local,
-                            .field = field_name,
-                            .struct_type = struct_type,
-                        },
-                    });
-                    // Retain the extracted ARC value at the IR level.
-                    // The matching `.release` is inserted by
-                    // `arc_drop_insertion` once the field-extracted
-                    // local enters `arc_managed_locals` (via the
-                    // `local_hir_types` plumbing above).
-                    try self.emitArcRetainOnAggregateExtract(field_local);
-                    if (field_info) |i| {
-                        try self.known_local_types.put(field_local, i.type_expr);
-                    }
+                    try self.takeOutStructField(field_local, scrutinee_local, struct_type, self.interner.get(fe.field_name));
                     try scrutinee_map.put(fe.scrutinee_id, field_local);
                 }
                 try self.lowerDecisionTreeForCaseNode(es.success, case_arms, scrutinee_map, dest, span);
@@ -15249,12 +15142,7 @@ pub const IrBuilder = struct {
     /// reads it at (`resolveMapPatternExtraction`).
     const MapPatternExtraction = struct {
         scrutinee_local: LocalId,
-        key_type: ZigType,
-        value_type: ZigType,
-        /// The map's value HIR type, so an extracted value of an ARC-managed
-        /// type (List, Map, recursive struct, ...) joins `arc_managed_locals`
-        /// (the fix shape of commit ce5e715 for `emitMapBindings`).
-        value_hir_type: ?hir_mod.TypeId,
+        types: MapTypes,
     };
 
     /// Resolve the map an `extract_map` decision node matches and the key
@@ -15266,20 +15154,7 @@ pub const IrBuilder = struct {
         scrutinee_map: *std.AutoHashMap(u32, LocalId),
     ) !MapPatternExtraction {
         const scrutinee_local = try self.resolveScrutinee(extract_map.scrutinee, scrutinee_map);
-        const map_zig_type = self.known_local_types.get(scrutinee_local) orelse ZigType.any;
-        const value_hir_type: ?hir_mod.TypeId = blk: {
-            const ts = self.type_store orelse break :blk null;
-            const scrutinee_hir = self.local_hir_types.get(scrutinee_local) orelse break :blk null;
-            const t = ts.getType(scrutinee_hir);
-            if (t != .map) break :blk null;
-            break :blk t.map.value;
-        };
-        return .{
-            .scrutinee_local = scrutinee_local,
-            .key_type = if (map_zig_type == .map) map_zig_type.map.key.* else .atom,
-            .value_type = if (map_zig_type == .map) map_zig_type.map.value.* else .i64,
-            .value_hir_type = value_hir_type,
-        };
+        return .{ .scrutinee_local = scrutinee_local, .types = self.mapTypesOfLocal(scrutinee_local) };
     }
 
     /// Emit a `map_has_key` check for every key of an `extract_map` node and
@@ -15305,8 +15180,8 @@ pub const IrBuilder = struct {
                     .dest = has_key_local,
                     .map = extraction.scrutinee_local,
                     .key = key_local,
-                    .key_type = extraction.key_type,
-                    .value_type = extraction.value_type,
+                    .key_type = extraction.types.key,
+                    .value_type = extraction.types.value,
                 },
             });
             presence_condition = if (presence_condition) |previous|
@@ -15328,24 +15203,9 @@ pub const IrBuilder = struct {
     ) !void {
         for (keys) |key_extraction| {
             const key_local = try self.lowerExpr(key_extraction.key);
-            const default_local = try self.emitDefaultValueForType(extraction.value_type);
             const value_local = self.next_local;
             self.next_local += 1;
-            if (extraction.value_hir_type) |value_hir_type| {
-                try self.local_hir_types.put(value_local, value_hir_type);
-            }
-            try self.current_instrs.append(self.allocator, .{
-                .map_get = .{
-                    .dest = value_local,
-                    .map = extraction.scrutinee_local,
-                    .key = key_local,
-                    .default = default_local,
-                    .key_type = extraction.key_type,
-                    .value_type = extraction.value_type,
-                },
-            });
-            try self.emitArcRetainOnAggregateExtract(value_local);
-            try self.known_local_types.put(value_local, extraction.value_type);
+            try self.takeOutMapValue(value_local, extraction.scrutinee_local, key_local, extraction.types);
             try scrutinee_map.put(key_extraction.scrutinee_id, value_local);
         }
     }
@@ -15440,27 +15300,7 @@ pub const IrBuilder = struct {
                         }
                         break :blk pl;
                     };
-                    const list_elem_type = self.listElementTypeForLocal(list_local) orelse
-                        return error.ListElementTypeUnavailable;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{
-                            .dest = binding.local_index,
-                            .list = list_local,
-                            .index = binding.element_index,
-                            .element_type = list_elem_type,
-                        },
-                    });
-                    try self.known_local_types.put(binding.local_index, list_elem_type);
-                    // Phase H.1: propagate the HIR element type onto the
-                    // binding local. Without this, the binding's
-                    // `local_hir_types` entry stays at whatever the local
-                    // id had been used for previously (often non-ARC),
-                    // which causes `isArcManagedLocal(binding)` to return
-                    // false and breaks any downstream
-                    // share_value/release chain whose source flows from
-                    // this binding. Pulled from the list's recorded HIR
-                    // type via the type-store's `.list.element` field.
-                    try self.recordListChildHirType(list_local, binding.local_index, .element);
+                    try self.takeOutListElement(binding.local_index, list_local, binding.element_index, false);
                 }
                 // Emit cons tail bindings: copy decision tree tail locals to binding locals
                 for (clause.cons_tail_bindings) |binding| {
@@ -15473,25 +15313,7 @@ pub const IrBuilder = struct {
                     // The tail is the list local itself (after head extraction, the remaining
                     // scrutinee entries represent tails). Search for a tail scrutinee.
                     // For simplicity, use list_tail on the original list to get the tail.
-                    const list_elem_type = self.listElementTypeForLocal(list_local) orelse
-                        return error.ListElementTypeUnavailable;
-                    const scrutinee_list_type = self.known_local_types.get(list_local) orelse .any;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_tail = .{ .dest = binding.local_index, .list = list_local, .element_type = list_elem_type, .start_index = binding.start_index },
-                    });
-                    try self.known_local_types.put(binding.local_index, scrutinee_list_type);
-                    // Phase H.1: propagate the HIR list type onto the
-                    // tail binding local. The tail of a list has the
-                    // same list HIR type as the source list — pull it
-                    // from the source's recorded `local_hir_types`
-                    // entry. Without this, the binding's hir type
-                    // stays unset (or stale from a prior reuse of the
-                    // local id), and the downstream
-                    // share_value/release path fires on a local whose
-                    // ownership class is computed as `.trivial`,
-                    // tripping the verifier's V2 invariant once
-                    // `.list` joins the ARC-managed type set.
-                    try self.recordListChildHirType(list_local, binding.local_index, .list);
+                    try self.takeOutListTail(binding.local_index, list_local, binding.start_index, false);
                 }
                 // Every structural condition and binary extraction on this
                 // route has already executed in its decision node. Rechecking
@@ -15645,8 +15467,7 @@ pub const IrBuilder = struct {
             },
             .check_list => |cl| {
                 const scrutinee_local = try self.resolveScrutinee(cl.scrutinee, scrutinee_map);
-                const elem_type = self.listElementTypeForLocal(scrutinee_local) orelse
-                    return error.ListElementTypeUnavailable;
+                const elem_type = try self.elementTypeToRead(scrutinee_local, false);
                 // Emit: __local_N = scrutinee.len == expected_length
                 const len_check_local = self.next_local;
                 self.next_local += 1;
@@ -15660,11 +15481,7 @@ pub const IrBuilder = struct {
                 while (i < cl.expected_length) : (i += 1) {
                     const elem_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{ .dest = elem_local, .list = scrutinee_local, .index = i, .element_type = elem_type },
-                    });
-                    try self.known_local_types.put(elem_local, elem_type);
-                    try self.recordListChildHirType(scrutinee_local, elem_local, .element);
+                    try self.takeOutListElement(elem_local, scrutinee_local, i, false);
                     // audit ir-3--06: use the pattern compiler's authoritative
                     // per-element scrutinee IDs (the case path already does this
                     // at the sibling check_list arm). The old
@@ -15685,9 +15502,7 @@ pub const IrBuilder = struct {
             },
             .check_list_cons => |clc| {
                 const scrutinee_local = try self.resolveScrutinee(clc.scrutinee, scrutinee_map);
-                const elem_type = self.listElementTypeForLocal(scrutinee_local) orelse
-                    return error.ListElementTypeUnavailable;
-                const scrutinee_list_type = self.known_local_types.get(scrutinee_local) orelse .any;
+                const elem_type = try self.elementTypeToRead(scrutinee_local, false);
                 const len_check_local = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
@@ -15705,20 +15520,12 @@ pub const IrBuilder = struct {
                 while (i < clc.head_count) : (i += 1) {
                     const head_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{ .dest = head_local, .list = scrutinee_local, .index = i, .element_type = elem_type },
-                    });
-                    try self.known_local_types.put(head_local, elem_type);
-                    try self.recordListChildHirType(scrutinee_local, head_local, .element);
+                    try self.takeOutListElement(head_local, scrutinee_local, i, false);
                     try scrutinee_map.put(clc.head_scrutinee_ids[i], head_local);
                 }
                 const tail_local = self.next_local;
                 self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .list_tail = .{ .dest = tail_local, .list = scrutinee_local, .element_type = elem_type, .start_index = clc.head_count },
-                });
-                try self.known_local_types.put(tail_local, scrutinee_list_type);
-                try self.recordListChildHirType(scrutinee_local, tail_local, .list);
+                try self.takeOutListTail(tail_local, scrutinee_local, clc.head_count, false);
                 try scrutinee_map.put(clc.tail_scrutinee_id, tail_local);
 
                 try self.lowerDecisionTreeForDispatch(clc.success, clauses, scrutinee_map);
@@ -15822,36 +15629,7 @@ pub const IrBuilder = struct {
                 for (es.fields) |fe| {
                     const field_local = self.next_local;
                     self.next_local += 1;
-                    const field_name = self.interner.get(fe.field_name);
-                    const field_info = if (struct_type) |sname|
-                        try self.fieldZigTypeAndStorage(sname, field_name)
-                    else
-                        null;
-                    // See parallel comment in lowerDecisionTreeForCase's
-                    // extract_struct arm: this plumbing is what closes
-                    // the binarytrees-class leak by exposing the field-
-                    // extracted local's HIR type to
-                    // `emitArcRetainOnAggregateExtract`, which then
-                    // emits an explicit `.retain` IR that
-                    // `arc_drop_insertion` balances with a matching
-                    // scope-exit `.release`.
-                    if (struct_type) |sname| {
-                        if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                            try self.local_hir_types.put(field_local, field_hir_type);
-                        }
-                    }
-                    try self.current_instrs.append(self.allocator, .{
-                        .field_get = .{
-                            .dest = field_local,
-                            .object = scrutinee_local,
-                            .field = field_name,
-                            .struct_type = struct_type,
-                        },
-                    });
-                    try self.emitArcRetainOnAggregateExtract(field_local);
-                    if (field_info) |i| {
-                        try self.known_local_types.put(field_local, i.type_expr);
-                    }
+                    try self.takeOutStructField(field_local, scrutinee_local, struct_type, self.interner.get(fe.field_name));
                     try scrutinee_map.put(fe.scrutinee_id, field_local);
                 }
                 try self.lowerDecisionTreeForDispatch(es.success, clauses, scrutinee_map);
@@ -16081,30 +15859,7 @@ pub const IrBuilder = struct {
                     last_local = try self.lowerExpr(expr);
                 },
                 .local_set => |ls| {
-                    // The expected-type context for a let-binding's RHS is the
-                    // binding's *own* declared value type — never the enclosing
-                    // function's return type. When a function body is lowered
-                    // via `lowerBlockExpecting`, `current_expected_type` holds
-                    // that return type for the whole block scope so a tail
-                    // literal narrows to it (see the `.expr` arm below). A
-                    // non-tail `name = <int literal>` must NOT inherit that:
-                    // a bare integer literal with no genuine type-expectation
-                    // site defaults to `i64` per the language spec. Mirror the
-                    // call-argument loop and scope `current_expected_type` to
-                    // the binding's value type (the type-checker concretized
-                    // any annotation or inferred type onto `ls.value.type_id`),
-                    // or clear it to `null` when that type is not a usable
-                    // concrete context — so the literal falls back to `i64`
-                    // rather than the leaked return type.
-                    const val = blk: {
-                        const saved_expected_type = self.current_expected_type;
-                        self.current_expected_type = if (try self.usableContextType(ls.value.type_id)) |usable_type_id|
-                            usable_type_id
-                        else
-                            null;
-                        defer self.current_expected_type = saved_expected_type;
-                        break :blk try self.lowerExpr(ls.value);
-                    };
+                    const val = try self.lowerNamedValue(ls);
                     // Skip redundant self-assignment (e.g., struct init already in the right local)
                     if (val != ls.index) {
                         try self.current_instrs.append(self.allocator, .{
@@ -16137,6 +15892,46 @@ pub const IrBuilder = struct {
         }
 
         return last_local;
+    }
+
+    /// Lowers `expr`, which becomes a part of another value, where it has the type
+    /// `part_type`. What is expected of the whole says nothing about a part. A
+    /// place that takes any value of some kind says nothing about it either.
+    fn lowerPart(self: *IrBuilder, expr: *const hir_mod.Expr, part_type: ?types_mod.TypeId) anyerror!LocalId {
+        const saved_expected_type = self.current_expected_type;
+        defer self.current_expected_type = saved_expected_type;
+        self.current_expected_type = null;
+        if (part_type) |type_id| {
+            switch (try typeIdToZigTypeWithStore(type_id, self.type_store)) {
+                .term, .protocol_box => {},
+                else => self.current_expected_type = try self.usableContextType(type_id),
+            }
+        }
+        return self.lowerExpr(expr);
+    }
+
+    /// Lowers the value that `local_set` gives a name to.
+    ///
+    /// The expected-type context for a let-binding's RHS is the
+    /// binding's *own* declared value type — never the enclosing
+    /// function's return type. When a function body is lowered
+    /// via `lowerBlockExpecting`, `current_expected_type` holds
+    /// that return type for the whole block scope so a tail
+    /// literal narrows to it (see `lowerBlock`). A
+    /// non-tail `name = <int literal>` must NOT inherit that:
+    /// a bare integer literal with no genuine type-expectation
+    /// site defaults to `i64` per the language spec. Mirror the
+    /// call-argument loop and scope `current_expected_type` to
+    /// the binding's value type (the type-checker concretized
+    /// any annotation or inferred type onto `local_set.value.type_id`),
+    /// or clear it to `null` when that type is not a usable
+    /// concrete context — so the literal falls back to `i64`
+    /// rather than the leaked return type.
+    fn lowerNamedValue(self: *IrBuilder, local_set: hir_mod.LocalSet) anyerror!LocalId {
+        const saved_expected_type = self.current_expected_type;
+        defer self.current_expected_type = saved_expected_type;
+        self.current_expected_type = try self.usableContextType(local_set.value.type_id);
+        return self.lowerExpr(local_set.value);
     }
 
     fn lowerBlockExpecting(
@@ -16199,48 +15994,143 @@ pub const IrBuilder = struct {
         return result;
     }
 
-    /// Phase H.1: kind of HIR-type relationship between a list local
-    /// and a child binding produced by pattern destructuring or
-    /// decision-tree extraction. Used by `recordListChildHirType` to
-    /// pick the correct extraction (`.element` -> the list's element
-    /// type; `.list` -> the same list type as the source).
-    const ListChildKind = enum { element, list };
+    /// What a part of a list is: one of its elements, or a list like it.
+    const ListPartKind = enum { element, list };
 
-    /// Look up the HIR type recorded for `list_local` and propagate
-    /// the appropriate child type onto `child_local`. For `.element`,
-    /// the child receives the list's element TypeId; for `.list`, the
-    /// child receives the same list TypeId (e.g. tail bindings whose
-    /// type matches the source list).
-    ///
-    /// Phase H.1: this is the load-bearing fix that lets list-child
-    /// bindings (head extraction, tail extraction) participate in the
-    /// same ARC-managed classification as their source. Without it,
-    /// the binding's `local_hir_types` entry stays unset (or stale
-    /// from a prior reuse of the local id), and any downstream
-    /// `share_value`/`release` chain whose source flows from this
-    /// binding fires on a local whose ownership class is `.trivial`
-    /// — tripping the verifier's V2 invariant the moment `.list`
-    /// joins the ARC-managed type set.
-    ///
-    /// Silent no-op when the source's HIR type is unknown or not a
-    /// list — the conservative fallback preserves existing behavior
-    /// for non-list scrutinees and makes the helper safe to call from
-    /// every list-extraction site.
-    fn recordListChildHirType(
+    // What a pattern, in a head, an arm or an assignment, and an expression take
+    // out of a value goes through one function for each kind of part. It gives
+    // the part the type that the whole has for it, and makes it an owner. Without
+    // that type the part would not be counted.
+
+    /// Takes the element `index` out of `list_local`. The runtime gives it a
+    /// reference of its own.
+    fn takeOutListElement(self: *IrBuilder, element_local: LocalId, list_local: LocalId, index: u32, via_helper: bool) !void {
+        try self.current_instrs.append(self.allocator, .{
+            .list_get = .{
+                .dest = element_local,
+                .list = list_local,
+                .index = index,
+                .element_type = try self.elementTypeToRead(list_local, via_helper),
+                .via_helper = via_helper,
+            },
+        });
+        try self.recordListPartType(list_local, element_local, .element);
+    }
+
+    /// Takes what is behind the first `start_index` elements out of
+    /// `list_local`: a list of its own.
+    fn takeOutListTail(self: *IrBuilder, tail_local: LocalId, list_local: LocalId, start_index: u32, via_helper: bool) !void {
+        try self.current_instrs.append(self.allocator, .{
+            .list_tail = .{
+                .dest = tail_local,
+                .list = list_local,
+                .element_type = try self.elementTypeToRead(list_local, via_helper),
+                .start_index = start_index,
+                .via_helper = via_helper,
+            },
+        });
+        try self.recordListPartType(list_local, tail_local, .list);
+    }
+
+    /// The type to read the elements of `list_local` with. Only the runtime's
+    /// helpers can do without one.
+    fn elementTypeToRead(self: *const IrBuilder, list_local: LocalId, via_helper: bool) !ZigType {
+        return self.listElementTypeForLocal(list_local) orelse
+            if (via_helper) .any else error.ListElementTypeUnavailable;
+    }
+
+    /// Gives an element or the rest of `list_local` the type that the list has
+    /// for it.
+    fn recordListPartType(
         self: *IrBuilder,
         list_local: LocalId,
-        child_local: LocalId,
-        kind: ListChildKind,
+        part_local: LocalId,
+        kind: ListPartKind,
     ) !void {
-        const list_hir = self.local_hir_types.get(list_local) orelse return;
-        const store = self.type_store orelse return;
-        if (list_hir >= store.types.items.len) return;
-        const list_type = store.getType(list_hir);
-        if (list_type != .list) return;
-        switch (kind) {
-            .element => try self.local_hir_types.put(child_local, list_type.list.element),
-            .list => try self.local_hir_types.put(child_local, list_hir),
+        const list_zig_type = self.known_local_types.get(list_local) orelse ZigType.any;
+        try self.known_local_types.put(part_local, switch (kind) {
+            .element => if (list_zig_type == .list) list_zig_type.list.* else .any,
+            .list => list_zig_type,
+        });
+        const list_type = self.local_hir_types.get(list_local) orelse return;
+        const element_type = self.partType(list_type, .element) orelse return;
+        try self.local_hir_types.put(part_local, switch (kind) {
+            .element => element_type,
+            .list => list_type,
+        });
+    }
+
+    /// The types of the keys and values of a map.
+    const MapTypes = struct {
+        key: ZigType,
+        value: ZigType,
+        value_type_id: ?hir_mod.TypeId,
+    };
+
+    /// A map without a known type has atoms for its keys and numbers for its
+    /// values.
+    fn mapTypes(self: *const IrBuilder, zig_type: ZigType, type_id: ?hir_mod.TypeId) MapTypes {
+        return .{
+            .key = if (zig_type == .map) zig_type.map.key.* else .atom,
+            .value = if (zig_type == .map) zig_type.map.value.* else .i64,
+            .value_type_id = self.partType(type_id, .value),
+        };
+    }
+
+    fn mapTypesOfLocal(self: *const IrBuilder, map_local: LocalId) MapTypes {
+        return self.mapTypes(self.known_local_types.get(map_local) orelse .any, self.local_hir_types.get(map_local));
+    }
+
+    /// Takes the value of the key `key_local` out of `map_local`. The runtime
+    /// gives it a reference of its own.
+    ///
+    /// The runtime wants a value for a key that is not there. A pattern has
+    /// found the key by then, so that value is only there for its type.
+    fn takeOutMapValue(self: *IrBuilder, value_local: LocalId, map_local: LocalId, key_local: LocalId, types: MapTypes) !void {
+        const default_local = try self.emitDefaultValueForType(types.value);
+        try self.current_instrs.append(self.allocator, .{
+            .map_get = .{
+                .dest = value_local,
+                .map = map_local,
+                .key = key_local,
+                .default = default_local,
+                .key_type = types.key,
+                .value_type = types.value,
+            },
+        });
+        try self.known_local_types.put(value_local, types.value);
+        if (types.value_type_id) |type_id| try self.local_hir_types.put(value_local, type_id);
+    }
+
+    /// Takes the field `field_name` out of `struct_local`, which holds a
+    /// `struct_name` if that is known, and makes `field_local` an owner of it.
+    ///
+    /// The type is the one that the declaration of the struct gives the field.
+    /// The type checker may have left it open.
+    fn takeOutStructField(
+        self: *IrBuilder,
+        field_local: LocalId,
+        struct_local: LocalId,
+        struct_name: ?[]const u8,
+        field_name: []const u8,
+    ) !void {
+        if (struct_name) |name| {
+            if (self.lookupStructFieldHirTypeByName(name, field_name)) |field_type| {
+                try self.local_hir_types.put(field_local, field_type);
+            }
+            if (try self.fieldZigTypeAndStorage(name, field_name)) |info| {
+                try self.known_local_types.put(field_local, info.type_expr);
+            }
         }
+        try self.current_instrs.append(self.allocator, .{
+            .field_get = .{
+                .dest = field_local,
+                .object = struct_local,
+                .field = field_name,
+                .struct_type = struct_name,
+            },
+        });
+        try self.emitArcRetainOnAggregateExtract(field_local);
     }
 
     /// Makes `part`, which has just been taken out of a tuple, a union or a
@@ -16303,18 +16193,17 @@ pub const IrBuilder = struct {
         maybe_tuple_hir: ?hir_mod.TypeId,
         element_index: u32,
     ) !void {
-        const tuple_hir = maybe_tuple_hir orelse return;
-        const ts = self.type_store orelse return;
-        const tuple_type = ts.getType(tuple_hir);
-        if (tuple_type != .tuple) return self.emitArcRetainOnAggregateExtract(elem_local);
-        if (element_index >= tuple_type.tuple.elements.len) return;
-        try self.ownPart(elem_local, tuple_type.tuple.elements[element_index]);
+        if (maybe_tuple_hir == null) return;
+        if (self.partType(maybe_tuple_hir, .{ .component = element_index })) |element_type| {
+            return self.ownPart(elem_local, element_type);
+        }
+        try self.emitArcRetainOnAggregateExtract(elem_local);
     }
 
     /// `ownPart` for the payload of the variant `variant_name` of a union.
     fn ownUnionPayload(self: *IrBuilder, payload_local: LocalId, union_local: LocalId, variant_name: ast.StringId) !void {
-        const payload_type_id = self.unionVariantPayloadHirType(union_local, variant_name) orelse return;
-        try self.ownPart(payload_local, payload_type_id);
+        const payload_type = self.partType(self.local_hir_types.get(union_local), .{ .payload = variant_name }) orelse return;
+        try self.ownPart(payload_local, payload_type);
     }
 
     fn isArcManagedType(self: *const IrBuilder, type_id: hir_mod.TypeId) bool {
@@ -20671,8 +20560,8 @@ pub const IrBuilder = struct {
                 defer locals.deinit(self.allocator);
                 var elem_zig_types: std.ArrayList(ZigType) = .empty;
                 defer elem_zig_types.deinit(self.allocator);
-                for (elems) |elem| {
-                    const raw_local = try self.lowerExpr(elem);
+                for (elems, 0..) |elem, index| {
+                    const raw_local = try self.lowerPart(elem, self.partType(tracked_hir_type, .{ .component = index }));
                     // A bare `comptime_int`/`comptime_float` literal field would
                     // make this tuple comptime-only, tripping Zig's
                     // "comptime-only type depends on runtime control flow" once
@@ -20731,7 +20620,7 @@ pub const IrBuilder = struct {
                 var locals: std.ArrayList(LocalId) = .empty;
                 defer locals.deinit(self.allocator);
                 for (elems) |elem| {
-                    try locals.append(self.allocator, try self.lowerExpr(elem));
+                    try locals.append(self.allocator, try self.lowerPart(elem, self.partType(tracked_hir_type, .element)));
                 }
                 var elements_owner: ?[]LocalId = try locals.toOwnedSlice(self.allocator);
                 locals = .empty;
@@ -20773,8 +20662,8 @@ pub const IrBuilder = struct {
                 elements_owner = null;
             },
             .list_cons => |lc| {
-                var head = try self.lowerExpr(lc.head);
-                const tail = try self.lowerExpr(lc.tail);
+                var head = try self.lowerPart(lc.head, self.partType(tracked_hir_type, .element));
+                const tail = try self.lowerPart(lc.tail, tracked_hir_type);
                 const fallback_elem_type = self.listElementTypeFromTailLocal(tail) orelse
                     self.listElementTypeFromLocal(head);
                 const elem_type = try self.chooseListElementType(expr.type_id, fallback_elem_type orelse .any);
@@ -20835,13 +20724,14 @@ pub const IrBuilder = struct {
             .block => |blk| {
                 // Lower each statement in the block; result is the last expression value.
                 var last_local: ?LocalId = null;
-                for (blk.stmts) |stmt| {
+                for (blk.stmts, 0..) |stmt, stmt_index| {
                     switch (stmt) {
+                        // Only the last value is the block's.
                         .expr => |e| {
-                            last_local = try self.lowerExpr(e);
+                            last_local = if (stmt_index + 1 == blk.stmts.len) try self.lowerExpr(e) else try self.lowerPart(e, null);
                         },
                         .local_set => |ls| {
-                            const val = try self.lowerExpr(ls.value);
+                            const val = try self.lowerNamedValue(ls);
                             try self.current_instrs.append(self.allocator, .{
                                 .local_set = .{ .dest = ls.index, .value = val },
                             });
@@ -20880,8 +20770,8 @@ pub const IrBuilder = struct {
                 var ir_fields: std.ArrayList(StructFieldInit) = .empty;
                 defer ir_fields.deinit(self.allocator);
                 for (si.fields) |field| {
-                    var val = try self.lowerExpr(field.value);
                     const field_name_str = self.interner.get(field.name);
+                    var val = try self.lowerPart(field.value, self.lookupStructFieldHirTypeByName(struct_type_name, field_name_str));
                     if (try self.fieldZigTypeAndStorage(struct_type_name, field_name_str)) |field_info| {
                         // FCC unified model: a struct field (incl. a
                         // closure-env capture field) is an OWNING aggregate
@@ -20994,7 +20884,7 @@ pub const IrBuilder = struct {
                 return pipe_val;
             },
             .union_init => |ui| {
-                var value_local = try self.lowerExpr(ui.value);
+                var value_local = try self.lowerPart(ui.value, self.partType(ui.union_type_id, .{ .payload = ui.variant_name }));
                 const type_name = self.resolveTypeName(ui.union_type_id);
                 const variant_name_str = self.interner.get(ui.variant_name);
                 // Phase 1.2.5.c: when the variant's payload is typed
@@ -21114,60 +21004,7 @@ pub const IrBuilder = struct {
                     }
                 }
                 const obj = try self.lowerExpr(fg.object);
-                const field_name = self.interner.get(fg.field);
-                const struct_type = self.structTypeForFieldReceiver(obj);
-                // If the HIR type checker did not resolve the field
-                // access to a concrete TypeId (it stays `UNKNOWN`),
-                // fall back to the field's declared type from the
-                // struct definition. Without this, a `t.left` access
-                // on a `Tree { left :: Tree | nil }` value records
-                // `local_hir_types[dest] = UNKNOWN`, and
-                // `emitArcRetainOnAggregateExtract` short-circuits
-                // because `isArcManagedTypeId(UNKNOWN)` is false. The
-                // resulting missed retain is the binarytrees-class
-                // leak: ~610M tree nodes never freed because their
-                // field-extracted child locals never reached
-                // `arc_managed_locals`.
-                if (struct_type) |sname| {
-                    if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                        try self.local_hir_types.put(dest, field_hir_type);
-                    }
-                }
-                try self.current_instrs.append(self.allocator, .{
-                    .field_get = .{
-                        .dest = dest,
-                        .object = obj,
-                        .field = field_name,
-                        .struct_type = struct_type,
-                    },
-                });
-                // Retain the extracted ARC value at the IR level. A plain
-                // (non-ARC) struct's `field_get` lowers to `field_val`, which
-                // never bumps the cell's refcount. Mirrors the tuple
-                // `index_get` retain — multiple field reads from distinct
-                // parents that share the underlying ARC pointer would
-                // otherwise share a single +1 and double-free at scope exit.
-                //
-                // ARC-managed parent aggregates (Map, List) extract via
-                // dedicated opcodes (`map_get`, `list_head`, …) whose runtime
-                // helpers retain children internally, so they never reach
-                // this `.field_get` site.
-                //
-                // Indirect-storage recursive struct fields (`?Tree.left` in
-                // a `Tree { left :: Tree | nil, … }` shape) ARE handled here:
-                // `isArcManagedTypeId` returns true for boxed-recursive
-                // struct types via `structTypeUsesRecursiveBoxing`, so the
-                // helper emits `.retain` IR. The matching scope-exit
-                // `.release` is emitted by `arc_drop_insertion`. The ZIR
-                // `.field_get` lowering performs only the storage-shape
-                // auto-deref (`?*const T → ?T`); no ZIR-level retain
-                // emission. (Phase 1 Class A.)
-                try self.emitArcRetainOnAggregateExtract(dest);
-                if (struct_type) |sname| {
-                    if (try self.fieldZigTypeAndStorage(sname, field_name)) |info| {
-                        try self.known_local_types.put(dest, info.type_expr);
-                    }
-                }
+                try self.takeOutStructField(dest, obj, self.structTypeForFieldReceiver(obj), self.interner.get(fg.field));
             },
             .tuple_index_get => |tig| {
                 const obj = try self.lowerReadOnlyExpr(tig.object);
@@ -21177,57 +21014,23 @@ pub const IrBuilder = struct {
             },
             .list_index_get => |lig| {
                 const list_local = try self.lowerExpr(lig.list);
-                const elem_type = self.listElementTypeForLocal(list_local) orelse
-                    return error.ListElementTypeUnavailable;
-                try self.current_instrs.append(self.allocator, .{
-                    .list_get = .{ .dest = dest, .list = list_local, .index = lig.index, .element_type = elem_type },
-                });
-                try self.known_local_types.put(dest, elem_type);
+                try self.takeOutListElement(dest, list_local, lig.index, false);
             },
             .list_head_get => |lhg| {
                 const list_local = try self.lowerExpr(lhg.list);
-                const elem_type = self.listElementTypeForLocal(list_local) orelse
-                    return error.ListElementTypeUnavailable;
                 try self.current_instrs.append(self.allocator, .{
-                    .list_head = .{ .dest = dest, .list = list_local, .element_type = elem_type },
+                    .list_head = .{ .dest = dest, .list = list_local, .element_type = try self.elementTypeToRead(list_local, false) },
                 });
-                try self.known_local_types.put(dest, elem_type);
+                try self.recordListPartType(list_local, dest, .element);
             },
             .list_tail_get => |ltg| {
                 const list_local = try self.lowerExpr(ltg.list);
-                const elem_type = self.listElementTypeForLocal(list_local) orelse
-                    return error.ListElementTypeUnavailable;
-                try self.current_instrs.append(self.allocator, .{
-                    .list_tail = .{ .dest = dest, .list = list_local, .element_type = elem_type, .start_index = ltg.start_index },
-                });
-                if (self.known_local_types.get(list_local)) |list_type| {
-                    try self.known_local_types.put(dest, list_type);
-                }
+                try self.takeOutListTail(dest, list_local, ltg.start_index, false);
             },
             .map_value_get => |mvg| {
                 const map_local = try self.lowerExpr(mvg.map);
                 const key_local = try self.lowerExpr(mvg.key);
-                // Pull the map's K/V from the lowered map's known
-                // type so ZIR resolves the right `Map(K, V)` cell.
-                // Default to atom→i64 for legacy callers.
-                const map_zig_type = self.known_local_types.get(map_local) orelse ZigType.any;
-                const key_type: ZigType = if (map_zig_type == .map) map_zig_type.map.key.* else .atom;
-                const value_type: ZigType = if (map_zig_type == .map) map_zig_type.map.value.* else .i64;
-                // Use a synthesized default matching the value type.
-                // Destructure assumes the key exists, so the runtime
-                // never observes this — it just has to typecheck.
-                const default_local = try self.emitDefaultValueForType(value_type);
-                try self.current_instrs.append(self.allocator, .{
-                    .map_get = .{
-                        .dest = dest,
-                        .map = map_local,
-                        .key = key_local,
-                        .default = default_local,
-                        .key_type = key_type,
-                        .value_type = value_type,
-                    },
-                });
-                try self.known_local_types.put(dest, value_type);
+                try self.takeOutMapValue(dest, map_local, key_local, self.mapTypesOfLocal(map_local));
             },
             .map_init => |entries| {
                 var ir_entries: std.ArrayList(MapEntry) = .empty;
@@ -21255,8 +21058,8 @@ pub const IrBuilder = struct {
                     }
                 }
                 for (entries) |entry| {
-                    const key = try self.lowerExpr(entry.key);
-                    var value = try self.lowerExpr(entry.value);
+                    const key = try self.lowerPart(entry.key, self.partType(tracked_hir_type, .key));
+                    var value = try self.lowerPart(entry.value, self.partType(tracked_hir_type, .value));
                     // FCC unified model: a map is an OWNING aggregate slot for
                     // its values, so a boxed `Callable` value REFERENCED from
                     // an existing binding/param is clone-on-shared into an
