@@ -2547,7 +2547,7 @@ test "CLI script: main/1 uses a local protocol + impl in the same file" {
 
     var r = try runScriptInTmp(allocator, &tmp_dir, "proto.zap",
         \\pub protocol Describable {
-        \\  fn describe(value :: Self) -> String
+        \\  fn describe(value) -> String
         \\}
         \\
         \\pub struct Widget {
