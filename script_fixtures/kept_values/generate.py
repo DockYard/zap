@@ -18,8 +18,7 @@ Not generated, because they are wrong for other reasons:
   value from outside in an arm of a `case` on a list or a union (#550),
 - a tuple that is taken apart twice (#549),
 - a closure that is made in a branch and called after it (#565),
-- a local function that captures something else than a parameter (#475), or that
-  calls the library with values of other types than the function around it (#627),
+- a local function that captures something else than a parameter (#475),
 - a callback that takes a list (#532),
 - a library function that gets a list or map from an `if` or `case` whose type
   nothing declares (#626).
@@ -358,15 +357,20 @@ class Body:
         captured = Expression(variable.name, lambda env: env[variable.name], variable.least)
         if loops:
             first = other if given and rng.random() < 0.3 else captured
-            condition, second = "Parts.above(1, wanted)", f"{name}({'given, ' if given else ''}Parts.before(wanted))"
-            result = first
+            condition, second = "wanted < 1", f"{name}({'given, ' if given else ''}wanted - 1)"
+            result = first.run
+        elif rng.random() < 0.5:
+            size = "Map.size" if kind == "counts" else "List.length"
+            first, condition, second = captured, f"wanted > {limit}", other.text
+            condition = f"{size}({variable.name}) + {condition}"
+            result = lambda env: (captured if len(env[variable.name]) + value > limit else other).run(env)
         else:
-            first, condition, second = captured, f"Parts.above(wanted, {limit})", other.text
-            result = captured if value > limit else other
+            first, condition, second = captured, f"wanted > {limit}", other.text
+            result = (captured if value > limit else other).run
         parameters = f"{f'given :: {SPELLED[kind]}, ' if given else ''}wanted :: i64"
         self.add(f"fn {name}({parameters}) -> {SPELLED[kind]} {{\n  if {condition} {{ {first.text} }} else {{ {second} }}\n}}", lambda env: None)
         call = f"{name}({given.text + ', ' if given else ''}{text})"
-        self.bind(kind, Expression(call, result.run, min(variable.least, other.least)), new_name=True)
+        self.bind(kind, Expression(call, result, min(variable.least, other.least)), new_name=True)
 
     def look_at_the_end(self, others=()):
         """Looks at what was kept and changed, and at `others`."""
@@ -1097,14 +1101,6 @@ pub struct Parts {
 
   pub fn same(values :: [i64]) -> [i64] {
     values
-  }
-
-  pub fn above(number :: i64, limit :: i64) -> Bool {
-    number > limit
-  }
-
-  pub fn before(number :: i64) -> i64 {
-    number - 1
   }
 
   pub fn list_and_list(first :: [i64], second :: [i64]) -> {[i64], [i64]} {
