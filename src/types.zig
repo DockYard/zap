@@ -20069,6 +20069,38 @@ test "a literal takes the type of its place, wherever it stands" {
         try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), at ++ "u8 {\n    " ++ value ++ "\n  }\n" ++ stop));
     }
 
+    // An empty literal says nothing about the way beside it, and hides nothing
+    // there: not in a branch, and not behind a name for its value.
+    const calls = "  fn words() -> %{Atom => String} { %{a: \"a\"} }\n  fn both() -> {[String], %{Atom => String}} { {[\"a\"], %{a: \"a\"}} }\n}\n";
+    inline for (.{
+        .{ "%{Atom => String}", "%{Atom => i64}", "%{}", "words()" },
+        .{ "%{Atom => String} | nil", "%{Atom => i64} | nil", "%{}", "words()" },
+        .{ "{[String], %{Atom => String}}", "{[i64], %{Atom => String}}", "{[], %{}}", "both()" },
+        .{ "{[String], %{Atom => String}}", "{[String], %{Atom => i64}}", "{[], %{}}", "both()" },
+        .{ "[%{Atom => String}]", "[%{Atom => i64}]", "[%{}]", "[words()]" },
+        .{ "{[i64], %{Atom => i64}}", "{[i64], %{Atom => String}}", "{[], %{a: 1}}", "{[2], %{}}" },
+    }) |ways_and_types| {
+        inline for (.{ .{ 2, 3 }, .{ 3, 2 } }) |order| {
+            const one = ways_and_types[order[0]];
+            const other = ways_and_types[order[1]];
+            inline for (.{ "case seed { 0 -> " ++ one ++ "\n_ -> " ++ other ++ " }", "try { " ++ one ++ " } rescue { _ -> " ++ other ++ " }" }) |value| {
+                inline for (.{ "    " ++ value ++ "\n  }\n", "    found = " ++ value ++ "\n    found\n  }\n" }) |body| {
+                    const right = at ++ ways_and_types[0] ++ " {\n" ++ body ++ calls;
+                    errdefer std.debug.print("{s}", .{right});
+                    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), right));
+                    const wrong = at ++ ways_and_types[1] ++ " {\n" ++ body ++ calls;
+                    errdefer std.debug.print("{s}", .{wrong});
+                    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), wrong), "this function returns the wrong type");
+                }
+                const argument = at ++ "i64 {\n    taken(" ++ value ++ ")\n  }\n  fn taken(_value :: " ++ ways_and_types[1] ++ ") -> i64 { 1 }\n" ++ calls;
+                errdefer std.debug.print("{s}", .{argument});
+                try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), argument), "argument 1 expects");
+            }
+        }
+    }
+    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), at ++ "i64 {\n    taken([%{}, words()])\n  }\n  fn taken(_value :: [%{Atom => String}]) -> i64 { 1 }\n" ++ calls));
+    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), at ++ "[%{Atom => i64}] {\n    case seed { 0 -> [%{}, words()]\n_ -> [] }\n  }\n" ++ calls), "this function returns the wrong type");
+
     // What does not fit is refused on every way.
     inline for (.{
         .{ "String", "5" },
