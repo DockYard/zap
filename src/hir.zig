@@ -446,6 +446,12 @@ pub const Expr = struct {
     kind: ExprKind,
     type_id: TypeId,
     span: ast.SourceSpan,
+    /// For a list or a map literal with a part whose type is found only when the
+    /// functions that it calls are made for their arguments: the type of the
+    /// literal if its parts have different types then. `type_id` has the type
+    /// variable of a called function in it as long as that is open
+    /// (`typeFromParts`). `UNKNOWN` for every other expression.
+    mixed_type: TypeId = types_mod.TypeStore.UNKNOWN,
     /// Macro-expansion provenance carried over from the AST node's
     /// `NodeMeta.expansion` (null for source-level nodes — the common
     /// case). Diagnostic-only: lowering uses it solely to attribute a
@@ -892,8 +898,9 @@ pub const LocalSet = struct {
 /// `tracked = List.at(handlers, 0)`, or a `case` with such a call in an arm.
 ///
 /// `context` knows the types of calls and locals: `typeOfPart` tells the type
-/// of an expression in `expr`, and `isResolvedType` whether a type is free of
-/// such variables.
+/// of an expression in `expr`, `isResolvedType` whether a type is free of
+/// such variables, and `callsAreMade` whether the functions that `expr` calls
+/// are made for their arguments, so that nothing more will be known.
 pub fn typeFromParts(
     comptime Error: type,
     store: *types_mod.TypeStore,
@@ -945,9 +952,11 @@ pub fn typeFromParts(
             }
             return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = element_types } }, element_types);
         },
-        .list_init => |elements| for (elements) |element| {
-            const element_type = try context.typeOfPart(element);
-            if (try context.isResolvedType(element_type)) return try store.addType(.{ .list = .{ .element = element_type } });
+        .list_init => |elements| {
+            var element_types: PartTypes = .{ .if_mixed = if (expr.mixed_type == types_mod.TypeStore.UNKNOWN) expr.mixed_type else store.getType(expr.mixed_type).list.element };
+            for (elements) |element| try element_types.add(store, element, context);
+            const element_type = (try element_types.common(store, context)) orelse return null;
+            return try store.addType(.{ .list = .{ .element = element_type } });
         },
         .list_cons => |cons| {
             const element_type = try context.typeOfPart(cons.head);
@@ -955,15 +964,72 @@ pub fn typeFromParts(
             const tail_type = try context.typeOfPart(cons.tail);
             if (try context.isResolvedType(tail_type)) return tail_type;
         },
-        .map_init => |entries| for (entries) |entry| {
-            const key_type = try context.typeOfPart(entry.key);
-            const value_type = try context.typeOfPart(entry.value);
-            if (!try context.isResolvedType(key_type) or !try context.isResolvedType(value_type)) continue;
+        .map_init => |entries| {
+            var key_types: PartTypes = .{};
+            var value_types: PartTypes = .{};
+            if (expr.mixed_type != types_mod.TypeStore.UNKNOWN) {
+                const mixed = store.getType(expr.mixed_type).map;
+                key_types.if_mixed = mixed.key;
+                value_types.if_mixed = mixed.value;
+            }
+            for (entries) |entry| {
+                try key_types.add(store, entry.key, context);
+                try value_types.add(store, entry.value, context);
+            }
+            const key_type = (try key_types.common(store, context)) orelse return null;
+            const value_type = (try value_types.common(store, context)) orelse return null;
             return try store.addType(.{ .map = .{ .key = key_type, .value = value_type } });
         },
         else => {},
     }
     return null;
+}
+
+/// Finds the type that the elements of a list have together, or the keys or the
+/// values of a map.
+const PartTypes = struct {
+    /// Their type if they differ, as `Expr.mixed_type` says it.
+    if_mixed: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
+    found: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
+    differ: bool = false,
+    /// Whether the type of some part will be found only later.
+    is_open: bool = false,
+    budget: HirCollectionTypeBudget = .{},
+
+    /// Adds `part`. One that nothing gives a type, like an empty list, takes that of
+    /// the others.
+    fn add(self: *PartTypes, store: *types_mod.TypeStore, part: *const Expr, context: anytype) !void {
+        const part_type = try context.typeOfPart(part);
+        if (!try context.isResolvedType(part_type)) {
+            if (!context.callsAreMade()) self.is_open = true;
+            return;
+        }
+        if (self.found != types_mod.TypeStore.UNKNOWN and self.found != part_type) self.differ = true;
+        self.found = unifyForCollection(store, self.found, part_type, &self.budget) catch |err| switch (err) {
+            error.OutOfMemory => |out_of_memory| return out_of_memory,
+            error.HirCollectionTypeBudgetExceeded => return error.TypeGraphNodeLimitExceeded,
+        };
+    }
+
+    /// Parts of one type have that type together if it has parts itself, which only
+    /// the type tells apart. A number or a string is as good in a `Term`, and a list
+    /// with a name goes where a list of `Term` is declared.
+    fn common(self: *const PartTypes, store: *const types_mod.TypeStore, context: anytype) !?types_mod.TypeId {
+        if (self.is_open) return null;
+        const has_parts = switch (store.getType(self.found)) {
+            .int, .float, .bool_type, .string_type, .atom_type, .nil_type, .never, .term_type, .unknown, .error_type => false,
+            .tuple, .list, .map, .struct_type, .union_type, .function, .type_var, .applied, .tagged_union, .opaque_type, .protocol_constraint => true,
+        };
+        if ((self.differ or !has_parts) and try context.isResolvedType(self.if_mixed)) return self.if_mixed;
+        return if (self.found == types_mod.TypeStore.UNKNOWN) null else self.found;
+    }
+};
+
+/// Gives `literal` the type that `typeFromParts` or the place where it stands has
+/// told, and each of its parts the one that it has in it.
+pub fn settleLiteral(store: *types_mod.TypeStore, literal: *const Expr, type_id: types_mod.TypeId) HirCollectionTypeError!void {
+    var budget = HirCollectionTypeBudget{};
+    try propagateUnifiedTypeToElement(store, @constCast(literal), type_id, &budget);
 }
 
 /// Finds the type that all ways through a branch have.
@@ -8690,25 +8756,20 @@ pub const HirBuilder = struct {
                 // structural unification of the element expressions. A
                 // heterogeneous closure list `[fn(x){...}, make_adder(5)]`
                 // mixes a synthesized `__closure_N` struct value with a
-                // `Callable` value; `inferListElementType` would collapse
+                // `Callable` value; `inferListType` would collapse
                 // those distinct types to `Term`, producing `List(Term)`
                 // where `List(Callable)` is required. Adopting the expected
                 // `Callable` element keeps the list homogeneous in
                 // `ProtocolBox`; the IR `list_init` boxing wraps each element
                 // (closure struct or Callable) into the existential.
-                const list_type_id = blk: {
-                    if (self.expectedListCallableElementType()) |callable_elem| {
-                        const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-                        break :blk try store_ptr.addType(.{ .list = .{ .element = callable_elem } });
-                    }
-                    break :blk if (built_elems.len > 0)
-                        try self.inferListElementType(built_elems, l.meta.span)
-                    else
-                        types_mod.TypeStore.UNKNOWN;
-                };
+                const list_type: LiteralType = if (self.expectedListCallableElementType()) |callable_elem| blk: {
+                    const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
+                    break :blk .{ .type_id = try store_ptr.addType(.{ .list = .{ .element = callable_elem } }) };
+                } else try self.inferListType(built_elems, l.meta.span);
                 return try self.create(Expr, .{
                     .kind = .{ .list_init = built_elems },
-                    .type_id = list_type_id,
+                    .type_id = list_type.type_id,
+                    .mixed_type = list_type.if_mixed,
                     .span = l.meta.span,
                 });
             },
@@ -8776,46 +8837,30 @@ pub const HirBuilder = struct {
                 // axis to `Term`, so the runtime container instantiates as
                 // `Map(K, Term)` and individual values can be wrapped at
                 // construction sites. Tuple values are unified component-wise.
-                const map_type_id = if (built_entries.len > 0) blk: {
-                    const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-                    var key_type = types_mod.TypeStore.UNKNOWN;
-                    var val_type = types_mod.TypeStore.UNKNOWN;
-                    var collection_budget = HirCollectionTypeBudget{};
-                    for (built_entries) |entry| {
-                        key_type = unifyForCollection(store_ptr, key_type, try self.typeSoFar(entry.key), &collection_budget) catch |err| {
-                            try self.reportCollectionTypeError(err, m.meta.span);
-                            return err;
-                        };
-                        val_type = unifyForCollection(store_ptr, val_type, try self.typeSoFar(entry.value), &collection_budget) catch |err| {
-                            try self.reportCollectionTypeError(err, m.meta.span);
-                            return err;
-                        };
-                    }
-                    // Where no entry has its type yet, the first one stands for all.
-                    if (key_type == types_mod.TypeStore.UNKNOWN) key_type = built_entries[0].key.type_id;
-                    if (val_type == types_mod.TypeStore.UNKNOWN) val_type = built_entries[0].value.type_id;
-                    if (key_type != types_mod.TypeStore.UNKNOWN and val_type != types_mod.TypeStore.UNKNOWN) {
-                        for (built_entries) |entry| {
-                            if (try self.typeSoFar(entry.key) != types_mod.TypeStore.UNKNOWN) {
-                                propagateUnifiedTypeToElement(store_ptr, @constCast(entry.key), key_type, &collection_budget) catch |err| {
-                                    try self.reportCollectionTypeError(err, m.meta.span);
-                                    return err;
-                                };
-                            }
-                            if (try self.typeSoFar(entry.value) != types_mod.TypeStore.UNKNOWN) {
-                                propagateUnifiedTypeToElement(store_ptr, @constCast(entry.value), val_type, &collection_budget) catch |err| {
-                                    try self.reportCollectionTypeError(err, m.meta.span);
-                                    return err;
-                                };
-                            }
-                        }
-                        break :blk try store_ptr.addType(.{ .map = .{ .key = key_type, .value = val_type } });
-                    }
-                    break :blk types_mod.TypeStore.UNKNOWN;
-                } else types_mod.TypeStore.UNKNOWN;
+                const keys = try self.allocator.alloc(*const Expr, built_entries.len);
+                const values = try self.allocator.alloc(*const Expr, built_entries.len);
+                for (built_entries, keys, values) |entry, *key, *value| {
+                    key.* = entry.key;
+                    value.* = entry.value;
+                }
+                const key_type = try self.typeOfParts(keys, m.meta.span);
+                const value_type = try self.typeOfParts(values, m.meta.span);
+                const has_type = key_type.type_id != types_mod.TypeStore.UNKNOWN and value_type.type_id != types_mod.TypeStore.UNKNOWN;
+                const may_be_mixed = key_type.if_mixed != types_mod.TypeStore.UNKNOWN or value_type.if_mixed != types_mod.TypeStore.UNKNOWN;
+                const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
                 return try self.create(Expr, .{
                     .kind = .{ .map_init = built_entries },
-                    .type_id = map_type_id,
+                    .type_id = if (has_type)
+                        try store_ptr.addType(.{ .map = .{ .key = key_type.type_id, .value = value_type.type_id } })
+                    else
+                        types_mod.TypeStore.UNKNOWN,
+                    .mixed_type = if (has_type and may_be_mixed)
+                        try store_ptr.addType(.{ .map = .{
+                            .key = if (key_type.if_mixed != types_mod.TypeStore.UNKNOWN) key_type.if_mixed else key_type.type_id,
+                            .value = if (value_type.if_mixed != types_mod.TypeStore.UNKNOWN) value_type.if_mixed else value_type.type_id,
+                        } })
+                    else
+                        types_mod.TypeStore.UNKNOWN,
                     .span = m.meta.span,
                 });
             },
@@ -11992,7 +12037,7 @@ pub const HirBuilder = struct {
     /// example. Mutates the block's HIR in place via @constCast; the
     /// HIR allocator owns these expressions and they're not shared
     /// across structs.
-    /// Compute the element TypeId for a list literal whose entries are
+    /// Compute the TypeId of a list literal whose entries are
     /// already lowered to HIR. Performs structural unification so that
     /// disagreeing scalar elements promote to `TERM`, and disagreeing
     /// tuple components promote position-wise to `TERM`.
@@ -12002,14 +12047,11 @@ pub const HirBuilder = struct {
     ///   `[1, "x"]`               → `[Term]`
     ///   `[{:a, 1}, {:b, "s"}]`   → `[{Atom, Term}]` (component-wise)
     ///   `[{:a, 1}, {:b, "s", 7}]`→ `[Term]` (different arity → fall back)
-    fn inferListElementType(
+    fn inferListType(
         self: *HirBuilder,
         built_elems: []const *const Expr,
         diagnostic_span: ast.SourceSpan,
-    ) anyerror!types_mod.TypeId {
-        if (built_elems.len == 0) return types_mod.TypeStore.UNKNOWN;
-        const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-
+    ) anyerror!LiteralType {
         // A closure value's type is its boxed `Callable` existential, so a
         // bare inline list of closure literals (`[fn(x){x+1}, fn(x){x+2}]`,
         // no annotated expected element type) must unify to `Callable`, not
@@ -12024,57 +12066,65 @@ pub const HirBuilder = struct {
             }
         }
 
-        // First pass: pick a starting concrete type.
-        var element_type: types_mod.TypeId = types_mod.TypeStore.UNKNOWN;
-        for (built_elems) |elem| {
-            element_type = try self.typeSoFar(elem);
-            if (element_type != types_mod.TypeStore.UNKNOWN) break;
-        }
-
-        // When no element has its type yet, the first one that will get one
-        // stands for all. It is a list in any case.
-        if (element_type == types_mod.TypeStore.UNKNOWN) {
-            for (built_elems) |elem| {
-                if (elem.type_id == types_mod.TypeStore.UNKNOWN) continue;
-                return try store_ptr.addType(.{ .list = .{ .element = elem.type_id } });
-            }
-        }
-
+        const elements = try self.typeOfParts(built_elems, diagnostic_span);
         // Fallback: detect string-literal lists when nothing carries type info.
-        if (element_type == types_mod.TypeStore.UNKNOWN) {
-            for (built_elems) |elem| {
-                if (elem.kind == .string_lit) {
-                    element_type = types_mod.TypeStore.STRING;
-                    break;
-                }
+        const element_type = if (elements.type_id != types_mod.TypeStore.UNKNOWN) elements.type_id else for (built_elems) |elem| {
+            if (elem.kind == .string_lit) break types_mod.TypeStore.STRING;
+        } else return .{ .type_id = types_mod.TypeStore.UNKNOWN };
+
+        const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
+        return .{
+            .type_id = try store_ptr.addType(.{ .list = .{ .element = element_type } }),
+            .if_mixed = if (elements.if_mixed == types_mod.TypeStore.UNKNOWN)
+                elements.if_mixed
+            else
+                try store_ptr.addType(.{ .list = .{ .element = elements.if_mixed } }),
+        };
+    }
+
+    const LiteralType = struct {
+        type_id: types_mod.TypeId,
+        /// `Expr.mixed_type`.
+        if_mixed: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
+    };
+
+    /// The type that `parts`, the elements of a list or the keys or the values of a
+    /// map, have together, and gives it to them, so that downstream IR sees the type
+    /// that the collection ACTUALLY expects (e.g. a heterogeneous keyword list
+    /// `[name: "x", age: 42]` unifies to `[{Atom, Term}]` — each tuple element_type
+    /// must reflect the promoted `Term` slot so `tuple_init` knows to emit
+    /// `Term.from`).
+    ///
+    /// What a called function returns may have another type than the parts beside it,
+    /// which nobody knows before the function is made for its arguments. The type of
+    /// such a part then stands for all of them, and nothing is given to any
+    /// (`typeFromParts`).
+    fn typeOfParts(self: *HirBuilder, parts: []const *const Expr, diagnostic_span: ast.SourceSpan) HirCollectionTypeError!LiteralType {
+        const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
+        var collection_budget = HirCollectionTypeBudget{};
+        var joined: types_mod.TypeId = types_mod.TypeStore.UNKNOWN;
+        var open_type: ?types_mod.TypeId = null;
+        for (parts) |part| {
+            joined = unifyForCollection(store_ptr, joined, part.type_id, &collection_budget) catch |err| {
+                try self.reportCollectionTypeError(err, diagnostic_span);
+                return err;
+            };
+            if (open_type == null and part.type_id != types_mod.TypeStore.UNKNOWN and try self.typeSoFar(part) == types_mod.TypeStore.UNKNOWN) {
+                open_type = part.type_id;
             }
         }
-
-        if (element_type == types_mod.TypeStore.UNKNOWN) return types_mod.TypeStore.UNKNOWN;
-
-        // Second pass: unify the chosen type with every other element.
-        var collection_budget = HirCollectionTypeBudget{};
-        for (built_elems) |elem| {
-            element_type = unifyForCollection(store_ptr, element_type, try self.typeSoFar(elem), &collection_budget) catch |err| {
+        if (open_type) |type_id| return .{
+            .type_id = type_id,
+            .if_mixed = if (joined == type_id) types_mod.TypeStore.UNKNOWN else joined,
+        };
+        for (parts) |part| {
+            if (part.type_id == types_mod.TypeStore.UNKNOWN) continue;
+            propagateUnifiedTypeToElement(store_ptr, @constCast(part), joined, &collection_budget) catch |err| {
                 try self.reportCollectionTypeError(err, diagnostic_span);
                 return err;
             };
         }
-
-        // Propagate the unified element type back to each child element so
-        // downstream IR sees the type that the list ACTUALLY expects (e.g.
-        // a heterogeneous keyword list `[name: "x", age: 42]` unifies to
-        // `[{Atom, Term}]` — each tuple element_type must reflect the
-        // promoted `Term` slot so `tuple_init` knows to emit `Term.from`).
-        for (built_elems) |elem| {
-            if (try self.typeSoFar(elem) == types_mod.TypeStore.UNKNOWN) continue;
-            propagateUnifiedTypeToElement(store_ptr, @constCast(elem), element_type, &collection_budget) catch |err| {
-                try self.reportCollectionTypeError(err, diagnostic_span);
-                return err;
-            };
-        }
-
-        return try store_ptr.addType(.{ .list = .{ .element = element_type } });
+        return .{ .type_id = joined };
     }
 
     /// The type of `expr` as far as it is known when a function is built. The
@@ -18201,7 +18251,7 @@ test "unifyForCollection returns OutOfMemory instead of Term on tuple allocation
     );
 }
 
-test "inferListElementType records a span-bearing diagnostic when collection unification exceeds budget" {
+test "inferListType records a span-bearing diagnostic when collection unification exceeds budget" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -18229,7 +18279,7 @@ test "inferListElementType records a span-bearing diagnostic when collection uni
 
     try std.testing.expectError(
         error.HirCollectionTypeBudgetExceeded,
-        builder.inferListElementType(&elements, diagnostic_span),
+        builder.inferListType(&elements, diagnostic_span),
     );
     try std.testing.expectEqual(@as(usize, 1), builder.errors.items.len);
     try std.testing.expect(std.mem.indexOf(u8, builder.errors.items[0].message, "HIR collection type") != null);

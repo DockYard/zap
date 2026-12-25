@@ -2192,6 +2192,11 @@ const MonomorphContext = struct {
         return type_id != types_mod.TypeStore.UNKNOWN and try self.typeArgIsMonomorphizationReady(type_id);
     }
 
+    /// The body of a generic function is walked before it is made for any type.
+    pub fn callsAreMade(self: *const MonomorphContext) bool {
+        return !self.current_scan_is_generic;
+    }
+
     fn recordCaseBindingType(
         self: *MonomorphContext,
         bindings: []const hir.CaseBinding,
@@ -3524,6 +3529,12 @@ const MonomorphContext = struct {
         return self.cloneExprBudgeted(expr, &budget, 0);
     }
 
+    /// `type_id` in the clone that is being made.
+    fn cloneTypeId(self: *MonomorphContext, type_id: TypeId) TypeWalkError!TypeId {
+        const substituted = if (self.current_subs) |subs| try subs.applyToType(self.store, type_id) else type_id;
+        return self.applyActiveProtocolParamTypes(substituted);
+    }
+
     fn cloneExprBudgeted(
         self: *MonomorphContext,
         expr: *const hir.Expr,
@@ -3543,14 +3554,12 @@ const MonomorphContext = struct {
                     }
                 }
             }
-            if (self.current_subs) |subs| {
-                break :blk try self.applyActiveProtocolParamTypes(try subs.applyToType(self.store, expr.type_id));
-            }
-            break :blk try self.applyActiveProtocolParamTypes(expr.type_id);
+            break :blk try self.cloneTypeId(expr.type_id);
         };
         result.* = .{
             .kind = try self.cloneExprKindBudgeted(expr.kind, budget, depth),
             .type_id = substituted_type,
+            .mixed_type = try self.cloneTypeId(expr.mixed_type),
             .span = expr.span,
             .expansion = expr.expansion,
         };

@@ -7376,6 +7376,25 @@ pub const IrBuilder = struct {
         return try self.usableContextType(type_id) != null;
     }
 
+    /// All of them are, before anything is lowered.
+    pub fn callsAreMade(_: *const IrBuilder) bool {
+        return true;
+    }
+
+    /// Gives a list or a map literal whose type was still open when its function was
+    /// built the type that it has now: the one that is expected where it stands, or
+    /// else the one that its parts tell. A part that becomes a `Term` in it has to
+    /// know that before it is lowered.
+    fn settleOpenLiteral(self: *IrBuilder, literal: *const hir_mod.Expr, tracked_type: types_mod.TypeId) !void {
+        if (literal.kind != .list_init and literal.kind != .map_init) return;
+        if (try self.isResolvedType(literal.type_id)) return;
+        const store = @constCast(self.type_store orelse return);
+        const expected_type = store.optionalPayload(tracked_type) orelse tracked_type;
+        const is_expected = std.meta.activeTag(store.getType(expected_type)) == std.meta.activeTag(store.getType(literal.type_id));
+        const literal_type = if (is_expected) expected_type else (try self.typeFromParts(literal)) orelse return;
+        if (try self.isResolvedType(literal_type)) try hir_mod.settleLiteral(store, literal, literal_type);
+    }
+
     fn listElementTypeFromTailLocal(self: *const IrBuilder, tail: LocalId) ?ZigType {
         if (self.known_local_types.get(tail)) |tail_type| {
             if (tail_type == .list) {
@@ -19457,6 +19476,7 @@ pub const IrBuilder = struct {
     fn lowerExpr(self: *IrBuilder, expr: *const hir_mod.Expr) anyerror!LocalId {
         if (try self.lowerBoxedClosure(expr)) |box| return box;
         const tracked_hir_type = try self.effectiveTrackedHirType(expr);
+        try self.settleOpenLiteral(expr, tracked_hir_type);
 
         // Case expressions need binding locals reserved before dest allocation
         // to avoid shadowing conflicts in the generated Zig.
