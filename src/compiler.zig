@@ -5307,6 +5307,7 @@ const Pipeline = struct {
         };
         self.routeIrBuilderErrors(&ir_builder) catch return error.OutOfMemory;
         if (self.hasNewErrors()) return self.failWithExisting(error.IrFailed);
+        try ir.passCapturesAsParameters(self.alloc, &program);
         // Phase 4 of the ARC ownership initiative: compute the
         // last-use ownership pass and write back consume modes onto
         // every share_value instruction whose ID is a consume site.
@@ -5323,7 +5324,7 @@ const Pipeline = struct {
         // a prerequisite for emitting `move_value` at non-tail call
         // sites in `arc_ownership` (Step 2) and is enforced by V7 in
         // `arc_verifier` (Step 4).
-        zap.arc_param_convention.inferConventions(self.alloc, &program, &ownership, type_store, self.options.declared_caps, true) catch |err| switch (err) {
+        zap.arc_param_convention.inferConventions(self.alloc, &program, &ownership, type_store, self.options.declared_caps) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.failWith("Error during ARC parameter convention inference", error.IrFailed),
         };
@@ -5359,13 +5360,9 @@ const Pipeline = struct {
         // elision automatically at ZIR
         // emission time.
         //
-        // This whole-program path retains drop-insertion in place
-        // because it processes the entire program in one pass — there
-        // is no later "merged" stage where the inference must re-run.
-        // The per-struct path (`runIrLoweringWithTryIdSeed`) defers
-        // drop-insertion to `compileStructByStruct`'s Phase 5b so the
-        // post-merge uniqueness inference sees a clean `last_use_map` (see
-        // the note in `runIrLoweringWithTryIdSeed`).
+        // This path processes the entire program in one pass. Where the
+        // structs are lowered one by one (`runIrLoweringWithTryIdSeed`),
+        // all of this runs on the merged program (`finishMergedIr`).
         runArcDropInsertion(self.alloc, &program, &ownership, type_store, self.options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.failWith("Error during ARC drop insertion", error.IrFailed),
@@ -5388,7 +5385,7 @@ const Pipeline = struct {
         known_name_program: ?*const zap.hir.Program,
         requested_try_variants: ?*const std.StringHashMap(void),
         program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
-    ) CompileError!IrLoweringResult {
+    ) CompileError!ir.Program {
         self.progress("IR");
         var ir_builder = zap.ir.IrBuilder.init(self.alloc, self.ctx.interner);
         ir_builder.type_store = type_store;
@@ -5399,7 +5396,7 @@ const Pipeline = struct {
         ir_builder.program_union_dispatches = program_union_dispatches;
         ir_builder.boxed_impl_specs = self.boxed_impl_specs;
         defer ir_builder.deinit();
-        var program = ir_builder.buildProgram(hir_program) catch |err| {
+        const program = ir_builder.buildProgram(hir_program) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             self.routeIrBuilderErrors(&ir_builder) catch return error.OutOfMemory;
             if (self.hasNewErrors()) return self.failWithExisting(error.IrFailed);
@@ -5408,70 +5405,11 @@ const Pipeline = struct {
         self.routeIrBuilderErrors(&ir_builder) catch return error.OutOfMemory;
         if (self.hasNewErrors()) return self.failWithExisting(error.IrFailed);
         next_try_id.* = ir_builder.next_try_id;
-        var ownership = zap.arc_liveness.runProgramArcOwnership(self.alloc, &program, type_store) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        errdefer ownership.deinit();
-        // Phase E.9: same per-callee inference as `runIrLowering`.
-        // Both pipelines must run the inference before
-        // `arc_ownership` so the classifier sees the refined
-        // conventions when deciding whether to emit `move_value` at
-        // non-tail call sites.
-        //
-        // NOTE: this per-struct inference necessarily MISSES cross-struct
-        // call sites — its `name_to_id` table only contains the
-        // current struct's functions, so a call from
-        // a flat-list fill loop to `List.set` (defined in a
-        // different struct) cannot resolve back to a callee FunctionId
-        // and the call site is never recorded against `List.set`'s
-        // promotion candidates. The conservative outcome is that
-        // wrappers whose only callers live in OTHER structs stay
-        // `.borrowed`, and the rc-1 fast path never fires for them.
-        //
-        // The post-merge re-run in `compileStructByStruct` (Phase 5b)
-        // closes that gap by running the same inference against the
-        // merged program where every cross-struct call site is
-        // visible.
-        zap.arc_param_convention.inferConventions(self.alloc, &program, &ownership, type_store, self.options.declared_caps, false) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return self.failWith("Error during ARC parameter convention inference", error.IrFailed),
-        };
-        // NOTE: `runArcOwnershipAndVerify` (which runs
-        // `rewriteOwnedConsumeBuiltinSites`, `classifyAndNormalize`, and
-        // `rewriteOwnedConsumeSites`) is intentionally SKIPPED here.
-        // These passes rewrite `local_get` instructions into
-        // `borrow_value`/`copy_value`/`move_value` based on the CURRENT
-        // (per-struct) `param_conventions`. The per-struct convention
-        // pass cannot see cross-struct callers, so it leaves slots
-        // `.borrowed` that the merged convention pass (run later in
-        // `compileStructByStruct`'s Phase 5b) will promote to `.owned`.
-        //
-        // If classification ran here, the `borrow_value` shapes emitted
-        // under the stale per-struct conventions would still be baked
-        // into the IR when the merged convention pass runs. The merged
-        // classifier is NOT bidirectional — it only re-classifies
-        // `local_get`, never pre-emitted `borrow_value`. Callees whose
-        // conventions are promoted by the merged pass would then receive
-        // args via `borrow_value → share_value`, and the merged
-        // `rewriteOwnedConsumeSites` would turn the share into a
-        // `move_value` whose source (the borrow) does not own +1. The
-        // soundness verifier rejects this in the merged uniqueness
-        // pre-flight, blocking promotion entirely.
-        //
-        // Deferring classification to the merged stage ensures the
-        // classifier sees the FINAL conventions across the whole
-        // program, so its borrow/copy/move decisions are correct.
-        //
-        // Drop-insertion is also skipped here (same reason as previously
-        // documented): explicit releases pollute `last_use_map` so the
-        // merged convention pass's last-use checks would refuse
-        // promotions that depend on the release-free shape.
-        //
-        // Both `runArcOwnershipAndVerify` and `runArcDropInsertion` run
-        // exactly once in `compileStructByStruct`'s Phase 5b, AFTER the
-        // merged convention inference, so the rewrites and releases
-        // land on top of the final convention assignment.
-        return .{ .program = program, .arc_ownership = ownership };
+        // Every ownership pass runs on the merged program (`finishMergedIr`).
+        // Who owns a parameter depends on all its callers and on whether the
+        // function is also called through a value, and either can be in
+        // another struct.
+        return program;
     }
 
     fn ctfeErrorPrimarySpan(ctfe_error: zap.ctfe.CtfeError) ast.SourceSpan {
@@ -5710,11 +5648,7 @@ fn compileSingleStructHir(
 /// Lower a monomorphized HIR program to IR, then evaluate computed
 /// attributes for the struct so downstream structs can read the
 /// resolved values. Per-struct half of the IR-lowering loop in
-/// `compileStructByStruct`. Returns both the lowered IR and the
-/// per-function ARC ownership table the IR-lowering phase produced
-/// (Phase 4 of the k-nucleotide RSS gap implementation plan); the
-/// caller merges the per-struct ownership tables into a program-wide
-/// table that downstream phases consume.
+/// `compileStructByStruct`.
 fn compileHirToIr(
     alloc: std.mem.Allocator,
     ctx: *CompilationContext,
@@ -5727,13 +5661,13 @@ fn compileHirToIr(
     requested_try_variants: ?*const std.StringHashMap(void),
     program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
     boxed_impl_specs: []const zap.hir.BoxedImplSpec,
-) CompileError!Pipeline.IrLoweringResult {
+) CompileError!ir.Program {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
     pipeline.boxed_impl_specs = boxed_impl_specs;
-    var mod_ir_result = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches);
-    try pipeline.runCtfeAttributesForStruct(mod_name, &mod_ir_result.program);
-    return mod_ir_result;
+    var program = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches);
+    try pipeline.runCtfeAttributesForStruct(mod_name, &program);
+    return program;
 }
 
 fn legacyMacroExpandAndDesugar(
@@ -7261,7 +7195,6 @@ fn structNamesEqual(left: ast.StructName, right: ast.StructName) bool {
 const PreFinalIrResult = struct {
     shared_store: *zap.types.TypeStore,
     program: ir.Program,
-    arc_ownership: zap.arc_liveness.ProgramArcOwnership,
 };
 
 fn compileStructsToPreFinalIr(
@@ -7353,8 +7286,6 @@ fn compileStructsToPreFinalIr(
     var all_type_defs: std.ArrayListUnmanaged(ir.TypeDef) = .empty;
     var entry_id: ?ir.FunctionId = null;
     var next_try_id: u32 = mono_next;
-    var combined_arc_ownership = zap.arc_liveness.ProgramArcOwnership.init(alloc);
-    errdefer combined_arc_ownership.deinit();
 
     // Set when any struct fails IR lowering. The loop keeps going so every
     // struct's diagnostics are collected in one pass, but the failure is not
@@ -7396,7 +7327,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = &.{},
         };
         per_struct_timer.reset();
-        const mod_lower = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.IrFailed => {
                 any_struct_failed_lowering = true;
                 continue;
@@ -7404,8 +7335,6 @@ fn compileStructsToPreFinalIr(
             error.OutOfMemory => return error.OutOfMemory,
             else => return err,
         };
-        const mod_ir = mod_lower.program;
-        try mergeArcOwnership(alloc, &combined_arc_ownership, mod_lower.arc_ownership);
         const ir_elapsed_ms = per_struct_timer.readMs();
         if (profilingEnabled() and ir_elapsed_ms >= 100) {
             std.debug.print("\n[stage IR struct={s}] ms={d}\n", .{ mod_name_str, ir_elapsed_ms });
@@ -7426,13 +7355,11 @@ fn compileStructsToPreFinalIr(
             .top_functions = combined_hir.top_functions,
             .impls = combined_hir.impls,
         };
-        const mod_lower = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.IrFailed => return error.IrFailed,
             else => return err,
         };
-        const mod_ir = mod_lower.program;
-        try mergeArcOwnership(alloc, &combined_arc_ownership, mod_lower.arc_ownership);
         for (mod_ir.functions) |function| {
             all_functions.append(alloc, function) catch return error.OutOfMemory;
         }
@@ -7450,15 +7377,13 @@ fn compileStructsToPreFinalIr(
 
     if (any_struct_failed_lowering) return error.IrFailed;
 
-    return .{
-        .shared_store = shared_store,
-        .program = .{
-            .functions = all_functions.items,
-            .type_defs = all_type_defs.items,
-            .entry = entry_id,
-        },
-        .arc_ownership = combined_arc_ownership,
+    var program = ir.Program{
+        .functions = all_functions.items,
+        .type_defs = all_type_defs.items,
+        .entry = entry_id,
     };
+    try ir.passCapturesAsParameters(alloc, &program);
+    return .{ .shared_store = shared_store, .program = program };
 }
 
 fn finishMergedIr(
@@ -7467,7 +7392,6 @@ fn finishMergedIr(
     options: CompileOptions,
     shared_store: *zap.types.TypeStore,
     pre_final_program: ir.Program,
-    pre_final_arc_ownership: zap.arc_liveness.ProgramArcOwnership,
 ) CompileError!CompileResult {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
@@ -7486,15 +7410,14 @@ fn finishMergedIr(
         _ = phase_timer.lapMs();
     }
 
-    var combined_arc_ownership = pre_final_arc_ownership;
-    {
+    const arc_ownership = blk: {
         progressStage(options, "ARC: ownership and drops", .{});
         progressStage(options, "ARC: computing merged ownership", .{});
         var merged_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, &merged_ir, shared_store) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
         progressStage(options, "ARC: inferring parameter conventions", .{});
-        zap.arc_param_convention.inferConventions(alloc, &merged_ir, &merged_ownership, shared_store, options.declared_caps, true) catch |err| {
+        zap.arc_param_convention.inferConventions(alloc, &merged_ir, &merged_ownership, shared_store, options.declared_caps) catch |err| {
             merged_ownership.deinit();
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -7528,14 +7451,13 @@ fn finishMergedIr(
                 else => error.IrFailed,
             };
         };
-        combined_arc_ownership.deinit();
-        combined_arc_ownership = merged_ownership;
         if (profilingEnabled()) {
             std.debug.print("\n[stage Phase5b-MergedArcRedux] ms={d}\n", .{phase_timer.lapMs()});
         } else {
             _ = phase_timer.lapMs();
         }
-    }
+        break :blk merged_ownership;
+    };
 
     if (ctx.diag_engine.hasErrors()) {
         pipeline.clearProgress();
@@ -7560,7 +7482,7 @@ fn finishMergedIr(
     return .{
         .ir_program = merged_ir,
         .analysis_context = analysis_result.context,
-        .arc_ownership = combined_arc_ownership,
+        .arc_ownership = arc_ownership,
     };
 }
 
@@ -7571,7 +7493,7 @@ pub fn compileStructByStruct(
     options: CompileOptions,
 ) CompileError!CompileResult {
     const pre_final = try compileStructsToPreFinalIr(alloc, ctx, struct_order, options);
-    return finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+    return finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
 }
 
 fn compileStructByStructIncrementalFinal(
@@ -7586,7 +7508,7 @@ fn compileStructByStructIncrementalFinal(
     changed_struct_names: []const []const u8,
     dependency_graph: *zap.incremental_graph.Graph,
 ) CompileError!CompileResult {
-    var pre_final = try compileStructsToPreFinalIr(alloc, ctx, struct_order, options);
+    const pre_final = try compileStructsToPreFinalIr(alloc, ctx, struct_order, options);
     try augmentFrontendGraphWithFunctions(alloc, dependency_graph, pre_final.program);
     try augmentFrontendGraphWithAnalysisSummaryEdges(
         alloc,
@@ -7596,7 +7518,7 @@ fn compileStructByStructIncrementalFinal(
     );
     const cached_program = cached_final_program orelse {
         incrementalTrace("function-selection skipped reason=no-cached-final-program", .{});
-        return finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+        return finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
     };
 
     var affected_functions = std.AutoHashMap(ir.FunctionId, void).init(alloc);
@@ -7640,7 +7562,6 @@ fn compileStructByStructIncrementalFinal(
             "frontend-final-summary scope=none reason=no-affected-functions affected_functions=0 total_functions={d} force_full=false",
             .{pre_final.program.functions.len},
         );
-        pre_final.arc_ownership.deinit();
         return .{
             .ir_program = cached_program,
             .analysis_context = null,
@@ -7670,7 +7591,7 @@ fn compileStructByStructIncrementalFinal(
             "frontend-final-summary scope=all reason=all-functions-affected affected_functions={d} total_functions={d} force_full=true",
             .{ affected_functions.count(), pre_final.program.functions.len },
         );
-        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
         result.incremental_backend_force_full = true;
         return result;
     }
@@ -7683,7 +7604,7 @@ fn compileStructByStructIncrementalFinal(
             "frontend-final-summary scope=all reason=function-layout-or-identity-change affected_functions={d} total_functions={d} force_full=true",
             .{ affected_functions.count(), pre_final.program.functions.len },
         );
-        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
         result.incremental_backend_force_full = true;
         return result;
     }
@@ -7693,22 +7614,19 @@ fn compileStructByStructIncrementalFinal(
             "frontend-final-summary scope=all reason=type-definitions-changed affected_functions={d} total_functions={d} force_full=true",
             .{ affected_functions.count(), pre_final.program.functions.len },
         );
-        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
         result.incremental_backend_force_full = true;
         return result;
     }
 
     const component_program = try buildAffectedPreFinalProgram(alloc, pre_final.program, &affected_functions);
-    const component_pre_ownership = zap.arc_liveness.ProgramArcOwnership.init(alloc);
     const component_result = try finishMergedIr(
         alloc,
         ctx,
         options,
         pre_final.shared_store,
         component_program,
-        component_pre_ownership,
     );
-    pre_final.arc_ownership.deinit();
 
     const merged_program = try mergeCachedAndAffectedFinalProgram(
         alloc,
@@ -11624,27 +11542,6 @@ fn dumpStream(stream: []const ir.Instruction, indent: usize) void {
             else => {},
         }
     }
-}
-
-/// Move every per-function entry from `source` into `target` so the
-/// per-struct ARC ownership tables coalesce into one program-wide
-/// table. `source` is consumed: its hash-map storage is freed once
-/// every entry has been transferred. The inner `ArcOwnership` values
-/// keep their original allocator-owned hash-map allocations; only the
-/// outer `by_function` map's storage is dropped.
-fn mergeArcOwnership(
-    alloc: std.mem.Allocator,
-    target: *zap.arc_liveness.ProgramArcOwnership,
-    source: zap.arc_liveness.ProgramArcOwnership,
-) CompileError!void {
-    var src = source;
-    var it = src.by_function.iterator();
-    while (it.next()) |entry| {
-        target.by_function.put(alloc, entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
-    }
-    target.consumes_marked += src.consumes_marked;
-    target.return_sources_recorded += src.return_sources_recorded;
-    src.by_function.deinit(src.allocator);
 }
 
 /// Extract a single-struct ast.Program from the merged program.
