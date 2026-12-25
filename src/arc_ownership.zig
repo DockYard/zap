@@ -1453,49 +1453,46 @@ fn collectUseSummaryWithProgram(
     // has a real `+1` to transfer at the eventual call site.
     var consume_share_dests: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
     defer consume_share_dests.deinit(allocator);
-    if (program) |prog| {
-        try collectConsumeShareDests(allocator, function, prog, &consume_share_dests);
+    // What the callees do with their arguments.
+    var conventions: ?ConventionIndex = if (program) |known| try ConventionIndex.build(allocator, known) else null;
+    defer if (conventions) |*index| index.deinit();
+    if (conventions) |*index| {
+        for (function.body) |block| {
+            try collectConsumeShareDestsInStream(allocator, block.instructions, index, &consume_share_dests);
+        }
     }
 
     const Walker = struct {
         allocator: std.mem.Allocator,
         summary: *UseSummary,
         consume_share_dests: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
+        conventions: ?*const ConventionIndex,
         err: ?error{OutOfMemory} = null,
         fn visit(self: *@This(), instr: *const ir.Instruction) void {
             if (self.err != null) return;
-            recordInstructionUses(self.allocator, self.summary, instr, self.consume_share_dests) catch |e| {
+            recordInstructionUses(self.allocator, self.summary, instr, self.consume_share_dests, self.conventions) catch |e| {
                 self.err = e;
             };
         }
     };
-    var walker = Walker{ .allocator = allocator, .summary = summary, .consume_share_dests = &consume_share_dests };
+    var walker = Walker{
+        .allocator = allocator,
+        .summary = summary,
+        .consume_share_dests = &consume_share_dests,
+        .conventions = if (conventions) |*index| index else null,
+    };
     try ir.forEachInstruction(allocator, function, &walker, Walker.visit);
     if (walker.err) |e| return e;
 }
 
-/// Pre-pass for `collectUseSummaryWithProgram`. Walks every
-/// instruction stream in `function` and records the LocalId of
+/// Pre-pass for `collectUseSummaryWithProgram`. Walks `stream` and
+/// everything nested in it, and records the LocalId of
 /// each `share_value` whose dest flows into a call whose callee
 /// param convention at the matching slot is `.owned`. Those
 /// `share_value` sites will be rewritten to `move_value` by
 /// `rewriteOwnedConsumeSites`, and the classifier needs to know
 /// in advance so it doesn't emit a `borrow_value` upstream that
 /// the move can't transfer through.
-fn collectConsumeShareDests(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    program: *const ir.Program,
-    consume_share_dests: *std.AutoHashMapUnmanaged(ir.LocalId, void),
-) error{OutOfMemory}!void {
-    var index = try ConventionIndex.build(allocator, program);
-    defer index.deinit();
-
-    for (function.body) |block| {
-        try collectConsumeShareDestsInStream(allocator, block.instructions, &index, consume_share_dests);
-    }
-}
-
 fn collectConsumeShareDestsInStream(
     allocator: std.mem.Allocator,
     stream: []const ir.Instruction,
@@ -1728,8 +1725,9 @@ const OWNED_RECEIVER_CONVENTIONS = [_]ir.ParamConvention{
 /// For Phase C the borrowing-position bit is true when the local
 /// appears as the source of a value-aliasing instruction whose own
 /// dest's classification will (recursively) determine ownership:
-/// `share_value`, `local_get`, `borrow_value`, `copy_value`. Every
-/// other use (aggregate field, call argument list outside a
+/// `share_value`, `local_get`, `borrow_value`, `copy_value`. So it is
+/// for an argument that the callee borrows. Every
+/// other use (aggregate field, any other argument outside a
 /// share, return value, etc.) is treated as ownership-transferring
 /// for purposes of this classifier and counts as a non-borrow use.
 fn recordInstructionUses(
@@ -1737,6 +1735,7 @@ fn recordInstructionUses(
     summary: *UseSummary,
     instr: *const ir.Instruction,
     consume_share_dests: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
+    callee_conventions: ?*const ConventionIndex,
 ) error{OutOfMemory}!void {
     switch (instr.*) {
         .share_value => |sv| {
@@ -1873,11 +1872,14 @@ fn recordInstructionUses(
             try summary.recordUse(allocator, bo.rhs, false);
         },
         .unary_op => |uo| try summary.recordUse(allocator, uo.operand, false),
-        .call_direct => |cd| {
-            for (cd.args) |arg| try summary.recordUse(allocator, arg, false);
-        },
-        .call_named => |cn| {
-            for (cn.args) |arg| try summary.recordUse(allocator, arg, false);
+        .call_direct, .call_named, .try_call_named => {
+            const conventions: []const ir.ParamConvention = if (callee_conventions) |index|
+                lookupCalleeConventionsForCall(index, instr) orelse &.{}
+            else
+                &.{};
+            for (callArgs(instr.*).?, 0..) |arg, slot| {
+                try summary.recordUse(allocator, arg, slot < conventions.len and conventions[slot] == .borrowed);
+            }
         },
         .call_closure => |cc| {
             try summary.recordUse(allocator, cc.callee, false);
@@ -1891,9 +1893,6 @@ fn recordInstructionUses(
         },
         .tail_call => |tc| {
             for (tc.args) |arg| try summary.recordTailCallArgUse(allocator, arg);
-        },
-        .try_call_named => |tcn| {
-            for (tcn.args) |arg| try summary.recordUse(allocator, arg, false);
         },
         .error_catch => |ec| {
             try summary.recordUse(allocator, ec.source, false);
