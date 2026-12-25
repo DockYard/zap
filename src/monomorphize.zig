@@ -3572,7 +3572,7 @@ const MonomorphContext = struct {
         result.* = .{
             .kind = try self.cloneExprKindBudgeted(expr.kind, budget, depth),
             .type_id = substituted_type,
-            .mixed_type = try self.cloneTypeId(expr.mixed_type),
+            .open_type = try self.cloneTypeId(expr.open_type),
             .span = expr.span,
             .expansion = expr.expansion,
         };

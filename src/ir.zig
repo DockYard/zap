@@ -7390,17 +7390,23 @@ pub const IrBuilder = struct {
         return true;
     }
 
-    /// Gives a list or a map literal whose type was still open when its function was
-    /// built the type that it has now: the one that is expected where it stands, or
-    /// else the one that its parts tell. A part that becomes a `Term` in it has to
-    /// know that before it is lowered.
+    /// Gives a list or a map literal whose type was open when its function was built, and
+    /// its parts, the type that it has now: the one that is expected where it stands, the
+    /// one that its parts tell, or that of a collection of `Term`. A part that becomes a
+    /// `Term` has to know that before it is lowered.
     fn settleOpenLiteral(self: *IrBuilder, literal: *const hir_mod.Expr, tracked_type: types_mod.TypeId) !void {
         if (literal.kind != .list_init and literal.kind != .map_init) return;
-        if (try self.isResolvedType(literal.type_id)) return;
+        const is_told = try self.isResolvedType(literal.type_id);
+        if (is_told and literal.open_type == types_mod.TypeStore.UNKNOWN) return;
         const store = @constCast(self.type_store orelse return);
         const expected_type = store.optionalPayload(tracked_type) orelse tracked_type;
         const is_expected = std.meta.activeTag(store.getType(expected_type)) == std.meta.activeTag(store.getType(literal.type_id));
-        const literal_type = if (is_expected) expected_type else (try self.typeFromParts(literal)) orelse return;
+        const literal_type = if (is_told)
+            literal.type_id
+        else if (is_expected)
+            expected_type
+        else
+            (try self.typeFromParts(literal)) orelse return;
         if (try self.isResolvedType(literal_type)) try hir_mod.settleLiteral(store, literal, literal_type);
     }
 

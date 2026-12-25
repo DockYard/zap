@@ -968,64 +968,84 @@ pub const TypeStore = struct {
         return try self.addTypeWithOwnedTypeIds(.{ .applied = .{ .base = declaration, .args = args } }, args);
     }
 
-    /// Whether the type of a place has a type of its own where `value_type` has only a
-    /// type variable: `[{i64, i64}]` has one for `[result]`, but not `[Term]`, whose
-    /// elements are any values, nor another variable.
-    pub fn saysMoreThan(self: *const TypeStore, place_type: TypeId, value_type: TypeId) TypeGraphError!bool {
+    /// Whether the type of a place names the type of a part that is a `Term` in
+    /// `value_type`, or a type variable: `[{i64, i64}]` does for `[Term]` and for
+    /// `[result]`. A place for `Term`s takes any part, and a type variable names none.
+    pub fn namesOpenPart(self: *const TypeStore, place_type: TypeId, value_type: TypeId) TypeGraphError!bool {
         var budget = TypeGraphBudget.init(default_type_graph_limits);
-        return self.saysMoreThanBudgeted(place_type, value_type, 0, &budget);
+        return self.namesOpenPartBudgeted(place_type, value_type, 0, &budget);
     }
 
-    fn saysMoreThanBudgeted(self: *const TypeStore, place_type: TypeId, value_type: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+    fn namesOpenPartBudgeted(self: *const TypeStore, place_type: TypeId, value_type: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
         try budget.enter(depth);
         if (place_type == value_type) return false;
         const place = self.getType(self.optionalPayload(place_type) orelse place_type);
         const value = self.getType(value_type);
-        if (value == .type_var) return switch (place) {
+        if (isOpenPart(value)) return switch (place) {
             .type_var, .term_type, .unknown, .error_type, .never, .protocol_constraint => false,
             else => true,
         };
         if (std.meta.activeTag(place) != std.meta.activeTag(value)) return false;
         return switch (value) {
-            .list => self.anySaysMore(&.{place.list.element}, &.{value.list.element}, depth, budget),
-            .map => self.anySaysMore(&.{ place.map.key, place.map.value }, &.{ value.map.key, value.map.value }, depth, budget),
-            .tuple => self.anySaysMore(place.tuple.elements, value.tuple.elements, depth, budget),
-            .applied => self.anySaysMore(place.applied.args, value.applied.args, depth, budget),
+            .list => self.anyNamesOpenPart(&.{place.list.element}, &.{value.list.element}, depth, budget),
+            .map => self.anyNamesOpenPart(&.{ place.map.key, place.map.value }, &.{ value.map.key, value.map.value }, depth, budget),
+            .tuple => self.anyNamesOpenPart(place.tuple.elements, value.tuple.elements, depth, budget),
+            .applied => self.anyNamesOpenPart(place.applied.args, value.applied.args, depth, budget),
             else => false,
         };
     }
 
-    fn anySaysMore(self: *const TypeStore, place_parts: []const TypeId, value_parts: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+    fn anyNamesOpenPart(self: *const TypeStore, place_parts: []const TypeId, value_parts: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
         if (place_parts.len != value_parts.len) return false;
         for (place_parts, value_parts) |place_part, value_part| {
-            if (try self.saysMoreThanBudgeted(place_part, value_part, try budget.childDepth(depth), budget)) return true;
+            if (try self.namesOpenPartBudgeted(place_part, value_part, try budget.childDepth(depth), budget)) return true;
         }
         return false;
+    }
+
+    fn isOpenPart(typ: Type) bool {
+        return typ == .type_var or typ == .term_type;
+    }
+
+    /// Whether `type_id` is a `Term` or a type variable, or has one in it.
+    pub fn hasOpenPart(self: *const TypeStore, type_id: TypeId) TypeGraphError!bool {
+        var budget = TypeGraphBudget.init(default_type_graph_limits);
+        return self.anyPart(type_id, 0, &budget, isOpenPart);
     }
 
     /// Whether `type_id` is a generic struct or union without type arguments, or has
     /// one in it: nobody knows yet which instance that is.
     fn hasUntoldInstance(self: *const TypeStore, type_id: TypeId) TypeGraphError!bool {
         var budget = TypeGraphBudget.init(default_type_graph_limits);
-        return self.hasUntoldInstanceBudgeted(type_id, 0, &budget);
+        return self.anyPart(type_id, 0, &budget, isUntoldInstance);
     }
 
-    fn hasUntoldInstanceBudgeted(self: *const TypeStore, type_id: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
-        try budget.enter(depth);
-        return switch (self.getType(type_id)) {
+    fn isUntoldInstance(typ: Type) bool {
+        return switch (typ) {
             .struct_type => |struct_type| struct_type.type_params.len > 0,
             .tagged_union => |tagged_union| tagged_union.type_params.len > 0,
-            .list => |list_type| self.anyHasUntoldInstance(&.{list_type.element}, depth, budget),
-            .map => |map_type| self.anyHasUntoldInstance(&.{ map_type.key, map_type.value }, depth, budget),
-            .tuple => |tuple_type| self.anyHasUntoldInstance(tuple_type.elements, depth, budget),
-            .union_type => |union_type| self.anyHasUntoldInstance(union_type.members, depth, budget),
-            .applied => |applied_type| self.anyHasUntoldInstance(applied_type.args, depth, budget),
             else => false,
         };
     }
 
-    fn anyHasUntoldInstance(self: *const TypeStore, parts: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
-        for (parts) |part| if (try self.hasUntoldInstanceBudgeted(part, try budget.childDepth(depth), budget)) return true;
+    /// Whether `counts` holds for `type_id`, or for a type in it: an element, a key, a
+    /// value, a member or a type argument.
+    fn anyPart(self: *const TypeStore, type_id: TypeId, depth: usize, budget: *TypeGraphBudget, comptime counts: fn (Type) bool) TypeGraphError!bool {
+        try budget.enter(depth);
+        const typ = self.getType(type_id);
+        if (counts(typ)) return true;
+        return switch (typ) {
+            .list => |list_type| self.anyOfParts(&.{list_type.element}, depth, budget, counts),
+            .map => |map_type| self.anyOfParts(&.{ map_type.key, map_type.value }, depth, budget, counts),
+            .tuple => |tuple_type| self.anyOfParts(tuple_type.elements, depth, budget, counts),
+            .union_type => |union_type| self.anyOfParts(union_type.members, depth, budget, counts),
+            .applied => |applied_type| self.anyOfParts(applied_type.args, depth, budget, counts),
+            else => false,
+        };
+    }
+
+    fn anyOfParts(self: *const TypeStore, parts: []const TypeId, depth: usize, budget: *TypeGraphBudget, comptime counts: fn (Type) bool) TypeGraphError!bool {
+        for (parts) |part| if (try self.anyPart(part, try budget.childDepth(depth), budget, counts)) return true;
         return false;
     }
 
