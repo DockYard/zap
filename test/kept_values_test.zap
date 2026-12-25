@@ -276,6 +276,155 @@ pub struct KeptValuesTest.Keep {
   }
 }
 
+@doc = """
+  Functions with a local function that keeps what it captured: `base`, a
+  parameter of the function around it. Each changes `base` afterwards and
+  returns the first numbers of the kept and of the changed value.
+  """
+
+pub struct KeptValuesTest.Local {
+  @doc = """
+    The local function returns what it captured.
+    """
+
+  pub fn returned(base :: [i64], first :: i64) -> {i64, i64} {
+    fn with_base(items :: [i64]) -> [i64] {
+      if List.length(items) > 1 { base } else { [7] }
+    }
+
+    held = with_base([first, 5])
+    changed = List.set(base, 0, 9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function captured two lists and returns the second one.
+    """
+
+  pub fn second_of_two(other :: [i64], base :: [i64], first :: i64) -> {i64, i64} {
+    fn one_of(items :: [i64]) -> [i64] {
+      if List.length(items) > 1 { base } else { other }
+    }
+
+    held = one_of([first, 5])
+    changed = List.set(base, 0, 9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function captured two lists and returns the first one.
+    """
+
+  pub fn first_of_two(base :: [i64], other :: [i64], first :: i64) -> {i64, i64} {
+    fn one_of(items :: [i64]) -> [i64] {
+      if List.length(items) > 1 { base } else { other }
+    }
+
+    held = one_of([first, 5])
+    changed = List.set(base, 0, 9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function captured a map and returns it.
+    """
+
+  pub fn map_returned(base :: %{i64 => i64}, first :: i64) -> {i64, i64} {
+    fn with_base(other :: %{i64 => i64}) -> %{i64 => i64} {
+      if Map.size(other) > 1 { base } else { %{1 => 7} }
+    }
+
+    held = with_base(%{1 => first, 2 => 5})
+    changed = Map.put(base, 1, 9)
+    {Map.get(held, 1, 0), Map.get(changed, 1, 0)}
+  }
+
+  @doc = """
+    The local function captured a struct with a list and returns it.
+    """
+
+  pub fn struct_returned(base :: KeptValuesTest.Holder, first :: i64) -> {i64, i64} {
+    fn with_base(items :: [i64]) -> KeptValuesTest.Holder {
+      if List.length(items) > 1 { base } else { KeptValuesTest.Keep.in_struct(items) }
+    }
+
+    held = with_base([first, 5])
+    changed = List.set(base.items, 0, 9)
+    {List.get(held.items, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function returns what it captured in a tuple.
+    """
+
+  pub fn in_tuple(base :: [i64], first :: i64) -> {i64, i64} {
+    fn pair(items :: [i64]) -> {[i64], i64} {
+      {base, List.length(items)}
+    }
+
+    {held, _length} = pair([first, 5])
+    changed = List.set(base, 0, 9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function hands what it captured to a function that returns it.
+    """
+
+  pub fn handed_on(base :: [i64], first :: i64) -> {i64, i64} {
+    fn with_base(items :: [i64]) -> [i64] {
+      if List.length(items) > 1 { KeptValuesTest.Keep.itself(base) } else { [7] }
+    }
+
+    held = with_base([first, 5])
+    changed = List.set(base, 0, 9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function calls itself `times` times and then returns what it
+    captured.
+    """
+
+  pub fn after_recursion(base :: [i64], first :: i64, times :: i64) -> {i64, i64} {
+    fn walk(items :: [i64], left :: i64) -> [i64] {
+      if left == 0 { base } else { walk(items, left - 1) }
+    }
+
+    held = walk([first, 5], times)
+    changed = List.set(base, 0, 9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    Changes what the local function returned, and not what it captured.
+    """
+
+  pub fn result_changes(base :: [i64], first :: i64) -> {i64, i64} {
+    fn with_base(items :: [i64]) -> [i64] {
+      if List.length(items) > 1 { base } else { [7] }
+    }
+
+    changed = List.set(with_base([first, 5]), 0, 9)
+    {List.get(base, 0), List.get(changed, 0)}
+  }
+
+  @doc = """
+    The local function returns its argument, which comes after what it
+    captured.
+    """
+
+  pub fn argument_returned(other :: [i64], base :: [i64]) -> {i64, i64} {
+    fn kept(items :: [i64]) -> [i64] {
+      if List.length(items) > List.length(other) { items } else { other }
+    }
+
+    held = kept(base)
+    changed = List.set(base, 0, 9)
+    {List.get(held, 0), List.get(changed, 0)}
+  }
+}
+
 pub struct KeptValuesTest {
   use Zest.Case
 
@@ -356,6 +505,49 @@ pub struct KeptValuesTest {
       values = [one(), 2, 3]
       result = KeptValuesTest.Keep.change_then_read(values, fn(index :: i64) -> i64 { List.get(values, index) })
       assert(result == {1, 9})
+    }
+  }
+
+  describe("a value that a local function captured") {
+    test("returned") {
+      assert(KeptValuesTest.Local.returned([one(), 2, 3], one()) == {1, 9})
+    }
+
+    test("the second of two") {
+      assert(KeptValuesTest.Local.second_of_two([one() + 3, 5, 6], [one(), 2, 3], one()) == {1, 9})
+    }
+
+    test("the first of two") {
+      assert(KeptValuesTest.Local.first_of_two([one(), 2, 3], [one() + 3, 5, 6], one()) == {1, 9})
+    }
+
+    test("a map") {
+      assert(KeptValuesTest.Local.map_returned(%{1 => one(), 2 => 2}, one()) == {1, 9})
+    }
+
+    test("a struct with a list") {
+      holder = KeptValuesTest.Keep.in_struct([one(), 2, 3])
+      assert(KeptValuesTest.Local.struct_returned(holder, one()) == {1, 9})
+    }
+
+    test("in a tuple") {
+      assert(KeptValuesTest.Local.in_tuple([one(), 2, 3], one()) == {1, 9})
+    }
+
+    test("handed on") {
+      assert(KeptValuesTest.Local.handed_on([one(), 2, 3], one()) == {1, 9})
+    }
+
+    test("returned after recursion") {
+      assert(KeptValuesTest.Local.after_recursion([one(), 2, 3], one(), 3) == {1, 9})
+    }
+
+    test("changed when it comes back") {
+      assert(KeptValuesTest.Local.result_changes([one(), 2, 3], one()) == {1, 9})
+    }
+
+    test("and the argument that comes after it") {
+      assert(KeptValuesTest.Local.argument_returned([one(), 2], [one(), 2, 3]) == {1, 9})
     }
   }
 

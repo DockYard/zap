@@ -563,6 +563,46 @@ test "uniqueness: a call that gets one value twice" {
     }
 }
 
+test "uniqueness: a function that captured something may keep everything" {
+    // Its captured values come in front of the arguments, so the arguments are
+    // not where its parameters are.
+    const shared: ir.Instruction = copyOf(1, 0);
+    const Case = struct { callee: []const ir.Instruction, call: []const ir.Instruction };
+    const cases = [_]Case{
+        // Returns what it captured, and what it was given.
+        .{
+            .callee = &.{ .{ .capture_get = .{ .dest = 0, .index = 0 } }, shared, returnOf(1) },
+            .call = &.{ newList(0), borrowFrom(1, 0), callTo(2, "callee", &.{ 1, 9 }), moveTo(3, 0), changeList(4, &.{3}) },
+        },
+        .{
+            .callee = &.{ readParameter(0, 0), shared, returnOf(1) },
+            .call = &.{ newList(0), borrowFrom(1, 0), callTo(2, "callee", &.{ 9, 1 }), moveTo(3, 0), changeList(4, &.{3}) },
+        },
+        // Its result is what it captured.
+        .{
+            .callee = &.{ .{ .capture_get = .{ .dest = 0, .index = 0 } }, shared, returnOf(1) },
+            .call = &.{ newList(0), borrowFrom(1, 0), callTo(2, "callee", &.{ 1, 9 }), changeList(4, &.{2}) },
+        },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var functions = TestProgram.init();
+        defer functions.deinit();
+        try functions.add("callee", &.{.borrowed}, case.callee);
+        functions.functions.items[0].captures = &.{.{ .name = "captured", .type_expr = .any, .ownership = .borrowed }};
+        try functions.add("caller", &.{}, case.call);
+        try testing.expect(!try functions.changesUniqueList());
+    }
+    // The first argument is unique here, but the parameter gets the second one.
+    var functions = TestProgram.init();
+    defer functions.deinit();
+    try functions.add("callee", &.{.owned}, &.{ readParameter(0, 0), changeList(1, &.{0}), returnOf(1) });
+    functions.functions.items[0].captures = &.{.{ .name = "captured", .type_expr = .any, .ownership = .borrowed }};
+    try functions.add("caller", &.{}, &.{ newList(0), newList(1), copyOf(2, 1), callTo(3, "callee", &.{ 0, 2 }) });
+    const program = functions.program();
+    try testing.expect(!try parameterIsUnique(&program));
+}
+
 test "uniqueness: a parameter of the entry point, or of a function in a vtable" {
     var functions = TestProgram.init();
     defer functions.deinit();

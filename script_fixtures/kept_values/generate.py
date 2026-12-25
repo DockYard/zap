@@ -4,8 +4,8 @@
     generate.py <seed> <functions> <cases> [--without box] [--case <number>]
 
 The program has random functions that keep, hand on, change and return lists and
-maps: under other names, in tuples, structs, unions, boxes, closures, lists and maps,
-in one arm of a branch, through recursion and through a message. Each case calls some of
+maps: under other names, in tuples, structs, unions, boxes, closures, local functions,
+lists and maps, in one arm of a branch, through recursion and through a message. Each case calls some of
 them and looks at every value again, so a value that changed under another name
 gives another number. The right number of each case is computed here, on Python
 values that never change, so no reference run is needed.
@@ -18,6 +18,8 @@ Not generated, because they are wrong for other reasons:
   value from outside in an arm of a `case` on a list or a union (#550),
 - a tuple that is taken apart twice (#549),
 - a closure that is made in a branch and called after it (#565),
+- a local function that captures something else than a parameter (#475), or that
+  calls the library with values of other types than the function around it (#627),
 - a callback that takes a list (#532),
 - a library function that gets a list or map from an `if` or `case` whose type
   nothing declares (#626).
@@ -164,6 +166,7 @@ class Function:
 
 
 functions = []
+lone_functions = {}  # by the case that calls it
 
 
 def number():
@@ -288,18 +291,22 @@ class Body:
         name, look = variable.name, LOOK[variable.kind]
         self.see(f"Look.{variable.kind}({name})", lambda env: look(env[name]))
 
-    def keep_and_change(self):
+    def keep_and_change(self, in_local_function=False):
         """Keeps a value in some way, and then changes it. The change is the last
         use of its name, which is where a value may be changed in place."""
         candidates = [v for v in self.scope if v not in self.look_again and (v.kind == "counts" or v.kind == "list" and v.least >= 2)]
+        if in_local_function:
+            candidates = [v for v in candidates if v in self.function.parameters]
         if not candidates:
             return
         value = rng.choice(candidates)
         before = len(self.scope)
-        in_closure = self.looks and rng.random() < 0.15
+        in_closure = self.looks and not in_local_function and rng.random() < 0.15
         if in_closure:
             self.capture(value)
-        for _ in range(0 if in_closure else 20):
+        if in_local_function:
+            self.capture_by_name(value)
+        for _ in range(0 if in_closure or in_local_function else 20):
             self.wanted = value
             lines, steps = len(self.lines), len(self.steps)
             if rng.random() < 0.4:
@@ -330,6 +337,36 @@ class Body:
         self.add(f"{name} = fn(key :: i64) -> i64 {{ {read} }}", lambda env: env.__setitem__(name, env[variable.name]))
         called = f"{name}({key})" if rng.random() < 0.5 else f"Look.read_by({name}, {key})"
         self.readers.append((called, lambda env: env[name][key] if variable.kind == "list" else env[name].get(key, 0)))
+
+    def capture_by_name(self, variable):
+        """Keeps a parameter in a local function and gives what that returns a name: the
+        parameter, or what it was given, a new value or another parameter."""
+        self.mentioned.add(variable.name)
+        kind, name = variable.kind, self.fresh("local").name
+        others = [v for v in self.scope if v.kind == kind and v is not variable and v in self.function.parameters]
+        given = kept(self, kind, depth=2) if rng.random() < 0.7 else None
+        if given:
+            other = Expression("given", given.run, given.least)
+        elif others:
+            chosen = rng.choice(others)
+            self.mentioned.add(chosen.name)
+            other = Expression(chosen.name, lambda env: env[chosen.name], chosen.least)
+        else:
+            other = LITERALS[kind](self, 2)
+        # Mostly it returns what it captured.
+        (text, value), limit, loops = number(), rng.randint(0, 5), rng.random() < 0.3
+        captured = Expression(variable.name, lambda env: env[variable.name], variable.least)
+        if loops:
+            first = other if given and rng.random() < 0.3 else captured
+            condition, second = "Parts.above(1, wanted)", f"{name}({'given, ' if given else ''}Parts.before(wanted))"
+            result = first
+        else:
+            first, condition, second = captured, f"Parts.above(wanted, {limit})", other.text
+            result = captured if value > limit else other
+        parameters = f"{f'given :: {SPELLED[kind]}, ' if given else ''}wanted :: i64"
+        self.add(f"fn {name}({parameters}) -> {SPELLED[kind]} {{\n  if {condition} {{ {first.text} }} else {{ {second} }}\n}}", lambda env: None)
+        call = f"{name}({given.text + ', ' if given else ''}{text})"
+        self.bind(kind, Expression(call, result.run, min(variable.least, other.least)), new_name=True)
 
     def look_at_the_end(self, others=()):
         """Looks at what was kept and changed, and at `others`."""
@@ -824,14 +861,26 @@ def straight_function(name):
     kinds = [any_kind(**weights) for _ in range(rng.randint(1, 3))]
     # Most functions return something of a kind that they were given.
     results = [rng.choice(kinds) if rng.random() < 0.7 else any_kind(**weights) for _ in range(2 if rng.random() < 0.3 else 1)]
-    looks = rng.random() < 0.4
+    return function_with(name, kinds, results, rng.random() < 0.4, rng.random() < 0.3, rng.randint(0, 5))
+
+
+def lone_function(name):
+    """Keeps a parameter in a local function and changes it. It is called once, with new
+    values, so nothing else refers to its parameters."""
+    kinds = rng.choice([["list"], ["list"], ["counts"], ["list", "counts"], ["list", "list"]])
+    return function_with(name, kinds, [], True, True, rng.randint(0, 2))
+
+
+def function_with(name, kinds, results, looks, has_local_function, statement_count):
     parameters = [Variable(f"{kind}_{position}", kind, LEAST.get(kind, 0)) for position, kind in enumerate(kinds)]
     function = Function(name, parameters, results, looks)
     body = Body(function, looks)
     body.scope = list(parameters)
     if looks:
         body.add("seen = seed + 1", lambda env: env.__setitem__("seen", 1))
-    for _ in range(rng.randint(0, 5)):
+    if has_local_function:
+        body.keep_and_change(in_local_function=True)
+    for _ in range(statement_count):
         body.statement()
     text, result = finish(body, results)
     function.lines = body.lines + text.split("\n")
@@ -875,6 +924,12 @@ def case_function(name):
     function = Function(name, [], [], True)
     body = Body(function, True)
     body.add("seen = seed + 1", lambda env: env.__setitem__("seen", 1))
+    if rng.random() < 0.6:
+        alone = lone_functions[name] = lone_function(f"{name}_alone")
+        function.calls.add(alone.name)
+        arguments = [LITERALS[p.kind](body, 2) for p in alone.parameters]
+        body.see(f"Work.{alone.name}({', '.join(['seed'] + [a.text for a in arguments])})",
+                 lambda env: alone.run([a.run(env) for a in arguments]))
     body.bind("list", kept(body, "list", 2))
     body.bind("counts", kept(body, "counts", 2))
     for _ in range(rng.randint(5, 9)):
@@ -914,7 +969,7 @@ cases = [attempt(case_function, f"case{position}") for position in range(CASE_CO
 
 printed_cases = [(position, function, expected) for position, (function, expected) in enumerate(cases) if ONLY_CASE in (None, position)]
 needed, waiting = set(), [function for _, function, _ in printed_cases]
-by_name = {function.name: function for function in functions}
+by_name = {function.name: function for function in functions + list(lone_functions.values())}
 while waiting:
     for name in waiting.pop().calls - needed:
         needed.add(name)
@@ -1044,6 +1099,14 @@ pub struct Parts {
     values
   }
 
+  pub fn above(number :: i64, limit :: i64) -> Bool {
+    number > limit
+  }
+
+  pub fn before(number :: i64) -> i64 {
+    number - 1
+  }
+
   pub fn list_and_list(first :: [i64], second :: [i64]) -> {[i64], [i64]} {
     {first, second}
   }
@@ -1135,7 +1198,7 @@ pub struct Parts {
 
 print(PRELUDE)
 print("pub struct Work {")
-print("\n\n".join(function.text() for function in functions if function.name in needed))
+print("\n\n".join(function.text() for function in by_name.values() if function.name in needed))
 print("\n" + "\n\n".join(function.text() for _, function, _ in printed_cases))
 calls = "\n".join(f"      {position} -> Work.{function.name}(seed)" for position, function, _ in printed_cases)
 right = {position: expected for position, _, expected in printed_cases}
