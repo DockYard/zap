@@ -671,7 +671,7 @@ pub const TypeStore = struct {
 
     /// `addType` for a type that holds `owned_type_ids`, a slice of the store's
     /// allocator. The slice is freed if the store has that type already.
-    pub fn addTypeWithOwnedTypeIds(self: *TypeStore, typ: Type, owned_type_ids: ?[]TypeId) TypeGraphError!TypeId {
+    pub fn addTypeWithOwnedTypeIds(self: *TypeStore, typ: Type, owned_type_ids: ?[]TypeId) std.mem.Allocator.Error!TypeId {
         errdefer if (owned_type_ids) |items| self.allocator.free(items);
         const previous_type_count = self.types.items.len;
         const new_type_id = try self.addType(typ);
@@ -916,6 +916,23 @@ pub const TypeStore = struct {
             if (self.getType(param) == .type_var) try substitutions.bind(self.getType(param).type_var, arg);
         }
         return try substitutions.applyToType(self, field_type);
+    }
+
+    /// The type that a function has where it shares a place with others: in a
+    /// field, a collection or a union. There it is a box, a `Callable`, which has
+    /// one type for all functions with these parameters and this result. What a
+    /// closure captured makes it a type of its own otherwise. Every other type
+    /// stays what it is.
+    pub fn boxedFunctionType(self: *TypeStore, type_id: TypeId) std.mem.Allocator.Error!TypeId {
+        const typ = self.getType(type_id);
+        if (typ != .function) return type_id;
+        const params = try self.allocator.dupe(TypeId, typ.function.params);
+        const arguments = try self.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = params } }, params);
+        const type_params = try self.allocator.dupe(TypeId, &.{ arguments, typ.function.return_type });
+        return try self.addTypeWithOwnedTypeIds(.{ .protocol_constraint = .{
+            .protocol_name = try self.interner.intern("Callable"),
+            .type_params = type_params,
+        } }, type_params);
     }
 
     /// Phase 3.b — the canonical `inferred_raises` key for a function
@@ -1606,6 +1623,13 @@ pub const TypeStore = struct {
                 if (ta.tuple.elements.len != tb.tuple.elements.len) break :blk false;
                 for (ta.tuple.elements, tb.tuple.elements) |ea, eb| {
                     if (!self.typeEqualsModuloCallable(ea, eb)) break :blk false;
+                }
+                break :blk true;
+            },
+            .union_type => blk: {
+                if (ta.union_type.members.len != tb.union_type.members.len) break :blk false;
+                for (ta.union_type.members, tb.union_type.members) |ma, mb| {
+                    if (!self.typeEqualsModuloCallable(ma, mb)) break :blk false;
                 }
                 break :blk true;
             },
@@ -5226,6 +5250,19 @@ pub const TypeChecker = struct {
 
         const expected_type = self.store.getType(expected);
         const actual_type = self.store.getType(actual);
+        if (expected != actual and self.isUnionWithProtocol(expected)) {
+            // Each value that there can be goes to a member that takes it.
+            const only_value = [_]TypeId{actual};
+            const values: []const TypeId = if (actual_type == .union_type) actual_type.union_type.members else &only_value;
+            var worst_cost: u32 = 0;
+            for (values) |value| {
+                const cost = for (expected_type.union_type.members) |member| {
+                    if (try self.callMatchCostWithSubs(value, member, subs)) |cost| break cost;
+                } else return null;
+                worst_cost = @max(worst_cost, cost);
+            }
+            return worst_cost;
+        }
         if (expected_type == .protocol_constraint) {
             if (actual_type == .protocol_constraint) {
                 if (actual_type.protocol_constraint.protocol_name == expected_type.protocol_constraint.protocol_name) return 0;
@@ -5255,6 +5292,25 @@ pub const TypeChecker = struct {
         }
 
         return self.store.callMatchCostWithSubs(actual, expected, subs);
+    }
+
+    /// Whether `type_id` is a union with a protocol in it, like `Held | nil`. The
+    /// type store takes every type for one that has the protocol, as it does not
+    /// know the impls.
+    fn isUnionWithProtocol(self: *const TypeChecker, type_id: TypeId) bool {
+        const type_union = self.store.getType(type_id);
+        if (type_union != .union_type) return false;
+        for (type_union.union_type.members) |member| {
+            if (self.store.getType(member) == .protocol_constraint) return true;
+        }
+        return false;
+    }
+
+    /// Whether a value of type `actual` fits where `wanted` stands, for a field or
+    /// the result of a function. Nothing is widened there.
+    fn fitsWhereWanted(self: *const TypeChecker, actual: TypeId, wanted: TypeId) TypeGraphError!bool {
+        if (!self.store.typeEqualsModuloCallable(actual, wanted)) return false;
+        return !self.isUnionWithProtocol(wanted) or try self.callMatchCost(actual, wanted) != null;
     }
 
     fn isTypeVar(self: *const TypeChecker, type_id: TypeId) bool {
@@ -10090,7 +10146,7 @@ pub const TypeChecker = struct {
             // return positions for both int and float literals.
             const return_matches_declared = !loses_nil and
                 (self.store.getType(declared_return) == .type_var or
-                    self.store.typeEqualsModuloCallable(body_type, declared_return) or
+                    (try self.fitsWhereWanted(body_type, declared_return)) or
                     if (last_expr) |expr| try self.acceptsIntegerLiteralForExpectedType(expr, declared_return) else false);
             if (!return_matches_declared) {
                 const expected = try self.typeToString(declared_return);
@@ -10956,7 +11012,7 @@ pub const TypeChecker = struct {
                                         // (`callMatchCost`: type-var expected ⇒ cost 0).
                                         if (val_type != TypeStore.UNKNOWN and expected_type != TypeStore.UNKNOWN and
                                             !(try self.store.containsTypeVars(expected_type)) and
-                                            !self.store.typeEquals(val_type, expected_type) and
+                                            !(try self.fitsWhereWanted(val_type, expected_type)) and
                                             !(try self.acceptsIntegerLiteralForExpectedType(provided.value, expected_type)))
                                         {
                                             const expected_type_name = try self.typeToString(expected_type);
@@ -12390,19 +12446,7 @@ pub const TypeChecker = struct {
     /// existential regardless of whether the `fn` type was written inline or
     /// reached through a `type` alias.
     fn callableConstraintFromFunctionTypeId(self: *TypeChecker, type_id: TypeId) !TypeId {
-        const typ = self.store.getType(type_id);
-        if (typ != .function) return type_id;
-        const ft = typ.function;
-        const args_tuple = try self.store.addType(.{ .tuple = .{ .elements = try self.allocator.dupe(TypeId, ft.params) } });
-        const interner_mut: *ast.StringInterner = @constCast(self.interner);
-        const callable_name = try interner_mut.intern("Callable");
-        const type_params = try self.allocator.alloc(TypeId, 2);
-        type_params[0] = args_tuple;
-        type_params[1] = ft.return_type;
-        return try self.store.addType(.{ .protocol_constraint = .{
-            .protocol_name = callable_name,
-            .type_params = type_params,
-        } });
+        return self.store.boxedFunctionType(type_id);
     }
 
     /// Build the `Callable({params}, ret)` `protocol_constraint` TypeId
@@ -12763,7 +12807,7 @@ pub const TypeChecker = struct {
             .union_type => |ut| {
                 var member_types: std.ArrayList(TypeId) = .empty;
                 for (ut.members) |member| {
-                    try member_types.append(self.allocator, try self.resolveTypeExpr(member));
+                    try member_types.append(self.allocator, try self.store.boxedFunctionType(try self.resolveTypeExpr(member)));
                 }
                 return try self.store.addType(.{
                     .union_type = .{ .members = try member_types.toOwnedSlice(self.allocator) },
@@ -19347,6 +19391,47 @@ test "nil does not fit a type variable" {
     try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
     const declared = try std.fmt.allocPrint(arena.allocator(), listed, .{"[item] | nil"});
     try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
+}
+
+test "only a function or nil fits where a function may be missing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub protocol Callable(args, result) {{
+        \\  fn call(self, arguments :: args) -> result
+        \\}}
+        \\
+        \\pub struct Job {{
+        \\  work :: (fn(i64) -> i64) | nil
+        \\}}
+        \\
+        \\pub struct Test {{
+        \\  pub fn told(work :: (fn(i64) -> i64) | nil) -> Bool {{
+        \\    work == nil
+        \\  }}
+        \\
+        \\  pub fn made(change :: fn(i64) -> i64) -> (fn(i64) -> i64) | nil {{
+        \\    {s}
+        \\  }}
+        \\
+        \\  pub fn run(change :: fn(i64) -> i64) -> Bool {{
+        \\    job = %Job{{work: {s}}}
+        \\    told({s})
+        \\  }}
+        \\}}
+    ;
+    inline for (.{ "change", "nil" }) |fitting| {
+        const text = try std.fmt.allocPrint(arena.allocator(), source, .{ fitting, fitting, fitting });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), text));
+    }
+    inline for (.{
+        .{ "5", "nil", "nil", "this function returns the wrong type" },
+        .{ "nil", "5", "nil", "field `work` expects `fn(i64) -> i64 | nil`, got `i64`" },
+        .{ "nil", "nil", "5", "i64" },
+    }) |case| {
+        const text = try std.fmt.allocPrint(arena.allocator(), source, .{ case[0], case[1], case[2] });
+        try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), text), case[3]);
+    }
 }
 
 test "the value of a branch with nil in it can be used behind a check for nil" {

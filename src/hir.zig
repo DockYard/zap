@@ -8813,12 +8813,14 @@ pub const HirBuilder = struct {
                 if (se.update_source == null) {
                     try self.appendStructDefaults(&hir_fields, declaration_type_id);
                 }
+                // The struct of a closure is only what its box holds: the value
+                // is a `Callable`, as the type checker says too.
                 return try self.create(Expr, .{
                     .kind = .{ .struct_init = .{
                         .type_id = literal_type_id,
                         .fields = try hir_fields.toOwnedSlice(self.allocator),
                     } },
-                    .type_id = literal_type_id,
+                    .type_id = try self.redirectClosureStructToCallable(literal_type_id),
                     .span = se.meta.span,
                 });
             },
@@ -10426,8 +10428,11 @@ pub const HirBuilder = struct {
                 // General union type — resolve each member
                 var member_types: std.ArrayList(TypeId) = .empty;
                 errdefer member_types.deinit(self.allocator);
+                // A function beside something else is a box, as it is in a
+                // collection. Mirrors the TypeChecker resolver.
+                const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
                 for (ut.members) |member| {
-                    try member_types.append(self.allocator, try self.resolveTypeExprBudgeted(member, budget));
+                    try member_types.append(self.allocator, try store_ptr.boxedFunctionType(try self.resolveTypeExprBudgeted(member, budget)));
                 }
                 const members = try member_types.toOwnedSlice(self.allocator);
                 for (self.type_store.types.items, 0..) |typ, i| {

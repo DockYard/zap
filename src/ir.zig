@@ -795,16 +795,6 @@ fn cloneUnionVariants(allocator: std.mem.Allocator, variants: []const UnionVaria
 /// payloads were rendered source strings (P0-08: payloads are now
 /// structured types, and cache-adoption equality must compare the same
 /// semantic content).
-/// Whether the backend has one type for all values of `zig_type`, which may be
-/// nil. A closure that captured something has a type of its own, so nothing can
-/// be said about nil beside it (#568).
-pub fn isNilableOfOneType(zig_type: ZigType) bool {
-    return zig_type == .optional and switch (zig_type.optional.*) {
-        .any, .function => false,
-        else => true,
-    };
-}
-
 pub fn zigTypeEql(left: ZigType, right: ZigType) bool {
     const left_tag = std.meta.activeTag(left);
     const right_tag = std.meta.activeTag(right);
@@ -15925,6 +15915,19 @@ pub const IrBuilder = struct {
         return self.lowerExpr(expr);
     }
 
+    /// Lowers a closure that has a struct of its own, and boxes it there: wherever
+    /// it goes from here, it is a `Callable`. Null if `expr` is none.
+    fn lowerBoxedClosure(self: *IrBuilder, expr: *const hir_mod.Expr) anyerror!?LocalId {
+        if (expr.kind != .struct_init or expr.kind.struct_init.type_id == expr.type_id) return null;
+        const box_type = try typeIdToZigTypeWithStore(expr.type_id, self.type_store);
+        if (box_type != .protocol_box) return null;
+        var closure = expr.*;
+        closure.type_id = expr.kind.struct_init.type_id;
+        const box = try self.maybeBoxAsProtocol(try self.lowerPart(&closure, null), box_type);
+        try self.local_hir_types.put(box, expr.type_id);
+        return box;
+    }
+
     /// Lowers the value that `local_set` gives a name to.
     ///
     /// The expected-type context for a let-binding's RHS is the
@@ -18041,7 +18044,7 @@ pub const IrBuilder = struct {
             const type_id = builder.local_hir_types.get(dest.*) orelse return false;
             if (builder.trueOptionalPayloadTypeId(type_id) == null) return false;
             const zig_type = try typeIdToZigTypeWithStore(type_id, builder.type_store);
-            if (!isNilableOfOneType(zig_type)) return false;
+            if (zig_type != .optional or zig_type.optional.* == .any) return false;
             var nils = TypedNils{ .builder = builder, .type_id = type_id, .zig_type = zig_type };
             var ways = WaysOut(TypedNils){ .allocator = builder.allocator, .results = &nils };
             try ways.rewrite(branch);
@@ -19808,6 +19811,7 @@ pub const IrBuilder = struct {
     }
 
     fn lowerExpr(self: *IrBuilder, expr: *const hir_mod.Expr) anyerror!LocalId {
+        if (try self.lowerBoxedClosure(expr)) |box| return box;
         const tracked_hir_type = try self.effectiveTrackedHirType(expr);
 
         // Case expressions need binding locals reserved before dest allocation
