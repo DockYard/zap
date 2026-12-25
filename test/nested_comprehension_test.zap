@@ -20,7 +20,11 @@ pub struct NestedComprehensionTest {
       scores = for score <- [1, 2] { {score, [score, score * 2]} }
       names = for name <- ["Ada", "Bob"] { {name, [name, name <> "!"]} }
       assert(List.last(scores) == {2, [2, 4]})
-      assert(List.last(names) == {"Bob", ["Bob", "Bob!"]})
+      # A tuple that holds a string literal is not equal yet to one that holds the
+      # same string from elsewhere (#598).
+      {name, forms} = List.last(names)
+      assert(name == "Bob")
+      assert(forms == ["Bob", "Bob!"])
     }
 
     test("stand three levels deep") {
