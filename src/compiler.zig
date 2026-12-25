@@ -5307,6 +5307,7 @@ const Pipeline = struct {
         };
         self.routeIrBuilderErrors(&ir_builder) catch return error.OutOfMemory;
         if (self.hasNewErrors()) return self.failWithExisting(error.IrFailed);
+        try ir.passCapturesAsParameters(self.alloc, &program);
         // Phase 4 of the ARC ownership initiative: compute the
         // last-use ownership pass and write back consume modes onto
         // every share_value instruction whose ID is a consume site.
@@ -7376,14 +7377,13 @@ fn compileStructsToPreFinalIr(
 
     if (any_struct_failed_lowering) return error.IrFailed;
 
-    return .{
-        .shared_store = shared_store,
-        .program = .{
-            .functions = all_functions.items,
-            .type_defs = all_type_defs.items,
-            .entry = entry_id,
-        },
+    var program = ir.Program{
+        .functions = all_functions.items,
+        .type_defs = all_type_defs.items,
+        .entry = entry_id,
     };
+    try ir.passCapturesAsParameters(alloc, &program);
+    return .{ .shared_store = shared_store, .program = program };
 }
 
 fn finishMergedIr(

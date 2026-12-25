@@ -1076,7 +1076,6 @@ pub const ZirDriver = struct {
     cached_list_cons_ref: u32 = 0,
     cached_list_length_ref: u32 = 0,
     cached_list_get_ref: u32 = 0,
-    capture_param_refs: std.ArrayListUnmanaged(u32) = .empty,
     current_closure_env_ref: ?u32 = null,
     /// Forward-propagating map from locals to closure function IDs.
     /// Populated by make_closure, propagated by local_set/local_get/move/share.
@@ -1203,7 +1202,6 @@ pub const ZirDriver = struct {
         self.term_typed_locals.deinit(self.allocator);
         self.reuse_backed_union_locals.deinit(self.allocator);
         self.reuse_backed_tuple_locals.deinit(self.allocator);
-        self.capture_param_refs.deinit(self.allocator);
         self.pending_ret_ty_untracked.deinit(self.allocator);
         if (self.type_rewrite_arena) |*arena| arena.deinit();
         if (self.symbol_table_builder) |*sym| sym.deinit();
@@ -6280,7 +6278,6 @@ pub const ZirDriver = struct {
         self.param_refs.clearRetainingCapacity();
         self.closure_function_map.clearRetainingCapacity();
         self.param_derived_closure_locals.clearRetainingCapacity();
-        self.capture_param_refs.clearRetainingCapacity();
         self.narrowed_param = null;
         // ARC-bookkeeping sets are keyed by per-function LocalId; clear
         // them here so a previous function's local id can never alias
@@ -6508,23 +6505,7 @@ pub const ZirDriver = struct {
             // materializes it into real IR locals as needed.
             try self.param_refs.append(self.allocator, args_ref);
         } else {
-            // Lambda-lifted closures: captures are passed as prepended
-            // ordinary parameters at every call site (see HIR direct-call
-            // lowering and analysis_pipeline `hasMakeClosureForFunction`).
-            // Emit one ZIR param per capture before the declared params so
-            // the function's signature matches the call_direct argument
-            // shape, then resolve `capture_get` against `capture_param_refs`.
-            for (func.captures) |cap| {
-                const cap_param: ir.Param = .{
-                    .name = cap.name,
-                    .type_expr = cap.type_expr,
-                    .type_id = null,
-                };
-                const cap_ref = try self.emitTypedParam(cap_param);
-                try self.capture_param_refs.append(self.allocator, cap_ref);
-            }
-            for (func.params, 0..) |param, i| {
-                _ = i;
+            for (func.params) |param| {
                 const param_ref = try self.emitTypedParam(param);
                 try self.param_refs.append(self.allocator, param_ref);
             }
@@ -6703,9 +6684,7 @@ pub const ZirDriver = struct {
     /// slot with the corresponding entry-param value. Stores the slot
     /// pointer Refs in `loopify_slots` so the body's `param_get` and
     /// `tail_call` lowerings can read/write them. Slot type comes from
-    /// `@TypeOf(param_ref)` rather than `func.params[i].type_expr` so
-    /// captures-prepended layouts (where `param_refs` is wider than
-    /// `func.params`) still get a slot per ZIR param.
+    /// `@TypeOf(param_ref)`, because the ZIR param can be `anytype`.
     fn beginLoopification(self: *ZirDriver, func: ir.Function) !void {
         const num_params = self.param_refs.items.len;
         if (num_params == 0) return;
@@ -6715,16 +6694,7 @@ pub const ZirDriver = struct {
         var direct = try self.allocator.alloc(bool, num_params);
         errdefer self.allocator.free(direct);
 
-        // `param_refs` may be wider than `func.params` — a closure's
-        // captures are prepended (see `emitFunction`). A `param_ref` at
-        // index `i` corresponds to `func.params[i - capture_count]` for
-        // `i >= capture_count`.
-        const capture_count: usize = if (num_params > func.params.len)
-            num_params - func.params.len
-        else
-            0;
-
-        for (self.param_refs.items, 0..) |param_ref, i| {
+        for (self.param_refs.items, func.params, 0..) |param_ref, param, i| {
             // A non-capturing closure parameter lowers to an `anytype`
             // param and is invoked with a comptime-known BARE `fn(...)`
             // value. `@TypeOf(param)` is that bare `fn` type, which has
@@ -6734,13 +6704,7 @@ pub const ZirDriver = struct {
             // DIRECT slot (the entry value Ref, no storage); `param_get`
             // reads it, a `tail_call` passing it on skips its store, and
             // one passing another callback is emitted as a call.
-            const is_comptime_fn_param = blk: {
-                if (i < capture_count) break :blk false;
-                const param_index = i - capture_count;
-                if (param_index >= func.params.len) break :blk false;
-                break :blk std.meta.activeTag(func.params[param_index].type_expr) == .function;
-            };
-            if (is_comptime_fn_param) {
+            if (param.type_expr == .function) {
                 slots[i] = param_ref;
                 direct[i] = true;
                 continue;
@@ -10703,13 +10667,6 @@ pub const ZirDriver = struct {
                         try self.setLocal(cg.dest, ref);
                         return;
                     }
-                }
-
-                // Lambda-lifted closure: captures are prepended ordinary
-                // parameters; resolve via capture_param_refs.
-                if (cg.index < self.capture_param_refs.items.len) {
-                    try self.setLocal(cg.dest, self.capture_param_refs.items[cg.index]);
-                    return;
                 }
 
                 const ref = zir_builder_emit_void(self.handle);

@@ -4738,22 +4738,27 @@ pub fn collectValueEscapingFunctions(
     // buried in a catch-all arm is not missed.
     for (program.functions) |*function| {
         for (function.body) |block| {
-            try collectEscapingInStream(allocator, program, block.instructions, &result);
+            try collectEscapingInStream(allocator, program, block.instructions, .values_and_dispatch, &result);
         }
     }
 
     return result;
 }
 
+/// The ways around a direct call that `collectEscapingInStream` looks for.
+const EscapeChannels = enum { values, values_and_dispatch };
+
 fn collectEscapingInStream(
     allocator: std.mem.Allocator,
     program: *const Program,
     stream: []const Instruction,
+    channels: EscapeChannels,
     result: *ValueEscapingFunctions,
 ) error{OutOfMemory}!void {
     const Ctx = struct {
         allocator: std.mem.Allocator,
         program: *const Program,
+        channels: EscapeChannels,
         result: *ValueEscapingFunctions,
         err: ?error{OutOfMemory} = null,
 
@@ -4765,7 +4770,7 @@ fn collectEscapingInStream(
                         self_ctx.err = err;
                     };
                 },
-                .call_dispatch => |cd| {
+                .call_dispatch => |cd| if (self_ctx.channels == .values_and_dispatch) {
                     markGroupEscaping(self_ctx.allocator, self_ctx.program, cd.group_id, self_ctx.result) catch |err| {
                         self_ctx.err = err;
                     };
@@ -4774,7 +4779,7 @@ fn collectEscapingInStream(
             }
         }
     };
-    var ctx = Ctx{ .allocator = allocator, .program = program, .result = result };
+    var ctx = Ctx{ .allocator = allocator, .program = program, .channels = channels, .result = result };
     try forEachInstructionInStream(allocator, stream, &ctx, Ctx.visit);
     if (ctx.err) |err| return err;
 }
@@ -4798,6 +4803,95 @@ fn markGroupEscaping(
             }
         }
     }
+}
+
+/// Makes the captured values of a local function its first parameters, if the
+/// function is only ever called directly.
+///
+/// A direct call passes them in front of its arguments. As parameters they
+/// have a convention like any other, and argument and parameter are in the
+/// same place for everything that compares the two. A function that a
+/// `make_closure` anywhere in `program` takes as a value keeps its captures:
+/// they are in the environment of the closure.
+pub fn passCapturesAsParameters(allocator: std.mem.Allocator, program: *Program) std.mem.Allocator.Error!void {
+    var values: ValueEscapingFunctions = .{};
+    defer values.deinit(allocator);
+    for (program.functions) |*function| {
+        for (function.body) |block| try collectEscapingInStream(allocator, program, block.instructions, .values, &values);
+    }
+    const functions: []Function = @constCast(program.functions);
+    for (functions) |*function| {
+        if (function.captures.len != 0 and !values.contains(function.id)) try passFunctionCapturesAsParameters(allocator, function);
+    }
+}
+
+fn passFunctionCapturesAsParameters(allocator: std.mem.Allocator, function: *Function) std.mem.Allocator.Error!void {
+    const Rewrite = struct {
+        allocator: std.mem.Allocator,
+        function: *const Function,
+        /// The entry-local of each captured value. They come before every call
+        /// (`emitCanonicalCaptureLocals`).
+        captured: []LocalId,
+        failed: ?std.mem.Allocator.Error = null,
+
+        fn visit(self: *@This(), const_instruction: *const Instruction) void {
+            const instruction: *Instruction = @constCast(const_instruction);
+            const count: u32 = @intCast(self.captured.len);
+            switch (instruction.*) {
+                .capture_get => |read| {
+                    self.captured[read.index] = read.dest;
+                    instruction.* = .{ .param_get = .{ .dest = read.dest, .index = read.index } };
+                },
+                .param_get => |*read| read.index += count,
+                .switch_return => |*branch| branch.scrutinee_param += count,
+                .union_switch_return => |*branch| branch.scrutinee_param += count,
+                .optional_dispatch => |*branch| branch.scrutinee_param += count,
+                // The function does not know what it captures before its body
+                // is built, so a call of itself passes only the arguments.
+                .tail_call => |*call| if (std.mem.eql(u8, call.name, self.function.name)) {
+                    call.args = self.withCaptured(LocalId, self.captured, call.args) catch return;
+                },
+                .call_named => |*call| if (std.mem.eql(u8, call.name, self.function.name)) self.passOn(call),
+                .call_direct => |*call| if (call.function == self.function.id) self.passOn(call),
+                else => {},
+            }
+        }
+
+        fn passOn(self: *@This(), call: anytype) void {
+            const lent = self.allocator.alloc(ValueMode, self.captured.len) catch |err| {
+                self.failed = err;
+                return;
+            };
+            @memset(lent, .borrow);
+            call.args = self.withCaptured(LocalId, self.captured, call.args) catch return;
+            call.arg_modes = self.withCaptured(ValueMode, lent, call.arg_modes) catch return;
+        }
+
+        fn withCaptured(self: *@This(), comptime T: type, first: []const T, rest: []const T) std.mem.Allocator.Error![]const T {
+            return std.mem.concat(self.allocator, T, &.{ first, rest }) catch |err| {
+                self.failed = err;
+                return err;
+            };
+        }
+    };
+    const count = function.captures.len;
+    var rewrite: Rewrite = .{ .allocator = allocator, .function = function, .captured = try allocator.alloc(LocalId, count) };
+    try forEachInstruction(allocator, function, &rewrite, Rewrite.visit);
+    if (rewrite.failed) |err| return err;
+
+    const params = try allocator.alloc(Param, count + function.params.len);
+    const conventions = try allocator.alloc(ParamConvention, params.len);
+    for (function.captures, rewrite.captured, params[0..count], conventions[0..count]) |capture, local, *param, *convention| {
+        param.* = .{ .name = capture.name, .type_expr = capture.type_expr, .type_id = null, .ownership = capture.ownership };
+        convention.* = if (function.local_ownership[local] == .borrowed) .borrowed else .trivial;
+    }
+    @memcpy(params[count..], function.params);
+    @memcpy(conventions[count..], function.param_conventions);
+    function.params = params;
+    function.param_conventions = conventions;
+    function.captures = &.{};
+    function.is_closure = false;
+    if (bodyContainsTailCall(function.body) and !IrBuilder.isTcoEligible(params, function.return_type)) function.loopify = true;
 }
 
 /// Map a canonical `ChildStreamSlot` back to the analysis-side
@@ -30262,6 +30356,71 @@ test "collectValueEscapingFunctions: make_closure / call_dispatch / entry escape
     try std.testing.expect(!escaping.contains(10));
     // The escaper itself is neither valued nor dispatched nor the entry.
     try std.testing.expect(!escaping.contains(50));
+}
+
+test "passCapturesAsParameters: what a function captured comes first among its parameters" {
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    // Both functions capture a list and a number and take a list. `local` calls
+    // itself, once last and once not, and `valued` is also taken as a value.
+    const list: ZigType = .{ .list = &.i64 };
+    const captures = try arena.dupe(Capture, &.{
+        .{ .name = "__cap_0", .type_expr = list, .ownership = .shared },
+        .{ .name = "__cap_1", .type_expr = .i64, .ownership = .shared },
+    });
+    const params = try arena.dupe(Param, &.{.{ .name = "__arg_0", .type_expr = list }});
+    const own_args = try arena.dupe(LocalId, &.{0});
+    const nested = try arena.dupe(Instruction, &.{
+        .{ .param_get = .{ .dest = 4, .index = 0 } },
+        .{ .tail_call = .{ .name = "local", .args = own_args } },
+    });
+    var functions: [3]Function = undefined;
+    for (functions[0..2], [_][]const u8{ "local", "valued" }, 10..) |*function, name, id| {
+        function.* = try buildEscapeTestFunction(arena, @intCast(id), name, null, &.{
+            .{ .param_get = .{ .dest = 0, .index = 0 } },
+            .{ .capture_get = .{ .dest = 1, .index = 0 } },
+            .{ .capture_get = .{ .dest = 2, .index = 1 } },
+            .{ .call_direct = .{ .dest = 3, .function = @intCast(id), .args = own_args, .arg_modes = &.{.share} } },
+            .{ .guard_block = .{ .condition = 0, .body = try arena.dupe(Instruction, nested) } },
+            .{ .switch_return = .{ .scrutinee_param = 0, .cases = &.{}, .default_instrs = &.{}, .default_result = null } },
+        });
+        function.captures = captures;
+        function.params = params;
+        function.param_conventions = try arena.dupe(ParamConvention, &.{.owned});
+        function.local_ownership = try arena.dupe(OwnershipClass, &.{ .owned, .borrowed, .trivial, .trivial });
+        function.is_closure = true;
+    }
+    functions[2] = try buildEscapeTestFunction(arena, 30, "around", null, &.{
+        .{ .make_closure = .{ .dest = 0, .function = 11, .captures = &.{} } },
+        .{ .call_direct = .{ .dest = 1, .function = 10, .args = try arena.dupe(LocalId, &.{ 5, 6, 7 }), .arg_modes = &.{ .borrow, .borrow, .share } } },
+    });
+    var program = Program{ .functions = &functions, .type_defs = &.{}, .entry = null };
+
+    try passCapturesAsParameters(arena, &program);
+
+    const local = functions[0];
+    try std.testing.expectEqual(@as(usize, 0), local.captures.len);
+    try std.testing.expect(!local.is_closure);
+    try std.testing.expectEqualSlices(ParamConvention, &.{ .borrowed, .trivial, .owned }, local.param_conventions);
+    try std.testing.expectEqualStrings("__cap_1", local.params[1].name);
+    try std.testing.expectEqualStrings("__arg_0", local.params[2].name);
+    const body = local.body[0].instructions;
+    for ([_]u32{ 2, 0, 1 }, body[0..3]) |index, read| try std.testing.expectEqual(index, read.param_get.index);
+    try std.testing.expectEqualSlices(LocalId, &.{ 1, 2, 0 }, body[3].call_direct.args);
+    try std.testing.expectEqualSlices(ValueMode, &.{ .borrow, .borrow, .share }, body[3].call_direct.arg_modes);
+    try std.testing.expectEqual(@as(u32, 2), body[4].guard_block.body[0].param_get.index);
+    try std.testing.expectEqualSlices(LocalId, &.{ 1, 2, 0 }, body[4].guard_block.body[1].tail_call.args);
+    try std.testing.expectEqual(@as(u32, 2), body[5].switch_return.scrutinee_param);
+    // No tail call can carry a list.
+    try std.testing.expect(local.loopify);
+
+    // The environment of the closure has what the other one captured.
+    const valued = functions[1];
+    try std.testing.expectEqual(@as(usize, 2), valued.captures.len);
+    try std.testing.expectEqual(@as(usize, 1), valued.params.len);
+    try std.testing.expect(valued.body[0].instructions[1] == .capture_get);
 }
 
 test "collectValueEscapingFunctions handles 16k nested child streams without native recursion" {
