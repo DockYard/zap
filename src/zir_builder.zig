@@ -8899,12 +8899,13 @@ pub const ZirDriver = struct {
                 // atom→int map.
                 const map_ref = try self.refForLocal(mg.map);
                 const key_ref = try self.refForLocal(mg.key);
-                const default_ref = try self.refForLocal(mg.default);
                 const map_cell = try self.emitMapCellRef(mg.key_type, mg.value_type);
-                const fn_ref = zir_builder_emit_field_val(self.handle, map_cell, "get", 3);
+                const method_name = if (mg.default != null) "get" else "getPresent";
+                const fn_ref = zir_builder_emit_field_val(self.handle, map_cell, method_name.ptr, @intCast(method_name.len));
                 if (fn_ref == error_ref) return error.EmitFailed;
+                const default_ref = if (mg.default) |default| try self.refForLocal(default) else undefined;
                 const call_args = [_]u32{ map_ref, key_ref, default_ref };
-                const ref = zir_builder_emit_call_ref(self.handle, fn_ref, &call_args, 3);
+                const ref = zir_builder_emit_call_ref(self.handle, fn_ref, &call_args, if (mg.default != null) 3 else 2);
                 if (ref == error_ref) return error.EmitFailed;
                 try self.setLocal(mg.dest, ref);
             },

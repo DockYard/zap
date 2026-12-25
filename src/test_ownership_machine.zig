@@ -472,6 +472,22 @@ pub const Machine = struct {
                 if (x.consume_source) try self.release(list);
                 try self.set(frame, x.dest, rest);
             },
+            .map_has_key => |x| {
+                const map = try self.operand(frame, x.map);
+                const key = try self.operand(frame, x.key);
+                try self.set(frame, x.dest, .{ .bool = indexOfKey(map.counted.contents, key) != null });
+            },
+            .map_get => |x| {
+                const map = try self.operand(frame, x.map);
+                const key = try self.operand(frame, x.key);
+                const found: Value = if (indexOfKey(map.counted.contents, key)) |index|
+                    map.counted.contents[index + 1]
+                else if (x.default) |default|
+                    try self.operand(frame, default)
+                else
+                    return self.unsupported("a pattern for a key that is not there", .{});
+                try self.set(frame, x.dest, try self.share(found));
+            },
             .list_cons => |x| {
                 const head = try self.operand(frame, x.head);
                 const tail = try self.operand(frame, x.tail);
@@ -818,7 +834,8 @@ pub const ProgramMaker = struct {
     /// The kinds of values that the program uses.
     kinds: []const Kind = std.enums.values(Kind),
 
-    pub const Kind = enum { number, list, rows, map, pair, nest, maybe, holder, cargo, boxed, source, pocket, closure };
+    /// `crate` and `chest` hold a list and a pair in a generic struct.
+    pub const Kind = enum { number, list, rows, map, pair, nest, pairs, maybe, holder, crate, chest, cargo, boxed, source, pocket, closure };
     const Name = struct { text: []const u8, kind: Kind };
     /// A loop has the number of its rounds as one more parameter.
     const Function = struct { name: []const u8, params: []const Kind, result: Kind, is_loop: bool = false };
@@ -1042,6 +1059,17 @@ pub const ProgramMaker = struct {
         \\  }
         \\}
         },
+        .{ .name = "T", .source =
+        \\pub struct T {
+        \\  pub fn length(pairs :: [{[i64], i64}]) -> i64 {
+        \\    :zig.List.length(pairs)
+        \\  }
+        \\
+        \\  pub fn push(pairs :: [{[i64], i64}], pair :: {[i64], i64}) -> [{[i64], i64}] {
+        \\    :zig.List.push(pairs, pair)
+        \\  }
+        \\}
+        },
         .{ .name = "Holder", .source =
         \\pub struct Holder {
         \\  items :: [i64]
@@ -1070,6 +1098,12 @@ pub const ProgramMaker = struct {
         \\  Load :: [i64]
         \\}
         },
+        .{ .name = "Crate", .source =
+        \\pub struct Crate(item) {
+        \\  value :: item
+        \\  size :: i64
+        \\}
+        },
     };
 
     fn typeOf(kind: Kind) []const u8 {
@@ -1080,8 +1114,11 @@ pub const ProgramMaker = struct {
             .map => "%{i64 => i64}",
             .pair => "{[i64], i64}",
             .nest => "{{[i64], i64}, [[i64]]}",
+            .pairs => "[{[i64], i64}]",
             .maybe => "[i64] | nil",
             .holder => "Holder",
+            .crate => "Crate([i64])",
+            .chest => "Crate({[i64], i64})",
             .cargo => "Cargo",
             .boxed => "Growing",
             .source => "Source(i64)",
@@ -1190,8 +1227,11 @@ pub const ProgramMaker = struct {
             .map => try self.write("M.size({s}) + M.get({s}, 1, 0)", .{ name, name }),
             .pair => try self.write("(case {s} {{ {{items, count}} -> L.length(items) + count }})", .{name}),
             .nest => try self.write("(case {s} {{ {{{{items, count}}, rows}} -> L.length(items) + count + R.length(rows) }})", .{name}),
+            .pairs => try self.write("T.length({s}) + (case {s} {{ [{{items, count}} | _] -> L.length(items) + count  _ -> 0 }})", .{ name, name }),
             .maybe => try self.write("(case {s} {{ nil -> 0  items -> L.length(items) }})", .{name}),
             .holder => try self.write("L.length({s}.items) + {s}.count", .{ name, name }),
+            .crate => try self.write("L.length({s}.value) + {s}.size", .{ name, name }),
+            .chest => try self.write("(case {s} {{ %Crate{{value: {{items, count}}, size: size}} -> L.length(items) + count + size }})", .{name}),
             .cargo => try self.write("(case {s} {{ Cargo.Load(items) -> L.length(items)  Cargo.Nothing -> 0 }})", .{name}),
             .boxed => try self.write("Growing.amount({s})", .{name}),
             // Its methods use a box up. So they get one that holds a copy of it.
@@ -1213,10 +1253,7 @@ pub const ProgramMaker = struct {
         // Some functions have a clause of their own for some of the values that
         // one parameter can have.
         const special = self.below(params.len);
-        const clauses: usize = switch (params[special]) {
-            .number, .pair, .list, .maybe, .cargo => if (self.below(3) == 0) 2 else 1,
-            else => 1,
-        };
+        const clauses: usize = if (canTell(params[special]) and self.below(3) == 0) 2 else 1;
         for (0..clauses) |clause| {
             self.names.clearRetainingCapacity();
             try self.write("  pub fn {s}(", .{name});
@@ -1235,29 +1272,129 @@ pub const ProgramMaker = struct {
     /// the clause before has left.
     const Values = enum { all, some, others };
 
+    /// Whether a pattern can take some values of `kind` and leave others. For a
+    /// closure and for a protocol value there is only a name.
+    fn canTell(kind: Kind) bool {
+        return switch (kind) {
+            .closure, .boxed, .source => false,
+            else => true,
+        };
+    }
+
+    /// How far a pattern goes into a value, and how far it gives names. The head
+    /// of a function names a parameter and its parts, but not the parts of these.
+    const Reach = struct {
+        parts: usize,
+        names: usize = std.math.maxInt(usize),
+
+        const head: Reach = .{ .parts = 2, .names = 2 };
+        const arm: Reach = .{ .parts = 2 };
+
+        fn inside(self: Reach) Reach {
+            return .{ .parts = self.parts -| 1, .names = self.names -| 1 };
+        }
+    };
+
     /// A parameter in the head of a function.
     fn parameter(self: *ProgramMaker, kind: Kind, values: Values) OutOfMemory!void {
-        switch (kind) {
-            .number => if (values == .some) try self.write("1", .{}) else try self.write("{s}", .{try self.newName(kind)}),
-            .cargo => if (values == .some) try self.write("Cargo.Nothing", .{}) else try self.write("{s}", .{try self.newName(kind)}),
-            .maybe => switch (values) {
-                .all => try self.write("{s}", .{try self.newName(kind)}),
-                .some => return self.write("nil", .{}),
-                .others => return self.write("{s} :: [i64]", .{try self.newName(.list)}),
+        switch (values) {
+            .all => try self.pattern(kind, .all, .head),
+            .some => {
+                try self.pattern(kind, .some, .head);
+                // Nil alone says what it is.
+                if (kind == .maybe) return;
             },
-            .list => if (values == .some)
-                try self.write("[{s} | {s}]", .{ try self.newName(.number), try self.newName(.list) })
-            else
-                try self.write("{s}", .{try self.newName(kind)}),
-            .pair => if (values == .some)
-                try self.write("{{{s}, 1}}", .{try self.newName(.list)})
-            else if (self.random.boolean())
-                try self.write("{{{s}, {s}}}", .{ try self.newName(.list), try self.newName(.number) })
-            else
-                try self.write("{s}", .{try self.newName(kind)}),
-            else => try self.write("{s}", .{try self.newName(kind)}),
+            .others => {
+                // Behind the clause for nil there is a list.
+                const left: Kind = if (kind == .maybe) .list else kind;
+                return self.write("{s} :: {s}", .{ try self.newName(left), typeOf(left) });
+            },
         }
         try self.write(" :: {s}", .{typeOf(kind)});
+    }
+
+    /// A new name in a pattern, or none.
+    fn patternName(self: *ProgramMaker, kind: Kind, reach: Reach) OutOfMemory!void {
+        if (reach.names == 0 or self.below(5) == 0) return self.write("_", .{});
+        return self.write("{s}", .{try self.newName(kind)});
+    }
+
+    /// A pattern that fits all values of `kind`, or only some of them. It gives
+    /// names to parts of the value, or one more name to the value itself.
+    fn pattern(self: *ProgramMaker, kind: Kind, values: Values, reach: Reach) OutOfMemory!void {
+        const parts: []const Kind = switch (kind) {
+            .pair => &.{ .list, .number },
+            .nest => &.{ .pair, .rows },
+            .holder, .crate => &.{ .list, .number },
+            .chest => &.{ .pair, .number },
+            .pocket => &.{ .source, .number },
+            else => &.{},
+        };
+        if (values == .all and (reach.parts == 0 or parts.len == 0 or self.below(4) == 0)) return self.patternName(kind, reach);
+        const inside = reach.inside();
+        switch (kind) {
+            .pair, .nest => {
+                const chosen = self.below(parts.len);
+                try self.write("{{", .{});
+                for (parts, 0..) |part, position| {
+                    if (position > 0) try self.write(", ", .{});
+                    try self.pattern(part, if (values == .some and position == chosen) .some else .all, inside);
+                }
+                try self.write("}}", .{});
+            },
+            .holder, .crate, .chest, .pocket => {
+                const name: []const u8, const fields: [2][]const u8 = switch (kind) {
+                    .holder => .{ "Holder", .{ "items", "count" } },
+                    .pocket => .{ "Pocket", .{ "source", "count" } },
+                    else => .{ "Crate", .{ "value", "size" } },
+                };
+                const chosen = while (true) {
+                    const chosen = self.below(parts.len);
+                    if (canTell(parts[chosen])) break chosen;
+                } else unreachable;
+                try self.write("%{s}{{", .{name});
+                var written: usize = 0;
+                for (fields, parts, 0..) |field, part, position| {
+                    // A pattern may leave fields out.
+                    if (position != chosen and self.below(3) == 0) continue;
+                    try self.write("{s}{s}: ", .{ if (written > 0) ", " else "", field });
+                    try self.pattern(part, if (values == .some and position == chosen) .some else .all, inside);
+                    written += 1;
+                }
+                try self.write("}}", .{});
+            },
+            .list, .rows, .pairs => {
+                const element: Kind = switch (kind) {
+                    .list => .number,
+                    .rows => .list,
+                    else => .pair,
+                };
+                const count = self.below(3);
+                try self.write("[", .{});
+                for (0..count) |position| {
+                    if (position > 0) try self.write(", ", .{});
+                    try self.pattern(element, .all, inside);
+                }
+                if (count > 0 and self.random.boolean()) {
+                    try self.write(" | ", .{});
+                    try self.patternName(kind, inside);
+                }
+                try self.write("]", .{});
+            },
+            .number => try self.write("{d}", .{self.below(4)}),
+            .map => {
+                try self.write("%{{{d} => ", .{self.below(3)});
+                try self.patternName(.number, inside);
+                try self.write("}}", .{});
+            },
+            .maybe => try self.write("nil", .{}),
+            .cargo => if (self.below(3) == 0) try self.write("Cargo.Nothing", .{}) else {
+                try self.write("Cargo.Load(", .{});
+                try self.pattern(.list, if (self.random.boolean()) .all else .some, inside);
+                try self.write(")", .{});
+            },
+            .closure, .boxed, .source => unreachable,
+        }
     }
 
     /// A function that calls itself in tail position. One parameter grows
@@ -1332,12 +1469,22 @@ pub const ProgramMaker = struct {
 
     fn statement(self: *ProgramMaker, depth: usize) OutOfMemory!void {
         try self.indent(depth);
-        if (self.uses(.pair) and self.below(5) == 0) {
-            const value = try self.expressionText(.pair, 1);
-            const items = try self.newName(.list);
-            if (self.below(4) == 0) return self.write("{{{s}, _}} = {s}\n", .{ items, value });
-            const number = try self.newName(.number);
-            return self.write("{{{s}, {s}}} = {s}\n", .{ items, number, value });
+        if (self.below(4) == 0) {
+            const kind = self.anyKind();
+            switch (kind) {
+                // A struct cannot stand on the left side yet (#74).
+                .pair, .nest => {
+                    const value = try self.expressionText(kind, 1);
+                    const start = self.text.items.len;
+                    try self.pattern(kind, .all, .arm);
+                    if (self.text.items[start] == '_') {
+                        self.text.shrinkRetainingCapacity(start);
+                        try self.write("{s}", .{try self.newName(kind)});
+                    }
+                    return self.write(" = {s}\n", .{value});
+                },
+                else => {},
+            }
         }
         const kind = self.anyKind();
         if (kind == .closure) return self.closure(depth);
@@ -1427,7 +1574,7 @@ pub const ProgramMaker = struct {
                     try self.expression(.list, depth - 1);
                     try self.write(")", .{});
                 },
-                2 => if (self.pick(.holder)) |name| try self.write("{s}.items", .{name}) else if (self.uses(.rows)) {
+                2 => if (self.pick(.holder)) |name| try self.write("{s}.items", .{name}) else if (self.pick(.crate)) |name| try self.write("{s}.value", .{name}) else if (self.uses(.rows)) {
                     // Every list of lists has at least one.
                     try self.write("R.{s}(", .{if (self.random.boolean()) "first" else "at"});
                     const with_index = std.mem.endsWith(u8, self.text.items, "at(");
@@ -1497,6 +1644,21 @@ pub const ProgramMaker = struct {
                 try self.expression(.number, depth - 1);
                 try self.write("}}", .{});
             },
+            .pairs => {
+                const by_call = self.random.boolean();
+                try self.write("{s}", .{if (by_call) "T.push(" else "["});
+                try self.expression(if (by_call) .pairs else .pair, depth - 1);
+                try self.write(", ", .{});
+                try self.expression(.pair, depth - 1);
+                try self.write("{s}", .{if (by_call) ")" else "]"});
+            },
+            .crate, .chest => {
+                try self.write("%{s}{{value: ", .{typeOf(kind)});
+                try self.expression(if (kind == .crate) .list else .pair, depth - 1);
+                try self.write(", size: ", .{});
+                try self.expression(.number, depth - 1);
+                try self.write("}}", .{});
+            },
             .cargo => {
                 try self.write("Cargo.Load(", .{});
                 try self.expression(.list, depth - 1);
@@ -1529,6 +1691,9 @@ pub const ProgramMaker = struct {
             .nest => try self.write("{{{{[{d}], {d}}}, [[{d}]]}}", .{ self.below(9), self.below(9), self.below(9) }),
             .maybe => if (self.random.boolean()) try self.write("P.kept([{d}])", .{self.below(9)}) else try self.write("P.none()", .{}),
             .holder => try self.write("%Holder{{items: [{d}], count: {d}}}", .{ self.below(9), self.below(9) }),
+            .pairs => try self.write("[{{[{d}], {d}}}]", .{ self.below(9), self.below(9) }),
+            .crate => try self.write("%Crate([i64]){{value: [{d}], size: {d}}}", .{ self.below(9), self.below(9) }),
+            .chest => try self.write("%Crate({{[i64], i64}}){{value: {{[{d}], {d}}}, size: {d}}}", .{ self.below(9), self.below(9), self.below(9) }),
             .cargo => if (self.random.boolean()) try self.write("Cargo.Nothing", .{}) else try self.write("Cargo.Load([{d}])", .{self.below(9)}),
             .boxed => try self.write("B.boxed(%Holder{{items: [{d}], count: {d}}})", .{ self.below(9), self.below(9) }),
             .source => try self.write("B.items([{d}])", .{self.below(9)}),
@@ -1568,9 +1733,48 @@ pub const ProgramMaker = struct {
         return if (self.random.boolean()) .list else .maybe;
     }
 
+    /// A `case` over a value of any kind, often one that has a name already. The
+    /// first arms fit some values, and the last one fits all that are left.
+    fn taking(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
+        const count = self.names.items.len;
+        const taken = while (true) {
+            const taken = self.anyKind();
+            if (taken != .closure) break taken;
+        } else unreachable;
+        try self.write("(case ", .{});
+        if (self.below(4) != 0 and self.pick(taken) != null)
+            try self.write("{s}", .{self.pick(taken).?})
+        else
+            try self.scrutinee(taken, depth);
+        try self.write(" {{\n", .{});
+        var left = taken;
+        var made = kind;
+        const arms = if (canTell(taken)) self.below(3) else 0;
+        for (0..arms) |index| {
+            try self.write("    ", .{});
+            try self.pattern(left, .some, .arm);
+            if (self.below(5) == 0) {
+                try self.write(" if ", .{});
+                try self.expression(.number, 0);
+                try self.write(" > ", .{});
+                try self.expression(.number, 0);
+            } else if (left == .maybe) left = .list;
+            try self.write(" -> ", .{});
+            if (index == 0) made = try self.firstArm(kind, depth) else try self.arm(made, depth);
+            self.names.shrinkRetainingCapacity(count);
+        }
+        try self.write("    ", .{});
+        try self.pattern(left, .all, .arm);
+        try self.write(" -> ", .{});
+        try self.arm(made, depth);
+        self.names.shrinkRetainingCapacity(count);
+        try self.write("  }})", .{});
+    }
+
     /// A `case` whose arms all make a value of one kind.
     fn branch(self: *ProgramMaker, kind: Kind, depth: usize) OutOfMemory!void {
         const count = self.names.items.len;
+        if (self.random.boolean()) return self.taking(kind, depth);
         try self.write("(case ", .{});
         // The last forms take a tuple apart.
         switch (self.below(if (self.uses(.pair)) 6 else 4)) {
@@ -2353,6 +2557,86 @@ const known_programs = [_]ProgramMaker.Unit{
     \\    items = [seed]
     \\    first = LoopAsAValue.both(&LoopAsAValue.grow/1, items)
     \\    first * 10 + L.length(LoopAsAValue.grow(items)) + L.length(items)
+    \\  }
+    \\}
+    },
+    .{ .name = "HeadTakesAGenericStructApart", .source =
+    \\pub struct HeadTakesAGenericStructApart {
+    \\  pub fn opened(%Crate{value: value} :: Crate(anything)) -> anything {
+    \\    value
+    \\  }
+    \\
+    \\  pub fn longer(%Crate{value: value, size: size} :: Crate([i64])) -> [i64] {
+    \\    L.push(value, size)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    crate = %Crate([i64]){value: [seed, 2], size: 3}
+    \\    first = HeadTakesAGenericStructApart.opened(crate)
+    \\    second = HeadTakesAGenericStructApart.longer(crate)
+    \\    L.length(first) * 100 + L.length(second) * 10 + L.length(crate.value)
+    \\  }
+    \\}
+    },
+    .{ .name = "ListOfAnExactLength", .source =
+    \\pub struct ListOfAnExactLength {
+    \\  pub fn pairs(values :: [{[i64], i64}]) -> i64 {
+    \\    case values {
+    \\      [{items, count}] -> L.length(items) + count
+    \\      [{items, count}, {more, _}] -> L.length(L.append(items, more)) + count
+    \\      _ -> 0
+    \\    }
+    \\  }
+    \\
+    \\  pub fn rows(values :: [[i64]]) -> i64 {
+    \\    case values {
+    \\      [first, second] -> L.length(L.append(first, second))
+    \\      _ -> 0
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    pairs = [{[seed, 2], 1}, {[3], 2}]
+    \\    rows = [[seed], [2, 3]]
+    \\    first = ListOfAnExactLength.pairs(pairs) + ListOfAnExactLength.pairs([{[seed], 4}])
+    \\    first * 100 + ListOfAnExactLength.rows(rows) * 10 + T.length(pairs) + R.length(rows)
+    \\  }
+    \\}
+    },
+    .{ .name = "SecondNameInAnArm", .source =
+    \\pub struct SecondNameInAnArm {
+    \\  pub fn list(first :: i64) -> i64 {
+    \\    items = [first, 2]
+    \\    case items {
+    \\      same -> {
+    \\        longer = L.push(items, 7)
+    \\        L.length(same) * 10 + L.length(longer)
+    \\      }
+    \\    }
+    \\  }
+    \\
+    \\  pub fn made_there(first :: i64) -> i64 {
+    \\    case [first, 2] {
+    \\      [] -> 0
+    \\      items -> {
+    \\        pair = {items, first}
+    \\        L.length(items) * 10 + S.pair(pair)
+    \\      }
+    \\    }
+    \\  }
+    \\
+    \\  pub fn map(first :: i64) -> i64 {
+    \\    counts = %{1 => first}
+    \\    case counts {
+    \\      same -> {
+    \\        more = M.put(counts, 2, 5)
+    \\        M.size(same) * 10 + M.size(more)
+    \\      }
+    \\    }
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    SecondNameInAnArm.list(seed) * 10000 + SecondNameInAnArm.made_there(seed) * 100 + SecondNameInAnArm.map(seed)
     \\  }
     \\}
     },

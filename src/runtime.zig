@@ -25455,6 +25455,19 @@ pub fn Map(comptime K: type, comptime V: type) type {
             return ownEntryValue(entry.value);
         }
 
+        /// The value of a key that a pattern names, for types that have no value
+        /// to stand for a missing one. The new owner gets what `get` gives it.
+        pub fn getPresent(map: ?*const Self, key: K) V {
+            if (map) |m| {
+                if (comptime instrument_map) {
+                    if (!m.isIterCell()) mapInstrumentationOnGet(@intFromPtr(m));
+                }
+            }
+            const entry = View.fromOptional(map).findEntryConst(key) orelse
+                Kernel.match_fail("the map does not have the key of the pattern");
+            return ownEntryValue(entry.value);
+        }
+
         /// Vestigial helper kept for HAMT-era callers that hardcoded a
         /// `[]const u8` default into the result. The legacy implementation
         /// always returned the default; we preserve the behaviour.

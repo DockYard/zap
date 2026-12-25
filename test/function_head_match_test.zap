@@ -73,6 +73,37 @@ pub struct FunctionHeadMatchTest {
     }
   }
 
+  # The pattern names the generic struct only. Which struct it is, and so what is
+  # in its fields, stands in the type of the parameter.
+  describe("a head that takes a generic struct apart binds") {
+    test("a list") {
+      crate = %FunctionHeadMatchTest.Crate([i64]){value: doubled([1, 2]), size: 3}
+      assert(List.length(opened(crate)) == 2)
+      assert(List.length(longer(crate)) == 3)
+      assert(List.get(crate.value, 1) == 4)
+    }
+
+    test("a map") {
+      crate = %FunctionHeadMatchTest.Crate(%{Atom => i64}){value: %{one: 1, two: 2}, size: 3}
+      counts = opened(crate)
+      assert(Map.get(counts, :two, 0) == 2)
+      assert(Map.size(crate.value) == 2)
+    }
+
+    test("a list, a string and a number in one program") {
+      assert(List.length(opened(%FunctionHeadMatchTest.Crate([i64]){value: doubled([1, 2, 3]), size: 1})) == 3)
+      assert(opened(%FunctionHeadMatchTest.Crate(String){value: "a" <> "b", size: 1}) == "ab")
+      assert(opened(%FunctionHeadMatchTest.Crate(i64){value: 7, size: 1}) == 7)
+    }
+
+    test("a list beside a number, in one of two clauses") {
+      crate = %FunctionHeadMatchTest.Crate([i64]){value: doubled([1, 2]), size: 3}
+      assert(size_or_length(0, crate) == 3)
+      assert(size_or_length(1, crate) == 2)
+      assert(List.length(crate.value) == 2)
+    }
+  }
+
   describe("a struct pattern in a checked function head -- leak freedom") {
     # `assert_no_leaks` observes the releases under `Memory.Tracking`; it is a
     # documented no-op under the refcounted `Memory.ARC` corpus manager.
@@ -144,6 +175,22 @@ pub struct FunctionHeadMatchTest {
     children
   }
 
+  fn opened(%FunctionHeadMatchTest.Crate{value: value} :: FunctionHeadMatchTest.Crate(anything)) -> anything {
+    value
+  }
+
+  fn longer(%FunctionHeadMatchTest.Crate{value: value, size: size} :: FunctionHeadMatchTest.Crate([i64])) -> [i64] {
+    List.push(value, size)
+  }
+
+  fn size_or_length(0 :: i64, %FunctionHeadMatchTest.Crate{size: size} :: FunctionHeadMatchTest.Crate([i64])) -> i64 {
+    size
+  }
+
+  fn size_or_length(_number :: i64, %FunctionHeadMatchTest.Crate{value: value} :: FunctionHeadMatchTest.Crate([i64])) -> i64 {
+    List.length(value)
+  }
+
   fn list_then_number(0 :: i64) -> [i64] {
     items = [1, 2, 3]
     other = items
@@ -206,4 +253,9 @@ pub struct FunctionHeadMatchTest {
 pub struct FunctionHeadMatchTest.Node {
   kind :: Atom
   children :: [i64]
+}
+
+pub struct FunctionHeadMatchTest.Crate(item) {
+  value :: item
+  size :: i64
 }

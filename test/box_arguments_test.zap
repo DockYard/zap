@@ -135,6 +135,36 @@ pub impl BoxArgumentsTest.Weighed for BoxArgumentsTest.Rack {
   }
 }
 
+@doc = """
+  Something that works on values of one type.
+  """
+
+pub protocol BoxArgumentsTest.Desk(member) {
+  @doc = """
+    What comes out for a value.
+    """
+
+  fn work(desk, value :: member) -> member
+}
+
+@doc = """
+  A struct with a value of that type.
+  """
+
+pub struct BoxArgumentsTest.Tap(member) {
+  last :: member
+}
+
+@doc = """
+  A tap gives back what it gets.
+  """
+
+pub impl BoxArgumentsTest.Desk(member) for BoxArgumentsTest.Tap(member) {
+  pub fn work(_tap :: BoxArgumentsTest.Tap(member), value :: member) -> member {
+    value
+  }
+}
+
 pub struct BoxArgumentsTest {
   use Zest.Case
 
@@ -181,6 +211,10 @@ pub struct BoxArgumentsTest {
 
     test("passed on by a pipe") {
       assert(piped(1) == 33921)
+    }
+
+    test("made for the call, with a type parameter") {
+      assert(taps(1) == 222921)
     }
   }
 
@@ -244,6 +278,19 @@ pub struct BoxArgumentsTest {
     first = basket |> told()
     second = basket |> told()
     with_another(first * 10 + second, basket.items)
+  }
+
+  fn ask(desk :: BoxArgumentsTest.Desk([i64]), value :: [i64]) -> [i64] {
+    BoxArgumentsTest.Desk.work(desk, value)
+  }
+
+  fn taps(seed :: i64) -> i64 {
+    items = [seed, 5]
+    first = ask(%BoxArgumentsTest.Tap([i64]){last: [3, 5]}, items)
+    tap = %BoxArgumentsTest.Tap([i64]){last: items}
+    second = ask(tap, items)
+    third = ask(tap, tap.last)
+    with_another(List.length(first) * 100 + List.length(second) * 10 + List.length(third), tap.last)
   }
 
   fn boxed(step :: i64) -> BoxArgumentsTest.Filler {

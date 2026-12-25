@@ -10877,32 +10877,21 @@ fn runRequiredArcOwnershipNormalization(
     // expand a `borrow_value` into `copy_value`+`retain`. The incoming
     // `ownership` table was built against the PRE-rewrite IR, so its
     // InstructionId-keyed `last_use_map`/`last_use_sites` no longer line
-    // up with the post-rewrite instruction positions. `classifyAndNormalize`
+    // up with the post-rewrite instruction positions. The classification
     // reconstructs ids purely positionally and gates `move_value` vs
     // `copy_value` on `isLastUseAt(source, local_get_id)`; consulting the
     // stale table would mis-key every gate after the first count change
     // (conservative copy-instead-of-move at best, an unsound move at a
-    // non-last-use read — over-release/use-after-free — at worst). Recompute
-    // ownership against the post-rewrite IR before classify so the gates key
-    // into a table whose `record_count`/last-use ids match the IR classify
-    // walks. This mirrors the recompute already done after classify in
-    // `computeArcUniquenessArtifacts` and after the whole rewrite at the
-    // pipeline level; the boundary between the builtin rewrite and classify
-    // had been missing it.
-    progressStage(options, "ARC: recomputing ownership after owned builtins", .{});
-    var post_builtin_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_builtin_ownership.deinit();
-
+    // non-last-use read — over-release/use-after-free — at worst). So
+    // `classifyFunction` computes the table itself, for the instructions
+    // that it walks.
     progressStage(options, "ARC: classifying ownership", .{});
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        const fn_ownership = post_builtin_ownership.get(function.id) orelse continue;
-        zap.arc_ownership.classifyAndNormalizeWithProgram(alloc, function, fn_ownership, type_store, program) catch return error.OutOfMemory;
+        zap.arc_ownership.classifyFunction(alloc, function, type_store, program) catch return error.OutOfMemory;
     }
 
-    // `classifyAndNormalizeWithProgram` can rewrite alias instructions
+    // `classifyFunction` can rewrite alias instructions
     // into move/copy forms and insert retain instructions, so the
     // InstructionId space seen by the named-call consume rewriter must
     // be recomputed against the classified IR before it uses last-use

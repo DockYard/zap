@@ -1170,6 +1170,9 @@ pub const Desugarer = struct {
             else
                 null;
             const return_is_fn = resolved_return_fn != null;
+            // In a union the function stands for itself, boxed: the declared
+            // type stays as it is.
+            const returns_function_or_other = if (clause.return_type) |rt| self.isUnionWithFunction(rt) else false;
             // Record this clause's parameter type annotations into the
             // capture-type environment so a closure nested in the body can
             // type a captured parameter concretely. Save/restore around
@@ -1184,7 +1187,10 @@ pub const Desugarer = struct {
                 try self.recordParamCaptureTypes(param.pattern, param.type_annotation);
             }
             const body = if (clause.body) |b|
-                try self.desugarFunctionClauseBody(b, return_is_fn)
+                if (returns_function_or_other)
+                    try self.desugarBlockInBoxedSlot(b)
+                else
+                    try self.desugarFunctionClauseBody(b, return_is_fn)
             else
                 null;
             // When the tail boxed, rewrite the return annotation to the
@@ -1371,15 +1377,23 @@ pub const Desugarer = struct {
                     // anonymous function (see `etaExpandFunctionRefArg`).
                     // Every other argument desugars normally.
                     if (arg.* == .function_ref) {
-                        try new_args.append(self.allocator, try self.etaExpandFunctionRefArg(arg.function_ref));
+                        const forwarding = try self.etaExpandFunctionRefArg(arg.function_ref);
+                        const annotation = self.calleeParamTypeAnnotation(call.callee, call_arity, arg_index);
+                        const is_boxed = forwarding.* == .anonymous_function and annotation != null and self.isUnionWithFunction(annotation.?);
+                        try new_args.append(self.allocator, if (is_boxed)
+                            try self.desugarEscapingClosure(forwarding.anonymous_function)
+                        else
+                            forwarding);
                     } else if (arg.* == .anonymous_function and
-                        paramAnnotationRequiresClosureBox(self.calleeParamTypeAnnotation(call.callee, call_arity, arg_index)))
+                        self.paramAnnotationRequiresClosureBox(self.calleeParamTypeAnnotation(call.callee, call_arity, arg_index)))
                     {
                         // A closure-literal argument whose callee parameter is
                         // a bare generic type-variable (not a `fn(A) -> R`
                         // function type) flows into a `Callable` existential
                         // after unification (e.g. `Map.get(m, k, default ::
-                        // value)` with `value` = `Callable`). The box decision
+                        // value)` with `value` = `Callable`), and so does one
+                        // for a function or something else (`(fn(i64) -> i64) |
+                        // nil`). The box decision
                         // is syntactic (pre-unification), so it keys on the
                         // parameter annotation shape: box the closure here,
                         // exactly as a boxed-slot field/map value does, so the
@@ -1467,17 +1481,8 @@ pub const Desugarer = struct {
                 // The closure's OWN body is not an escaping context for the
                 // expressions inside it; reset the flags while recursing so
                 // a non-escaping inner closure is not spuriously boxed.
-                const saved_escapes = self.closure_escapes;
-                const saved_escapes_collection = self.closure_escapes_collection;
-                const saved_escapes_boxed_slot = self.closure_escapes_boxed_slot;
-                self.closure_escapes = false;
-                self.closure_escapes_collection = false;
-                self.closure_escapes_boxed_slot = false;
-                defer {
-                    self.closure_escapes = saved_escapes;
-                    self.closure_escapes_collection = saved_escapes_collection;
-                    self.closure_escapes_boxed_slot = saved_escapes_boxed_slot;
-                }
+                const position = self.leaveEscapingPosition();
+                defer self.returnToPosition(position);
                 return try self.create(ast.Expr, .{
                     .anonymous_function = .{
                         .meta = anon.meta,
@@ -1489,6 +1494,12 @@ pub const Desugarer = struct {
             // macro engine (Kernel macros / special forms) before desugaring.
             // They should not reach this point.
             .case_expr => |ce| {
+                // All arms give their value to one place. Where nil and a
+                // function meet in it, the function has to be boxed: only the
+                // box has one type for every function.
+                var ways: BranchWays = .{};
+                for (ce.clauses) |clause| ways.add(clause.body);
+                const in_boxed_slot = self.closure_escapes_boxed_slot or (ways.give_function and ways.give_nil);
                 var new_clauses: std.ArrayList(ast.CaseClause) = .empty;
                 for (ce.clauses) |clause| {
                     try new_clauses.append(self.allocator, .{
@@ -1496,7 +1507,10 @@ pub const Desugarer = struct {
                         .pattern = clause.pattern,
                         .type_annotation = clause.type_annotation,
                         .guard = if (clause.guard) |g| try self.desugarExpr(g) else null,
-                        .body = try self.desugarBlock(clause.body),
+                        .body = if (in_boxed_slot)
+                            try self.desugarBlockInBoxedSlot(clause.body)
+                        else
+                            try self.desugarBlock(clause.body),
                     });
                 }
                 return try self.create(ast.Expr, .{
@@ -1515,7 +1529,10 @@ pub const Desugarer = struct {
                 return try self.create(ast.Expr, .{
                     .block = .{
                         .meta = blk.meta,
-                        .stmts = try self.desugarBlock(blk.stmts),
+                        .stmts = if (self.closure_escapes_boxed_slot)
+                            try self.desugarBlockInBoxedSlot(blk.stmts)
+                        else
+                            try self.desugarBlock(blk.stmts),
                     },
                 });
             },
@@ -1959,7 +1976,10 @@ pub const Desugarer = struct {
                 return try self.create(ast.Expr, .{
                     .type_annotated = .{
                         .meta = ta.meta,
-                        .expr = try self.desugarExpr(ta.expr),
+                        .expr = if (self.isUnionWithFunction(ta.type_expr))
+                            try self.desugarExprEscapingBoxedSlot(ta.expr)
+                        else
+                            try self.desugarExpr(ta.expr),
                         .type_expr = ta.type_expr,
                     },
                 });
@@ -2069,6 +2089,88 @@ pub const Desugarer = struct {
             self.closure_escapes_boxed_slot = saved_boxed_slot;
         }
         return self.desugarExpr(expr);
+    }
+
+    /// Where a closure goes, as the three flags say it.
+    const EscapingPosition = struct { escapes: bool, collection: bool, boxed_slot: bool };
+
+    /// Takes the flags off for a part of the program whose value does not go where
+    /// the value around it goes. Returns them for `returnToPosition`.
+    fn leaveEscapingPosition(self: *Desugarer) EscapingPosition {
+        defer {
+            self.closure_escapes = false;
+            self.closure_escapes_collection = false;
+            self.closure_escapes_boxed_slot = false;
+        }
+        return .{ .escapes = self.closure_escapes, .collection = self.closure_escapes_collection, .boxed_slot = self.closure_escapes_boxed_slot };
+    }
+
+    fn returnToPosition(self: *Desugarer, position: EscapingPosition) void {
+        self.closure_escapes = position.escapes;
+        self.closure_escapes_collection = position.collection;
+        self.closure_escapes_boxed_slot = position.boxed_slot;
+    }
+
+    /// What the ways through a branch give, as far as the source shows it.
+    const BranchWays = struct {
+        give_function: bool = false,
+        give_nil: bool = false,
+
+        /// Adds the way that goes through `stmts`.
+        fn add(self: *BranchWays, stmts: []const ast.Stmt) void {
+            if (stmts.len == 0 or stmts[stmts.len - 1] != .expr) return;
+            const result = stmts[stmts.len - 1].expr;
+            switch (result.*) {
+                .anonymous_function => self.give_function = true,
+                .nil_literal => self.give_nil = true,
+                .var_ref => |name| if (closureNamed(stmts, name.name) != null) {
+                    self.give_function = true;
+                },
+                .block => |block| self.add(block.stmts),
+                .case_expr => |inner| for (inner.clauses) |clause| self.add(clause.body),
+                else => {},
+            }
+        }
+    };
+
+    /// The statement of `stmts` that gives a closure literal the name `name`,
+    /// which their result has; null if there is none.
+    fn closureNamed(stmts: []const ast.Stmt, name: ast.StringId) ?usize {
+        var index = stmts.len;
+        while (index > 0) {
+            index -= 1;
+            if (stmts[index] != .assignment) continue;
+            const assignment = stmts[index].assignment;
+            if (assignment.pattern.* != .bind or assignment.pattern.bind.name != name) continue;
+            return if (assignment.value.* == .anonymous_function) index else null;
+        }
+        return null;
+    }
+
+    /// Desugars a block whose result goes to a boxed slot
+    /// (`closure_escapes_boxed_slot`). A closure may have got a name in the block
+    /// before it is the result.
+    fn desugarBlockInBoxedSlot(self: *Desugarer, stmts: []const ast.Stmt) anyerror![]const ast.Stmt {
+        if (stmts.len == 0 or stmts[stmts.len - 1] != .expr) return self.desugarBlock(stmts);
+        const last = stmts.len - 1;
+        const named: ?usize = if (stmts[last].expr.* == .var_ref) closureNamed(stmts, stmts[last].expr.var_ref.name) else null;
+        // Only the result goes to the slot.
+        const position = self.leaveEscapingPosition();
+        defer self.returnToPosition(position);
+        const new_stmts = try self.allocator.alloc(ast.Stmt, stmts.len);
+        for (stmts, new_stmts, 0..) |stmt, *new_stmt, index| {
+            new_stmt.* = if (index == last)
+                .{ .expr = try self.desugarExprEscapingBoxedSlot(stmt.expr) }
+            else if (index == named)
+                .{ .assignment = try self.create(ast.Assignment, .{
+                    .meta = stmt.assignment.meta,
+                    .pattern = stmt.assignment.pattern,
+                    .value = try self.desugarExprEscapingBoxedSlot(stmt.assignment.value),
+                }) }
+            else
+                try self.desugarStmt(stmt);
+        }
+        return new_stmts;
     }
 
     /// Desugar an expression in a heterogeneous-collection element
@@ -2479,16 +2581,9 @@ pub const Desugarer = struct {
         // direct-call site expected a `{call_fn, env}` struct, a
         // representation mismatch ("no field 'call_fn' in struct
         // '__closure_N'").
-        const saved_escapes = self.closure_escapes;
-        const saved_escapes_collection = self.closure_escapes_collection;
-        const saved_escapes_boxed_slot = self.closure_escapes_boxed_slot;
-        self.closure_escapes = false;
-        self.closure_escapes_collection = false;
-        self.closure_escapes_boxed_slot = false;
+        const position = self.leaveEscapingPosition();
         const desugared_call_body = try self.desugarBlock(try call_body.toOwnedSlice(self.allocator));
-        self.closure_escapes = saved_escapes;
-        self.closure_escapes_collection = saved_escapes_collection;
-        self.closure_escapes_boxed_slot = saved_escapes_boxed_slot;
+        self.returnToPosition(position);
         call_clauses[0] = .{
             .meta = .{ .span = span },
             .params = try self.allocSlice(ast.Param, &.{ self_param, args_param }),
@@ -3487,14 +3582,27 @@ pub const Desugarer = struct {
     /// absent. A bare generic type-variable annotation (`.name` /
     /// `.variable`) that a closure flows into can only unify to `Callable`
     /// (a closure cannot inhabit a concrete non-function type), so the closure
-    /// argument must box. A `.function` annotation keeps the direct path.
-    fn paramAnnotationRequiresClosureBox(annotation: ?*const ast.TypeExpr) bool {
+    /// argument must box. A `.function` annotation keeps the direct path. One
+    /// for a function or something else holds a `Callable`.
+    fn paramAnnotationRequiresClosureBox(self: *const Desugarer, annotation: ?*const ast.TypeExpr) bool {
         const ann = annotation orelse return false;
         return switch (ann.*) {
             .function => false,
             .name, .variable => true,
-            else => false,
+            else => self.isUnionWithFunction(ann),
         };
+    }
+
+    /// Whether `annotation` is a function or something else, like
+    /// `(fn(i64) -> i64) | nil`. The value has one type for all of it, in which
+    /// a function is a boxed `Callable`.
+    fn isUnionWithFunction(self: *const Desugarer, annotation: *const ast.TypeExpr) bool {
+        const resolved = self.resolveTypeThroughAlias(annotation) orelse return false;
+        if (resolved.* != .union_type) return false;
+        for (resolved.union_type.members) |member| {
+            if (self.resolveFunctionTypeThroughAlias(member) != null) return true;
+        }
+        return false;
     }
 
     /// Resolve a declared type annotation through any chain of `type` aliases
@@ -3513,28 +3621,31 @@ pub const Desugarer = struct {
     /// checker's job, and the closure boxing for such a position is already
     /// driven by the parameter/generic-default path.
     fn resolveFunctionTypeThroughAlias(self: *const Desugarer, annotation: *const ast.TypeExpr) ?*const ast.TypeExpr {
+        const resolved = self.resolveTypeThroughAlias(annotation) orelse return null;
+        return if (resolved.* == .function) resolved else null;
+    }
+
+    /// What `annotation` says behind parentheses and the names of `type`
+    /// aliases. Null for an alias that goes round in a circle.
+    fn resolveTypeThroughAlias(self: *const Desugarer, annotation: *const ast.TypeExpr) ?*const ast.TypeExpr {
         var current = annotation;
         var depth: usize = 0;
         while (depth < 32) : (depth += 1) {
             switch (current.*) {
-                .function => return current,
+                .paren => |paren| current = paren.inner,
                 .name => |n| {
                     // Only a BARE alias reference (no type arguments) maps to
                     // a non-parameterized alias body we can follow verbatim.
-                    if (n.args.len != 0) return null;
-                    const graph = self.graph orelse return null;
-                    const type_id = graph.resolveTypeByName(n.name) orelse return null;
-                    if (type_id >= graph.types.items.len) return null;
-                    const kind = graph.types.items[type_id].kind;
-                    switch (kind) {
-                        .type_alias => |body| {
-                            current = body;
-                            continue;
-                        },
-                        else => return null,
+                    if (n.args.len != 0) return current;
+                    const graph = self.graph orelse return current;
+                    const type_id = graph.resolveTypeByName(n.name) orelse return current;
+                    if (type_id >= graph.types.items.len) return current;
+                    switch (graph.types.items[type_id].kind) {
+                        .type_alias => |body| current = body,
+                        else => return current,
                     }
                 },
-                else => return null,
+                else => return current,
             }
         }
         return null;
@@ -4050,6 +4161,67 @@ test "for inside macro body is not lifted into __for_N helper" {
     try std.testing.expect(macro_body.len >= 2);
     const xs_assign = macro_body[1].assignment;
     try std.testing.expect(xs_assign.value.* == .for_expr);
+}
+
+/// How many closures desugaring `source` turns into structs of their own, which
+/// are what a box holds.
+fn boxedClosuresForTest(alloc: std.mem.Allocator, source: []const u8) !usize {
+    const Collector = @import("collector.zig").Collector;
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+    var desugarer = Desugarer.init(alloc, parser.interner, &collector.graph);
+    var count: usize = 0;
+    for ((try desugarer.desugarProgram(&program)).structs) |declaration| {
+        const name = parser.interner.get(declaration.name.parts[declaration.name.parts.len - 1]);
+        if (std.mem.startsWith(u8, name, "__closure_")) count += 1;
+    }
+    return count;
+}
+
+test "a closure is boxed where it may be nil instead, and one that only helps there is not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const closure = "fn(number :: i64) -> i64 { number + seed }";
+    const plain = "fn(number :: i64) -> i64 { number * 2 }";
+    inline for (.{
+        .{ 1, "work = case seed { 0 -> nil\n_ -> " ++ closure ++ " }" },
+        .{ 1, "work = case seed { 0 -> " ++ plain ++ "\n_ -> nil }" },
+        .{ 2, "work = case seed { 0 -> nil\n1 -> " ++ plain ++ "\n_ -> case seed { 2 -> " ++ closure ++ "\n_ -> nil } }" },
+        .{ 1, "work = case seed { 0 -> nil\n_ -> { add = " ++ closure ++ "\nadd } }" },
+        .{ 1, "work = case seed { 0 -> nil\n_ -> { double = " ++ plain ++ "\n" ++ closure ++ " } }" },
+        .{ 1, "told(" ++ closure ++ ")" },
+        .{ 1, "told(&double/1)" },
+        .{ 1, "told_by_name(" ++ closure ++ ")" },
+        .{ 1, "(" ++ closure ++ " :: (fn(i64) -> i64) | nil)" },
+        // Nothing asks for a box here.
+        .{ 0, "work = case seed { 0 -> nil\n_ -> { double = " ++ plain ++ "\nseed } }" },
+        .{ 0, "called(" ++ closure ++ ")" },
+        .{ 0, "called(&double/1)" },
+        .{ 0, "add = " ++ closure },
+    }) |case| {
+        const source = "type Work = (fn(i64) -> i64) | nil\n\npub struct Test {\n" ++
+            "  pub fn told(work :: (fn(i64) -> i64) | nil) -> Bool { work == nil }\n" ++
+            "  pub fn told_by_name(work :: Work) -> Bool { work == nil }\n" ++
+            "  pub fn called(work :: fn(i64) -> i64) -> i64 { work(1) }\n" ++
+            "  pub fn double(number :: i64) -> i64 { number * 2 }\n" ++
+            "  pub fn run(seed :: i64) -> i64 {\n" ++ case[1] ++ "\nseed\n}\n}\n";
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        try std.testing.expectEqual(@as(usize, case[0]), try boxedClosuresForTest(arena.allocator(), source));
+    }
+
+    inline for (.{
+        .{ 1, "(fn(i64) -> i64) | nil", closure },
+        .{ 1, "Work", "case seed { 0 -> nil\n_ -> " ++ closure ++ " }" },
+        .{ 1, "Work", "{ add = " ++ closure ++ "\nadd }" },
+        .{ 0, "i64 | nil", "case seed { 0 -> nil\n_ -> { double = " ++ plain ++ "\nseed } }" },
+    }) |case| {
+        const source = "type Work = (fn(i64) -> i64) | nil\n\npub struct Test {\n  pub fn run(seed :: i64) -> " ++ case[1] ++ " {\n" ++ case[2] ++ "\n}\n}\n";
+        errdefer std.debug.print("{s}\n", .{case[2]});
+        try std.testing.expectEqual(@as(usize, case[0]), try boxedClosuresForTest(arena.allocator(), source));
+    }
 }
 
 test "for outside macro body is still lifted into __for_N helper" {

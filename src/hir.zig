@@ -8449,8 +8449,12 @@ pub const HirBuilder = struct {
                         chosen = try self.type_store.commonType(chosen, t) orelse
                             break :blk types_mod.TypeStore.UNKNOWN;
                     }
-                    // Nil says nothing about an arm whose type is not known.
-                    break :blk if (has_unknown and chosen == types_mod.TypeStore.NIL) types_mod.TypeStore.UNKNOWN else chosen;
+                    // Nil says nothing about an arm whose type is not known, and
+                    // neither does an arm that raises.
+                    break :blk if (has_unknown and (chosen == types_mod.TypeStore.NIL or chosen == types_mod.TypeStore.NEVER))
+                        types_mod.TypeStore.UNKNOWN
+                    else
+                        chosen;
                 };
                 // When a unified type is known, propagate it back into
                 // any arm whose result is structurally compatible but
@@ -8809,12 +8813,14 @@ pub const HirBuilder = struct {
                 if (se.update_source == null) {
                     try self.appendStructDefaults(&hir_fields, declaration_type_id);
                 }
+                // The struct of a closure is only what its box holds: the value
+                // is a `Callable`, as the type checker says too.
                 return try self.create(Expr, .{
                     .kind = .{ .struct_init = .{
                         .type_id = literal_type_id,
                         .fields = try hir_fields.toOwnedSlice(self.allocator),
                     } },
-                    .type_id = literal_type_id,
+                    .type_id = try self.redirectClosureStructToCallable(literal_type_id),
                     .span = se.meta.span,
                 });
             },
@@ -10422,8 +10428,11 @@ pub const HirBuilder = struct {
                 // General union type — resolve each member
                 var member_types: std.ArrayList(TypeId) = .empty;
                 errdefer member_types.deinit(self.allocator);
+                // A function beside something else is a box, as it is in a
+                // collection. Mirrors the TypeChecker resolver.
+                const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
                 for (ut.members) |member| {
-                    try member_types.append(self.allocator, try self.resolveTypeExprBudgeted(member, budget));
+                    try member_types.append(self.allocator, try store_ptr.boxedFunctionType(try self.resolveTypeExprBudgeted(member, budget)));
                 }
                 const members = try member_types.toOwnedSlice(self.allocator);
                 for (self.type_store.types.items, 0..) |typ, i| {
@@ -12563,7 +12572,7 @@ pub const HirBuilder = struct {
             .struct_pattern => |sp| {
                 for (sp.fields) |field| {
                     if (field.pattern.* == .wildcard or field.pattern.* == .literal) continue;
-                    const field_type = self.resolveStructFieldType(parent_type, field.name);
+                    const field_type = try self.resolveStructFieldType(parent_type, field.name);
                     const field_local = try self.emitDestructureStep(.{ .field = .{
                         .object = try self.create(Expr, .{ .kind = .{ .local_get = parent_local }, .type_id = parent_type, .span = span }),
                         .field = field.name,
@@ -12638,13 +12647,9 @@ pub const HirBuilder = struct {
         return dest_local;
     }
 
-    fn resolveStructFieldType(self: *const HirBuilder, struct_type: TypeId, field_name: ast.StringId) TypeId {
-        const typ = self.type_store.getType(struct_type);
-        if (typ != .struct_type) return types_mod.TypeStore.UNKNOWN;
-        for (typ.struct_type.fields) |f| {
-            if (f.name == field_name) return f.type_id;
-        }
-        return types_mod.TypeStore.UNKNOWN;
+    fn resolveStructFieldType(self: *const HirBuilder, struct_type: TypeId, field_name: ast.StringId) !TypeId {
+        const store: *types_mod.TypeStore = @constCast(self.type_store);
+        return (try store.structFieldType(struct_type, field_name)) orelse types_mod.TypeStore.UNKNOWN;
     }
 };
 

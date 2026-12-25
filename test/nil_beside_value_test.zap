@@ -22,6 +22,32 @@ pub struct NilBesideValueTest.Basket {
   items :: [i64]
 }
 
+@doc = """
+  A struct with a list that may be missing and a number.
+  """
+
+pub struct NilBesideValueTest.Crate {
+  got :: [i64] | nil
+  count :: i64
+}
+
+@doc = """
+  A struct with a function that may be missing and a number.
+  """
+
+pub struct NilBesideValueTest.Job {
+  work :: (fn(i64) -> i64) | nil
+  count :: i64
+}
+
+@doc = """
+  A struct with another one in it.
+  """
+
+pub struct NilBesideValueTest.Outer {
+  inside :: NilBesideValueTest.Crate
+}
+
 pub struct NilBesideValueTest {
   use Zest.Case
 
@@ -88,6 +114,46 @@ pub struct NilBesideValueTest {
     }
   }
 
+  # What the call gives has a type only once the function has been made for its
+  # arguments. The place where the value goes says what fits there, and not the
+  # value around it.
+  describe("nil beside the call of a generic function stays nil") {
+    test("in a field") {
+      assert(size(crate_by_if(0).got) == -1)
+      assert(size(crate_by_if(2).got) == 4)
+      assert(size(crate_by_case(0).got) == -1)
+      assert(size(crate_by_case(2).got) == 3)
+      assert(size(crate_by_my_own(0).got) == -1)
+      assert(size(crate_by_my_own(2).got) == 2)
+    }
+
+    test("in a tuple") {
+      assert(size(tuple_with_a_call(0).0) == -1)
+      assert(size(tuple_with_a_call(2).0) == 4)
+    }
+
+    test("in a struct in a struct") {
+      assert(size(boxed_crate(0).inside.got) == -1)
+      assert(size(boxed_crate(2).inside.got) == 4)
+    }
+
+    test("in a result, under a name and in an argument") {
+      assert(size(call_or_nil(0)) == -1)
+      assert(size(call_or_nil(2)) == 4)
+      assert(size(named_call_or_nil(0)) == -1)
+      assert(size(named_call_or_nil(2)) == 4)
+      items = [1, 2]
+      assert(size(if List.length(items) > 2 { List.append(items, items) } else { nil }) == -1)
+      assert(size(if List.length(items) > 1 { List.append(items, items) } else { nil }) == 4)
+    }
+
+    test("under a name in an arm") {
+      assert(named_in_an_arm(0) == -1)
+      assert(named_in_an_arm(2) == 4)
+      assert(named_in_an_arm(5) == 0)
+    }
+  }
+
   describe("nil in one arm stays nil beside") {
     test("a map") {
       assert(map_size(scores(0)) == -1)
@@ -117,6 +183,59 @@ pub struct NilBesideValueTest {
     test("a number") {
       assert(number_or(number(0), 7) == 7)
       assert(number_or(number(2), 7) == 2)
+    }
+  }
+
+  # What a closure captured makes it a type of its own. Where it may be missing it
+  # is boxed, as in a list or a field.
+  describe("a function that may be missing") {
+    test("is told from nil") {
+      assert(function_is_missing(0))
+      reject(function_is_missing(1))
+      assert(unused_argument(0) == 0)
+      assert(unused_argument(1) == 2)
+    }
+
+    test("is called behind the check for nil") {
+      assert(called_behind_a_check(0) == 0)
+      assert(called_behind_a_check(2) == 8)
+      assert(one_of_two(0) == 0)
+      assert(one_of_two(1) == 4)
+      assert(one_of_two(2) == 7)
+    }
+
+    test("goes to a function") {
+      assert(applied(nil) == 0)
+      assert(applied(fn(number :: i64) -> i64 { number + 1 }) == 6)
+      assert(applied(&twice/1) == 10)
+      extra = 4
+      assert(applied(fn(number :: i64) -> i64 { number + extra }) == 9)
+      assert(applied(if extra > 5 { fn(number :: i64) -> i64 { number * extra } } else { nil }) == 0)
+      assert(applied(if extra > 3 { fn(number :: i64) -> i64 { number * extra } } else { nil }) == 20)
+    }
+
+    test("comes from a function") {
+      assert(applied(adder_or_nil(0)) == 0)
+      assert(applied(adder_or_nil(2)) == 7)
+      assert(adder_or_nil(0) == nil)
+      assert(applied(adder_by_name(0)) == 0)
+      assert(applied(adder_by_name(3)) == 8)
+      assert(applied(always_adder(3)) == 8)
+    }
+
+    test("stands in a field and in a list") {
+      assert(applied(job(0).work) == 0)
+      assert(applied(job(2).work) == 7)
+      assert(applied(job_without_work().work) == 0)
+      jobs = [job(1), job(0), job(3)]
+      assert(applied(List.at(jobs, 0).work) == 6)
+      assert(applied(List.at(jobs, 1).work) == 0)
+      assert(applied(List.at(jobs, 2).work) == 8)
+    }
+
+    test("keeps the list that it captured") {
+      assert(counted_by_closure(0) == 200)
+      assert(counted_by_closure(3) == 277)
     }
   }
 
@@ -188,6 +307,152 @@ pub struct NilBesideValueTest {
     case maybe {
       nil -> -1
       items -> List.length(items)
+    }
+  }
+
+  fn function_is_missing(seed :: i64) -> Bool {
+    extra = seed + 1
+    work = if seed > 0 { fn(number :: i64) -> i64 { number + extra } } else { nil }
+    work == nil
+  }
+
+  fn counted(count :: i64, _work :: (fn(i64) -> i64) | nil) -> i64 {
+    count
+  }
+
+  fn unused_argument(seed :: i64) -> i64 {
+    counted(seed, fn(number :: i64) -> i64 { number + seed }) + counted(seed, nil)
+  }
+
+  fn called_behind_a_check(seed :: i64) -> i64 {
+    extra = seed + 1
+    work = if seed > 0 { fn(number :: i64) -> i64 { number + extra } } else { nil }
+    case work {
+      nil -> 0
+      there -> there(5)
+    }
+  }
+
+  fn one_of_two(seed :: i64) -> i64 {
+    work = case seed {
+      0 -> nil
+      1 -> fn(number :: i64) -> i64 { number - seed }
+      _ -> {
+        step = fn(number :: i64) -> i64 { number + 1 }
+        extra = step(seed) - 1
+        fn(number :: i64) -> i64 { number + extra }
+      }
+    }
+    applied(work)
+  }
+
+  fn applied(work :: (fn(i64) -> i64) | nil) -> i64 {
+    case work {
+      nil -> 0
+      there -> there(5)
+    }
+  }
+
+  fn twice(number :: i64) -> i64 {
+    number * 2
+  }
+
+  fn adder_or_nil(seed :: i64) -> (fn(i64) -> i64) | nil {
+    if seed > 0 { fn(number :: i64) -> i64 { number + seed } } else { nil }
+  }
+
+  fn adder_by_name(seed :: i64) -> (fn(i64) -> i64) | nil {
+    case seed {
+      0 -> nil
+      _ -> {
+        add = fn(number :: i64) -> i64 { number + seed }
+        add
+      }
+    }
+  }
+
+  fn always_adder(seed :: i64) -> (fn(i64) -> i64) | nil {
+    fn(number :: i64) -> i64 { number + seed }
+  }
+
+  fn job(seed :: i64) -> NilBesideValueTest.Job {
+    %NilBesideValueTest.Job{
+      work: (if seed > 0 { fn(number :: i64) -> i64 { number + seed } } else { nil }),
+      count: seed
+    }
+  }
+
+  fn job_without_work() -> NilBesideValueTest.Job {
+    %NilBesideValueTest.Job{work: nil, count: 1}
+  }
+
+  fn counted_by_closure(seed :: i64) -> i64 {
+    items = [seed, 7]
+    work = if seed > 0 { fn(number :: i64) -> i64 { List.at(items, 1) + number * List.length(items) } } else { nil }
+    others = List.push(items, 1)
+    called = case work {
+      nil -> 0
+      there -> there(5) + there(10) + there(4)
+    }
+    List.length(items) * 100 + called + List.length(others) - 3 + (if called > 0 { 18 } else { 0 })
+  }
+
+  fn crate_by_if(seed :: i64) -> NilBesideValueTest.Crate {
+    items = [seed, 2]
+    %NilBesideValueTest.Crate{got: (if seed > 0 { List.append(items, items) } else { nil }), count: 1}
+  }
+
+  fn crate_by_case(seed :: i64) -> NilBesideValueTest.Crate {
+    items = [seed, 2]
+    %NilBesideValueTest.Crate{
+      got: (case seed {
+        0 -> nil
+        _ -> List.push(items, 3)
+      }),
+      count: 1
+    }
+  }
+
+  fn same(value :: anything) -> anything {
+    value
+  }
+
+  fn crate_by_my_own(seed :: i64) -> NilBesideValueTest.Crate {
+    items = [seed, 2]
+    %NilBesideValueTest.Crate{got: (if seed > 0 { same(items) } else { nil }), count: 1}
+  }
+
+  fn tuple_with_a_call(seed :: i64) -> {[i64] | nil, i64} {
+    items = [seed, 2]
+    {(if seed > 0 { List.append(items, items) } else { nil }), 1}
+  }
+
+  fn boxed_crate(seed :: i64) -> NilBesideValueTest.Outer {
+    items = [seed, 2]
+    %NilBesideValueTest.Outer{
+      inside: %NilBesideValueTest.Crate{got: (if seed > 0 { List.append(items, items) } else { nil }), count: 1}
+    }
+  }
+
+  fn call_or_nil(seed :: i64) -> [i64] | nil {
+    items = [seed, 2]
+    if seed > 0 { List.append(items, items) } else { nil }
+  }
+
+  fn named_call_or_nil(seed :: i64) -> [i64] | nil {
+    items = [seed, 2]
+    made = if seed > 0 { List.append(items, items) } else { nil }
+    made
+  }
+
+  # The branch is no result of the function, which is a number.
+  fn named_in_an_arm(seed :: i64) -> i64 {
+    items = [seed, 2]
+    if seed < 5 {
+      made = if seed > 0 { List.append(items, items) } else { nil }
+      size(made)
+    } else {
+      0
     }
   }
 
