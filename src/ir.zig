@@ -3642,23 +3642,14 @@ pub const RetainKind = enum {
     /// no-REFCOUNT_V1 manager `retain` is a no-op and the borrow is
     /// balanced by the (also-elided) post-call release — no clone needed.
     protocol_box_retain,
-    /// FCC Phase 2 protocol-existential SHARE — a PERSISTENT box retain
-    /// that creates a genuine second owner with its own scope-exit
-    /// `.protocol_box_drop` (a binding alias `g = f`, a box stashed into a
-    /// struct field). Lowers to the per-protocol synthetic
-    /// `<Protocol>VTable.share(box)` helper and REBINDS the new-owner local
-    /// to its result. `share` is comptime-specialized on the active
-    /// manager's reclamation model: under REFCOUNT_V1 and
-    /// INDIVIDUAL_NO_REFCOUNT it returns an independent deep CLONE so
-    /// each owner owns its inner exactly once — required both for the
-    /// `Memory.Tracking` no-double-free contract AND for CONSUMING
-    /// protocol methods (`unique` receivers move the inner's interior
-    /// ownership through the impl, so a second owner aliasing the same
-    /// cell would observe a consumed interior); under BULK_OR_NEVER /
-    /// TRACED it returns the SAME box (pure elision — no individual
-    /// frees exist). Distinct from `.protocol_box_retain` because a
-    /// transient borrow must NOT clone (its drop is paired with the
-    /// borrow site, and a clone there would leak).
+    /// A PERSISTENT box retain: it makes a second owner with its own scope-exit
+    /// `.protocol_box_drop` (another name, a struct with the box in it). The
+    /// local is bound to what that owner holds (`ArcRuntime.shareAnyPersistent`):
+    /// the same box with one reference more, or a clone where nothing is
+    /// counted. A method with a `unique` receiver changes what is in its box,
+    /// but only after it has seen that the box has one owner, or has made a copy
+    /// (`ArcRuntime.boxCellToTakeOver`). Distinct from `.protocol_box_retain`,
+    /// because a transient borrow must NOT clone.
     protocol_box_share,
 };
 
@@ -19823,7 +19814,7 @@ pub const IrBuilder = struct {
         // Materialize an independent owner: copy the 16-byte `ProtocolBox`
         // value into a fresh local, then emit a `.protocol_box_share` retain
         // that REBINDS the fresh local via the comptime-specialized
-        // `<Protocol>VTable.share` helper — a refcount bump (REFCOUNTED), an
+        // `ArcRuntime.shareAnyPersistent` — a refcount bump (REFCOUNTED), an
         // independent clone (INDIVIDUAL_NO_REFCOUNT), or an identity no-op
         // (BULK_OR_NEVER / TRACED) — leaving the source binding/param's box
         // untouched. The IR op itself is cap-independent; the model split lives
@@ -19881,7 +19872,7 @@ pub const IrBuilder = struct {
     /// `.trivial`, never drops, and its OTHER owned fields LEAK.)
     ///
     /// The fix routes the consumed extraction through the SAME manager-adaptive
-    /// clone-on-share (`<Protocol>VTable.share`) that a box STORED into an
+    /// clone-on-share (`ArcRuntime.shareAnyPersistent`) that a box STORED into an
     /// aggregate uses (`boxedCallableAggregateOwnerLocal`) and that
     /// `ProtocolDispatch.receiver_consuming` documents for "a non-last-use read
     /// feeding the receiver": under a refcount manager `share` bumps the
@@ -19928,7 +19919,7 @@ pub const IrBuilder = struct {
 
     /// Turn a borrowed protocol-box extraction into a genuine INDEPENDENT owner
     /// IN PLACE via the manager-adaptive share helper. The `.protocol_box_share`
-    /// retain REBINDS `value_local` to `<Protocol>VTable.share(box)`: a refcount
+    /// retain REBINDS `value_local` to `ArcRuntime.shareAnyPersistent(box)`: a refcount
     /// bump returning the SAME box under a refcount manager (identity rebind),
     /// an independent inner CLONE under a clone-on-share manager
     /// (`Memory.Tracking`). Retaining the extraction in place — rather than

@@ -234,36 +234,26 @@ pub const Machine = struct {
 
     /// What a second owner of `value` holds.
     fn share(self: *Machine, value: Value) Error!Value {
-        if (self.sharing == .copied) return self.clone(value);
-        try self.retain(value);
-        return value;
-    }
-
-    /// `value` for a second owner who may change what is in a box. So each box
-    /// has a cell of its own in the copy, whether the lists are counted or not.
-    fn clone(self: *Machine, value: Value) Error!Value {
+        if (self.sharing == .counted) {
+            try self.retain(value);
+            return value;
+        }
         return switch (value) {
             .nil, .int, .bool, .text, .closure => value,
             .counted, .box => blk: {
                 const cell = value.reference().?.cell orelse break :blk value;
                 if (cell.count == 0) return self.fail("{f} copies what {f} made after its last reference is gone", .{ self.place, cell.made_by });
-                if (value == .counted and self.sharing == .counted) {
-                    try self.retain(value);
-                    break :blk value;
-                }
-                const items = try self.arena.dupe(Value, cell.items);
-                for (items) |*item| item.* = try self.clone(item.*);
-                const own = try self.newCell(items);
-                break :blk if (value == .box) .{ .box = .{ .inner = own.counted, .target = value.box.target } } else own;
+                const copy = try self.newCell(try self.shareAll(cell.items));
+                break :blk if (value == .box) .{ .box = .{ .inner = copy.counted, .target = value.box.target } } else copy;
             },
             .aggregate => |fields| blk: {
                 const copies = try self.arena.dupe(Value.Field, fields);
-                for (copies) |*field| field.value = try self.clone(field.value);
+                for (copies) |*copy| copy.value = try self.share(copy.value);
                 break :blk .{ .aggregate = copies };
             },
             .variant => |variant| blk: {
                 const payload = try self.arena.create(Value);
-                payload.* = try self.clone(variant.payload.*);
+                payload.* = try self.share(variant.payload.*);
                 break :blk .{ .variant = .{ .name = variant.name, .payload = payload } };
             },
         };
@@ -404,8 +394,7 @@ pub const Machine = struct {
                 const value = try self.get(frame, x.value);
                 switch (x.kind) {
                     .normal, .protocol_box_retain => if (self.sharing == .counted) try self.retain(value),
-                    .persistent => try self.set(frame, x.value, try self.share(value)),
-                    .protocol_box_share => try self.set(frame, x.value, try self.clone(value)),
+                    .persistent, .protocol_box_share => try self.set(frame, x.value, try self.share(value)),
                 }
             },
             .release => |x| {
@@ -600,33 +589,46 @@ pub const Machine = struct {
         const function = try self.program.functionOfVTableMethod(self.arena, instance, method) orelse
             return self.unsupported("no {s} for {s}", .{ dispatch.method_name, receiver.box.target });
         const args = try self.arena.alloc(Value, dispatch.args.len + 1);
-        args[0] = receiver.box.inner.contents[0];
         @memcpy(args[1..], try self.operands(frame, dispatch.args));
+        const cell = if (dispatch.receiver_consuming) try self.cellToTakeOver(receiver) else receiver.box.inner.cell.?;
+        args[0] = cell.items[0];
         const result = try self.call(function, args, &.{});
         self.place = place;
         var reused = false;
-        const glued = try self.glue(method.return_glue, result, receiver, &reused);
+        const glued = try self.glue(method.return_glue, result, .{ .cell = cell, .target = receiver.box.target }, &reused);
         if (dispatch.receiver_consuming and !reused) {
             // A method that owns its receiver has given back what was in the
             // box; the cell is left.
-            const cell = receiver.box.inner.cell.?;
             if (function.param_conventions[0] != .owned) try self.release(cell.items[0]);
             cell.count -= 1;
         }
         return glued;
     }
 
+    /// The cell that a method changes which takes `box` over: the one that the
+    /// box has, or a copy if somebody else has it, too
+    /// (`ArcRuntime.boxCellToTakeOver`).
+    fn cellToTakeOver(self: *Machine, box: Value) Error!*Cell {
+        const cell = box.box.inner.cell.?;
+        if (cell.count == 1) return cell;
+        const own = try self.newCell(try self.shareAll(cell.items));
+        cell.count -= 1;
+        return own.counted.cell.?;
+    }
+
+    /// The box that a method was called through.
+    const Receiver = struct { cell: *Cell, target: []const u8 };
+
     /// What the caller through a box gets for the result of the method. A
     /// receiver that the method took over leaves its cell to the next one.
-    fn glue(self: *Machine, plan: ir.VTableReturnGlue, result: Value, receiver: Value, reused: *bool) Error!Value {
+    fn glue(self: *Machine, plan: ir.VTableReturnGlue, result: Value, receiver: Receiver, reused: *bool) Error!Value {
         switch (plan) {
             .direct => return result,
             .box => |box| {
                 if (box.reuse_receiver_cell) {
-                    const cell = receiver.box.inner.cell.?;
-                    cell.items = try self.arena.dupe(Value, &.{result});
+                    receiver.cell.items = try self.arena.dupe(Value, &.{result});
                     reused.* = true;
-                    return .{ .box = .{ .inner = .{ .cell = cell, .contents = cell.items }, .target = receiver.box.target } };
+                    return .{ .box = .{ .inner = .{ .cell = receiver.cell, .contents = receiver.cell.items }, .target = receiver.target } };
                 }
                 const instance = self.vtableByName(box.vtable_instance_name) orelse return self.unsupported("no {s}", .{box.vtable_instance_name});
                 return self.newBox(result, instance.target_type_name);

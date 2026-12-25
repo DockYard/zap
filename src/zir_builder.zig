@@ -1384,6 +1384,18 @@ pub const ZirDriver = struct {
 
     // -- Helpers --------------------------------------------------------------
 
+    /// Call the function `name` of the runtime's `ArcRuntime` with one value.
+    fn emitArcRuntimeCall(self: *ZirDriver, name: []const u8, value_ref: u32) BuildError!u32 {
+        const function_ref = try self.emitFieldValOf(try self.emitZapRuntimeField("ArcRuntime"), name);
+        return self.emitCallRefOf(function_ref, &.{value_ref});
+    }
+
+    /// What a second owner of a value holds: the same value with one reference
+    /// more, or a copy of its cells where nothing is counted.
+    fn emitSecondOwner(self: *ZirDriver, value_ref: u32) BuildError!u32 {
+        return self.emitArcRuntimeCall("shareAnyPersistent", value_ref);
+    }
+
     /// Emit the type of a tuple with these element types. Its instructions go
     /// to the body being emitted, each after the ones it names, like those of
     /// every other type (`emitImportedTypeRef`). A type that belongs in another
@@ -2762,133 +2774,6 @@ pub const ZirDriver = struct {
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
 
-    /// `clone(box)` — deep-clone the box's inner value into a NEW box
-    /// that owns the independent inner and reuses the same (static
-    /// `.rodata`) vtable pointer. `None` boxes clone to themselves.
-    fn emitVTableCloneHelper(self: *ZirDriver, module_name: []const u8) BuildError!void {
-        // pub fn clone(box: zap_runtime.ProtocolBox) zap_runtime.ProtocolBox {
-        //     if (box.data_ptr == null) return box;
-        //     if (box.vtable) |vt_erased| {
-        //         const vt: *const <Name> = @ptrCast(@alignCast(vt_erased));
-        //         return .{ .data_ptr = vt.__box_header__.clone(box.data_ptr), .vtable = box.vtable };
-        //     }
-        //     return box;
-        // }
-        if (zir_builder_begin_func(self.handle, "clone".ptr, 5, 0) != 0)
-            return error.EmitFailed;
-        if (zir_builder_set_imported_return_type(self.handle, "zap_runtime".ptr, 11, "ProtocolBox".ptr, 11) != 0)
-            return error.EmitFailed;
-        const box_ref = try self.emitVTableBoxParam("box");
-
-        // if (box.data_ptr == null) return box;
-        const data_ptr = try self.emitFieldValOf(box_ref, "data_ptr");
-        const data_is_null = zir_builder_emit_binop(self.handle, @intFromEnum(Zir.Inst.Tag.cmp_eq), data_ptr, @intFromEnum(Zir.Inst.Ref.null_value));
-        if (data_is_null == error_ref) return error.EmitFailed;
-        {
-            try self.beginCapture();
-            var capture_open = true;
-            errdefer if (capture_open) self.discardCapture();
-            if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
-            var null_return_insts: std.ArrayListUnmanaged(u32) = .empty;
-            defer null_return_insts.deinit(self.allocator);
-            try self.endCaptureOwned(&null_return_insts);
-            capture_open = false;
-            try self.emitStatementIf(data_is_null, null_return_insts.items, true);
-        }
-
-        // if (box.vtable) |vt_erased| { return .{ ... }; }
-        const box_vtable = try self.emitFieldValOf(box_ref, "vtable");
-        const vtable_non_null = zir_builder_emit_is_non_null(self.handle, box_vtable);
-        if (vtable_non_null == error_ref) return error.EmitFailed;
-        {
-            try self.beginCapture();
-            var capture_open = true;
-            errdefer if (capture_open) self.discardCapture();
-
-            const vt_erased = zir_builder_emit_optional_payload(self.handle, box_vtable);
-            if (vt_erased == error_ref) return error.EmitFailed;
-            const vtable_ptr_type = try self.emitConstPtrToDeclType(module_name);
-            const vt = try self.emitPtrAlignCast(vtable_ptr_type, vt_erased);
-            const header = try self.emitFieldValOf(vt, "__box_header__");
-            const clone_fn = try self.emitFieldValOf(header, "clone");
-            const cloned_inner = try self.emitCallRefOf(clone_fn, &.{data_ptr});
-            const vtable_again = try self.emitFieldValOf(box_ref, "vtable");
-            const new_box = try self.emitProtocolBoxValue(cloned_inner, vtable_again);
-            if (zir_builder_emit_ret(self.handle, new_box) != 0) return error.EmitFailed;
-
-            var vtable_return_insts: std.ArrayListUnmanaged(u32) = .empty;
-            defer vtable_return_insts.deinit(self.allocator);
-            try self.endCaptureOwned(&vtable_return_insts);
-            capture_open = false;
-            try self.emitStatementIf(vtable_non_null, vtable_return_insts.items, true);
-        }
-
-        // return box;
-        if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
-        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
-    }
-
-    /// `share(box)` — the clone-on-share chokepoint: under an
-    /// individually-reclaiming memory model return an independent deep
-    /// clone; under bulk/traced reclamation return the same box.
-    fn emitVTableShareHelper(self: *ZirDriver, module_name: []const u8) BuildError!void {
-        // pub fn share(box: zap_runtime.ProtocolBox) zap_runtime.ProtocolBox {
-        //     if (comptime zap_runtime.refcount_v1_active or zap_runtime.eager_individual_free) {
-        //         return clone(box);
-        //     } else {
-        //         return box;
-        //     }
-        // }
-        _ = module_name;
-        if (zir_builder_begin_func(self.handle, "share".ptr, 5, 0) != 0)
-            return error.EmitFailed;
-        if (zir_builder_set_imported_return_type(self.handle, "zap_runtime".ptr, 11, "ProtocolBox".ptr, 11) != 0)
-            return error.EmitFailed;
-        const box_ref = try self.emitVTableBoxParam("box");
-
-        const runtime_import = try self.emitZapRuntimeImport();
-        const refcount_active = try self.emitFieldValOf(runtime_import, "refcount_v1_active");
-        // `refcount_v1_active or eager_individual_free` — a short-circuit
-        // bool_br_or whose rhs is the second comptime-known decl val.
-        try self.beginCapture();
-        var rhs_open = true;
-        errdefer if (rhs_open) self.discardCapture();
-        const eager_free = try self.emitFieldValOf(runtime_import, "eager_individual_free");
-        var rhs_insts: std.ArrayListUnmanaged(u32) = .empty;
-        defer rhs_insts.deinit(self.allocator);
-        try self.endCaptureOwned(&rhs_insts);
-        rhs_open = false;
-        const policy_clone = zir_builder_emit_bool_br_or(self.handle, refcount_active, rhs_insts.items.ptr, @intCast(rhs_insts.items.len), eager_free);
-        if (policy_clone == error_ref) return error.EmitFailed;
-
-        // then: return clone(box);
-        try self.beginCapture();
-        var then_open = true;
-        errdefer if (then_open) self.discardCapture();
-        const clone_decl = zir_builder_emit_decl_val(self.handle, "clone".ptr, 5);
-        if (clone_decl == error_ref) return error.EmitFailed;
-        const cloned = try self.emitCallRefOf(clone_decl, &.{box_ref});
-        if (zir_builder_emit_ret(self.handle, cloned) != 0) return error.EmitFailed;
-        var then_insts: std.ArrayListUnmanaged(u32) = .empty;
-        defer then_insts.deinit(self.allocator);
-        try self.endCaptureOwned(&then_insts);
-        then_open = false;
-
-        // else: return box;
-        try self.beginCapture();
-        var else_open = true;
-        errdefer if (else_open) self.discardCapture();
-        if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
-        var else_insts: std.ArrayListUnmanaged(u32) = .empty;
-        defer else_insts.deinit(self.allocator);
-        try self.endCaptureOwned(&else_insts);
-        else_open = false;
-
-        if (zir_builder_emit_cond_branch_with_bodies(self.handle, policy_clone, then_insts.items.ptr, @intCast(then_insts.items.len), else_insts.items.ptr, @intCast(else_insts.items.len)) != 0)
-            return error.EmitFailed;
-        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
-    }
-
     /// `dispatch_<method>(box, args...)` — one consumption-site helper
     /// per protocol method: recover the typed vtable and invoke the
     /// indirect slot with `box.data_ptr` as the implicit receiver.
@@ -2995,8 +2880,6 @@ pub const ZirDriver = struct {
         // Phase 1.2.5.d consumption-site helpers.
         try self.emitVTableDropRetainHelper(module_name, "drop");
         try self.emitVTableDropRetainHelper(module_name, "retain");
-        try self.emitVTableCloneHelper(module_name);
-        try self.emitVTableShareHelper(module_name);
         for (vt_def.methods) |method| {
             try self.emitVTableDispatchHelper(module_name, method);
         }
@@ -3188,7 +3071,12 @@ pub const ZirDriver = struct {
         const target_type = try self.emitVTableTargetTypeRef(inst_def);
         const inner_ptr_type = zir_builder_emit_single_ptr_type(self.handle, target_type, @intFromBool(glue_reuses_cell));
         if (inner_ptr_type == error_ref) return error.EmitFailed;
-        const inner = try self.emitPtrAlignCast(inner_ptr_type, data_payload);
+        const cell = try self.emitPtrAlignCast(inner_ptr_type, data_payload);
+        // A method that takes the box over changes what is in its cell.
+        const inner = if (method.receiver_consuming) own: {
+            const take_over = try self.emitFieldValOf(try self.emitZapRuntimeField("ArcRuntime"), "boxCellToTakeOver");
+            break :own try self.emitCallRefOf(take_over, &.{ try self.emitStdPageAllocator(), cell });
+        } else cell;
 
         const impl_mod_ref = try self.emitVTableImplModuleRef(inst_def);
         const method_ref = try self.emitVTableImplMethodRef(impl_mod_ref, method);
@@ -3233,7 +3121,12 @@ pub const ZirDriver = struct {
             }
         }
 
-        const return_expr = try self.emitVTableGlueExpr(method.return_glue, bound_result, data_ptr_ref, instance_name);
+        const own_cell = if (glue_reuses_cell) erased: {
+            const pointer = zir_builder_emit_ptr_cast(self.handle, try self.emitErasedReceiverType(), inner);
+            if (pointer == error_ref) return error.EmitFailed;
+            break :erased pointer;
+        } else data_ptr_ref;
+        const return_expr = try self.emitVTableGlueExpr(method.return_glue, bound_result, own_cell, instance_name);
         if (zir_builder_emit_ret(self.handle, return_expr) != 0) return error.EmitFailed;
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
@@ -10395,38 +10288,14 @@ pub const ZirDriver = struct {
                     return;
                 }
 
-                // FCC Phase 2 clone-on-share: a PERSISTENT box retain creates a
-                // genuine second owner with its own scope-exit
-                // `.protocol_box_drop`. Route it through the per-protocol
-                // `<Protocol>VTable.share(box)` helper and REBIND the new-owner
-                // local to its result. `share` is comptime-specialized on the
-                // active manager's REFCOUNT_V1 capability — under a refcount
-                // manager it bumps the inner's refcount and returns the SAME box
-                // (the rebind is an identity); under a no-REFCOUNT_V1 manager it
-                // returns an independent CLONE so the new owner drops its own
-                // inner exactly once, never double-freeing the inner the source
-                // owner also frees. Like `.protocol_box_retain` this MUST run
-                // before the `shouldSkipArc` guard: the paired
-                // `.protocol_box_drop` is unconditional, so eliding the
-                // share/clone here would leave the new owner aliasing the
-                // source's inner — a double-free under `Memory.Tracking`.
+                // A PERSISTENT box retain creates a second owner with its own
+                // scope-exit `.protocol_box_drop`. It holds what every second
+                // owner holds: the same box with one reference more, or a
+                // clone where nothing is counted. Like `.protocol_box_retain`
+                // this MUST run before the `shouldSkipArc` guard, because the
+                // drop is unconditional.
                 if (ret.kind == .protocol_box_share) {
-                    const protocol_name = ret.protocol_name orelse return error.EmitFailed;
-                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
-
-                    const share_helper = zir_builder_emit_field_val(
-                        self.handle,
-                        vtable_import,
-                        "share",
-                        5,
-                    );
-                    if (share_helper == error_ref) return error.EmitFailed;
-
-                    const box_ref = try self.refForLocal(ret.value);
-                    const share_args = [_]u32{box_ref};
-                    const shared_ref = zir_builder_emit_call_ref(self.handle, share_helper, &share_args, 1);
-                    if (shared_ref == error_ref) return error.EmitFailed;
-                    try self.setLocal(ret.value, shared_ref);
+                    try self.setLocal(ret.value, try self.emitSecondOwner(try self.refForLocal(ret.value)));
                     self.unmarkShareSkippedForClone(ret.value);
                     return;
                 }
@@ -10484,26 +10353,10 @@ pub const ZirDriver = struct {
                     //     `ownElement` path.
                     const val_ref = try self.refForLocal(ret.value);
 
-                    const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
-                    if (rt_import == error_ref) return error.EmitFailed;
-                    const arc_runtime = emitRuntimeNamespaceField(self.handle, rt_import, runtime_ns.arc_runtime);
-                    if (arc_runtime == error_ref) return error.EmitFailed;
-
                     switch (ret.kind) {
-                        .normal => {
-                            const retain_fn = zir_builder_emit_field_val(self.handle, arc_runtime, "retainAny", 9);
-                            if (retain_fn == error_ref) return error.EmitFailed;
-                            const args = [_]u32{val_ref};
-                            const retain_ref = zir_builder_emit_call_ref(self.handle, retain_fn, &args, 1);
-                            if (retain_ref == error_ref) return error.EmitFailed;
-                        },
+                        .normal => _ = try self.emitArcRuntimeCall("retainAny", val_ref),
                         .persistent => {
-                            const share_fn = zir_builder_emit_field_val(self.handle, arc_runtime, "shareAnyPersistent", 18);
-                            if (share_fn == error_ref) return error.EmitFailed;
-                            const args = [_]u32{val_ref};
-                            const shared_ref = zir_builder_emit_call_ref(self.handle, share_fn, &args, 1);
-                            if (shared_ref == error_ref) return error.EmitFailed;
-                            try self.setLocal(ret.value, shared_ref);
+                            try self.setLocal(ret.value, try self.emitSecondOwner(val_ref));
                             // Under `clone_on_share_active` a `.persistent` retain
                             // emits a REAL `shareAnyPersistent` clone (above), so
                             // `ret.value` is now an INDEPENDENT owner. Its
@@ -12499,22 +12352,6 @@ fn zirInstructionTagCountForTest(handle: ?*ZirBuilderHandle, tag: Zir.Inst.Tag) 
         if (instruction_tag == @intFromEnum(tag)) count += 1;
     }
     return count;
-}
-
-test "CD-16b: the clone helper builds its box as the runtime box type and branches at runtime" {
-    // `clone` (which `share` calls under an individually-reclaiming memory
-    // model) returned an anonymous `.{ .data_ptr, .vtable }` where
-    // `zap_runtime.ProtocolBox` is declared, and tested `box.data_ptr` and
-    // `box.vtable` with `condbr_inline`, which needs a comptime condition:
-    // a second owner of any boxed value failed to build.
-    var driver = try ZirDriver.init(std.testing.allocator);
-    defer driver.deinit();
-    try driver.emitVTableCloneHelper("LabelVTable");
-
-    try std.testing.expectEqual(@as(usize, 0), zirInstructionTagCountForTest(driver.handle, .struct_init_anon));
-    try std.testing.expectEqual(@as(usize, 1), zirInstructionTagCountForTest(driver.handle, .struct_init));
-    try std.testing.expectEqual(@as(usize, 0), zirInstructionTagCountForTest(driver.handle, .condbr_inline));
-    try std.testing.expectEqual(@as(usize, 2), zirInstructionTagCountForTest(driver.handle, .condbr));
 }
 
 test "CD-16b: a reused receiver cell is re-wrapped as the runtime box type" {

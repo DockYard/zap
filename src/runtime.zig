@@ -1367,9 +1367,8 @@ pub const sharing_strategy: SharingStrategy = decodeSharingStrategy(runtime_decl
 /// Comptime-true when a persistent second owner must receive an independent
 /// deep CLONE rather than an aliasing refcount bump: ONLY under
 /// `.individual_no_refcount` (Tracking) with the `clone_on_share` sharing
-/// strategy. This is the gate the value-level clone-on-share helper
-/// (`shareAnyPersistent`) and the synthetic `<Protocol>VTable.share` clone
-/// branch key off — never a manager name. Under `.refcounted` a share is a
+/// strategy. This is the gate the clone-on-share helper (`shareAnyPersistent`)
+/// keys off — never a manager name. Under `.refcounted` a share is a
 /// refcount bump; under `.bulk_or_never` / `.traced` a share is a no-op alias
 /// (the manager reclaims in bulk / never / via tracing, so two aliases never
 /// double-free); under `.individual_no_refcount` + `move_only` sharing is a
@@ -12023,8 +12022,13 @@ pub const ArcRuntime = struct {
     ///     there, which is the manifest's model. Elsewhere a share aliases.
     ///   * `.bulk_or_never` and `.traced`: nothing proves it at run time.
     pub inline fn mayChangeInPlace(header_ptr: *const ArcHeader) bool {
+        return countShowsOneOwner(header_ptr.count());
+    }
+
+    /// `mayChangeInPlace` for a cell of any kind that has `count` references.
+    inline fn countShowsOneOwner(count: u32) bool {
         return switch (currentReclamationModel()) {
-            .refcounted => refcountProvesUnique(header_ptr),
+            .refcounted => count == 1,
             .individual_no_refcount => reclamation_model == .individual_no_refcount,
             .bulk_or_never, .traced => false,
         };
@@ -13516,6 +13520,21 @@ pub const ArcRuntime = struct {
         };
     }
 
+    /// The cell of a box for a method that takes the box over. It writes the
+    /// next state into the cell or takes the value in it apart, so no other
+    /// owner of the box may have the same cell. One that is not known to be this
+    /// box's alone stays as it is (`mayChangeInPlace` is the rule for a list):
+    /// the box gives its reference to it back and gets a cell of its own, with a
+    /// reference of its own to everything in it.
+    pub fn boxCellToTakeOver(allocator: std.mem.Allocator, cell: anytype) @TypeOf(cell) {
+        if (countShowsOneOwner(refCountAny(cell))) return cell;
+        const Value = arcPtrChild(@TypeOf(cell));
+        const own = allocAny(Value, allocator, cell.*);
+        retainChildrenAny(Value, own.*);
+        releaseAny(allocator, cell);
+        return own;
+    }
+
     /// Deep-clone the ARC-managed children of an aggregate value IN PLACE,
     /// rewriting each owned child reference so the aggregate shares no
     /// heap-owned descendant with whatever it was bit-copied from. The exact
@@ -14489,8 +14508,6 @@ pub const ArcRuntime = struct {
     /// Create a genuine SECOND owner of an ARC value being stashed into
     /// long-lived storage (a struct field, list-element slot, or closure
     /// capture), returning the value the new owner must hold. The
-    /// value-level analog of the `<Protocol>VTable.share` clone-on-share
-    /// helper (`ReleaseKind`/`RetainKind.protocol_box_share`), and the
     /// non-container sibling of the container `ownElement` path
     /// (`List`/`Map`).
     ///
@@ -14514,8 +14531,8 @@ pub const ArcRuntime = struct {
     /// then reaches a single, unambiguous free under EVERY model — the
     /// invariant the no-refcount free path depends on. The ZIR
     /// `.retain { kind = .persistent }` lowering REBINDS the new-owner local
-    /// to this result (under `clone_on_share_active`), exactly as the
-    /// `.protocol_box_share` lowering rebinds to `<Protocol>VTable.share`.
+    /// to this result, and so does the lowering of a box's
+    /// (`.protocol_box_share`).
     pub inline fn shareAnyPersistent(value: anytype) @TypeOf(value) {
         const V = @TypeOf(value);
         if (comptime isClonedOnShare(V)) return cloneForSecondOwner(V, std.heap.c_allocator, value);
@@ -31028,6 +31045,28 @@ test "shareAnyPersistent creates an independent second owner of an indirect-stor
     // that `shareAnyPersistent` left the persistent-retain semantics intact.
     ArcRuntime.releaseAny(std.testing.allocator, shared);
     ArcRuntime.releaseAny(std.testing.allocator, @as(?*const Node, tail));
+}
+
+test "boxCellToTakeOver leaves a cell of one owner alone and copies one that somebody else has" {
+    const allocator = std.testing.allocator;
+    const Node = extern struct { value: i64, next: ?*const @This() };
+    const tail: *Node = ArcRuntime.allocAny(Node, allocator, .{ .value = 9, .next = null });
+    const cell: *Node = ArcRuntime.allocAny(Node, allocator, .{ .value = 1, .next = tail });
+    try std.testing.expectEqual(cell, ArcRuntime.boxCellToTakeOver(allocator, cell));
+
+    ArcRuntime.retainAny(cell);
+    const own = ArcRuntime.boxCellToTakeOver(allocator, cell);
+    try std.testing.expect(own != cell);
+    own.value = 2;
+    try std.testing.expectEqual(@as(i64, 1), cell.value);
+    // Each has one owner, and a reference of its own to what is in it.
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(cell));
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(own));
+    try std.testing.expectEqual(@as(u32, 2), ArcRuntime.refCountAny(tail));
+
+    ArcRuntime.releaseAny(allocator, own);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(tail));
+    ArcRuntime.releaseAny(allocator, cell);
 }
 
 test "Atom well-known values" {

@@ -4327,15 +4327,13 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///
 ///     1. `.retain` IR handler `retainAny` branch (kind=.normal):
 ///        1 × "retainAny"
-///     2. `.retain` IR handler `shareAnyPersistent` branch
-///        (kind=.persistent): 1 × "shareAnyPersistent". The persistent
-///        retain creates a genuine second owner and REBINDS the new-owner
-///        local to the share result — under REFCOUNTED a refcount bump
-///        returning the same value (identity), under `individual_no_refcount`
-///        + `clone_on_share` an independent clone-on-share so each owner
-///        reaches a single free. (Was `retainAnyPersistent`, which
-///        `shareAnyPersistent` now wraps; the canonical-dispatch count is
-///        unchanged.)
+///     2. `emitSecondOwner`: 1 × "shareAnyPersistent". The `.retain` IR
+///        handler calls it for the kinds `.persistent` and
+///        `.protocol_box_share`, which create a genuine second owner, and
+///        REBINDS the new-owner local to the result — under REFCOUNTED a
+///        refcount bump returning the same value (identity), under
+///        `individual_no_refcount` + `clone_on_share` an independent
+///        clone-on-share so each owner reaches a single free.
 ///     3. `.release` IR handler deep branch: 1 × "releaseAny"
 ///        (kind=.release)
 ///     4. `.reset` IR handler: 1 × "resetAny"
