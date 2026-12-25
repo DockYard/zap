@@ -18072,6 +18072,105 @@ test "a local function's later clause calls a sibling declared between its claus
     try std.testing.expectEqual(step.?.id, target.direct.function_group_id);
 }
 
+test "a local function that captures is not used where its captures are unknown" {
+    const Case = struct {
+        /// The body of `run(base :: i64, seed :: i64) -> i64`.
+        body: []const u8,
+        /// The use that is wrong, and what is said about it.
+        use: []const u8 = "",
+        message: []const u8 = "",
+        help: []const u8 = "",
+    };
+    const early = "`second` is used before it is written";
+    const move_or_pass = "write `second` above the function that uses it, or give it `base` as a parameter";
+    for ([_]Case{
+        // The default of `more` could take the place of what is missing.
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64 = 1, more :: i64 = 5) -> i64 { base * 100 + number * 10 + more }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64) -> i64 { base * 100 + number }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64) -> i64 { base * 100 + number + seed }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = "write `second` above the function that uses it, or give it `base` and `seed` as parameters",
+        },
+        // In a closure inside of the function that stands before it.
+        .{
+            .body = "fn first(number :: i64) -> i64 {\n apply = fn(value :: i64) -> i64 { second(value) }\n apply(number)\n }\n fn second(number :: i64) -> i64 { base + number }\n first(seed)",
+            .use = "second(value)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        // Inside of itself: in a closure, and as a value.
+        .{
+            .body = "fn count(number :: i64) -> i64 {\n again = fn(value :: i64) -> i64 { count(value - 1) }\n case number {\n 0 -> base\n _ -> again(number)\n }\n }\n count(seed)",
+            .use = "count(value - 1)",
+            .message = "`count` cannot be used here, inside of itself",
+            .help = "call `count` directly in its own body, or give it `base` as a parameter",
+        },
+        .{
+            .body = "fn count(number :: i64) -> i64 {\n again = count\n case number {\n 0 -> base\n _ -> again(number - 1)\n }\n }\n count(seed)",
+            .use = "count",
+            .message = "`count` cannot be used here, inside of itself",
+            .help = "call `count` directly in its own body, or give it `base` as a parameter",
+        },
+        // In a local function inside of itself, which captures as well.
+        .{
+            .body = "fn outer(number :: i64 = 1, more :: i64 = 5) -> i64 {\n fn inner(one :: i64) -> i64 { outer(one) + seed }\n case number {\n 0 -> base\n _ -> inner(number - 1) + more\n }\n }\n outer(seed)",
+            .use = "outer(one)",
+            .message = "`outer` cannot be used here, inside of itself",
+            .help = "call `outer` directly in its own body, or give it `base` and `seed` as parameters",
+        },
+        // As a step, which has no place for them: written before its use, and after it.
+        .{
+            .body = "fn over(value :: i64 = 1, more :: i64 = 2) -> i64 { value + more - base }\n seed\n |> over()\n ~> {\n _ -> 8\n }",
+            .use = "over()",
+            .message = "`over` cannot be a step before `~>`",
+            .help = "call `over` outside of the pipe, or give it `base` as a parameter",
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 {\n number\n |> over()\n ~> {\n _ -> 8\n }\n }\n fn over(value :: i64) -> i64 { value - base }\n first(seed)",
+            .use = "over()",
+            .message = "`over` cannot be a step before `~>`",
+            .help = "call `over` outside of the pipe, or give it `base` as a parameter",
+        },
+        // These are right: written before, without captures, by itself, by the function around it.
+        .{ .body = "fn second(number :: i64 = 1, more :: i64 = 5) -> i64 { base * 100 + number * 10 + more }\n fn first(number :: i64) -> i64 { second(number) }\n first(seed)" },
+        .{ .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64, more :: i64 = 5) -> i64 { number * 10 + more }\n first(seed) + base" },
+        .{ .body = "fn count(number :: i64) -> i64 {\n case number {\n 0 -> base\n _ -> count(number - 1)\n }\n }\n count(seed)" },
+        .{ .body = "early = second(seed)\n fn second(number :: i64) -> i64 { base + number }\n early + second(1)" },
+        .{ .body = "fn over(value :: i64, more :: i64 = 2) -> i64 { value + more }\n base\n |> over()\n ~> {\n _ -> seed\n }" },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const source = try std.fmt.allocPrint(
+            arena.allocator(),
+            "pub struct Demo {{\n pub fn run(base :: i64, seed :: i64) -> i64 {{\n {s}\n }}\n}}\n",
+            .{case.body},
+        );
+        const errors = try hirBuildErrorsForTest(arena.allocator(), source);
+        if (case.use.len == 0) {
+            for (errors) |found| std.debug.print("{s}\n", .{found.message});
+            try std.testing.expectEqual(@as(usize, 0), errors.len);
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 1), errors.len);
+        try std.testing.expectEqualStrings(case.message, errors[0].message);
+        try std.testing.expectEqualStrings(case.help, errors[0].help.?);
+        try std.testing.expectEqualStrings(case.use, source[errors[0].span.start..errors[0].span.end]);
+    }
+}
+
 test "where bound: clauses with different bounds cannot also be chosen by a guard" {
     const source =
         \\pub struct Integer {}
