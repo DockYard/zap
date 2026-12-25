@@ -28710,6 +28710,74 @@ test "a nil that leaves an arm is the nil of what the branch yields" {
     try std.testing.expectEqual(@as(usize, 2), typed_nils.count);
 }
 
+test "a name of an arm or of a head is bound once" {
+    // A second binding loses the reference that the first one has taken. Each
+    // arm and each clause here is lowered on one way, so that every name has
+    // one definition.
+    const source =
+        \\pub struct Names {
+        \\  pub fn arms(items :: [i64], seed :: i64) -> [i64] {
+        \\    case items {
+        \\      whole if seed > 3 -> whole
+        \\      other -> other
+        \\    }
+        \\  }
+        \\
+        \\  pub fn tuples({first, 0} :: {[i64], i64}) -> [i64] {
+        \\    first
+        \\  }
+        \\
+        \\  pub fn tuples({second, _} :: {[i64], i64}) -> [i64] {
+        \\    second
+        \\  }
+        \\
+        \\  pub fn lists([] :: [[i64]]) -> [i64] {
+        \\    []
+        \\  }
+        \\
+        \\  pub fn lists([first | rest] :: [[i64]]) -> [i64] {
+        \\    case rest {
+        \\      [] -> first
+        \\      _ -> Names.lists(rest)
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const Bindings = struct {
+        names: *std.AutoHashMap(LocalId, void),
+        bound_twice: usize = 0,
+        failed: ?anyerror = null,
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            const alias = aliasEdge(instruction.*) orelse return;
+            const known = self.names.getOrPut(alias.dest) catch |err| {
+                self.failed = err;
+                return;
+            };
+            if (known.found_existing) self.bound_twice += 1;
+        }
+    };
+    for (program.functions) |*function| {
+        var names = std.AutoHashMap(LocalId, void).init(alloc);
+        var bindings = Bindings{ .names = &names };
+        try forEachInstruction(alloc, function, &bindings, Bindings.visit);
+        if (bindings.failed) |err| return err;
+        std.testing.expectEqual(@as(usize, 0), bindings.bound_twice) catch |err| {
+            std.debug.print("in {s}\n", .{function.name});
+            return err;
+        };
+    }
+}
+
 test "protocol_dispatch Nil return leaves destination ownership trivial" {
     // Regression for `Enumerable.dispose/1`: protocol dispatch carries both a
     // Zig ABI return type and HIR ownership metadata. A method returning `Nil`

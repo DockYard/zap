@@ -2075,6 +2075,20 @@ const known_programs = [_]ProgramMaker.Unit{
     \\  }
     \\}
     },
+    .{ .name = "NameInAnArmOfTwoWays", .source =
+    \\pub struct NameInAnArmOfTwoWays {
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    rows = case Cargo.Load([seed]) {
+    \\      Cargo.Load(items) if seed > 9 -> [items]
+    \\      Cargo.Nothing if seed > 4 -> [[1], [2]]
+    \\      _ -> case P.kept([seed, 8]) {
+    \\        kept -> [[6]]
+    \\      }
+    \\    }
+    \\    R.length(rows)
+    \\  }
+    \\}
+    },
     .{ .name = "SharedAfterPattern", .source =
     \\pub struct SharedAfterPattern {
     \\  pub fn run(seed :: i64) -> i64 {
