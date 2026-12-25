@@ -8116,9 +8116,12 @@ pub const HirBuilder = struct {
                                     capture.type_id,
                                     call.meta.span,
                                 )) orelse return error.OutOfMemory,
+                                // The parameter decides how an argument is passed, and what
+                                // a function captured is an ordinary parameter of it
+                                // (`ir.passCapturesAsParameters`). So the function around it
+                                // stays the owner of a unique value too, and may call again.
                                 .mode = switch (capture.ownership) {
-                                    .shared => .share,
-                                    .unique => .move,
+                                    .shared, .unique => .share,
                                     .borrowed => .borrow,
                                 },
                             });
