@@ -444,9 +444,13 @@ pub const Machine = struct {
             .map_get => |x| {
                 const map = try self.operand(frame, x.map);
                 const key = try self.operand(frame, x.key);
-                const default = try self.operand(frame, x.default);
-                const index = indexOfKey(map.counted.contents, key);
-                try self.set(frame, x.dest, try self.share(if (index) |found| map.counted.contents[found + 1] else default));
+                const found: Value = if (indexOfKey(map.counted.contents, key)) |index|
+                    map.counted.contents[index + 1]
+                else if (x.default) |default|
+                    try self.operand(frame, default)
+                else
+                    return self.unsupported("a pattern for a key that is not there", .{});
+                try self.set(frame, x.dest, try self.share(found));
             },
             .list_cons => |x| {
                 const head = try self.operand(frame, x.head);

@@ -134,6 +134,48 @@ pub struct PatternPartsTest {
     }
   }
 
+  describe("a map pattern binds") {
+    test("a list in an arm") {
+      rows = %{inner: [1, 2], outer: [3]}
+      assert(list_in_a_map(rows) == 32)
+      assert(list_in_a_map(rows) == 32)
+      assert(list_in_a_map(%{outer: [3]}) == 0)
+      assert(List.length(Map.get(rows, :inner, [])) == 2)
+    }
+
+    test("a list in the head of a function") {
+      rows = %{inner: [1, 2]}
+      assert(list_in_a_map_in_a_head(rows) == 32)
+      assert(list_in_a_map_in_a_head(%{outer: [3]}) == 0)
+      assert(List.length(Map.get(rows, :inner, [])) == 2)
+    }
+
+    test("a list in an assignment") {
+      rows = %{inner: [1, 2]}
+      %{inner: items} = rows
+      longer = List.push(items, 9)
+      assert(List.length(longer) * 10 + List.length(items) == 32)
+      assert(List.length(Map.get(rows, :inner, [])) == 2)
+    }
+
+    test("what is in a tuple or a struct in the map") {
+      assert(tuple_in_a_map(%{1 => {[1, 2], 5}}) == 325)
+      assert(crate_in_a_map(%{1 => crate([1, 2])}) == 32)
+    }
+  }
+
+  describe("a pattern behind an arm for nil binds") {
+    test("lists in a list") {
+      assert(rows_or_nil(1) == 32)
+      assert(rows_or_nil(0) == 22)
+    }
+
+    test("lists in a map") {
+      assert(map_or_nil(1) == 32)
+      assert(map_or_nil(0) == 22)
+    }
+  }
+
   describe("a second name in a pattern keeps what it stands for") {
     test("when the first name of a list is used up") {
       assert(second_name_of_a_list(1) == 23)
@@ -320,6 +362,65 @@ pub struct PatternPartsTest {
       }
       Option.None -> 0
     }
+  }
+
+  fn list_in_a_map(rows :: %{Atom => [i64]}) -> i64 {
+    case rows {
+      %{inner: items} -> {
+        longer = List.push(items, 9)
+        List.length(longer) * 10 + List.length(items)
+      }
+      _ -> 0
+    }
+  }
+
+  fn list_in_a_map_in_a_head(%{inner: items} :: %{Atom => [i64]}) -> i64 {
+    longer = List.push(items, 9)
+    List.length(longer) * 10 + List.length(items)
+  }
+
+  fn list_in_a_map_in_a_head(_rows :: %{Atom => [i64]}) -> i64 {
+    0
+  }
+
+  fn tuple_in_a_map(pairs :: %{i64 => {[i64], i64}}) -> i64 {
+    case pairs {
+      %{1 => {items, count}} -> {
+        longer = List.push(items, 9)
+        List.length(longer) * 100 + List.length(items) * 10 + count
+      }
+      _ -> 0
+    }
+  }
+
+  fn crate_in_a_map(crates :: %{i64 => PatternPartsTest.Crate([i64])}) -> i64 {
+    case crates {
+      %{1 => %PatternPartsTest.Crate{value: value}} -> {
+        longer = List.push(value, 9)
+        List.length(longer) * 10 + List.length(value)
+      }
+      _ -> 0
+    }
+  }
+
+  fn rows_or_nil(seed :: i64) -> i64 {
+    first = [seed, 2]
+    maybe = if seed > 0 { [List.push(first, 5), first] } else { nil }
+    one = case maybe {
+      nil -> first
+      [items, _] -> items
+    }
+    List.length(one) * 10 + List.length(first)
+  }
+
+  fn map_or_nil(seed :: i64) -> i64 {
+    first = [seed, 2]
+    maybe = if seed > 0 { %{inner: List.push(first, 5)} } else { nil }
+    one = case maybe {
+      nil -> first
+      %{inner: items} -> items
+    }
+    List.length(one) * 10 + List.length(first)
   }
 
   fn second_name_of_a_list(first :: i64) -> i64 {

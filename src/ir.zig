@@ -2507,7 +2507,9 @@ pub const MapGet = struct {
     dest: LocalId,
     map: LocalId,
     key: LocalId,
-    default: LocalId,
+    /// What it gives for a key that is not there. Without one the key has to be
+    /// there: the program ends with a match error if it is not.
+    default: ?LocalId,
     /// Type of map keys (used by ZIR to look up the right `Map(K, V)` cell).
     key_type: ZigType = .atom,
     /// Type of map values (used by ZIR to look up the right `Map(K, V)` cell).
@@ -13094,12 +13096,15 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// Emit a default value of the given Zig type for use as `Map(K, V).get`'s
-    /// `default` parameter when destructuring assumes key presence. The
-    /// concrete runtime never observes this value (the get hits the existing
-    /// entry), but the call must still typecheck through the monomorphised
-    /// `Map(K, V).get` signature.
-    fn emitDefaultValueForType(self: *IrBuilder, value_type: ZigType) !LocalId {
+    /// Emit what a pattern that has not looked for the key takes out of a map
+    /// that does not have it, if values of the type have such a default. There
+    /// is no list, map, struct, tuple, union or protocol value that could stand
+    /// for one that is missing.
+    fn emitDefaultValueForType(self: *IrBuilder, value_type: ZigType) !?LocalId {
+        switch (value_type) {
+            .list, .map, .struct_ref, .tuple, .tagged_union, .protocol_box, .optional, .function, .ptr, .term => return null,
+            else => {},
+        }
         const default_local = self.next_local;
         self.next_local += 1;
         switch (value_type) {
@@ -16084,8 +16089,6 @@ pub const IrBuilder = struct {
     /// Takes the value of the key `key_local` out of `map_local`. The runtime
     /// gives it a reference of its own.
     ///
-    /// The runtime wants a value for a key that is not there. A pattern has
-    /// found the key by then, so that value is only there for its type.
     fn takeOutMapValue(self: *IrBuilder, value_local: LocalId, map_local: LocalId, key_local: LocalId, types: MapTypes) !void {
         const default_local = try self.emitDefaultValueForType(types.value);
         try self.current_instrs.append(self.allocator, .{

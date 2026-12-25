@@ -3115,8 +3115,11 @@ pub const Interpreter = struct {
                         }
                         if (result) |val| {
                             frame.setLocal(mg.dest, val);
+                        } else if (mg.default) |default| {
+                            frame.setLocal(mg.dest, try self.readLocal(frame, default));
                         } else {
-                            frame.setLocal(mg.dest, try self.readLocal(frame, mg.default));
+                            try self.emitError(.type_error, "the map does not have the key of the pattern");
+                            return error.CtfeFailure;
                         }
                     },
                     else => {

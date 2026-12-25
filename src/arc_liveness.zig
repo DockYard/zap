@@ -4011,7 +4011,7 @@ pub fn collectOperands(
         .map_get => |x| {
             try buf.append(allocator, x.map);
             try buf.append(allocator, x.key);
-            try buf.append(allocator, x.default);
+            if (x.default) |default| try buf.append(allocator, default);
         },
         .binary_op => |x| {
             try buf.append(allocator, x.lhs);
