@@ -235,9 +235,19 @@ pub struct NilBesideValueTest {
       assert(second_name_in_the_branch(3) == 84)
     }
 
+    # A parameter is a function in no box.
     test("is a parameter") {
       assert(parameter_is_missing(0))
       reject(parameter_is_missing(3))
+      assert(missing_unless_positive(0, fn(number :: i64) -> i64 { number + 1 }))
+      reject(missing_unless_positive(3, fn(number :: i64) -> i64 { number + 1 }))
+      assert(missing_unless_positive(0, &twice/1))
+      reject(missing_unless_positive(3, &twice/1))
+    }
+
+    test("is a parameter that goes to a function") {
+      assert(parameter_goes_on(0) == 1112)
+      assert(parameter_goes_on(3) == 2)
     }
 
     test("stands in a field and in a list") {
@@ -405,6 +415,35 @@ pub struct NilBesideValueTest {
 
   fn parameter_is_missing(seed :: i64) -> Bool {
     missing_unless_positive(seed, fn(number :: i64) -> i64 { number * seed })
+  }
+
+  fn is_missing(work :: (fn(i64) -> i64) | nil) -> Bool {
+    work == nil
+  }
+
+  fn missing_in_a_loop(work :: (fn(i64) -> i64) | nil, times :: i64) -> Bool {
+    if times == 0 {
+      is_missing(work)
+    } else {
+      missing_in_a_loop(if times > 0 { work } else { nil }, times - 1)
+    }
+  }
+
+  # 1000, 100 and 10 for each way on which there is no function.
+  fn missing_ways(seed :: i64, change :: fn(i64) -> i64) -> i64 {
+    work = if seed > 0 { change } else { nil }
+    pair = {work, seed}
+    {again, _} = pair
+    by_name = if is_missing(work) { 1000 } else { 0 }
+    at_once = if is_missing(if seed > 0 { change } else { nil }) { 100 } else { 0 }
+    behind_a_loop = if missing_in_a_loop(again, 3) { 10 } else { 0 }
+    by_name + at_once + behind_a_loop
+  }
+
+  # The closure captured a list, which nobody gives back twice.
+  fn parameter_goes_on(seed :: i64) -> i64 {
+    items = [seed, 2]
+    missing_ways(seed, fn(number :: i64) -> i64 { number + List.length(items) }) + List.length(items)
   }
 
   fn adder_or_nil(seed :: i64) -> (fn(i64) -> i64) | nil {

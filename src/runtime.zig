@@ -30550,6 +30550,32 @@ test "a function beside a list in a tuple is no counted part of it" {
     ArcRuntime.releaseAny(std.testing.allocator, pair);
 }
 
+test "a closure in no box owns nothing, and a struct with fields of its names does" {
+    const Items = List(i64);
+    const Captured = struct { ?*const Items };
+    const Counting = struct { call_fn: *const fn (Captured, i64) i64, env: Captured };
+    const Job = struct { call_fn: ProtocolBox, env: ?*const Items };
+
+    try std.testing.expect(!ArcRuntime.compilerCountsType(Counting));
+    try std.testing.expect(!ArcRuntime.compilerCountsType(?Counting));
+    try std.testing.expect(!ArcRuntime.compilerCountsType(struct { ?Counting, i64 }));
+    try std.testing.expect(ArcRuntime.compilerCountsType(Job));
+
+    const Functions = struct {
+        fn count(captured: Captured, extra: i64) i64 {
+            return Items.length(captured[0]) + extra;
+        }
+    };
+    const items = Items.push(Items.empty(), 7);
+    const closure: ?Counting = .{ .call_fn = &Functions.count, .env = .{items} };
+    ArcRuntime.retainAnyPersistent(closure);
+    ArcRuntime.releaseAny(std.testing.allocator, closure);
+    ArcRuntime.releaseAny(std.testing.allocator, closure);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+    try std.testing.expectEqual(@as(i64, 3), closure.?.call_fn(closure.?.env, 2));
+    ArcRuntime.releaseAny(std.testing.allocator, items);
+}
+
 test "a string literal beside a list in a tuple is no counted part of it" {
     const Items = List(i64);
     const items = Items.push(Items.empty(), 7);
