@@ -2233,6 +2233,24 @@ const known_programs = [_]ProgramMaker.Unit{
     \\  }
     \\}
     },
+    .{ .name = "LocalFunctionTakesOver", .source =
+    \\pub struct LocalFunctionTakesOver {
+    \\  pub fn over(captured :: [i64], first :: i64) -> [i64] {
+    \\    fn grow(more :: [i64]) -> [i64] {
+    \\      L.push(more, L.first(captured))
+    \\    }
+    \\
+    \\    items = [first, 7]
+    \\    grow(items)
+    \\  }
+    \\
+    \\  pub fn run(seed :: i64) -> i64 {
+    \\    captured = [1, 2, 3]
+    \\    one = LocalFunctionTakesOver.over(captured, seed)
+    \\    L.length(one) * 10 + L.length(captured)
+    \\  }
+    \\}
+    },
 };
 
 test "ownership machine: programs that went wrong once" {
