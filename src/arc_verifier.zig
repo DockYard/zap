@@ -4389,17 +4389,23 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///        disposal the deleted text-source vtable adapters emitted as
 ///        staged source text (P0-08 — the IR carries the ownership
 ///        decision, the adapter is its single lowering point).
+///     7. `emitBoxHelperCall`: 1 × "releaseAny", 1 × "retainAny". The
+///        `.release` and `.retain` IR handlers call it for the kinds
+///        `.protocol_box_drop` and `.protocol_box_retain`. The boxes of
+///        other protocols go through the helpers of their vtable's module.
+///        The value of a function's box may be a function in no box, which
+///        only a call that takes any value can do nothing for.
 ///
-/// Total expected: 6 — the permanent floor. Every retain / release
+/// Total expected: 8 — the permanent floor. Every retain / release
 /// / reset / reuse_alloc runtime call now passes through exactly one
-/// of the six canonical dispatch points above. The phase 2/3 IR-
+/// of the seven canonical dispatch points above. The phase 2/3 IR-
 /// source-of-truth invariant is enforced: a runtime ARC operation
 /// is observable iff the IR contains a corresponding `.retain` /
 /// `.release` / `.reset` / `.reuse_alloc` opcode (or a construction
 /// instruction with `reuse_token` set, which lowers via
 /// `emitReuseAllocCall`, or a consuming protocol-method adapter,
 /// which lowers via `emitVTableMethodAdapter`).
-const v10_expected_total: usize = 6;
+const v10_expected_total: usize = 8;
 
 test "V10: zir_builder.zig forbidden ARC emissions match phase-tracked allowlist" {
     const observed = v10CountForbiddenEmissions(v10_zir_builder_source, false);
