@@ -1367,9 +1367,8 @@ pub const sharing_strategy: SharingStrategy = decodeSharingStrategy(runtime_decl
 /// Comptime-true when a persistent second owner must receive an independent
 /// deep CLONE rather than an aliasing refcount bump: ONLY under
 /// `.individual_no_refcount` (Tracking) with the `clone_on_share` sharing
-/// strategy. This is the gate the value-level clone-on-share helper
-/// (`shareAnyPersistent`) and the synthetic `<Protocol>VTable.share` clone
-/// branch key off — never a manager name. Under `.refcounted` a share is a
+/// strategy. This is the gate the clone-on-share helper (`shareAnyPersistent`)
+/// keys off — never a manager name. Under `.refcounted` a share is a
 /// refcount bump; under `.bulk_or_never` / `.traced` a share is a no-op alias
 /// (the manager reclaims in bulk / never / via tracing, so two aliases never
 /// double-free); under `.individual_no_refcount` + `move_only` sharing is a
@@ -2446,13 +2445,14 @@ pub fn liveAllocationStats() LiveAllocationStats {
 /// `.rodata` string the leak record can borrow for the process lifetime.
 ///
 /// The name flows from the type the compiler actually instantiated, never from
-/// a table of types. For a type declared in Zap it is the source name
-/// (`Net.Error_Case`). For any other it is the Zig name (`zap_runtime.List(i64)`)
-/// without what the type is declared in (`List(i64)`), and the Zap types among
-/// its arguments keep their source names (`List(Net.Error_Case)`). A pointer
-/// (the heap slot is named `*T`), an optional and one `ProtocolBox(<Inner>)`
-/// are named by what they hold: a leaked `cause: Option(Error)` box should read
-/// as the concrete error it carries, not as the transport shape.
+/// a table of types. For a type declared in Zap, and for an instance of one, it
+/// is the source name (`Net.Error_Case`, `Option(Net.Error_Case)`). For any other
+/// it is the Zig name (`zap_runtime.List(i64)`) without what the type is declared
+/// in (`List(i64)`), and the Zap types among its arguments keep their source names
+/// (`List(Net.Error_Case)`). A pointer (the heap slot is named `*T`), an optional
+/// and one `ProtocolBox(<Inner>)` are named by what they hold: a leaked
+/// `cause: Option(Error)` box should read as the concrete error it carries, not
+/// as the transport shape.
 ///
 /// The renderer wraps the result as `` `%Name{}` `` (Zap struct-literal
 /// notation) so the report reads "Leaked 1 `%Inner{}` (40 B), …".
@@ -2502,8 +2502,13 @@ fn displayNameOfZigName(comptime zig_name: []const u8) []const u8 {
             },
             else => {},
         };
-        var display_name: []const u8 = "";
+        // What is declared in something else is not declared in Zap, so its name
+        // is not an encoded one.
         var position = name_start;
+        if (name_start > 0) {
+            while (position < zig_name.len and isQualifiedNameByte(zig_name[position])) position += 1;
+        }
+        var display_name: []const u8 = zig_name[name_start..position];
         while (position < zig_name.len) {
             const start = position;
             while (position < zig_name.len and isQualifiedNameByte(zig_name[position])) position += 1;
@@ -2511,6 +2516,7 @@ fn displayNameOfZigName(comptime zig_name: []const u8) []const u8 {
                 position += 1;
                 display_name = display_name ++ zig_name[start..position];
             } else {
+                position += lengthOfTypeArguments(zig_name[start..position], zig_name[position..]);
                 const argument_name = zig_name[start..position];
                 display_name = display_name ++ (declaredTypeSourceName(argument_name) orelse
                     argument_name[if (std.mem.lastIndexOfScalar(u8, argument_name, '.')) |dot| dot + 1 else 0..]);
@@ -2525,11 +2531,32 @@ fn isQualifiedNameByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '.';
 }
 
+/// How much of `rest`, the text after `base_name` in a Zig name, belongs to an
+/// instance of a parametric type that is declared in Zap as `base_name`: its
+/// arguments, and for a union the module's name again (see
+/// `declaredTypeSourceName`). 0 when no such instance is named here.
+fn lengthOfTypeArguments(comptime base_name: []const u8, comptime rest: []const u8) usize {
+    comptime {
+        if (rest.len == 0 or rest[0] != '(' or sourceNameOfModule(base_name) == null) return 0;
+        var depth: usize = 0;
+        const arguments_len = for (rest, 1..) |byte, length| switch (byte) {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) break length;
+            },
+            else => {},
+        } else return 0;
+        const again = "." ++ base_name ++ rest[0..arguments_len];
+        return if (std.mem.startsWith(u8, rest[arguments_len..], again)) arguments_len + again.len else arguments_len;
+    }
+}
+
 /// The source name of the type declared in Zap whose Zig name is `zig_name`,
 /// or null when that names no such type. The compiler gives each declared type
-/// a module (`ast.nativeModuleName`): a struct is the module's root type and has
-/// the module's name (`Net.Error__Case`), a union is a declaration of the
-/// module's name inside it (`Net.Recv.Net.Recv`).
+/// and each instance of one a module (`ast.nativeModuleName`): a struct is the
+/// module's root type and has the module's name (`Net.Error__Case`), a union is a
+/// declaration of the module's name inside it (`Net.Recv.Net.Recv`).
 fn declaredTypeSourceName(comptime zig_name: []const u8) ?[]const u8 {
     comptime {
         const half = zig_name.len / 2;
@@ -2539,24 +2566,31 @@ fn declaredTypeSourceName(comptime zig_name: []const u8) ?[]const u8 {
     }
 }
 
-/// The source name (`Net.Error_Case`) that the compiler encodes to the module
-/// name `module_name` (`Net.Error__Case`), or null when it encodes none to it:
-/// it doubles every `_` (`ast.nativeModuleName`), and each part of a declared
-/// type's name starts with a capital letter or an underscore.
+/// The source name (`Net.Error_Case`, `Option(Net.Error_Case)`) that the compiler
+/// encodes to the module name `module_name` (`Net.Error__Case`,
+/// `Option(Net.Error__Case)`), or null when it encodes none to it: it doubles
+/// every `_` (`ast.nativeModuleName`), and each part of a declared type's name
+/// starts with a capital letter or an underscore. The arguments of an instance
+/// are types as a program writes them.
 fn sourceNameOfModule(comptime module_name: []const u8) ?[]const u8 {
     comptime {
         var source_name: []const u8 = "";
         var at_part_start = true;
+        var in_arguments = false;
         var position: usize = 0;
         while (position < module_name.len) : (position += 1) {
             const byte = module_name[position];
-            if (at_part_start and byte != '_' and !std.ascii.isUpper(byte)) return null;
-            if (!isQualifiedNameByte(byte)) return null;
+            if (!in_arguments) {
+                if (at_part_start and byte != '_' and !std.ascii.isUpper(byte)) return null;
+                if (byte == '(') {
+                    in_arguments = true;
+                } else if (!isQualifiedNameByte(byte)) return null;
+            }
             if (byte == '_') {
                 position += 1;
                 if (position == module_name.len or module_name[position] != '_') return null;
             }
-            at_part_start = byte == '.';
+            at_part_start = byte == '.' and !in_arguments;
             source_name = source_name ++ module_name[position .. position + 1];
         }
         return if (at_part_start) null else source_name;
@@ -6317,7 +6351,7 @@ fn walkerStructType(comptime T: type) ?type {
 
 /// If `T` is a runtime TAGGED UNION — the shape a Zap payload-bearing
 /// `union` value takes after monomorphization (`union(enum)`, e.g.
-/// `Socket_Recv.Socket_Recv` or a `Result_i64_String` instantiation) —
+/// `Socket_Recv.Socket_Recv` or a `Result(i64,String)` instantiation) —
 /// return `T`, else null. Untagged (`extern`/bare) unions have no
 /// discriminant to serialize and are never a Zap surface value, so they
 /// stay unsendable.
@@ -12023,8 +12057,13 @@ pub const ArcRuntime = struct {
     ///     there, which is the manifest's model. Elsewhere a share aliases.
     ///   * `.bulk_or_never` and `.traced`: nothing proves it at run time.
     pub inline fn mayChangeInPlace(header_ptr: *const ArcHeader) bool {
+        return countShowsOneOwner(header_ptr.count());
+    }
+
+    /// `mayChangeInPlace` for a cell of any kind that has `count` references.
+    inline fn countShowsOneOwner(count: u32) bool {
         return switch (currentReclamationModel()) {
-            .refcounted => refcountProvesUnique(header_ptr),
+            .refcounted => count == 1,
             .individual_no_refcount => reclamation_model == .individual_no_refcount,
             .bulk_or_never, .traced => false,
         };
@@ -12774,7 +12813,10 @@ pub const ArcRuntime = struct {
     fn isByValueAggregate(comptime T: type) bool {
         return switch (@typeInfo(T)) {
             .@"struct", .@"union" => true,
-            .optional => |optional_info| @typeInfo(optional_info.child) != .pointer,
+            .optional => |optional_info| switch (@typeInfo(optional_info.child)) {
+                .pointer, .@"fn" => false,
+                else => true,
+            },
             else => false,
         };
     }
@@ -12808,10 +12850,6 @@ pub const ArcRuntime = struct {
         return typeHasCountedChildren(T, .in_terms_too);
     }
 
-    fn fieldTypeHasArcChild(comptime FieldType: type) bool {
-        return fieldTypeHasCountedChild(FieldType, .in_terms_too);
-    }
-
     /// Whether the compiler has to count the references in a value of type `T`.
     /// It does not count what a `Term` holds yet (#9).
     fn compilerCountsType(comptime T: type) bool {
@@ -12827,6 +12865,8 @@ pub const ArcRuntime = struct {
         // would (wrongly) see only opaque pointers. Force the deep-walk on so
         // the `isTerm` arm in each walker dispatches through the vtable.
         if (comptime isTerm(T)) return which == .in_terms_too;
+        // A closure in no box only refers to what the function that made it owns.
+        if (comptime isZapClosure(T)) return false;
         return switch (@typeInfo(T)) {
             .@"struct" => |s| blk: {
                 inline for (s.fields) |field| {
@@ -13514,6 +13554,21 @@ pub const ArcRuntime = struct {
             .data_ptr = header.clone(box.data_ptr),
             .vtable = box.vtable,
         };
+    }
+
+    /// The cell of a box for a method that takes the box over. It writes the
+    /// next state into the cell or takes the value in it apart, so no other
+    /// owner of the box may have the same cell. One that is not known to be this
+    /// box's alone stays as it is (`mayChangeInPlace` is the rule for a list):
+    /// the box gives its reference to it back and gets a cell of its own, with a
+    /// reference of its own to everything in it.
+    pub fn boxCellToTakeOver(allocator: std.mem.Allocator, cell: anytype) @TypeOf(cell) {
+        if (countShowsOneOwner(refCountAny(cell))) return cell;
+        const Value = arcPtrChild(@TypeOf(cell));
+        const own = allocAny(Value, allocator, cell.*);
+        retainChildrenAny(Value, own.*);
+        releaseAny(allocator, cell);
+        return own;
     }
 
     /// Deep-clone the ARC-managed children of an aggregate value IN PLACE,
@@ -14489,8 +14544,6 @@ pub const ArcRuntime = struct {
     /// Create a genuine SECOND owner of an ARC value being stashed into
     /// long-lived storage (a struct field, list-element slot, or closure
     /// capture), returning the value the new owner must hold. The
-    /// value-level analog of the `<Protocol>VTable.share` clone-on-share
-    /// helper (`ReleaseKind`/`RetainKind.protocol_box_share`), and the
     /// non-container sibling of the container `ownElement` path
     /// (`List`/`Map`).
     ///
@@ -14514,8 +14567,8 @@ pub const ArcRuntime = struct {
     /// then reaches a single, unambiguous free under EVERY model — the
     /// invariant the no-refcount free path depends on. The ZIR
     /// `.retain { kind = .persistent }` lowering REBINDS the new-owner local
-    /// to this result (under `clone_on_share_active`), exactly as the
-    /// `.protocol_box_share` lowering rebinds to `<Protocol>VTable.share`.
+    /// to this result, and so does the lowering of a box's
+    /// (`.protocol_box_share`).
     pub inline fn shareAnyPersistent(value: anytype) @TypeOf(value) {
         const V = @TypeOf(value);
         if (comptime isClonedOnShare(V)) return cloneForSecondOwner(V, std.heap.c_allocator, value);
@@ -14834,6 +14887,20 @@ pub const ArcRuntime = struct {
         // used by `dispatcherRetainImpl` (counter bump after
         // `ArcPool(T).retain`).
         incrementRuntimeStatCounter(&arc_releases_total);
+    }
+
+    /// Stops a binary with safety checks when a list or map that is about to
+    /// change in place without a look at its count (`*_owned_unchecked`) has a
+    /// second owner, who would see the change. The compiler has proven that it
+    /// has none, and its verifier repeats the same proof, so only the count can
+    /// show that the proof is wrong. A process without refcounts reads 1 from
+    /// every cell, so nothing is checked there. The cell of an iterator does not
+    /// change: what is left of its collection is copied first.
+    pub inline fn expectSoleOwner(cell: anytype) void {
+        if (comptime !std.debug.runtime_safety or !refcount_v1_active) return;
+        const owned = cell orelse return;
+        if (!owned.isIterCell() and owned.header.count() != 1)
+            @panic("zap: internal error — a list or map that something else refers to was about to change in place (compiler bug)");
     }
 
     /// Get the refcount of an Arc-managed value. Phase 4.x: inline-
@@ -16594,11 +16661,12 @@ pub fn List(comptime T: type) type {
         //   * `vec` must be non-null.
         //   * `vec.header.ref_count` must be exactly 1.
         //
-        // Violating either condition is undefined behavior (UB). The
-        // uniqueness verifier in `arc_verifier.zig` enforces both at every
-        // call site by construction. The runtime's own loops call `push`
-        // and `append` on a list that they build and have not handed out
-        // yet: nobody else can hold it, and a process without refcounts
+        // Violating either condition is undefined behavior (UB); a binary
+        // with safety checks stops instead (`ArcRuntime.expectSoleOwner`).
+        // The uniqueness verifier in `arc_verifier.zig` enforces both at
+        // every call site by construction. The runtime's own loops call
+        // `push` and `append` on a list that they build and have not handed
+        // out yet: nobody else can hold it, and a process without refcounts
         // could not tell. Tests may invoke these directly for behavioural
         // validation; every other caller must route through uniqueness.
         //
@@ -16638,6 +16706,7 @@ pub fn List(comptime T: type) type {
         /// an in-process unit test on the uniqueness-rewritten path too.
         /// On the error path `value` remains the caller's owner.
         fn setOwnedUncheckedValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             const slot = try checkedSlotIndex(index, view.len);
             // Past the proof the receiver is non-null: the empty list has
@@ -16694,6 +16763,7 @@ pub fn List(comptime T: type) type {
         /// Uniqueness decides only WHERE the valid slice lands, never
         /// WHETHER validation runs.
         pub fn slice_owned_unchecked(vec: ?*const Self, start: i64) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             const first = saturatingSliceStart(start, view.len) catch
                 Kernel.raise_with_kind("argument_error", "List.slice_owned_unchecked: negative start");
@@ -16745,6 +16815,7 @@ pub fn List(comptime T: type) type {
         /// (the old buffer's children move to the new buffer; old
         /// buffer is freed shallowly). See safety contract above.
         pub fn push_owned_unchecked(vec: ?*const Self, value: T) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
             if (vec == null) {
@@ -16792,6 +16863,7 @@ pub fn List(comptime T: type) type {
         /// observationally invisible — the same discipline
         /// `set_owned_unchecked` follows.
         pub fn pop_owned_unchecked(vec: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(vec);
             const view = View.fromOptional(vec);
             _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
                 Kernel.raise_with_kind("index_error", "List.pop: empty list");
@@ -16822,6 +16894,7 @@ pub fn List(comptime T: type) type {
         /// deep-retained as they're copied (B's observers retain
         /// their references). See safety contract above.
         pub fn append_owned_unchecked(a: ?*const Self, b: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(a);
             if (a == null and b == null) return null;
             if (b == null) {
                 // The caller proved uniqueness on `a`; we keep the
@@ -20783,6 +20856,33 @@ test "Simd runtime shuffle delegates to Zig @shuffle" {
 }
 
 pub const Kernel = struct {
+    /// What a parameter that is a function or nil gets, as a value that may be nil.
+    /// The function is in a box or in none, and a closure in no box has a type of
+    /// its own, so such a parameter takes any type.
+    pub inline fn functionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
+        return argument;
+    }
+
+    /// `argument`, a function in a box or in none, for a place that counts its functions:
+    /// a box gets a reference more, and what a function in no box refers to belongs to
+    /// the frame that made it.
+    pub inline fn ownFunction(argument: anytype) @TypeOf(argument) {
+        return ArcRuntime.shareAnyPersistent(argument);
+    }
+
+    /// `functionOrNil` for a place that counts its functions.
+    pub inline fn ownFunctionOrNil(argument: anytype) FunctionOrNil(@TypeOf(argument)) {
+        return ownFunction(functionOrNil(argument));
+    }
+
+    fn FunctionOrNil(comptime Argument: type) type {
+        return switch (@typeInfo(Argument)) {
+            .optional => Argument,
+            .null => ?ProtocolBox,
+            else => ?Argument,
+        };
+    }
+
     // ---------------------------------------------------------------------
     // P2-J6 — three-layer cooperative safepoints (plan item 2.5)
     //
@@ -23311,9 +23411,12 @@ test "BinaryHelpers.rangeInBounds accepts only complete frame-local ranges" {
 // Handle both bare function pointers and Zap closure structs transparently.
 // Used by List and Map higher-order helpers.
 
+/// Whether `Callback` is the type of a closure in no box. A field of a struct of
+/// the program that is a function holds a box, whatever its name is.
 fn isZapClosure(comptime Callback: type) bool {
     return switch (@typeInfo(Callback)) {
-        .@"struct" => @hasField(Callback, "call_fn") and @hasField(Callback, "env"),
+        .@"struct" => @hasField(Callback, "call_fn") and @hasField(Callback, "env") and
+            isBareFunction(@FieldType(Callback, "call_fn")),
         else => false,
     };
 }
@@ -24058,6 +24161,11 @@ pub const Term = union(enum) {
     /// Accepts `[]const u8` slices and `*const [N:0]u8` string-literal
     /// pointers transparently — both fan in to the `.str` variant.
     pub fn to(comptime T: type, t: Term, default: T) T {
+        return as(T, t) orelse default;
+    }
+
+    /// The value in `t` if it is a `T`, or null.
+    fn as(comptime T: type, t: Term) ?T {
         if (T == Term) return t;
         // An inline-header collection cell target (`?*const List(_)` /
         // `*const List(_)` / `?*const Map(_,_)` / `*const Map(_,_)`) recovers
@@ -24067,61 +24175,57 @@ pub const Term = union(enum) {
         // reinterpret — ownership of the extracted cell is established by the
         // container's extract path (`ownEntryValue`/`ownElement`), not here.
         if (comptime termPointsToInlineHeaderCell(T)) {
-            return termCellFromBox(T, t, default);
+            return termCellFromBox(T, t);
         }
         const ti = @typeInfo(T);
         return switch (ti) {
-            .bool => if (t == .bool_val) t.bool_val else default,
+            .bool => if (t == .bool_val) t.bool_val else null,
             .int => |int_info| blk: {
                 if (int_info.signedness == .unsigned and T == u32) {
-                    break :blk if (t == .atom) t.atom else default;
+                    break :blk if (t == .atom) t.atom else null;
                 }
                 if (t == .int) {
                     break :blk @intCast(t.int);
                 }
-                break :blk default;
+                break :blk null;
             },
-            .float => if (t == .float) @floatCast(t.float) else default,
+            .float => if (t == .float) @floatCast(t.float) else null,
             .pointer => |ptr_info| blk: {
                 if (ptr_info.size == .slice and ptr_info.child == u8) {
-                    break :blk if (t == .str) t.str else default;
+                    break :blk if (t == .str) t.str else null;
                 }
                 if (ptr_info.size == .slice and ptr_info.child == Term) {
-                    break :blk if (t == .tuple) t.tuple else default;
+                    break :blk if (t == .tuple) t.tuple else null;
                 }
-                break :blk default;
+                break :blk null;
             },
             .optional => blk: {
-                if (t == .nil) break :blk null;
-                break :blk default;
+                if (t == .nil) break :blk @as(T, null);
+                break :blk null;
             },
             .void => {},
-            else => default,
+            else => null,
         };
     }
 
     /// Recover an inline-header collection cell pointer of static type `T`
     /// (satisfying `termPointsToInlineHeaderCell`) from a boxed `.list`/`.map`
-    /// `Term`. Returns `default` unless both the variant and the canonical
+    /// `Term`. Returns null unless both the variant and the canonical
     /// concrete-cell vtable witness match the requested type. Only then is the
     /// boxed `data_ptr` reinterpreted back to `*const Cell`; a `null` data
-    /// pointer (empty-collection sentinel) yields a null optional or `default`
-    /// for a non-optional target.
-    fn termCellFromBox(comptime T: type, t: Term, default: T) T {
+    /// pointer (empty-collection sentinel) is a value of an optional target and
+    /// none of any other.
+    fn termCellFromBox(comptime T: type, t: Term) ?T {
         const Cell = inlineHeaderCellType(T);
         const want_map = comptime termCellIsMap(Cell);
         const box: TermBox = blk: {
             if (want_map) {
-                break :blk if (t == .map) t.map else return default;
+                break :blk if (t == .map) t.map else return null;
             }
-            break :blk if (t == .list) t.list else return default;
+            break :blk if (t == .list) t.list else return null;
         };
-        if (box.vtable != termVTableFor(Cell)) return default;
-        if (@typeInfo(T) == .optional) {
-            const raw = box.data_ptr orelse return null;
-            return @as(*const Cell, @ptrCast(@alignCast(raw)));
-        }
-        const raw = box.data_ptr orelse return default;
+        if (box.vtable != termVTableFor(Cell)) return null;
+        const raw = box.data_ptr orelse return if (@typeInfo(T) == .optional) @as(T, null) else null;
         return @as(*const Cell, @ptrCast(@alignCast(raw)));
     }
 
@@ -24132,6 +24236,10 @@ pub const Term = union(enum) {
     /// declared `anytype` keep their argument's literal pointer-to-
     /// array type instead of coercing to `[]const u8`, which would
     /// otherwise force `Term.to` to compare incompatible target types.
+    ///
+    /// The result has the reference that came with `t`. Where `default` takes the
+    /// place of `t`, it is a second reference to `default`, whose owner keeps the
+    /// first one.
     pub fn toCoerced(t: Term, default: anytype) ToCoercedResult(@TypeOf(default)) {
         const D = @TypeOf(default);
         const dti = @typeInfo(D);
@@ -24142,7 +24250,7 @@ pub const Term = union(enum) {
                 return if (t == .str) t.str else @as([]const u8, default);
             }
         }
-        return Term.to(D, t, default);
+        return as(D, t) orelse ArcRuntime.shareAnyPersistent(default);
     }
 
     pub fn ToCoercedResult(comptime D: type) type {
@@ -24240,8 +24348,6 @@ pub const Term = union(enum) {
 /// one of them would keep a reference that the other gives back.
 pub inline fn expectUncounted(value: anytype) void {
     const Value = @TypeOf(value);
-    // A closure in no box only refers to what the function that made it owns.
-    if (comptime isZapClosure(Value)) return;
     // A large function has thousands of these values.
     @setEvalBranchQuota(100_000_000);
     if (comptime ArcRuntime.compilerCountsType(Value)) @compileError(
@@ -25438,6 +25544,19 @@ pub fn Map(comptime K: type, comptime V: type) type {
             return ownEntryValue(entry.value);
         }
 
+        /// The value of a key that a pattern names, for types that have no value
+        /// to stand for a missing one. The new owner gets what `get` gives it.
+        pub fn getPresent(map: ?*const Self, key: K) V {
+            if (map) |m| {
+                if (comptime instrument_map) {
+                    if (!m.isIterCell()) mapInstrumentationOnGet(@intFromPtr(m));
+                }
+            }
+            const entry = View.fromOptional(map).findEntryConst(key) orelse
+                Kernel.match_fail("the map does not have the key of the pattern");
+            return ownEntryValue(entry.value);
+        }
+
         /// Vestigial helper kept for HAMT-era callers that hardcoded a
         /// `[]const u8` default into the result. The legacy implementation
         /// always returned the default; we preserve the behaviour.
@@ -25960,9 +26079,10 @@ pub fn Map(comptime K: type, comptime V: type) type {
         //   * `map` (or `map_a` for merge) must be non-null.
         //   * The receiver's `header.ref_count` must be exactly 1.
         //
-        // Violating either condition is undefined behavior. The uniqueness
-        // verifier in `arc_verifier.zig` enforces both at every call
-        // site. Tests may invoke these directly; production callers
+        // Violating either condition is undefined behavior; a binary with
+        // safety checks stops instead (`ArcRuntime.expectSoleOwner`). The
+        // uniqueness verifier in `arc_verifier.zig` enforces both at every
+        // call site. Tests may invoke these directly; production callers
         // must always route through uniqueness.
         //
         // Refcount semantics: the receiver enters with rc=1 and
@@ -25977,6 +26097,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Like `put`, but skips the rc==1 check. Caller must have
         /// proven uniqueness via uniqueness. See safety contract above.
         pub fn put_owned_unchecked(map: ?*const Self, key: K, value: V) ?*const Self {
+            ArcRuntime.expectSoleOwner(map);
             const callsite = @returnAddress();
             incrementRuntimeStatCounter(&dense_map_mut_calls_total);
             incrementRuntimeStatCounter(&dense_map_unchecked_total);
@@ -26006,6 +26127,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Like `delete`, but skips the rc==1 check. Caller must
         /// have proven uniqueness via uniqueness. See safety contract above.
         pub fn delete_owned_unchecked(map: ?*const Self, key: K) ?*const Self {
+            ArcRuntime.expectSoleOwner(map);
             incrementRuntimeStatCounter(&dense_map_mut_calls_total);
             incrementRuntimeStatCounter(&dense_map_unchecked_total);
             const self = map orelse return null;
@@ -26042,6 +26164,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Under REFCOUNTED the clone folds to a refcount bump and
         /// `release(map_b)` to the matching decrement.
         pub fn merge_owned_unchecked(map_a: ?*const Self, map_b: ?*const Self) ?*const Self {
+            ArcRuntime.expectSoleOwner(map_a);
             if (map_a == null and map_b == null) return null;
             if (map_b == null) {
                 if (map_a) |a_only| {
@@ -30465,6 +30588,39 @@ test "a function beside a list in a tuple is no counted part of it" {
     ArcRuntime.releaseAny(std.testing.allocator, pair);
 }
 
+test "a closure in no box owns nothing, and a struct with fields of its names does" {
+    const Items = List(i64);
+    const Captured = struct { ?*const Items };
+    const Counting = struct { call_fn: *const fn (Captured, i64) i64, env: Captured };
+    const Job = struct { call_fn: ProtocolBox, env: ?*const Items };
+
+    try std.testing.expect(!ArcRuntime.compilerCountsType(Counting));
+    try std.testing.expect(!ArcRuntime.compilerCountsType(?Counting));
+    try std.testing.expect(!ArcRuntime.compilerCountsType(struct { ?Counting, i64 }));
+    try std.testing.expect(ArcRuntime.compilerCountsType(Job));
+
+    const Functions = struct {
+        fn count(captured: Captured, extra: i64) i64 {
+            return Items.length(captured[0]) + extra;
+        }
+    };
+    const items = Items.push(Items.empty(), 7);
+    const closure: ?Counting = .{ .call_fn = &Functions.count, .env = .{items} };
+    ArcRuntime.retainAnyPersistent(closure);
+    ArcRuntime.releaseAny(std.testing.allocator, closure);
+    ArcRuntime.releaseAny(std.testing.allocator, closure);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(items));
+    try std.testing.expectEqual(@as(i64, 3), closure.?.call_fn(closure.?.env, 2));
+    ArcRuntime.releaseAny(std.testing.allocator, items);
+}
+
+test "a parameter that is a function or nil can be compared with nil" {
+    try std.testing.expect(Kernel.functionOrNil(null) == null);
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(null)));
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(@as(?ProtocolBox, null))));
+    try std.testing.expectEqual(?ProtocolBox, @TypeOf(Kernel.functionOrNil(@as(ProtocolBox, undefined))));
+}
+
 test "a string literal beside a list in a tuple is no counted part of it" {
     const Items = List(i64);
     const items = Items.push(Items.empty(), 7);
@@ -31028,6 +31184,28 @@ test "shareAnyPersistent creates an independent second owner of an indirect-stor
     // that `shareAnyPersistent` left the persistent-retain semantics intact.
     ArcRuntime.releaseAny(std.testing.allocator, shared);
     ArcRuntime.releaseAny(std.testing.allocator, @as(?*const Node, tail));
+}
+
+test "boxCellToTakeOver leaves a cell of one owner alone and copies one that somebody else has" {
+    const allocator = std.testing.allocator;
+    const Node = extern struct { value: i64, next: ?*const @This() };
+    const tail: *Node = ArcRuntime.allocAny(Node, allocator, .{ .value = 9, .next = null });
+    const cell: *Node = ArcRuntime.allocAny(Node, allocator, .{ .value = 1, .next = tail });
+    try std.testing.expectEqual(cell, ArcRuntime.boxCellToTakeOver(allocator, cell));
+
+    ArcRuntime.retainAny(cell);
+    const own = ArcRuntime.boxCellToTakeOver(allocator, cell);
+    try std.testing.expect(own != cell);
+    own.value = 2;
+    try std.testing.expectEqual(@as(i64, 1), cell.value);
+    // Each has one owner, and a reference of its own to what is in it.
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(cell));
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(own));
+    try std.testing.expectEqual(@as(u32, 2), ArcRuntime.refCountAny(tail));
+
+    ArcRuntime.releaseAny(allocator, own);
+    try std.testing.expectEqual(@as(u32, 1), ArcRuntime.refCountAny(tail));
+    ArcRuntime.releaseAny(allocator, cell);
 }
 
 test "Atom well-known values" {
@@ -33416,6 +33594,29 @@ test "P0-07 Term aggregate extraction rejects mismatched concrete cell types" {
     try std.testing.expect(
         Term.to(?*const MapU32I64, boxed_map, null) == null,
     );
+}
+
+test "a default that comes back in place of a Term gets a reference of its own" {
+    const ListI64 = List(i64);
+    const Basket = struct { items: ?*const ListI64 };
+    const Cargo = union(enum) { full: ?*const ListI64, empty };
+
+    const items = ListI64.push(null, 5) orelse @panic("push failed");
+    defer ListI64.release(items);
+    // A `Term` holds none of these, and the list is of another type.
+    const number = Term.from(@as(i64, 7));
+    inline for (.{ Basket{ .items = items }, Cargo{ .full = items }, @as(?*const ListI64, items) }) |default| {
+        const found = Term.toCoerced(number, default);
+        try std.testing.expectEqual(@as(u32, 2), items.header.count());
+        try std.testing.expect(std.meta.eql(found, default));
+        ArcRuntime.releaseAny(std.testing.allocator, found);
+        try std.testing.expectEqual(@as(u32, 1), items.header.count());
+    }
+
+    // What the `Term` does hold goes to the caller as it is.
+    const held = Term.toCoerced(Term.from(@as(?*const ListI64, items)), @as(?*const ListI64, null));
+    try std.testing.expectEqual(@as(?*const ListI64, items), held);
+    try std.testing.expectEqual(@as(u32, 1), items.header.count());
 }
 
 test "Term boxing a List into Map(K, Term) keeps the cell alive and frees it once (runtime-3--02 ownership)" {
@@ -35939,16 +36140,23 @@ test "module-naming: a type declared in Zap is shown by its source name" {
         .{ "Disk.Error__Case", "Disk.Error_Case" },
         .{ "Double____Underscore", "Double__Underscore" },
         .{ "____closure__0", "__closure_0" },
-        .{ "Option__Net.Error__Case", "Option_Net.Error_Case" },
         .{ "Recv.Recv", "Recv" },
         .{ "Net.Recv.Net.Recv", "Net.Recv" },
         .{ "Net.Recv__Closed.Net.Recv__Closed", "Net.Recv_Closed" },
+        // Instances of parametric types: a struct and a union.
+        .{ "Net.Pair(i64,Net.Error__Case)", "Net.Pair(i64,Net.Error_Case)" },
+        .{ "Option(Net.Error__Case).Option(Net.Error__Case)", "Option(Net.Error_Case)" },
+        .{ "Net.Reply(%{Atom=>[String]}).Net.Reply(%{Atom=>[String]})", "Net.Reply(%{Atom=>[String]})" },
+        .{ "Option(({:not__found,String}|{:ok,i64})).Option(({:not__found,String}|{:ok,i64}))", "Option(({:not_found,String}|{:ok,i64}))" },
         // Zap types among the arguments of a runtime type, in a tuple and
         // behind a pointer.
         .{ "zap_runtime.List(Net.Error__Case)", "List(Net.Error_Case)" },
         .{ "zap_runtime.Map([]const u8,Net.Recv.Net.Recv)", "Map([]const u8,Net.Recv)" },
         .{ "zap_runtime.List(?*const Room__Message)", "List(?*const Room_Message)" },
         .{ "struct { u32, Room.Message__Kind }", "struct { u32, Room.Message_Kind }" },
+        .{ "zap_runtime.List(Net.Pair(i64,Net.Error__Case))", "List(Net.Pair(i64,Net.Error_Case))" },
+        .{ "zap_runtime.Map(u32,Net.Reply(i64).Net.Reply(i64))", "Map(u32,Net.Reply(i64))" },
+        .{ "struct { Option(i64).Option(i64), Net.Pair(i64,i64) }", "struct { Option(i64), Net.Pair(i64,i64) }" },
         // Types that Zap does not declare.
         .{ "zap_runtime.ProtocolBox", "ProtocolBox" },
         .{ "zap_runtime.List(i64)", "List(i64)" },

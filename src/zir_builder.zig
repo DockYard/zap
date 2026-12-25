@@ -816,6 +816,8 @@ pub const ZirDriver = struct {
     /// its definition up (`findTypeDef`); a scan there would make the time of a
     /// build grow with the square of the program.
     type_defs_by_name: std.StringHashMapUnmanaged(*const ir.TypeDef) = .empty,
+    /// The functions of `program` that are used as values (`buildProgram`).
+    value_functions: ir.ValueEscapingFunctions = .{},
     lib_mode: bool = false,
     /// Phase 2.b — set true once a root `main` entry point has been
     /// emitted (executable output). Gates the injection of the root
@@ -1060,7 +1062,6 @@ pub const ZirDriver = struct {
     cached_list_cons_ref: u32 = 0,
     cached_list_length_ref: u32 = 0,
     cached_list_get_ref: u32 = 0,
-    capture_param_refs: std.ArrayListUnmanaged(u32) = .empty,
     current_closure_env_ref: ?u32 = null,
     /// Forward-propagating map from locals to closure function IDs.
     /// Populated by make_closure, propagated by local_set/local_get/move/share.
@@ -1157,6 +1158,7 @@ pub const ZirDriver = struct {
 
     fn deinitOwnedState(self: *ZirDriver) void {
         self.type_defs_by_name.deinit(self.allocator);
+        self.value_functions.deinit(self.allocator);
         self.emitted_function_names.deinit(self.allocator);
         self.local_refs.deinit(self.allocator);
         self.param_refs.deinit(self.allocator);
@@ -1175,7 +1177,6 @@ pub const ZirDriver = struct {
         self.reuse_backed_struct_locals.deinit(self.allocator);
         self.term_typed_locals.deinit(self.allocator);
         self.reuse_backed_union_locals.deinit(self.allocator);
-        self.capture_param_refs.deinit(self.allocator);
         if (self.type_rewrite_arena) |*arena| arena.deinit();
         if (self.symbol_table_builder) |*sym| sym.deinit();
     }
@@ -1383,6 +1384,18 @@ pub const ZirDriver = struct {
     }
 
     // -- Helpers --------------------------------------------------------------
+
+    /// Call the function `name` of the runtime's `ArcRuntime` with one value.
+    fn emitArcRuntimeCall(self: *ZirDriver, name: []const u8, value_ref: u32) BuildError!u32 {
+        const function_ref = try self.emitFieldValOf(try self.emitZapRuntimeField("ArcRuntime"), name);
+        return self.emitCallRefOf(function_ref, &.{value_ref});
+    }
+
+    /// What a second owner of a value holds: the same value with one reference
+    /// more, or a copy of its cells where nothing is counted.
+    fn emitSecondOwner(self: *ZirDriver, value_ref: u32) BuildError!u32 {
+        return self.emitArcRuntimeCall("shareAnyPersistent", value_ref);
+    }
 
     /// Emit the type of a tuple with these element types. Its instructions go
     /// to the body being emitted, each after the ones it names, like those of
@@ -2266,7 +2279,7 @@ pub const ZirDriver = struct {
     /// without allocating.
     ///
     /// EVERY type_def is a top-level module: a concrete struct, a monomorph
-    /// specialization (`M2_i64_String`, `Option_i64`) or a namespaced
+    /// specialization (`M2(i64,String)`, `Option(i64)`) or a namespaced
     /// declaration (`Socket.Recv`) emitted as its own file by Steps 3 / 3.5
     /// / 3.6 — never a member of a namespace prefix's module (the prefix
     /// may not even be a struct: `Stage` is a protocol). So the only
@@ -2275,14 +2288,14 @@ pub const ZirDriver = struct {
     /// are rejected) or not (`.foreign`, reached via `@import`).
     ///
     /// A name that merely shares the primary's underscore prefix
-    /// (`M2_i64_String` while emitting the parametric head `M2`, or
+    /// (`M2(i64,String)` while emitting the parametric head `M2`, or
     /// `Socket.Recv` while emitting `Socket`) must NOT be treated as a
     /// nested decl of the current emission: nesting emits a DUPLICATE
-    /// nominal type (`M2.M2_i64_String`) distinct from the module's own
-    /// top-level type — a nominal `expected 'M2.M2_i64_String', found
-    /// 'M2_i64_String'` mismatch in the synthesized vtable adapter.
+    /// nominal type (`M2.M2(i64,String)`) distinct from the module's own
+    /// top-level type — a nominal `expected 'M2.M2(i64,String)', found
+    /// 'M2(i64,String)'` mismatch in the synthesized vtable adapter.
     /// `.foreign` routes every seam through the single canonical
-    /// `@import("M2_i64_String")` type.
+    /// `@import("M2(i64,String)")` type.
     fn classifyTypeDef(name: []const u8, current_struct: []const u8) TypeDefClass {
         if (ast.isNativeModuleNameOf(current_struct, name)) return .primary;
         return .foreign;
@@ -2762,131 +2775,26 @@ pub const ZirDriver = struct {
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
 
-    /// `clone(box)` — deep-clone the box's inner value into a NEW box
-    /// that owns the independent inner and reuses the same (static
-    /// `.rodata`) vtable pointer. `None` boxes clone to themselves.
-    fn emitVTableCloneHelper(self: *ZirDriver, module_name: []const u8) BuildError!void {
-        // pub fn clone(box: zap_runtime.ProtocolBox) zap_runtime.ProtocolBox {
-        //     if (box.data_ptr == null) return box;
-        //     if (box.vtable) |vt_erased| {
-        //         const vt: *const <Name> = @ptrCast(@alignCast(vt_erased));
-        //         return .{ .data_ptr = vt.__box_header__.clone(box.data_ptr), .vtable = box.vtable };
-        //     }
-        //     return box;
-        // }
-        if (zir_builder_begin_func(self.handle, "clone".ptr, 5, 0) != 0)
-            return error.EmitFailed;
-        if (zir_builder_set_imported_return_type(self.handle, "zap_runtime".ptr, 11, "ProtocolBox".ptr, 11) != 0)
-            return error.EmitFailed;
-        const box_ref = try self.emitVTableBoxParam("box");
-
-        // if (box.data_ptr == null) return box;
-        const data_ptr = try self.emitFieldValOf(box_ref, "data_ptr");
-        const data_is_null = zir_builder_emit_binop(self.handle, @intFromEnum(Zir.Inst.Tag.cmp_eq), data_ptr, @intFromEnum(Zir.Inst.Ref.null_value));
-        if (data_is_null == error_ref) return error.EmitFailed;
-        {
-            try self.beginCapture();
-            var capture_open = true;
-            errdefer if (capture_open) self.discardCapture();
-            if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
-            var null_return_insts: std.ArrayListUnmanaged(u32) = .empty;
-            defer null_return_insts.deinit(self.allocator);
-            try self.endCaptureOwned(&null_return_insts);
-            capture_open = false;
-            try self.emitStatementIf(data_is_null, null_return_insts.items, true);
+    /// Calls the `drop` or `retain` helper of the vtables of `family_name` for
+    /// the box `local`. A function may be in no box there (`emitParams`), so the
+    /// runtime takes any value for it, and does nothing if it is in none.
+    fn emitBoxHelperCall(
+        self: *ZirDriver,
+        helper: enum { drop, retain },
+        family_name: []const u8,
+        local: ir.LocalId,
+    ) BuildError!void {
+        const box_ref = try self.refForLocal(local);
+        if (!ir.isFunctionBox(family_name)) {
+            const vtable_import = try self.emitProtocolVTableModuleImport(family_name);
+            _ = try self.emitCallRefOf(try self.emitFieldValOf(vtable_import, @tagName(helper)), &.{box_ref});
+            return;
         }
-
-        // if (box.vtable) |vt_erased| { return .{ ... }; }
-        const box_vtable = try self.emitFieldValOf(box_ref, "vtable");
-        const vtable_non_null = zir_builder_emit_is_non_null(self.handle, box_vtable);
-        if (vtable_non_null == error_ref) return error.EmitFailed;
-        {
-            try self.beginCapture();
-            var capture_open = true;
-            errdefer if (capture_open) self.discardCapture();
-
-            const vt_erased = zir_builder_emit_optional_payload(self.handle, box_vtable);
-            if (vt_erased == error_ref) return error.EmitFailed;
-            const vtable_ptr_type = try self.emitConstPtrToDeclType(module_name);
-            const vt = try self.emitPtrAlignCast(vtable_ptr_type, vt_erased);
-            const header = try self.emitFieldValOf(vt, "__box_header__");
-            const clone_fn = try self.emitFieldValOf(header, "clone");
-            const cloned_inner = try self.emitCallRefOf(clone_fn, &.{data_ptr});
-            const vtable_again = try self.emitFieldValOf(box_ref, "vtable");
-            const new_box = try self.emitProtocolBoxValue(cloned_inner, vtable_again);
-            if (zir_builder_emit_ret(self.handle, new_box) != 0) return error.EmitFailed;
-
-            var vtable_return_insts: std.ArrayListUnmanaged(u32) = .empty;
-            defer vtable_return_insts.deinit(self.allocator);
-            try self.endCaptureOwned(&vtable_return_insts);
-            capture_open = false;
-            try self.emitStatementIf(vtable_non_null, vtable_return_insts.items, true);
-        }
-
-        // return box;
-        if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
-        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
-    }
-
-    /// `share(box)` — the clone-on-share chokepoint: under an
-    /// individually-reclaiming memory model return an independent deep
-    /// clone; under bulk/traced reclamation return the same box.
-    fn emitVTableShareHelper(self: *ZirDriver, module_name: []const u8) BuildError!void {
-        // pub fn share(box: zap_runtime.ProtocolBox) zap_runtime.ProtocolBox {
-        //     if (comptime zap_runtime.refcount_v1_active or zap_runtime.eager_individual_free) {
-        //         return clone(box);
-        //     } else {
-        //         return box;
-        //     }
-        // }
-        _ = module_name;
-        if (zir_builder_begin_func(self.handle, "share".ptr, 5, 0) != 0)
-            return error.EmitFailed;
-        if (zir_builder_set_imported_return_type(self.handle, "zap_runtime".ptr, 11, "ProtocolBox".ptr, 11) != 0)
-            return error.EmitFailed;
-        const box_ref = try self.emitVTableBoxParam("box");
-
-        const runtime_import = try self.emitZapRuntimeImport();
-        const refcount_active = try self.emitFieldValOf(runtime_import, "refcount_v1_active");
-        // `refcount_v1_active or eager_individual_free` — a short-circuit
-        // bool_br_or whose rhs is the second comptime-known decl val.
-        try self.beginCapture();
-        var rhs_open = true;
-        errdefer if (rhs_open) self.discardCapture();
-        const eager_free = try self.emitFieldValOf(runtime_import, "eager_individual_free");
-        var rhs_insts: std.ArrayListUnmanaged(u32) = .empty;
-        defer rhs_insts.deinit(self.allocator);
-        try self.endCaptureOwned(&rhs_insts);
-        rhs_open = false;
-        const policy_clone = zir_builder_emit_bool_br_or(self.handle, refcount_active, rhs_insts.items.ptr, @intCast(rhs_insts.items.len), eager_free);
-        if (policy_clone == error_ref) return error.EmitFailed;
-
-        // then: return clone(box);
-        try self.beginCapture();
-        var then_open = true;
-        errdefer if (then_open) self.discardCapture();
-        const clone_decl = zir_builder_emit_decl_val(self.handle, "clone".ptr, 5);
-        if (clone_decl == error_ref) return error.EmitFailed;
-        const cloned = try self.emitCallRefOf(clone_decl, &.{box_ref});
-        if (zir_builder_emit_ret(self.handle, cloned) != 0) return error.EmitFailed;
-        var then_insts: std.ArrayListUnmanaged(u32) = .empty;
-        defer then_insts.deinit(self.allocator);
-        try self.endCaptureOwned(&then_insts);
-        then_open = false;
-
-        // else: return box;
-        try self.beginCapture();
-        var else_open = true;
-        errdefer if (else_open) self.discardCapture();
-        if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
-        var else_insts: std.ArrayListUnmanaged(u32) = .empty;
-        defer else_insts.deinit(self.allocator);
-        try self.endCaptureOwned(&else_insts);
-        else_open = false;
-
-        if (zir_builder_emit_cond_branch_with_bodies(self.handle, policy_clone, then_insts.items.ptr, @intCast(then_insts.items.len), else_insts.items.ptr, @intCast(else_insts.items.len)) != 0)
-            return error.EmitFailed;
-        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+        const arc_runtime = try self.emitZapRuntimeField("ArcRuntime");
+        _ = switch (helper) {
+            .drop => try self.emitCallRefOf(try self.emitFieldValOf(arc_runtime, "releaseAny"), &.{ try self.emitAllocatorRef(), box_ref }),
+            .retain => try self.emitCallRefOf(try self.emitFieldValOf(arc_runtime, "retainAny"), &.{box_ref}),
+        };
     }
 
     /// `dispatch_<method>(box, args...)` — one consumption-site helper
@@ -2959,7 +2867,7 @@ pub const ZirDriver = struct {
         // recovered via `@ptrCast(@alignCast(...))` and accessed by named
         // field), and the fn-pointer slots must stay default-convention
         // because a C convention cannot return a slice (`[]const u8`) or
-        // a bare union (`Option_Error`).
+        // a bare union (`Option(Error)`).
         if (zir_builder_begin_named_struct_decl(module_handle, module_name.ptr, @intCast(module_name.len)) != 0)
             return error.EmitFailed;
 
@@ -2995,8 +2903,6 @@ pub const ZirDriver = struct {
         // Phase 1.2.5.d consumption-site helpers.
         try self.emitVTableDropRetainHelper(module_name, "drop");
         try self.emitVTableDropRetainHelper(module_name, "retain");
-        try self.emitVTableCloneHelper(module_name);
-        try self.emitVTableShareHelper(module_name);
         for (vt_def.methods) |method| {
             try self.emitVTableDispatchHelper(module_name, method);
         }
@@ -3018,9 +2924,6 @@ pub const ZirDriver = struct {
     /// `.borrowed` callee leaves the value itself still owned by the
     /// adapter (`freeAny`'s model-routed disposal).
     ///
-    /// Resolution mirrors the adapter's own callee reference
-    /// (`emitVTableImplModuleRef`): the impl function is published in
-    /// `impl_module` under `implMethodLocalSymbol`.
     /// Conventions are inferred program-wide before ZIR emission
     /// (`arc_param_convention.inferConventions`), so `self.program`'s
     /// function table carries the final answer. An unresolved symbol
@@ -3031,19 +2934,8 @@ pub const ZirDriver = struct {
         method: ir.ProtocolVTableInstanceMethod,
     ) BuildError!bool {
         const program = self.program orelse return false;
-        const module_name = inst_def.impl_module orelse return false;
-
-        const local_symbol = try implMethodLocalSymbol(self.allocator, method);
-        defer self.allocator.free(local_symbol);
-
-        for (program.functions) |function| {
-            const function_struct_name = function.struct_name orelse continue;
-            if (!std.mem.eql(u8, function_struct_name, module_name)) continue;
-            if (!std.mem.eql(u8, function.local_name, local_symbol)) continue;
-            return function.param_conventions.len > 0 and
-                function.param_conventions[0] == .owned;
-        }
-        return false;
+        const function = try program.functionOfVTableMethod(self.allocator, inst_def, method) orelse return false;
+        return function.param_conventions.len > 0 and function.param_conventions[0] == .owned;
     }
 
     /// Emit a reference to the module that publishes the impl's method
@@ -3057,20 +2949,9 @@ pub const ZirDriver = struct {
         return import_ref;
     }
 
-    /// The local symbol an impl method is published under in its module:
-    /// the monomorphized `impl_local_symbol` of a parametric-target impl,
-    /// else the method's own local symbol as the IR packs it
-    /// (`ir.qualifiedFunctionSymbol`; `to_label/1` is `to__label__1`). The
-    /// caller owns the returned slice.
-    fn implMethodLocalSymbol(allocator: std.mem.Allocator, method: ir.ProtocolVTableInstanceMethod) std.mem.Allocator.Error![]const u8 {
-        if (method.impl_local_symbol) |impl_local_symbol| return allocator.dupe(u8, impl_local_symbol);
-        return ir.qualifiedFunctionSymbol(allocator, .{ .function_name = method.slot.name, .arity = method.slot.arity });
-    }
-
-    /// Emit a reference to the impl method inside its publishing module
-    /// (`implMethodLocalSymbol`).
+    /// Emit a reference to the impl method inside its publishing module.
     fn emitVTableImplMethodRef(self: *ZirDriver, impl_mod_ref: u32, method: ir.ProtocolVTableInstanceMethod) BuildError!u32 {
-        const local_symbol = try implMethodLocalSymbol(self.allocator, method);
+        const local_symbol = try method.implLocalSymbol(self.allocator);
         defer self.allocator.free(local_symbol);
         return self.emitFieldValOf(impl_mod_ref, local_symbol);
     }
@@ -3213,7 +3094,12 @@ pub const ZirDriver = struct {
         const target_type = try self.emitVTableTargetTypeRef(inst_def);
         const inner_ptr_type = zir_builder_emit_single_ptr_type(self.handle, target_type, @intFromBool(glue_reuses_cell));
         if (inner_ptr_type == error_ref) return error.EmitFailed;
-        const inner = try self.emitPtrAlignCast(inner_ptr_type, data_payload);
+        const cell = try self.emitPtrAlignCast(inner_ptr_type, data_payload);
+        // A method that takes the box over changes what is in its cell.
+        const inner = if (method.receiver_consuming) own: {
+            const take_over = try self.emitFieldValOf(try self.emitZapRuntimeField("ArcRuntime"), "boxCellToTakeOver");
+            break :own try self.emitCallRefOf(take_over, &.{ try self.emitStdPageAllocator(), cell });
+        } else cell;
 
         const impl_mod_ref = try self.emitVTableImplModuleRef(inst_def);
         const method_ref = try self.emitVTableImplMethodRef(impl_mod_ref, method);
@@ -3258,7 +3144,12 @@ pub const ZirDriver = struct {
             }
         }
 
-        const return_expr = try self.emitVTableGlueExpr(method.return_glue, bound_result, data_ptr_ref, instance_name);
+        const own_cell = if (glue_reuses_cell) erased: {
+            const pointer = zir_builder_emit_ptr_cast(self.handle, try self.emitErasedReceiverType(), inner);
+            if (pointer == error_ref) return error.EmitFailed;
+            break :erased pointer;
+        } else data_ptr_ref;
+        const return_expr = try self.emitVTableGlueExpr(method.return_glue, bound_result, own_cell, instance_name);
         if (zir_builder_emit_ret(self.handle, return_expr) != 0) return error.EmitFailed;
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
@@ -4208,6 +4099,9 @@ pub const ZirDriver = struct {
 
     pub fn buildProgram(self: *ZirDriver, program: ir.Program) !void {
         try self.setProgram(program);
+        const value_functions = try ir.collectValueEscapingFunctions(self.allocator, &program);
+        self.value_functions.deinit(self.allocator);
+        self.value_functions = value_functions;
         self.capture_closure_function_map.clearRetainingCapacity();
         self.capture_param_derived_closure_map.clearRetainingCapacity();
         try self.collectClosureConstructionCaptureTypes(program);
@@ -4360,17 +4254,17 @@ pub const ZirDriver = struct {
 
             // ── Step 3.6: Emit per-instantiation union/enum specializations ───
             // The IR layer emits one `union_def` / `enum_def` TypeDef per
-            // parametric specialization (`Option_i64`, `Result_i64_String`,
+            // parametric specialization (`Option(i64)`, `Result(i64,String)`,
             // etc.). These have no Zap struct ownership — they're derived
             // names produced by `populateAppliedSpecializations`. The
             // file-IS-the-struct architecture means a Zig file is always a
-            // struct, so we can't make `@import("Option_i64")` *be* the
+            // struct, so we can't make `@import("Option(i64)")` *be* the
             // union directly; instead we inject a stub source file
-            // `Option_i64.zig` containing
+            // `Option(i64).zig` containing
             //
-            //     pub const Option_i64 = union(enum) { Some: i64, None };
+            //     pub const Option(i64) = union(enum) { Some: i64, None };
             //
-            // and the consumer resolves `@import("Option_i64").Option_i64`
+            // and the consumer resolves `@import("Option(i64)").Option(i64)`
             // to the union type. The same shape works for unit-only
             // tagged unions (enum_def): `pub const Color = enum { Red, Blue };`.
             //
@@ -5197,6 +5091,28 @@ pub const ZirDriver = struct {
         return .any;
     }
 
+    /// Emits the parameters of `func`, which `param_get` reads from `param_refs`.
+    fn emitParams(self: *ZirDriver, func: ir.Function) !void {
+        for (func.params) |param| {
+            const param_ref = if (self.takesFunctionInAnyForm(func, param))
+                try self.emitParamOfZigType(param.name, .any)
+            else
+                try self.emitTypedParam(param);
+            try self.param_refs.append(self.allocator, param_ref);
+        }
+        for (func.params, self.param_refs.items) |param, *param_ref| {
+            if (!self.takesFunctionInAnyForm(func, param)) continue;
+            const function_or_nil = try self.emitFieldValOf(try self.emitZapRuntimeField("Kernel"), "functionOrNil");
+            param_ref.* = try self.emitCallRefOf(function_or_nil, &.{param_ref.*});
+        }
+    }
+
+    /// Whether `param` takes a function in a box or in none, or nil. A function that
+    /// is used as a value has one type, in which only a box can stand.
+    fn takesFunctionInAnyForm(self: *const ZirDriver, func: ir.Function, param: ir.Param) bool {
+        return ir.isFunctionOrNil(param.type_expr) and !self.value_functions.contains(func.id);
+    }
+
     fn emitTypedParam(self: *ZirDriver, param: ir.Param) !u32 {
         // A recursive struct, an enum, a union with payloads, a tuple and
         // a value that may be nil have one concrete type, which
@@ -5214,7 +5130,7 @@ pub const ZirDriver = struct {
             self.zigTypeIsEnum(param.type_expr) or
             self.zigTypeIsUnion(param.type_expr) or
             param.type_expr == .tuple or
-            (param.type_expr == .optional and param.type_expr.optional.* != .any))
+            (param.type_expr == .optional and param.type_expr.optional.* != .any and param.type_expr.optional.* != .function))
         {
             return try self.emitParamOfZigType(param.name, param.type_expr);
         }
@@ -5341,12 +5257,12 @@ pub const ZirDriver = struct {
     /// type, so the compiler must emit it exactly. If a new type is added
     /// to Zap without a case here, the build fails loudly.
     fn emitComplexReturnType(self: *ZirDriver, return_type: ir.ZigType) !void {
-        // Every named union (a parametric specialization, `Option_i64`, or
+        // Every named union (a parametric specialization, `Option(i64)`, or
         // a declaration, `Socket.Recv`) is a declaration of its own module
         // (Step 3.6). A function returns exactly that nominal type:
         // re-declaring the union inline (`set_union_return_type`) makes a
         // structurally identical but nominally distinct anonymous union per
-        // function, which Sema flags ("expected 'Option_i64.Option_i64',
+        // function, which Sema flags ("expected 'Option(i64).Option(i64)',
         // found ...") the first time anyone uses the returned value as the
         // module's union.
         if (self.zigTypeIsRecursiveStruct(return_type) or self.zigTypeIsUnion(return_type)) {
@@ -5634,7 +5550,6 @@ pub const ZirDriver = struct {
         self.param_refs.clearRetainingCapacity();
         self.closure_function_map.clearRetainingCapacity();
         self.param_derived_closure_locals.clearRetainingCapacity();
-        self.capture_param_refs.clearRetainingCapacity();
         self.narrowed_param = null;
         // ARC-bookkeeping sets are keyed by per-function LocalId; clear
         // them here so a previous function's local id can never alias
@@ -5818,11 +5733,7 @@ pub const ZirDriver = struct {
         if (closure_lowering.needs_env_param) {
             const env_param_ref = try self.emitClosureEnvParam(func.captures);
             self.current_closure_env_ref = env_param_ref;
-            for (func.params, 0..) |param, i| {
-                _ = i;
-                const param_ref = try self.emitTypedParam(param);
-                try self.param_refs.append(self.allocator, param_ref);
-            }
+            try self.emitParams(func);
         } else if (is_main and func.params.len == 1) {
             // Inject: const args = @import("zap_runtime").getArgv()
             // In Zig 0.16, std.os.argv was removed; use runtime helper instead.
@@ -5837,26 +5748,7 @@ pub const ZirDriver = struct {
             // materializes it into real IR locals as needed.
             try self.param_refs.append(self.allocator, args_ref);
         } else {
-            // Lambda-lifted closures: captures are passed as prepended
-            // ordinary parameters at every call site (see HIR direct-call
-            // lowering and analysis_pipeline `hasMakeClosureForFunction`).
-            // Emit one ZIR param per capture before the declared params so
-            // the function's signature matches the call_direct argument
-            // shape, then resolve `capture_get` against `capture_param_refs`.
-            for (func.captures) |cap| {
-                const cap_param: ir.Param = .{
-                    .name = cap.name,
-                    .type_expr = cap.type_expr,
-                    .type_id = null,
-                };
-                const cap_ref = try self.emitTypedParam(cap_param);
-                try self.capture_param_refs.append(self.allocator, cap_ref);
-            }
-            for (func.params, 0..) |param, i| {
-                _ = i;
-                const param_ref = try self.emitTypedParam(param);
-                try self.param_refs.append(self.allocator, param_ref);
-            }
+            try self.emitParams(func);
         }
 
         // Pre-resolve List method refs at function scope so they're available
@@ -6029,12 +5921,11 @@ pub const ZirDriver = struct {
     }
 
     /// Allocate one mutable stack slot per parameter and seed each
-    /// slot with the corresponding entry-param value. Stores the slot
+    /// slot with the corresponding entry-param value, or with a reference
+    /// of its own where the function adopts the parameter. Stores the slot
     /// pointer Refs in `loopify_slots` so the body's `param_get` and
     /// `tail_call` lowerings can read/write them. Slot type comes from
-    /// `@TypeOf(param_ref)` rather than `func.params[i].type_expr` so
-    /// captures-prepended layouts (where `param_refs` is wider than
-    /// `func.params`) still get a slot per ZIR param.
+    /// `@TypeOf(param_ref)`, because the ZIR param can be `anytype`.
     fn beginLoopification(self: *ZirDriver, func: ir.Function) !void {
         const num_params = self.param_refs.items.len;
         if (num_params == 0) return;
@@ -6044,16 +5935,7 @@ pub const ZirDriver = struct {
         var direct = try self.allocator.alloc(bool, num_params);
         errdefer self.allocator.free(direct);
 
-        // `param_refs` may be wider than `func.params` — a closure's
-        // captures are prepended (see `emitFunction`). A `param_ref` at
-        // index `i` corresponds to `func.params[i - capture_count]` for
-        // `i >= capture_count`.
-        const capture_count: usize = if (num_params > func.params.len)
-            num_params - func.params.len
-        else
-            0;
-
-        for (self.param_refs.items, 0..) |param_ref, i| {
+        for (self.param_refs.items, func.params, 0..) |param_ref, param, i| {
             // A non-capturing closure parameter lowers to an `anytype`
             // param and is invoked with a comptime-known BARE `fn(...)`
             // value. `@TypeOf(param)` is that bare `fn` type, which has
@@ -6063,13 +5945,7 @@ pub const ZirDriver = struct {
             // DIRECT slot (the entry value Ref, no storage); `param_get`
             // reads it, a `tail_call` passing it on skips its store, and
             // one passing another callback is emitted as a call.
-            const is_comptime_fn_param = blk: {
-                if (i < capture_count) break :blk false;
-                const param_index = i - capture_count;
-                if (param_index >= func.params.len) break :blk false;
-                break :blk std.meta.activeTag(func.params[param_index].type_expr) == .function;
-            };
-            if (is_comptime_fn_param) {
+            if (param.type_expr == .function) {
                 slots[i] = param_ref;
                 direct[i] = true;
                 continue;
@@ -6077,7 +5953,9 @@ pub const ZirDriver = struct {
             const type_ref = zir_builder_emit_typeof(self.handle, param_ref);
             if (type_ref == error_ref) return error.EmitFailed;
             const slot_ref = try self.emitAllocMut(type_ref);
-            if (zir_builder_emit_store(self.handle, slot_ref, param_ref) != 0)
+            const adopts = i < func.param_conventions.len and func.param_conventions[i] == .adopted;
+            const first_value = if (adopts) try self.emitSecondOwner(param_ref) else param_ref;
+            if (zir_builder_emit_store(self.handle, slot_ref, first_value) != 0)
                 return error.EmitFailed;
             slots[i] = slot_ref;
             direct[i] = false;
@@ -6893,9 +6771,7 @@ pub const ZirDriver = struct {
         try self.emitInstructionAlone(instr);
         const result: ir.LocalId = switch (instr) {
             .index_get => |read| read.dest,
-            // A struct lends its box. Who takes it over gets a copy
-            // (`IrBuilder.cloneConsumedBoxFieldExtraction`).
-            .field_get => |read| if (self.fieldType(read) == .protocol_box) return else read.dest,
+            .field_get => |read| read.dest,
             .variant_payload_get => |read| read.dest,
             .optional_unwrap => |read| read.dest,
             .list_get => |read| read.dest,
@@ -7815,9 +7691,11 @@ pub const ZirDriver = struct {
 
                 // Handle generic container calls: "List:StructName.method"
                 // These are emitted by the IR builder for struct element lists.
+                // The method is behind the last `.`: a type's name can have
+                // some of its own (`Net.Error`).
                 const generic_handled = if (std.mem.startsWith(u8, cb.name, "List:")) blk: {
                     const after_prefix = cb.name["List:".len..];
-                    const dot_idx = std.mem.findScalar(u8, after_prefix, '.') orelse return error.EmitFailed;
+                    const dot_idx = std.mem.findScalarLast(u8, after_prefix, '.') orelse return error.EmitFailed;
                     const type_name = after_prefix[0..dot_idx];
                     const method_name = after_prefix[dot_idx + 1 ..];
                     const type_ref = try self.emitRequiredEncodedContainerElementTypeRef(type_name);
@@ -7836,7 +7714,7 @@ pub const ZirDriver = struct {
                     const colon_idx = std.mem.findScalar(u8, after_prefix, ':') orelse return error.EmitFailed;
                     const key_type_name = after_prefix[0..colon_idx];
                     const rest = after_prefix[colon_idx + 1 ..];
-                    const dot_idx = std.mem.findScalar(u8, rest, '.') orelse return error.EmitFailed;
+                    const dot_idx = std.mem.findScalarLast(u8, rest, '.') orelse return error.EmitFailed;
                     const value_struct_name = rest[0..dot_idx];
                     const method_name = rest[dot_idx + 1 ..];
                     const key_ref = try self.emitRequiredEncodedContainerElementTypeRef(key_type_name);
@@ -7880,7 +7758,7 @@ pub const ZirDriver = struct {
                 } else if (std.mem.startsWith(u8, cb.name, "ListNested:")) blk3: {
                     // Handle "ListNested:inner_type.method" for nested list dispatch
                     const after_prefix = cb.name["ListNested:".len..];
-                    const dot_idx = std.mem.findScalar(u8, after_prefix, '.') orelse return error.EmitFailed;
+                    const dot_idx = std.mem.findScalarLast(u8, after_prefix, '.') orelse return error.EmitFailed;
                     const inner_type_name = after_prefix[0..dot_idx];
                     const method_name = after_prefix[dot_idx + 1 ..];
                     const inner_type_ref = try self.emitRequiredEncodedContainerElementTypeRef(inner_type_name);
@@ -7908,7 +7786,7 @@ pub const ZirDriver = struct {
                     const colon_idx = std.mem.findScalar(u8, after_prefix, ':') orelse return error.EmitFailed;
                     const key_type_name = after_prefix[0..colon_idx];
                     const rest = after_prefix[colon_idx + 1 ..];
-                    const dot_idx = std.mem.findScalar(u8, rest, '.') orelse return error.EmitFailed;
+                    const dot_idx = std.mem.findScalarLast(u8, rest, '.') orelse return error.EmitFailed;
                     const val_type_name = rest[0..dot_idx];
                     const method_name = rest[dot_idx + 1 ..];
                     if (!self.encodedContainerElementNameIsKnown(key_type_name)) return error.EmitFailed;
@@ -8480,6 +8358,8 @@ pub const ZirDriver = struct {
                         if (i < comps.len and comps[i] == .term) {
                             ref = try self.emitTermWrap(ref);
                         }
+                        // The runtime gives back a box in the tuple with the tuple.
+                        if (i < comps.len and ir.holdsFunctionInNoBox(comps[i]) and self.isUncounted(elem)) try self.expectUncounted(elem);
                     }
                     const name = index_field_name_batch.get(i);
                     try names_ptrs.append(self.allocator, name.ptr);
@@ -9062,19 +8942,20 @@ pub const ZirDriver = struct {
                 // atom→int map.
                 const map_ref = try self.refForLocal(mg.map);
                 const key_ref = try self.refForLocal(mg.key);
-                const default_ref = try self.refForLocal(mg.default);
                 const map_cell = try self.emitMapCellRef(mg.key_type, mg.value_type);
-                const fn_ref = zir_builder_emit_field_val(self.handle, map_cell, "get", 3);
+                const method_name = if (mg.default != null) "get" else "getPresent";
+                const fn_ref = zir_builder_emit_field_val(self.handle, map_cell, method_name.ptr, @intCast(method_name.len));
                 if (fn_ref == error_ref) return error.EmitFailed;
+                const default_ref = if (mg.default) |default| try self.refForLocal(default) else undefined;
                 const call_args = [_]u32{ map_ref, key_ref, default_ref };
-                const ref = zir_builder_emit_call_ref(self.handle, fn_ref, &call_args, 3);
+                const ref = zir_builder_emit_call_ref(self.handle, fn_ref, &call_args, if (mg.default != null) 3 else 2);
                 if (ref == error_ref) return error.EmitFailed;
                 try self.setLocal(mg.dest, ref);
             },
             .union_init => |ui| {
                 // Consistent threading rule (Round 2 Blocker A): the
                 // IR's `union_type` field carries the per-instantiation
-                // mangled name (e.g. `Option_i64`) populated from HIR's
+                // mangled name (e.g. `Option(i64)`) populated from HIR's
                 // `.applied { base, args }` literal type. Resolve that
                 // name to a ZIR union-type ref via the same dispatcher
                 // every struct construction uses (`emitStructTypeRef`),
@@ -9098,7 +8979,7 @@ pub const ZirDriver = struct {
                 // `null` → `void` coercion failure. Detect the void-
                 // payload case via the IR-emitted `union_def` variant
                 // payload type and substitute `void_value` so
-                // `@unionInit(Option_i64, "None", {})` lowers cleanly.
+                // `@unionInit(Option(i64), "None", {})` lowers cleanly.
                 const variant_is_void = blk: {
                     if (self.findUnionDef(ui.union_type)) |udef| {
                         for (udef.variants) |variant| {
@@ -10057,13 +9938,6 @@ pub const ZirDriver = struct {
                     }
                 }
 
-                // Lambda-lifted closure: captures are prepended ordinary
-                // parameters; resolve via capture_param_refs.
-                if (cg.index < self.capture_param_refs.items.len) {
-                    try self.setLocal(cg.dest, self.capture_param_refs.items[cg.index]);
-                    return;
-                }
-
                 const ref = zir_builder_emit_void(self.handle);
                 if (ref == error_ref) return error.EmitFailed;
                 try self.setLocal(cg.dest, ref);
@@ -10398,56 +10272,17 @@ pub const ZirDriver = struct {
                 // `share_value(retain)` + post-call `release` pair around a
                 // dispatch site). (G-box, round 2.)
                 if (ret.kind == .protocol_box_retain) {
-                    const protocol_name = ret.protocol_name orelse return error.EmitFailed;
-                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
-
-                    const retain_helper = zir_builder_emit_field_val(
-                        self.handle,
-                        vtable_import,
-                        "retain",
-                        6,
-                    );
-                    if (retain_helper == error_ref) return error.EmitFailed;
-
-                    const box_ref = try self.refForLocal(ret.value);
-                    const retain_args = [_]u32{box_ref};
-                    const retain_ref = zir_builder_emit_call_ref(self.handle, retain_helper, &retain_args, 1);
-                    if (retain_ref == error_ref) return error.EmitFailed;
-                    return;
+                    return self.emitBoxHelperCall(.retain, ret.protocol_name orelse return error.EmitFailed, ret.value);
                 }
 
-                // FCC Phase 2 clone-on-share: a PERSISTENT box retain creates a
-                // genuine second owner with its own scope-exit
-                // `.protocol_box_drop`. Route it through the per-protocol
-                // `<Protocol>VTable.share(box)` helper and REBIND the new-owner
-                // local to its result. `share` is comptime-specialized on the
-                // active manager's REFCOUNT_V1 capability — under a refcount
-                // manager it bumps the inner's refcount and returns the SAME box
-                // (the rebind is an identity); under a no-REFCOUNT_V1 manager it
-                // returns an independent CLONE so the new owner drops its own
-                // inner exactly once, never double-freeing the inner the source
-                // owner also frees. Like `.protocol_box_retain` this MUST run
-                // before the `shouldSkipArc` guard: the paired
-                // `.protocol_box_drop` is unconditional, so eliding the
-                // share/clone here would leave the new owner aliasing the
-                // source's inner — a double-free under `Memory.Tracking`.
+                // A PERSISTENT box retain creates a second owner with its own
+                // scope-exit `.protocol_box_drop`. It holds what every second
+                // owner holds: the same box with one reference more, or a
+                // clone where nothing is counted. Like `.protocol_box_retain`
+                // this MUST run before the `shouldSkipArc` guard, because the
+                // drop is unconditional.
                 if (ret.kind == .protocol_box_share) {
-                    const protocol_name = ret.protocol_name orelse return error.EmitFailed;
-                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
-
-                    const share_helper = zir_builder_emit_field_val(
-                        self.handle,
-                        vtable_import,
-                        "share",
-                        5,
-                    );
-                    if (share_helper == error_ref) return error.EmitFailed;
-
-                    const box_ref = try self.refForLocal(ret.value);
-                    const share_args = [_]u32{box_ref};
-                    const shared_ref = zir_builder_emit_call_ref(self.handle, share_helper, &share_args, 1);
-                    if (shared_ref == error_ref) return error.EmitFailed;
-                    try self.setLocal(ret.value, shared_ref);
+                    try self.setLocal(ret.value, try self.emitSecondOwner(try self.refForLocal(ret.value)));
                     self.unmarkShareSkippedForClone(ret.value);
                     return;
                 }
@@ -10505,26 +10340,10 @@ pub const ZirDriver = struct {
                     //     `ownElement` path.
                     const val_ref = try self.refForLocal(ret.value);
 
-                    const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
-                    if (rt_import == error_ref) return error.EmitFailed;
-                    const arc_runtime = emitRuntimeNamespaceField(self.handle, rt_import, runtime_ns.arc_runtime);
-                    if (arc_runtime == error_ref) return error.EmitFailed;
-
                     switch (ret.kind) {
-                        .normal => {
-                            const retain_fn = zir_builder_emit_field_val(self.handle, arc_runtime, "retainAny", 9);
-                            if (retain_fn == error_ref) return error.EmitFailed;
-                            const args = [_]u32{val_ref};
-                            const retain_ref = zir_builder_emit_call_ref(self.handle, retain_fn, &args, 1);
-                            if (retain_ref == error_ref) return error.EmitFailed;
-                        },
+                        .normal => _ = try self.emitArcRuntimeCall("retainAny", val_ref),
                         .persistent => {
-                            const share_fn = zir_builder_emit_field_val(self.handle, arc_runtime, "shareAnyPersistent", 18);
-                            if (share_fn == error_ref) return error.EmitFailed;
-                            const args = [_]u32{val_ref};
-                            const shared_ref = zir_builder_emit_call_ref(self.handle, share_fn, &args, 1);
-                            if (shared_ref == error_ref) return error.EmitFailed;
-                            try self.setLocal(ret.value, shared_ref);
+                            try self.setLocal(ret.value, try self.emitSecondOwner(val_ref));
                             // Under `clone_on_share_active` a `.persistent` retain
                             // emits a REAL `shareAnyPersistent` clone (above), so
                             // `ret.value` is now an INDEPENDENT owner. Its
@@ -10570,22 +10389,7 @@ pub const ZirDriver = struct {
                 // dropped — the construction-site `allocAny` inner leaks
                 // for every box passed by value. (G-box, round 2.)
                 if (rel.kind == .protocol_box_drop) {
-                    const protocol_name = rel.protocol_name orelse return error.EmitFailed;
-                    const vtable_import = try self.emitProtocolVTableModuleImport(protocol_name);
-
-                    const drop_fn = zir_builder_emit_field_val(
-                        self.handle,
-                        vtable_import,
-                        "drop",
-                        4,
-                    );
-                    if (drop_fn == error_ref) return error.EmitFailed;
-
-                    const box_ref = try self.refForLocal(rel.value);
-                    const drop_args = [_]u32{box_ref};
-                    const drop_ref = zir_builder_emit_call_ref(self.handle, drop_fn, &drop_args, 1);
-                    if (drop_ref == error_ref) return error.EmitFailed;
-                    return;
+                    return self.emitBoxHelperCall(.drop, rel.protocol_name orelse return error.EmitFailed, rel.value);
                 }
 
                 // Phase 4.c box-in-struct fix: under INDIVIDUAL_NO_REFCOUNT
@@ -12062,15 +11866,15 @@ test "stale-symbols: a vtable adapter names a concrete impl method by the IR's p
         .extra_param_types = &.{},
         .return_type = .string,
     } };
-    const concrete_symbol = try ZirDriver.implMethodLocalSymbol(allocator, concrete);
+    const concrete_symbol = try concrete.implLocalSymbol(allocator);
     defer allocator.free(concrete_symbol);
     try std.testing.expectEqualStrings("display__label__1", concrete_symbol);
 
     var parametric = concrete;
-    parametric.impl_local_symbol = "List_colonnext____i64__1";
-    const parametric_symbol = try ZirDriver.implMethodLocalSymbol(allocator, parametric);
+    parametric.impl_local_symbol = "List_colonnext(i64)__1";
+    const parametric_symbol = try parametric.implLocalSymbol(allocator);
     defer allocator.free(parametric_symbol);
-    try std.testing.expectEqualStrings("List_colonnext____i64__1", parametric_symbol);
+    try std.testing.expectEqualStrings("List_colonnext(i64)__1", parametric_symbol);
 }
 
 test "module-naming: a dotted and an underscored struct own distinct type modules, each its functions' module" {
@@ -12271,8 +12075,8 @@ test "D1: a cross-struct specialization's symbol row names its declaring struct 
     };
     const cases = [_]Case{
         .{
-            .mangled = "UseSite.Pick__Mapper__pick__first__i64__2",
-            .function = .{ .id = 1, .name = "UseSite__Pick__Mapper__pick__first__i64__2", .struct_name = "UseSite", .declaring_struct_name = "Util.Pick__Mapper", .local_name = "Pick__Mapper__pick__first__i64__2", .source_name = "pick_first", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .mangled = "UseSite.Pick__Mapper_colonpick__first(i64)__2",
+            .function = .{ .id = 1, .name = "UseSite__Pick__Mapper_colonpick__first(i64)__2", .struct_name = "UseSite", .declaring_struct_name = "Util.Pick__Mapper", .local_name = "Pick__Mapper_colonpick__first(i64)__2", .source_name = "pick_first", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
             .zap_module = "UseSite",
             .zap_struct = "Util.Pick_Mapper",
         },
@@ -12520,22 +12324,6 @@ fn zirInstructionTagCountForTest(handle: ?*ZirBuilderHandle, tag: Zir.Inst.Tag) 
         if (instruction_tag == @intFromEnum(tag)) count += 1;
     }
     return count;
-}
-
-test "CD-16b: the clone helper builds its box as the runtime box type and branches at runtime" {
-    // `clone` (which `share` calls under an individually-reclaiming memory
-    // model) returned an anonymous `.{ .data_ptr, .vtable }` where
-    // `zap_runtime.ProtocolBox` is declared, and tested `box.data_ptr` and
-    // `box.vtable` with `condbr_inline`, which needs a comptime condition:
-    // a second owner of any boxed value failed to build.
-    var driver = try ZirDriver.init(std.testing.allocator);
-    defer driver.deinit();
-    try driver.emitVTableCloneHelper("LabelVTable");
-
-    try std.testing.expectEqual(@as(usize, 0), zirInstructionTagCountForTest(driver.handle, .struct_init_anon));
-    try std.testing.expectEqual(@as(usize, 1), zirInstructionTagCountForTest(driver.handle, .struct_init));
-    try std.testing.expectEqual(@as(usize, 0), zirInstructionTagCountForTest(driver.handle, .condbr_inline));
-    try std.testing.expectEqual(@as(usize, 2), zirInstructionTagCountForTest(driver.handle, .condbr));
 }
 
 test "CD-16b: a reused receiver cell is re-wrapped as the runtime box type" {
@@ -16001,9 +15789,8 @@ test "ZirDriver P4J2 side-effect emissions propagate backend failures at source 
     try std.testing.expect(std.mem.indexOf(u8, source, "if (!zir_builder_emit_set_runtime_safety(self.handle, ref)) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const sink_ref = zir_builder_emit_call_ref(self.handle, sink_fn, &args, 1);\n                if (sink_ref == error_ref) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "if (zir_builder_emit_unreachable(self.handle) != 0) return error.EmitFailed;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "const retain_ref = zir_builder_emit_call_ref(self.handle, retain_helper, &retain_args, 1);\n                    if (retain_ref == error_ref) return error.EmitFailed;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "const retain_ref = zir_builder_emit_call_ref(self.handle, retain_fn, &args, 1);\n                            if (retain_ref == error_ref) return error.EmitFailed;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "const drop_ref = zir_builder_emit_call_ref(self.handle, drop_fn, &drop_args, 1);\n                    if (drop_ref == error_ref) return error.EmitFailed;") != null);
+    // `emitCallRefOf`, which the calls for a box go through (`emitBoxHelperCall`).
+    try std.testing.expect(std.mem.indexOf(u8, source, "const ref = zir_builder_emit_call_ref(self.handle, callee, args.ptr, @intCast(args.len));\n        if (ref == error_ref) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const release_ref = zir_builder_emit_call_ref(self.handle, release_fn, &args, 2);\n                    if (release_ref == error_ref) return error.EmitFailed;") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const guard_ref = zir_builder_emit_if_else_bodies(") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "if (guard_ref == error_ref) return error.EmitFailed;") != null);
@@ -16395,12 +16182,12 @@ test "P0-08 typed declaration C-ABI surface is linked" {
 }
 
 test "P0-08 typed family emissions: specialization union typedef sequence" {
-    // Family 1 shape: `pub const Option_i64 = union(enum) { Some: i64, None: void }`
+    // Family 1 shape: `pub const Option(i64) = union(enum) { Some: i64, None: void }`
     // plus a compound-payload variant built through a field-type body.
     const handle = zir_builder_create() orelse return error.Unexpected;
     defer zir_builder_destroy(handle);
 
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(handle, "Option_i64".ptr, "Option_i64".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(handle, "Option(i64)".ptr, "Option(i64)".len));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, "Some".ptr, "Some".len, @intFromEnum(Zir.Inst.Ref.i64_type)));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, "None".ptr, "None".len, @intFromEnum(Zir.Inst.Ref.void_type)));
 

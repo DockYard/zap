@@ -17402,9 +17402,9 @@ test "incremental module hashes change with the source identity a module's symbo
     // or its row keeps printing the old declaration.
     const baseline_function = ir.Function{
         .id = 1,
-        .name = "UseSite__Mapper__pick__first__i64__2",
+        .name = "UseSite__Mapper_colonpick__first(i64)__2",
         .struct_name = "UseSite",
-        .local_name = "Mapper__pick__first__i64__2",
+        .local_name = "Mapper_colonpick__first(i64)__2",
         .source_name = "pick_first",
         .declaring_struct_name = "A.Mapper",
         .scope_id = 0,

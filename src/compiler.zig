@@ -3887,6 +3887,7 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
     alloc: std.mem.Allocator,
     dependency_graph: *zap.incremental_graph.Graph,
     program: ir.Program,
+    cached_final_program: ?ir.Program,
     policy: FrontendPassPolicy,
 ) CompileError!void {
     var callers_by_callee = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId)).init(alloc);
@@ -3912,7 +3913,9 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
     var callee_iter = callers_by_callee.iterator();
     while (callee_iter.next()) |entry| {
         const callee = functionById(program, entry.key_ptr.*) orelse continue;
-        if (!calleeBodyMayAffectCallerFinalIr(callee.*, policy)) continue;
+        const flows_to_callers = calleeBodyMayAffectCallerFinalIr(callee.*, policy);
+        const flows_from_callers = cachedCodeReliesOnCallers(cached_final_program, callee.id, policy);
+        if (!flows_to_callers and !flows_from_callers) continue;
 
         const callee_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(alloc, callee.*));
         for (entry.value_ptr.items) |caller_id| {
@@ -3921,7 +3924,8 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
             // These edges are deliberately separate from `.call_edge`: normal
             // calls depend on signatures, while body-derived analysis summaries
             // only flow to callers for passes whose summaries can change caller IR.
-            try dependency_graph.addEdge(caller_body_id, callee_body_id, .analysis_summary);
+            if (flows_to_callers) try dependency_graph.addEdge(caller_body_id, callee_body_id, .analysis_summary);
+            if (flows_from_callers) try dependency_graph.addEdge(callee_body_id, caller_body_id, .analysis_summary);
         }
     }
 }
@@ -3956,10 +3960,18 @@ fn addAnalysisSummaryEdgesFromInstructions(
             }
         }
 
+        fn addDispatchTargets(self: *@This(), group_id: ir.FunctionId) void {
+            if (self.err != null) return;
+            addReverseDispatchCallEdges(self.alloc, self.program, self.caller_id, group_id, self.callers_by_callee) catch |err| {
+                self.err = err;
+            };
+        }
+
         fn visit(self: *@This(), instruction: *const ir.Instruction) void {
             if (self.err != null) return;
             switch (instruction.*) {
                 .call_direct => |call| self.addTarget(call.function),
+                .call_dispatch => |call| self.addDispatchTargets(call.group_id),
                 .call_named => |call| self.addNamedTarget(call.name),
                 .tail_call => |call| self.addNamedTarget(call.name),
                 .try_call_named => |call| self.addNamedTarget(call.name),
@@ -3982,6 +3994,18 @@ fn addAnalysisSummaryEdgesFromInstructions(
     };
     try ir.forEachInstructionInStream(alloc, instructions, &context, Context.visit);
     if (context.err) |err| return err;
+}
+
+/// Whether the final code of a function that is not compiled again can be
+/// wrong because one of its callers has changed. A function that owns a
+/// parameter changes it in place without a look at its count if every caller
+/// passes a value that nothing else refers to
+/// (`uniqueness_interprocedural.ProgramUniqueness.uniqueOnEntry`). A caller
+/// that passes another value now, or takes the function as a value, ends that.
+fn cachedCodeReliesOnCallers(cached_final_program: ?ir.Program, function_id: ir.FunctionId, policy: FrontendPassPolicy) bool {
+    if (!policy.rewrite_unchecked_uniqueness) return false;
+    const cached = functionById(cached_final_program orelse return false, function_id) orelse return false;
+    return std.mem.indexOfScalar(ir.ParamConvention, cached.param_conventions, .owned) != null;
 }
 
 fn calleeBodyMayAffectCallerFinalIr(function: ir.Function, policy: FrontendPassPolicy) bool {
@@ -5304,6 +5328,7 @@ const Pipeline = struct {
         };
         self.routeIrBuilderErrors(&ir_builder) catch return error.OutOfMemory;
         if (self.hasNewErrors()) return self.failWithExisting(error.IrFailed);
+        try ir.passCapturesAsParameters(self.alloc, &program);
         // Phase 4 of the ARC ownership initiative: compute the
         // last-use ownership pass and write back consume modes onto
         // every share_value instruction whose ID is a consume site.
@@ -5320,7 +5345,7 @@ const Pipeline = struct {
         // a prerequisite for emitting `move_value` at non-tail call
         // sites in `arc_ownership` (Step 2) and is enforced by V7 in
         // `arc_verifier` (Step 4).
-        zap.arc_param_convention.inferConventions(self.alloc, &program, &ownership, type_store, self.options.declared_caps, true) catch |err| switch (err) {
+        zap.arc_param_convention.inferConventions(self.alloc, &program, &ownership, type_store, self.options.declared_caps) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.failWith("Error during ARC parameter convention inference", error.IrFailed),
         };
@@ -5351,13 +5376,9 @@ const Pipeline = struct {
         // function still owns where it is left and where the ways through
         // a branch meet.
         //
-        // This whole-program path retains drop-insertion in place
-        // because it processes the entire program in one pass — there
-        // is no later "merged" stage where the inference must re-run.
-        // The per-struct path (`runIrLoweringWithTryIdSeed`) defers
-        // drop-insertion to `compileStructByStruct`'s Phase 5b so the
-        // post-merge uniqueness inference sees a clean `last_use_map` (see
-        // the note in `runIrLoweringWithTryIdSeed`).
+        // This path processes the entire program in one pass. Where the
+        // structs are lowered one by one (`runIrLoweringWithTryIdSeed`),
+        // all of this runs on the merged program (`finishMergedIr`).
         runArcDropInsertion(self.alloc, &program, &ownership, type_store, self.options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.failWith("Error during ARC drop insertion", error.IrFailed),
@@ -5381,7 +5402,7 @@ const Pipeline = struct {
         requested_try_variants: ?*const std.StringHashMap(void),
         program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
         program_protocol_vtables: ?*const zap.ir.IrBuilder.ProtocolVTableRegistry,
-    ) CompileError!IrLoweringResult {
+    ) CompileError!ir.Program {
         self.progress("IR");
         var ir_builder = zap.ir.IrBuilder.init(self.alloc, self.ctx.interner);
         ir_builder.type_store = type_store;
@@ -5393,7 +5414,7 @@ const Pipeline = struct {
         ir_builder.program_protocol_vtables = program_protocol_vtables;
         ir_builder.boxed_impl_specs = self.boxed_impl_specs;
         defer ir_builder.deinit();
-        var program = ir_builder.buildProgram(hir_program) catch |err| {
+        const program = ir_builder.buildProgram(hir_program) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             self.routeIrBuilderErrors(&ir_builder) catch return error.OutOfMemory;
             if (self.hasNewErrors()) return self.failWithExisting(error.IrFailed);
@@ -5402,70 +5423,11 @@ const Pipeline = struct {
         self.routeIrBuilderErrors(&ir_builder) catch return error.OutOfMemory;
         if (self.hasNewErrors()) return self.failWithExisting(error.IrFailed);
         next_try_id.* = ir_builder.next_try_id;
-        var ownership = zap.arc_liveness.runProgramArcOwnership(self.alloc, &program, type_store) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        errdefer ownership.deinit();
-        // Phase E.9: same per-callee inference as `runIrLowering`.
-        // Both pipelines must run the inference before
-        // `arc_ownership` so the classifier sees the refined
-        // conventions when deciding whether to emit `move_value` at
-        // non-tail call sites.
-        //
-        // NOTE: this per-struct inference necessarily MISSES cross-struct
-        // call sites — its `name_to_id` table only contains the
-        // current struct's functions, so a call from
-        // a flat-list fill loop to `List.set` (defined in a
-        // different struct) cannot resolve back to a callee FunctionId
-        // and the call site is never recorded against `List.set`'s
-        // promotion candidates. The conservative outcome is that
-        // wrappers whose only callers live in OTHER structs stay
-        // `.borrowed`, and the rc-1 fast path never fires for them.
-        //
-        // The post-merge re-run in `compileStructByStruct` (Phase 5b)
-        // closes that gap by running the same inference against the
-        // merged program where every cross-struct call site is
-        // visible.
-        zap.arc_param_convention.inferConventions(self.alloc, &program, &ownership, type_store, self.options.declared_caps, false) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return self.failWith("Error during ARC parameter convention inference", error.IrFailed),
-        };
-        // NOTE: `runArcOwnershipAndVerify` (which runs
-        // `rewriteOwnedConsumeBuiltinSites`, `classifyAndNormalize`, and
-        // `rewriteOwnedConsumeSites`) is intentionally SKIPPED here.
-        // These passes rewrite `local_get` instructions into
-        // `borrow_value`/`copy_value`/`move_value` based on the CURRENT
-        // (per-struct) `param_conventions`. The per-struct convention
-        // pass cannot see cross-struct callers, so it leaves slots
-        // `.borrowed` that the merged convention pass (run later in
-        // `compileStructByStruct`'s Phase 5b) will promote to `.owned`.
-        //
-        // If classification ran here, the `borrow_value` shapes emitted
-        // under the stale per-struct conventions would still be baked
-        // into the IR when the merged convention pass runs. The merged
-        // classifier is NOT bidirectional — it only re-classifies
-        // `local_get`, never pre-emitted `borrow_value`. Callees whose
-        // conventions are promoted by the merged pass would then receive
-        // args via `borrow_value → share_value`, and the merged
-        // `rewriteOwnedConsumeSites` would turn the share into a
-        // `move_value` whose source (the borrow) does not own +1. The
-        // soundness verifier rejects this in the merged uniqueness
-        // pre-flight, blocking promotion entirely.
-        //
-        // Deferring classification to the merged stage ensures the
-        // classifier sees the FINAL conventions across the whole
-        // program, so its borrow/copy/move decisions are correct.
-        //
-        // Drop-insertion is also skipped here (same reason as previously
-        // documented): explicit releases pollute `last_use_map` so the
-        // merged convention pass's last-use checks would refuse
-        // promotions that depend on the release-free shape.
-        //
-        // Both `runArcOwnershipAndVerify` and `runArcDropInsertion` run
-        // exactly once in `compileStructByStruct`'s Phase 5b, AFTER the
-        // merged convention inference, so the rewrites and releases
-        // land on top of the final convention assignment.
-        return .{ .program = program, .arc_ownership = ownership };
+        // Every ownership pass runs on the merged program (`finishMergedIr`).
+        // Who owns a parameter depends on all its callers and on whether the
+        // function is also called through a value, and either can be in
+        // another struct.
+        return program;
     }
 
     fn ctfeErrorPrimarySpan(ctfe_error: zap.ctfe.CtfeError) ast.SourceSpan {
@@ -5704,11 +5666,7 @@ fn compileSingleStructHir(
 /// Lower a monomorphized HIR program to IR, then evaluate computed
 /// attributes for the struct so downstream structs can read the
 /// resolved values. Per-struct half of the IR-lowering loop in
-/// `compileStructByStruct`. Returns both the lowered IR and the
-/// per-function ARC ownership table the IR-lowering phase produced
-/// (Phase 4 of the k-nucleotide RSS gap implementation plan); the
-/// caller merges the per-struct ownership tables into a program-wide
-/// table that downstream phases consume.
+/// `compileStructByStruct`.
 fn compileHirToIr(
     alloc: std.mem.Allocator,
     ctx: *CompilationContext,
@@ -5722,13 +5680,13 @@ fn compileHirToIr(
     program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
     program_protocol_vtables: ?*const zap.ir.IrBuilder.ProtocolVTableRegistry,
     boxed_impl_specs: []const zap.hir.BoxedImplSpec,
-) CompileError!Pipeline.IrLoweringResult {
+) CompileError!ir.Program {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
     pipeline.boxed_impl_specs = boxed_impl_specs;
-    var mod_ir_result = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches, program_protocol_vtables);
-    try pipeline.runCtfeAttributesForStruct(mod_name, &mod_ir_result.program);
-    return mod_ir_result;
+    var program = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches, program_protocol_vtables);
+    try pipeline.runCtfeAttributesForStruct(mod_name, &program);
+    return program;
 }
 
 fn legacyMacroExpandAndDesugar(
@@ -7256,7 +7214,6 @@ fn structNamesEqual(left: ast.StructName, right: ast.StructName) bool {
 const PreFinalIrResult = struct {
     shared_store: *zap.types.TypeStore,
     program: ir.Program,
-    arc_ownership: zap.arc_liveness.ProgramArcOwnership,
 };
 
 fn compileStructsToPreFinalIr(
@@ -7348,8 +7305,6 @@ fn compileStructsToPreFinalIr(
     var all_type_defs: std.ArrayListUnmanaged(ir.TypeDef) = .empty;
     var entry_id: ?ir.FunctionId = null;
     var next_try_id: u32 = mono_next;
-    var combined_arc_ownership = zap.arc_liveness.ProgramArcOwnership.init(alloc);
-    errdefer combined_arc_ownership.deinit();
 
     // Set when any struct fails IR lowering. The loop keeps going so every
     // struct's diagnostics are collected in one pass, but the failure is not
@@ -7400,7 +7355,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = &.{},
         };
         per_struct_timer.reset();
-        const mod_lower = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.IrFailed => {
                 any_struct_failed_lowering = true;
                 continue;
@@ -7408,8 +7363,6 @@ fn compileStructsToPreFinalIr(
             error.OutOfMemory => return error.OutOfMemory,
             else => return err,
         };
-        const mod_ir = mod_lower.program;
-        try mergeArcOwnership(alloc, &combined_arc_ownership, mod_lower.arc_ownership);
         const ir_elapsed_ms = per_struct_timer.readMs();
         if (profilingEnabled() and ir_elapsed_ms >= 100) {
             std.debug.print("\n[stage IR struct={s}] ms={d}\n", .{ mod_name_str, ir_elapsed_ms });
@@ -7430,13 +7383,11 @@ fn compileStructsToPreFinalIr(
             .top_functions = combined_hir.top_functions,
             .impls = combined_hir.impls,
         };
-        const mod_lower = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.IrFailed => return error.IrFailed,
             else => return err,
         };
-        const mod_ir = mod_lower.program;
-        try mergeArcOwnership(alloc, &combined_arc_ownership, mod_lower.arc_ownership);
         for (mod_ir.functions) |function| {
             all_functions.append(alloc, function) catch return error.OutOfMemory;
         }
@@ -7454,15 +7405,14 @@ fn compileStructsToPreFinalIr(
 
     if (any_struct_failed_lowering) return error.IrFailed;
 
-    return .{
-        .shared_store = shared_store,
-        .program = .{
-            .functions = all_functions.items,
-            .type_defs = all_type_defs.items,
-            .entry = entry_id,
-        },
-        .arc_ownership = combined_arc_ownership,
+    var program = ir.Program{
+        .functions = all_functions.items,
+        .type_defs = all_type_defs.items,
+        .entry = entry_id,
     };
+    try ir.passCapturesAsParameters(alloc, &program);
+    try ir.findBoxedVTables(alloc, &program);
+    return .{ .shared_store = shared_store, .program = program };
 }
 
 fn finishMergedIr(
@@ -7471,7 +7421,6 @@ fn finishMergedIr(
     options: CompileOptions,
     shared_store: *zap.types.TypeStore,
     pre_final_program: ir.Program,
-    pre_final_arc_ownership: zap.arc_liveness.ProgramArcOwnership,
 ) CompileError!CompileResult {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
@@ -7490,15 +7439,14 @@ fn finishMergedIr(
         _ = phase_timer.lapMs();
     }
 
-    var combined_arc_ownership = pre_final_arc_ownership;
-    {
+    const arc_ownership = blk: {
         progressStage(options, "ARC: ownership and drops", .{});
         progressStage(options, "ARC: computing merged ownership", .{});
         var merged_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, &merged_ir, shared_store) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
         progressStage(options, "ARC: inferring parameter conventions", .{});
-        zap.arc_param_convention.inferConventions(alloc, &merged_ir, &merged_ownership, shared_store, options.declared_caps, true) catch |err| {
+        zap.arc_param_convention.inferConventions(alloc, &merged_ir, &merged_ownership, shared_store, options.declared_caps) catch |err| {
             merged_ownership.deinit();
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -7532,14 +7480,13 @@ fn finishMergedIr(
                 else => error.IrFailed,
             };
         };
-        combined_arc_ownership.deinit();
-        combined_arc_ownership = merged_ownership;
         if (profilingEnabled()) {
             std.debug.print("\n[stage Phase5b-MergedArcRedux] ms={d}\n", .{phase_timer.lapMs()});
         } else {
             _ = phase_timer.lapMs();
         }
-    }
+        break :blk merged_ownership;
+    };
 
     if (ctx.diag_engine.hasErrors()) {
         pipeline.clearProgress();
@@ -7564,7 +7511,7 @@ fn finishMergedIr(
     return .{
         .ir_program = merged_ir,
         .analysis_context = analysis_result.context,
-        .arc_ownership = combined_arc_ownership,
+        .arc_ownership = arc_ownership,
     };
 }
 
@@ -7575,7 +7522,7 @@ pub fn compileStructByStruct(
     options: CompileOptions,
 ) CompileError!CompileResult {
     const pre_final = try compileStructsToPreFinalIr(alloc, ctx, struct_order, options);
-    return finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+    return finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
 }
 
 fn compileStructByStructIncrementalFinal(
@@ -7590,17 +7537,19 @@ fn compileStructByStructIncrementalFinal(
     changed_struct_names: []const []const u8,
     dependency_graph: *zap.incremental_graph.Graph,
 ) CompileError!CompileResult {
-    var pre_final = try compileStructsToPreFinalIr(alloc, ctx, struct_order, options);
+    const policy = options.frontend_optimize_mode.passPolicy();
+    const pre_final = try compileStructsToPreFinalIr(alloc, ctx, struct_order, options);
     try augmentFrontendGraphWithFunctions(alloc, dependency_graph, pre_final.program);
     try augmentFrontendGraphWithAnalysisSummaryEdges(
         alloc,
         dependency_graph,
         pre_final.program,
-        options.frontend_optimize_mode.passPolicy(),
+        cached_final_program,
+        policy,
     );
     const cached_program = cached_final_program orelse {
         incrementalTrace("function-selection skipped reason=no-cached-final-program", .{});
-        return finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+        return finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
     };
 
     var affected_functions = std.AutoHashMap(ir.FunctionId, void).init(alloc);
@@ -7617,7 +7566,7 @@ fn compileStructByStructIncrementalFinal(
         incrementalTrace("function-selection fallback reason={s}", .{@tagName(graph_selection)});
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, invalidated_structs, &affected_functions);
         try seedAffectedFunctionsFromStructs(alloc, pre_final.program, changed_declaration_structs, &affected_functions);
-        try expandAffectedFunctionsToCallers(alloc, pre_final.program, &affected_functions);
+        try expandAffectedFunctions(alloc, pre_final.program, cached_program, policy, &affected_functions);
     }
     incrementalTrace(
         "function-selection mode={s} invalidated_structs={d} changed_declaration_structs={d} changed_roots={d} affected_functions={d}",
@@ -7644,7 +7593,6 @@ fn compileStructByStructIncrementalFinal(
             "frontend-final-summary scope=none reason=no-affected-functions affected_functions=0 total_functions={d} force_full=false",
             .{pre_final.program.functions.len},
         );
-        pre_final.arc_ownership.deinit();
         return .{
             .ir_program = cached_program,
             .analysis_context = null,
@@ -7674,7 +7622,7 @@ fn compileStructByStructIncrementalFinal(
             "frontend-final-summary scope=all reason=all-functions-affected affected_functions={d} total_functions={d} force_full=true",
             .{ affected_functions.count(), pre_final.program.functions.len },
         );
-        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
         result.incremental_backend_force_full = true;
         return result;
     }
@@ -7687,7 +7635,7 @@ fn compileStructByStructIncrementalFinal(
             "frontend-final-summary scope=all reason=function-layout-or-identity-change affected_functions={d} total_functions={d} force_full=true",
             .{ affected_functions.count(), pre_final.program.functions.len },
         );
-        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
         result.incremental_backend_force_full = true;
         return result;
     }
@@ -7697,22 +7645,19 @@ fn compileStructByStructIncrementalFinal(
             "frontend-final-summary scope=all reason=type-definitions-changed affected_functions={d} total_functions={d} force_full=true",
             .{ affected_functions.count(), pre_final.program.functions.len },
         );
-        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program, pre_final.arc_ownership);
+        var result = try finishMergedIr(alloc, ctx, options, pre_final.shared_store, pre_final.program);
         result.incremental_backend_force_full = true;
         return result;
     }
 
     const component_program = try buildAffectedPreFinalProgram(alloc, pre_final.program, &affected_functions);
-    const component_pre_ownership = zap.arc_liveness.ProgramArcOwnership.init(alloc);
     const component_result = try finishMergedIr(
         alloc,
         ctx,
         options,
         pre_final.shared_store,
         component_program,
-        component_pre_ownership,
     );
-    pre_final.arc_ownership.deinit();
 
     const merged_program = try mergeCachedAndAffectedFinalProgram(
         alloc,
@@ -7824,6 +7769,9 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             const right_inst = right.kind.protocol_vtable_instance_def;
             if (!std.mem.eql(u8, left_inst.protocol_name, right_inst.protocol_name)) break :blk false;
             if (!std.mem.eql(u8, left_inst.target_type_name, right_inst.target_type_name)) break :blk false;
+            // The first box of a type ends what the final code of its methods
+            // relies on (`ProtocolVTableInstanceDef.boxed`).
+            if (left_inst.boxed != right_inst.boxed) break :blk false;
             if (left_inst.methods.len != right_inst.methods.len) break :blk false;
             for (left_inst.methods, right_inst.methods) |left_method, right_method| {
                 if (!optionalStringEql(left_method.impl_local_symbol, right_method.impl_local_symbol)) break :blk false;
@@ -8177,21 +8125,36 @@ fn addCallEdgesFromInstructions(
     if (context.err) |err| return err;
 }
 
-fn expandAffectedFunctionsToCallers(
+/// Adds the functions whose final code can depend on an affected one: those
+/// that call it, and those that it calls and whose cached code relies on their
+/// callers.
+fn expandAffectedFunctions(
     alloc: std.mem.Allocator,
     program: ir.Program,
+    cached_final_program: ?ir.Program,
+    policy: FrontendPassPolicy,
     affected_functions: *std.AutoHashMap(ir.FunctionId, void),
 ) CompileError!void {
-    var callers_by_callee = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId)).init(alloc);
-    defer {
-        var lists = callers_by_callee.valueIterator();
+    const FunctionLists = std.AutoHashMap(ir.FunctionId, std.ArrayListUnmanaged(ir.FunctionId));
+    var callers_by_callee = FunctionLists.init(alloc);
+    var reliant_callees_by_caller = FunctionLists.init(alloc);
+    defer for ([_]*FunctionLists{ &callers_by_callee, &reliant_callees_by_caller }) |dependents| {
+        var lists = dependents.valueIterator();
         while (lists.next()) |list| list.deinit(alloc);
-        callers_by_callee.deinit();
-    }
+        dependents.deinit();
+    };
 
     for (program.functions) |function| {
         for (function.body) |block| {
             try addCallEdgesFromInstructions(alloc, program, function.id, block.instructions, &callers_by_callee);
+        }
+    }
+    var callees = callers_by_callee.iterator();
+    while (callees.next()) |entry| {
+        if (!cachedCodeReliesOnCallers(cached_final_program, entry.key_ptr.*, policy)) continue;
+        for (entry.value_ptr.items) |caller_id| {
+            const reliant = try reliant_callees_by_caller.getOrPutValue(caller_id, .empty);
+            try reliant.value_ptr.append(alloc, entry.key_ptr.*);
         }
     }
 
@@ -8202,12 +8165,13 @@ fn expandAffectedFunctionsToCallers(
 
     var cursor: usize = 0;
     while (cursor < queue.items.len) : (cursor += 1) {
-        const function_id = queue.items[cursor];
-        const callers = callers_by_callee.get(function_id) orelse continue;
-        for (callers.items) |caller_id| {
-            if (affected_functions.contains(caller_id)) continue;
-            try affected_functions.put(caller_id, {});
-            try queue.append(alloc, caller_id);
+        for ([_]*const FunctionLists{ &callers_by_callee, &reliant_callees_by_caller }) |dependents_by_function| {
+            const dependents = dependents_by_function.get(queue.items[cursor]) orelse continue;
+            for (dependents.items) |dependent_id| {
+                if (affected_functions.contains(dependent_id)) continue;
+                try affected_functions.put(dependent_id, {});
+                try queue.append(alloc, dependent_id);
+            }
         }
     }
 }
@@ -8303,7 +8267,7 @@ test "incremental caller expansion follows dispatch group changes" {
     defer affected_functions.deinit();
     try affected_functions.put(1, {});
 
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
 
     try std.testing.expect(affected_functions.contains(0));
 }
@@ -8370,7 +8334,7 @@ test "incremental caller expansion follows dispatch source clause changes" {
     defer affected_functions.deinit();
     try affected_functions.put(2, {});
 
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
 
     try std.testing.expect(affected_functions.contains(0));
 }
@@ -8749,6 +8713,7 @@ test "incremental graph analysis summary edges select callers for callee body-de
         std.testing.allocator,
         &dependency_graph,
         program,
+        null,
         FrontendOptimizeMode.debug.passPolicy(),
     );
 
@@ -9029,13 +8994,82 @@ test "incremental backend affected ids use changed structs and caller closure" {
     var affected_functions = std.AutoHashMap(ir.FunctionId, void).init(std.testing.allocator);
     defer affected_functions.deinit();
     try seedAffectedFunctionsFromStructNames(std.testing.allocator, program, &[_][]const u8{"Bool"}, &affected_functions);
-    try expandAffectedFunctionsToCallers(std.testing.allocator, program, &affected_functions);
+    try expandAffectedFunctions(std.testing.allocator, program, null, FrontendOptimizeMode.debug.passPolicy(), &affected_functions);
     const affected_ids = try affectedFunctionIdsInProgramOrder(std.testing.allocator, program, &affected_functions);
     defer std.testing.allocator.free(affected_ids);
 
     try std.testing.expectEqual(@as(usize, 2), affected_ids.len);
     try std.testing.expectEqual(@as(ir.FunctionId, 0), affected_ids[0]);
     try std.testing.expectEqual(@as(ir.FunctionId, 1), affected_ids[1]);
+}
+
+test "an edited function's callees are finished again if their code relies on their callers" {
+    const alloc = std.testing.allocator;
+    // Each function reaches the next one, and each in another way.
+    const names = [_][]const u8{ "First__run__1", "Second__run__1", "Third__run__1", "Fourth__run__1", "Fifth__run__1" };
+    const bodies = [names.len][1]ir.Instruction{
+        .{.{ .call_direct = .{ .dest = 0, .function = 1, .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .call_named = .{ .dest = 0, .name = "Third__run__1", .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .call_dispatch = .{ .dest = 0, .group_id = 3, .args = &.{}, .arg_modes = &.{} } }},
+        .{.{ .make_closure = .{ .dest = 0, .function = 4, .captures = &.{} } }},
+        .{.{ .const_nil = .{ .dest = 0 } }},
+    };
+    const Case = struct { mode: FrontendOptimizeMode, owned: [names.len]bool, affected: []const ir.FunctionId };
+    for ([_]Case{
+        .{ .mode = .release_fast, .owned = .{ false, true, true, true, true }, .affected = &.{ 0, 1, 2, 3, 4 } },
+        .{ .mode = .release_fast, .owned = .{ false, true, true, false, true }, .affected = &.{ 0, 1, 2 } },
+        .{ .mode = .release_fast, .owned = .{ false, false, true, true, true }, .affected = &.{0} },
+        // In Debug every change of a list or map asks the reference count.
+        .{ .mode = .debug, .owned = .{ false, true, true, true, true }, .affected = &.{0} },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var blocks: [names.len][1]ir.Block = undefined;
+        var functions: [names.len]ir.Function = undefined;
+        for (&functions, &blocks, &bodies, names, case.owned, 0..) |*function, *block, *body, name, owned, id| {
+            block.* = .{.{ .label = 0, .instructions = body }};
+            function.* = .{
+                .id = @intCast(id),
+                .name = name,
+                .struct_name = name[0 .. name.len - "__run__1".len],
+                .local_name = "run__1",
+                .scope_id = 0,
+                .arity = 1,
+                .params = &.{},
+                .return_type = .void,
+                .body = block,
+                .is_closure = false,
+                .captures = &.{},
+                .param_conventions = if (owned) &.{.owned} else &.{.borrowed},
+            };
+        }
+        const program = ir.Program{ .functions = &functions, .type_defs = &.{}, .entry = null };
+
+        var by_graph = std.AutoHashMap(ir.FunctionId, void).init(alloc);
+        defer by_graph.deinit();
+        var dependency_graph = zap.incremental_graph.Graph.init(alloc);
+        defer dependency_graph.deinit();
+        try augmentFrontendGraphWithFunctions(alloc, &dependency_graph, program);
+        try augmentFrontendGraphWithAnalysisSummaryEdges(alloc, &dependency_graph, program, program, case.mode.passPolicy());
+        const edited = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, functions[0]))).?;
+        var no_structs = std.StringHashMap(void).init(alloc);
+        defer no_structs.deinit();
+        try std.testing.expectEqual(
+            GraphFunctionSelection.graph,
+            try selectAffectedFunctionsFromGraph(alloc, &dependency_graph, program, &no_structs, &.{edited}, &by_graph),
+        );
+
+        // Without the graph, as in a build that cannot use it.
+        var by_calls = std.AutoHashMap(ir.FunctionId, void).init(alloc);
+        defer by_calls.deinit();
+        try by_calls.put(0, {});
+        try expandAffectedFunctions(alloc, program, program, case.mode.passPolicy(), &by_calls);
+
+        for ([_]*std.AutoHashMap(ir.FunctionId, void){ &by_graph, &by_calls }) |affected_functions| {
+            const affected_ids = try affectedFunctionIdsInProgramOrder(alloc, program, affected_functions);
+            defer alloc.free(affected_ids);
+            try std.testing.expectEqualSlices(ir.FunctionId, case.affected, affected_ids);
+        }
+    }
 }
 
 test "incremental frontend invalidates dispatch callers when callee clauses change" {
@@ -9365,6 +9399,177 @@ test "incremental frontend macro provider body changes select only expansion con
     ).?;
     try std.testing.expectEqualStrings("Caller", affected_function.struct_name.?);
     try std.testing.expectEqualStrings("value__0", affected_function.local_name);
+}
+
+/// The calls in the function `name` that change a list or map in place without
+/// a look at its count.
+fn uncheckedChangesIn(allocator: std.mem.Allocator, program: ir.Program, name: []const u8) !usize {
+    const Counter = struct {
+        count: usize = 0,
+
+        fn visit(self: *@This(), instruction: *const ir.Instruction) void {
+            if (instruction.* != .call_builtin) return;
+            if (zap.arc_liveness.isUncheckedOwnedMutatingBuiltin(instruction.call_builtin.name)) self.count += 1;
+        }
+    };
+    var counter: Counter = .{};
+    for (program.functions) |*function| {
+        if (std.mem.eql(u8, function.name, name)) try ir.forEachInstruction(allocator, function, &counter, Counter.visit);
+    }
+    return counter.count;
+}
+
+test "incremental frontend finishes a function again that relied on what its callers pass" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state = FrontendIncrementalState.init(std.testing.allocator);
+    defer state.deinit();
+
+    const taker_structs = [_][]const u8{"Taker"};
+    const caller_structs = [_][]const u8{"Caller"};
+    var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+    try file_to_structs.put("lib/taker.zap", &taker_structs);
+    try file_to_structs.put("lib/caller.zap", &caller_structs);
+    var file_imported_by = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_globs = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_files = std.StringHashMap([]const []const u8).init(alloc);
+    const graph = FrontendDependencyGraph{
+        .file_to_structs = &file_to_structs,
+        .file_imported_by = &file_imported_by,
+        .file_compile_after_globs = &file_compile_after_globs,
+        .file_compile_after_files = &file_compile_after_files,
+    };
+    const options = CompileOptions{
+        .show_progress = false,
+        .struct_order = &.{ "Taker", "Caller" },
+        .frontend_optimize_mode = .release_fast,
+    };
+
+    // `taken` may change its list in place as long as no caller uses the list
+    // afterwards. That depends on `run`, which does not call it directly.
+    const taker_source =
+        \\pub struct Taker {
+        \\  pub fn taken(values :: unique [i64]) -> [i64] {
+        \\    :zig.List.set(values, 0, 9)
+        \\  }
+        \\
+        \\  pub fn handed_on(values :: unique [i64]) -> [i64] {
+        \\    Taker.taken(values)
+        \\  }
+        \\}
+        \\
+    ;
+    const caller_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    one = [first, 2, 3]
+        \\    changed = Taker.handed_on(one)
+        \\    :zig.List.get(changed, 0)
+        \\  }
+        \\}
+        \\
+    ;
+    const edited_caller_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    one = [first, 2, 3]
+        \\    changed = Taker.handed_on(one)
+        \\    :zig.List.get(changed, 0) + :zig.List.get(one, 0)
+        \\  }
+        \\}
+        \\
+    ;
+
+    for ([_][]const u8{ caller_source, edited_caller_source, caller_source }, [_]usize{ 1, 0, 1 }) |source, unchecked| {
+        var units = [_]SourceUnit{
+            .{ .file_path = "lib/taker.zap", .source = taker_source, .primary_struct_name = "Taker" },
+            .{ .file_path = "lib/caller.zap", .source = source, .primary_struct_name = "Caller" },
+        };
+        var prepared = try state.prepare(alloc, &units, graph, options);
+        defer prepared.deinit();
+        try std.testing.expectEqual(unchecked, try uncheckedChangesIn(alloc, prepared.result.ir_program, "Taker__taken__1"));
+        try prepared.commit();
+    }
+}
+
+test "a protocol's method may rely on its callers until a value of its type is boxed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state = FrontendIncrementalState.init(std.testing.allocator);
+    defer state.deinit();
+
+    const structs = [_][]const u8{ "Change", "Counter", "Caller" };
+    const paths = [_][]const u8{ "lib/change.zap", "lib/counter.zap", "lib/caller.zap" };
+    var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+    for (paths, 0..) |path, index| try file_to_structs.put(path, structs[index..][0..1]);
+    var file_imported_by = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_globs = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_files = std.StringHashMap([]const []const u8).init(alloc);
+    const graph = FrontendDependencyGraph{
+        .file_to_structs = &file_to_structs,
+        .file_imported_by = &file_imported_by,
+        .file_compile_after_globs = &file_compile_after_globs,
+        .file_compile_after_files = &file_compile_after_files,
+    };
+    const options = CompileOptions{
+        .show_progress = false,
+        .struct_order = &structs,
+        .frontend_optimize_mode = .release_fast,
+    };
+
+    const change_source =
+        \\pub protocol Change {
+        \\  fn change(changer, values :: [i64]) -> [i64]
+        \\}
+        \\
+    ;
+    const counter_source =
+        \\pub struct Counter {
+        \\  number :: i64
+        \\}
+        \\
+        \\pub impl Change for Counter {
+        \\  pub fn change(changer :: Counter, values :: [i64]) -> [i64] {
+        \\    :zig.List.set(values, 0, changer.number)
+        \\  }
+        \\}
+        \\
+    ;
+    // Both versions have the same functions. Only the second one boxes a
+    // `Counter`, and it does so in a function that has nothing to do with `run`.
+    const direct_source =
+        \\pub struct Caller {
+        \\  pub fn run(first :: i64) -> i64 {
+        \\    :zig.List.get(Change.change(%Counter{number: first}, [first, 2, 3]), 0)
+        \\  }
+        \\
+        \\  pub fn through(changer :: Change) -> i64 {
+        \\    :zig.List.get(Change.change(changer, [1, 2, 3]), 0)
+        \\  }
+        \\
+        \\  pub fn other(first :: i64) -> i64 {
+        \\    first
+        \\  }
+        \\}
+        \\
+    ;
+    const boxed_source = try std.mem.replaceOwned(u8, alloc, direct_source, "    first\n", "    Caller.through(%Counter{number: first})\n");
+    try std.testing.expect(!std.mem.eql(u8, direct_source, boxed_source));
+
+    for ([_][]const u8{ direct_source, boxed_source, direct_source }, [_]usize{ 1, 0, 1 }) |source, unchecked| {
+        var units: [structs.len]SourceUnit = undefined;
+        for (&units, paths, structs, [_][]const u8{ change_source, counter_source, source }) |*unit, path, struct_name, text| {
+            unit.* = .{ .file_path = path, .source = text, .primary_struct_name = struct_name };
+        }
+        var prepared = try state.prepare(alloc, &units, graph, options);
+        defer prepared.deinit();
+        try std.testing.expectEqual(unchecked, try uncheckedChangesIn(alloc, prepared.result.ir_program, "Counter__change__2"));
+        try prepared.commit();
+    }
 }
 
 test "incremental frontend commit stores durable source and struct graph nodes" {
@@ -10913,12 +11118,10 @@ fn runArcOwnershipAndVerify(
 
 const ArcUniquenessArtifacts = struct {
     post_ownership: zap.arc_liveness.ProgramArcOwnership,
-    signatures: zap.uniqueness_signature.ProgramSignatures,
     program_uniqueness: zap.uniqueness_interprocedural.ProgramUniqueness,
 
     fn deinit(self: *ArcUniquenessArtifacts, alloc: std.mem.Allocator) void {
         self.program_uniqueness.deinit(alloc);
-        self.signatures.deinit(alloc);
         self.post_ownership.deinit();
     }
 };
@@ -10959,32 +11162,21 @@ fn runRequiredArcOwnershipNormalization(
     // expand a `borrow_value` into `copy_value`+`retain`. The incoming
     // `ownership` table was built against the PRE-rewrite IR, so its
     // InstructionId-keyed `last_use_map`/`last_use_sites` no longer line
-    // up with the post-rewrite instruction positions. `classifyAndNormalize`
+    // up with the post-rewrite instruction positions. The classification
     // reconstructs ids purely positionally and gates `move_value` vs
     // `copy_value` on `isLastUseAt(source, local_get_id)`; consulting the
     // stale table would mis-key every gate after the first count change
     // (conservative copy-instead-of-move at best, an unsound move at a
-    // non-last-use read — over-release/use-after-free — at worst). Recompute
-    // ownership against the post-rewrite IR before classify so the gates key
-    // into a table whose `record_count`/last-use ids match the IR classify
-    // walks. This mirrors the recompute already done after classify in
-    // `computeArcUniquenessArtifacts` and after the whole rewrite at the
-    // pipeline level; the boundary between the builtin rewrite and classify
-    // had been missing it.
-    progressStage(options, "ARC: recomputing ownership after owned builtins", .{});
-    var post_builtin_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_builtin_ownership.deinit();
-
+    // non-last-use read — over-release/use-after-free — at worst). So
+    // `classifyFunction` computes the table itself, for the instructions
+    // that it walks.
     progressStage(options, "ARC: classifying ownership", .{});
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        const fn_ownership = post_builtin_ownership.get(function.id) orelse continue;
-        zap.arc_ownership.classifyAndNormalizeWithProgram(alloc, function, fn_ownership, type_store, program) catch return error.OutOfMemory;
+        zap.arc_ownership.classifyFunction(alloc, function, type_store, program) catch return error.OutOfMemory;
     }
 
-    // `classifyAndNormalizeWithProgram` can rewrite alias instructions
+    // `classifyFunction` can rewrite alias instructions
     // into move/copy forms and insert retain instructions, so the
     // InstructionId space seen by the named-call consume rewriter must
     // be recomputed against the classified IR before it uses last-use
@@ -11054,87 +11246,31 @@ fn computeArcUniquenessArtifacts(
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!ArcUniquenessArtifacts {
-    // Phase 2.5 + A1: compute the inputs the interprocedural fixpoint
-    // (`uniqueness_interprocedural.analyzeProgramFull`) and the per-
-    // function uniqueness dataflow both need:
-    //
-    //   1. `post_ownership` — per-function ARC ownership recomputed
-    //      against the post-rewrite IR (after
-    //      `rewriteOwnedConsumeBuiltinSites` / `classifyAndNormalize` /
-    //      `rewriteOwnedConsumeSites`). The recompute is necessary so
-    //      `last_use_sites` keys align with the InstructionIds the
-    //      uniqueness dataflow assigns; `classifyAndNormalize` strips
-    //      `local_get`/`retain` pairs which shifts the id space.
-    //
-    //   2. `signatures` — per-callee parameter uniqueness signatures
-    //      (Phase 2.1 PU/CU/AL lattice + per-component return witness).
-    //      Computed against the post-rewrite IR so the witness
-    //      propagation matches the shape the uniqueness dataflow walks.
-    //
-    // Both inputs are produced BEFORE the fixpoint so the fixpoint's
-    // per-iteration intraprocedural pass can synthesize `tuple_pending`
-    // entries for callee tuple-returns and recognise the
-    // `index_get + retain` destructure idiom as a uniqueness-preserving
-    // move at the parent tuple's last-use. Without these in scope, the
-    // fixpoint's intraprocedural pass would observe destructured tuple
-    // components as non-unique and incorrectly demote the receiver
-    // slot of every tail call fed by such a destructure — the cause of
-    // the 28-50% COW rate that fannkuch's `pp_flips = count_flips(pp)
-    // ; {pp, flips} = pp_flips; main_loop(p, pp, ...)` pattern exhibits.
-    //
-    // Architectural note: signatures and ownership are computed
-    // against the same post-classify IR shape the fixpoint sees, and
-    // neither depends on the fixpoint's output. The dependency chain
-    // is therefore:
-    //
-    //   post_ownership  →  signatures  →  interprocedural fixpoint  →
-    //   per-function uniqueness rewrite
-    //
-    // All three are then consumed by `analyzeUniquenessFull` for the
-    // per-function rewrite pass.
+    // The last uses must be those of the IR as it is now, after
+    // `rewriteOwnedConsumeBuiltinSites`, `classifyAndNormalize` and
+    // `rewriteOwnedConsumeSites`: they are looked up by instruction number,
+    // and these passes add and remove instructions.
     progressStage(options, "ARC: computing uniqueness ownership", .{});
     var post_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     errdefer post_ownership.deinit();
 
-    progressStage(options, "ARC: computing uniqueness signatures", .{});
-    var signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    errdefer signatures.deinit(alloc);
-
-    // A1 (interprocedural uniqueness): run the whole-program fixpoint
-    // to compute per-callee per-param unique-on-entry contracts. The
-    // per-function pass then consults the fixpoint when classifying
-    // `param_get`: a slot proven unique-on-entry across every
-    // reachable caller produces a unique dest, propagating into the
-    // function's owned-mutating call sites. This activates uniqueness
-    // on accumulator-recursion patterns (fannkuch-redux, k-nucleotide)
-    // where the receiver is passed through tail-recursive calls.
-    //
-    // Pass `signatures` and `post_ownership` so the fixpoint's
-    // per-iteration intraprocedural pass propagates per-component
-    // uniqueness through tuple destructure (Phase 2.5).
+    // What every function does with its arguments, when its result is unique,
+    // and which parameters are unique at every call.
     progressStage(options, "ARC: interprocedural uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &signatures,
-        &post_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     errdefer program_uniqueness.deinit(alloc);
 
     return .{
         .post_ownership = post_ownership,
-        .signatures = signatures,
         .program_uniqueness = program_uniqueness,
     };
 }
 
-/// Optional uniqueness rewrite. The ownership/signature/fixpoint artifacts are
+/// Optional uniqueness rewrite. The ownership and uniqueness artifacts are
 /// computed by `computeArcUniquenessArtifacts` even when this optimization is
 /// disabled so the verifier surface stays active in Debug.
 fn runOptionalUncheckedUniquenessRewrite(
@@ -11148,12 +11284,10 @@ fn runOptionalUncheckedUniquenessRewrite(
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = uniqueness_artifacts.post_ownership.get(function.id);
-        var uniqueness = zap.uniqueness.analyzeUniquenessFull(
+        var uniqueness = zap.uniqueness.analyzeUniquenessWithOwnership(
             alloc,
             function,
-            program,
             &uniqueness_artifacts.program_uniqueness,
-            &uniqueness_artifacts.signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11215,7 +11349,7 @@ fn runArcOwnershipVerifier(
     options: CompileOptions,
 ) CompileError!void {
     // arc-own-1--02: `verifyFull` re-invokes the per-function uniqueness
-    // analysis (`analyzeUniquenessFull`), which keys
+    // analysis (`analyzeUniquenessWithOwnership`), which keys
     // `ownership.isLastUseAt(local, id)` by positionally-reconstructed
     // InstructionIds. `uniqueness_artifacts.post_ownership` was computed
     // in `computeArcUniquenessArtifacts` BEFORE the optional
@@ -11225,13 +11359,13 @@ fn runArcOwnershipVerifier(
     // the current IR. Recompute ownership fresh against the post-rewrite
     // IR — matching the discipline the post-drop and post-materialize
     // verifiers already follow (`runArcDropInsertionVerifier`,
-    // `runArcVerifier`). `signatures`/`program_uniqueness` are keyed by
-    // (function, slot), not per-instruction id, so a count change does
-    // not invalidate them; only the id-keyed ownership table needs the
+    // `runArcVerifier`). `program_uniqueness` is keyed by function and
+    // parameter, not per-instruction id, so a count change does not
+    // invalidate it; only the id-keyed ownership table needs the
     // recompute. This is also the path the P1J1 audit explicitly left
     // un-asserted because the table was stale here; with the recompute
-    // it is now id-consistent and the consistency assertion inside
-    // `analyzeUniquenessFullEx` (added below) holds.
+    // it is now id-consistent and the consistency assertion in
+    // `uniqueness` holds.
     progressStage(options, "ARC: recomputing ownership for verification", .{});
     var verify_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -11250,7 +11384,6 @@ fn runArcOwnershipVerifier(
             function,
             program,
             &uniqueness_artifacts.program_uniqueness,
-            &uniqueness_artifacts.signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11360,29 +11493,16 @@ fn runArcVerifier(
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!void {
-    // Recompute Phase-2.5 inputs against the post-materialize IR so the
-    // fixpoint and verifier observe the same Phase 2.5 semantics the
-    // Phase 5b rewriter observed. Without this the verifier rejects
-    // unchecked sites the rewriter legitimately produced.
+    // The verifier analyzes the IR as it is now, so the last uses have to be
+    // those of the IR as it is now.
     progressStage(options, "ARC: verifying materialized ownership", .{});
     var post_materialize_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer post_materialize_ownership.deinit();
 
-    progressStage(options, "ARC: verifying materialized signatures", .{});
-    var post_materialize_signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_materialize_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_materialize_signatures.deinit(alloc);
-
     progressStage(options, "ARC: verifying interprocedural uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &post_materialize_signatures,
-        &post_materialize_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_materialize_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer program_uniqueness.deinit(alloc);
@@ -11395,7 +11515,6 @@ fn runArcVerifier(
             function,
             program,
             &program_uniqueness,
-            &post_materialize_signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11459,41 +11578,25 @@ fn runArcScopeExitDropInsertion(
     }
 }
 
-/// Correctness verifier for post-drop IR. It recomputes ownership,
-/// signatures, and uniqueness against the final drop-inserted shape so
-/// verifier diagnostics match the IR that will be lowered.
+/// Correctness verifier for post-drop IR. It recomputes ownership and
+/// uniqueness against the final drop-inserted shape so verifier diagnostics
+/// match the IR that will be lowered.
 fn runArcDropInsertionVerifier(
     alloc: std.mem.Allocator,
     program: *const ir.Program,
     type_store: *const zap.types.TypeStore,
     options: CompileOptions,
 ) CompileError!void {
-    // Recompute Phase-2.5 inputs (post_ownership + signatures) against
-    // the post-drop-insertion IR and pass them into the fixpoint and
-    // the verifier so the post-drop check observes the same Phase 2.5
-    // semantics the Phase 5b rewriter observed. Without this the
-    // verifier rejects unchecked sites that the rewriter legitimately
-    // produced — Phase 2.5 tuple-destructure propagation only fires
-    // when both signatures and ownership are threaded through.
+    // The verifier analyzes the IR as it is now, so the last uses have to be
+    // those of the IR as it is now.
     progressStage(options, "ARC: verifying drop ownership", .{});
     var post_drop_ownership = zap.arc_liveness.runProgramArcOwnership(alloc, program, type_store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer post_drop_ownership.deinit();
 
-    progressStage(options, "ARC: verifying drop signatures", .{});
-    var post_drop_signatures = zap.uniqueness_fixpoint.computeSignaturesWithOwnership(alloc, program, &post_drop_ownership) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer post_drop_signatures.deinit(alloc);
-
     progressStage(options, "ARC: verifying drop uniqueness", .{});
-    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgramFull(
-        alloc,
-        program,
-        &post_drop_signatures,
-        &post_drop_ownership,
-    ) catch |err| switch (err) {
+    var program_uniqueness = zap.uniqueness_interprocedural.analyzeProgram(alloc, program, &post_drop_ownership) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer program_uniqueness.deinit(alloc);
@@ -11506,7 +11609,6 @@ fn runArcDropInsertionVerifier(
             function,
             program,
             &program_uniqueness,
-            &post_drop_signatures,
             fn_ownership,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -11711,27 +11813,6 @@ fn dumpStream(stream: []const ir.Instruction, indent: usize) void {
             else => {},
         }
     }
-}
-
-/// Move every per-function entry from `source` into `target` so the
-/// per-struct ARC ownership tables coalesce into one program-wide
-/// table. `source` is consumed: its hash-map storage is freed once
-/// every entry has been transferred. The inner `ArcOwnership` values
-/// keep their original allocator-owned hash-map allocations; only the
-/// outer `by_function` map's storage is dropped.
-fn mergeArcOwnership(
-    alloc: std.mem.Allocator,
-    target: *zap.arc_liveness.ProgramArcOwnership,
-    source: zap.arc_liveness.ProgramArcOwnership,
-) CompileError!void {
-    var src = source;
-    var it = src.by_function.iterator();
-    while (it.next()) |entry| {
-        target.by_function.put(alloc, entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
-    }
-    target.consumes_marked += src.consumes_marked;
-    target.return_sources_recorded += src.return_sources_recorded;
-    src.by_function.deinit(src.allocator);
 }
 
 fn buildStructPrograms(
@@ -13821,7 +13902,7 @@ fn remapExpr(alloc: std.mem.Allocator, expr: *ast.Expr, remap: []const ast.Strin
             // LOCAL interner — translate them to the global interner
             // alongside `mr.name`. Without this remap the type-args
             // resolve to wildly wrong strings in the global interner
-            // (the round-1 `Option_Any` / `Option_i8` symptom: a local
+            // (the round-1 `Option(any)` / `Option(i8)` symptom: a local
             // ID for "i64" lands in the global slot for "i8" or "any").
             if (mr.type_args.len > 0) {
                 const mutable_args = try alloc.alloc(*const ast.TypeExpr, mr.type_args.len);
@@ -17582,6 +17663,7 @@ test "P4J2: analysis summary graph handles deep guard and if child streams" {
         alloc,
         &dependency_graph,
         program,
+        null,
         FrontendOptimizeMode.debug.passPolicy(),
     );
 

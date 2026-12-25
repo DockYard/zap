@@ -222,9 +222,9 @@ pub const ArcOwnership = struct {
     /// paths (e.g., a binding read in every arm of an `if_expr`/
     /// `case_block`), only the last-visited site is recorded here.
     /// Use `last_use_sites` instead when path-sensitive last-use
-    /// detection is needed (the uniqueness borrow→consume classifier in
-    /// `arc_ownership.shouldMoveIntoOwnedConsume`, the chain-consistency
-    /// audit in `arc_param_convention.siteConsumesSlot`, etc.).
+    /// detection is needed (the classifier of names in `arc_ownership`,
+    /// the chain-consistency audit in
+    /// `arc_param_convention.siteConsumesSlot`, etc.).
     last_use_map: std.AutoHashMapUnmanaged(ir.LocalId, InstructionId) = .empty,
 
     /// Path-sensitive last-use record. For every ARC-managed local L
@@ -234,10 +234,9 @@ pub const ArcOwnership = struct {
     /// branched control flow, where a binding read in arm A and arm B
     /// of an `if_expr` is at last-use along both paths.
     ///
-    /// Used by the uniqueness borrow→consume classifier
-    /// (`arc_ownership.shouldMoveIntoOwnedConsume`) to decide whether
-    /// a `local_get` is at a last-use of its source on its execution
-    /// path — the binding-read-in-every-arm pattern fails the flat
+    /// Used by the classifier of names (`arc_ownership`) to decide
+    /// whether a `local_get` is at a last-use of its source on its
+    /// execution path — the binding-read-in-every-arm pattern fails the flat
     /// `total_use_count == 1` check (count is 2: one per arm) but
     /// passes this path-sensitive predicate.
     ///
@@ -297,6 +296,15 @@ pub const ArcOwnership = struct {
     /// retains nor its release are needed.
     handed_over: std.AutoHashMapUnmanaged(InstructionId, void) = .empty,
 
+    /// The names without a reference of their own, each with the local that has
+    /// the value. That one is no such name itself.
+    owners_of_names: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
+
+    /// The names in `owners_of_names` whose value is given away before they are
+    /// read for the last time. Each needs a reference of its own
+    /// (`arc_ownership.classifyFunction`).
+    names_of_a_lost_value: ArcLocalSet = .empty,
+
     /// Total number of instruction records the analyzer flattened for
     /// this function — i.e. the count of every instruction (top-level
     /// and nested) in canonical flatten order. Every id-mirroring
@@ -315,6 +323,8 @@ pub const ArcOwnership = struct {
     pub fn deinit(self: *ArcOwnership, allocator: std.mem.Allocator) void {
         self.consume_share_sites.deinit(allocator);
         self.return_source_locals.deinit(allocator);
+        self.owners_of_names.deinit(allocator);
+        self.names_of_a_lost_value.deinit(allocator);
         self.arc_managed_locals.deinit(allocator);
         self.last_use_map.deinit(allocator);
         self.last_use_sites.deinit(allocator);
@@ -345,7 +355,7 @@ pub const ArcOwnership = struct {
     /// `last_use_sites` lookups. `local` occupies the high 32 bits;
     /// `id` the low 32. Mirrors the packing helpers in
     /// `arc_param_convention` (`liftKey`).
-    fn lastUseKey(local: ir.LocalId, id: InstructionId) u64 {
+    pub fn lastUseKey(local: ir.LocalId, id: InstructionId) u64 {
         return (@as(u64, @intCast(local)) << 32) | @as(u64, @intCast(id));
     }
 
@@ -598,12 +608,21 @@ pub fn computeArcOwnershipWithProgram(
     try analyzer.classifyLastUses(&ownership);
     try analyzer.recordReturnSources(&ownership);
     try analyzer.computeOwnedAtRet(&ownership);
+    try analyzer.recordNamesOfLostValues(&ownership);
 
     if (std.debug.runtime_safety) {
         try analyzer.checkSoundness(&ownership);
     }
 
+    ownership.owners_of_names = analyzer.values_of_borrows;
+    analyzer.values_of_borrows = .empty;
     return ownership;
+}
+
+/// Whether instruction `k` of `stream` retains one of `locals`.
+pub fn isRetainedAt(stream: []const ir.Instruction, k: usize, locals: []const ir.LocalId) bool {
+    if (k >= stream.len or stream[k] != .retain) return false;
+    return std.mem.indexOfScalar(ir.LocalId, locals, stream[k].retain.value) != null;
 }
 
 // ============================================================
@@ -645,9 +664,22 @@ const Analyzer = struct {
     /// position used in a `LocalSet`).
     local_to_arc_index: std.AutoHashMapUnmanaged(ir.LocalId, u32),
 
-    /// Which of the ARC-managed locals is read after each instruction
-    /// (`computeLiveness`).
+    /// `ArcOwnership.owners_of_names`.
+    values_of_borrows: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
+
+    /// The index of each ARC-managed local, but for a name in
+    /// `values_of_borrows`: that has the index of its value.
+    value_indexes: std.AutoHashMapUnmanaged(ir.LocalId, u32) = .empty,
+
+    /// Which values are read after each instruction (`computeLiveness`). A
+    /// value is read as long as any of its names is.
     liveness: ?LocalLiveness = null,
+
+    /// What is read behind the place where `giveAway` ends a reference.
+    read_later: ?*const LocalSet = null,
+
+    /// The locals that gave a value away which is read later.
+    given_away_too_early: ?LocalSet = null,
 
     wholes: Wholes = .{},
 
@@ -718,6 +750,9 @@ const Analyzer = struct {
         self.param_alias_group.deinit(self.allocator);
         self.owned_param_slot_by_local.deinit(self.allocator);
         if (self.liveness) |*liveness| liveness.deinit();
+        self.values_of_borrows.deinit(self.allocator);
+        self.value_indexes.deinit(self.allocator);
+        if (self.given_away_too_early) |*given_away| given_away.deinit(self.allocator);
         self.wholes.deinit(self.allocator);
     }
 
@@ -929,7 +964,7 @@ const Analyzer = struct {
                         }
                     }
                     // Collect this dest into the slot's alias group when
-                    // the convention is `.owned` and the IR builder
+                    // the function owns the slot and the IR builder
                     // classified the dest local `.owned`. The dest-local
                     // classification is the authoritative signal — a
                     // boxed protocol-existential param of a type-only
@@ -941,7 +976,7 @@ const Analyzer = struct {
                     // drop insertion emits a second release on a
                     // consumed box (use-after-free).
                     if (pg.index < param_conventions.len and
-                        param_conventions[pg.index] == .owned and
+                        param_conventions[pg.index].calleeOwns() and
                         pg.dest < record_local_ownership.len and
                         record_local_ownership[pg.dest] == .owned)
                     {
@@ -1088,12 +1123,55 @@ const Analyzer = struct {
     // ----------------------------------------------------------
 
     fn computeLiveness(self: *Analyzer) !void {
+        self.values_of_borrows = try self.collectBorrows(false);
+        self.value_indexes = try self.local_to_arc_index.clone(self.allocator);
+        var borrows = self.values_of_borrows.iterator();
+        while (borrows.next()) |borrow| {
+            const index = self.local_to_arc_index.get(borrow.value_ptr.*) orelse continue;
+            try self.value_indexes.put(self.allocator, borrow.key_ptr.*, index);
+        }
         self.liveness = try LocalLiveness.compute(
             self.allocator,
             self.function,
-            &self.local_to_arc_index,
+            &self.value_indexes,
             &self.pointer_to_id,
         );
+    }
+
+    /// Every name that only looks at a value, with the local that the value is
+    /// in. With `shares`, what a call gets as a share is such a name, too: where
+    /// a second owner has a copy of its own, a share refers to the value itself.
+    fn collectBorrows(
+        self: *const Analyzer,
+        shares: bool,
+    ) error{OutOfMemory}!std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) {
+        var borrows: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty;
+        errdefer borrows.deinit(self.allocator);
+        for (self.records.items) |rec| {
+            const alias = ir.aliasEdge(rec.instr.*) orelse continue;
+            if (!self.local_to_arc_index.contains(alias.dest)) continue;
+            if (self.isOwner(alias.dest) and !(shares and rec.instr.* == .share_value)) continue;
+            try borrows.put(self.allocator, alias.dest, alias.source);
+        }
+        var names = borrows.iterator();
+        while (names.next()) |name| {
+            while (borrows.get(name.value_ptr.*)) |source| name.value_ptr.* = source;
+        }
+        return borrows;
+    }
+
+    /// A value that is given away while something reads it later under another
+    /// name is lost for that name. Which of several names that is does not
+    /// matter: all of them get a reference.
+    fn recordNamesOfLostValues(self: *Analyzer, ownership: *ArcOwnership) error{OutOfMemory}!void {
+        const given_away = &self.given_away_too_early.?;
+        if (given_away.isEmpty()) return;
+        var borrows = self.values_of_borrows.iterator();
+        while (borrows.next()) |borrow| {
+            const index = self.local_to_arc_index.get(borrow.value_ptr.*) orelse continue;
+            if (!given_away.contains(index)) continue;
+            try ownership.names_of_a_lost_value.put(self.allocator, borrow.key_ptr.*, {});
+        }
     }
 
     /// Find the InstructionId for `stream[k]`. O(1) via the
@@ -1314,42 +1392,29 @@ const Analyzer = struct {
     }
 
     fn findWholes(self: *Analyzer) error{OutOfMemory}!void {
-        // A borrow is one more name for what its source names. So is what a call
-        // gets as a share: where a second owner has a copy of its own, a share
-        // refers to the value itself.
-        var borrowed_from: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty;
-        defer borrowed_from.deinit(self.allocator);
-        for (self.records.items) |rec| {
-            const alias = ir.aliasEdge(rec.instr.*) orelse continue;
-            if (!self.local_to_arc_index.contains(alias.dest)) continue;
-            if (self.isOwner(alias.dest) and rec.instr.* != .share_value) continue;
-            try borrowed_from.put(self.allocator, alias.dest, alias.source);
-        }
+        var borrows = try self.collectBorrows(true);
+        defer borrows.deinit(self.allocator);
         // A closure refers to what it captured as long as it lives.
         var captured: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
         defer captured.deinit(self.allocator);
         for (self.records.items) |rec| {
             if (rec.instr.* != .make_closure) continue;
             for (rec.instr.make_closure.captures) |capture| {
-                var owner = capture;
-                while (borrowed_from.get(owner)) |source| owner = source;
-                try captured.put(self.allocator, owner, {});
+                try captured.put(self.allocator, borrows.get(capture) orelse capture, {});
             }
         }
         const wholes = &self.wholes;
         for (self.records.items) |rec| {
-            var owner = wholeOf(rec.instr.*) orelse continue;
-            while (borrowed_from.get(owner)) |source| owner = source;
+            const part_of = wholeOf(rec.instr.*) orelse continue;
+            const owner = borrows.get(part_of) orelse part_of;
             if (!self.isOwner(owner) or captured.contains(owner) or wholes.names.contains(owner)) continue;
             try wholes.names.put(self.allocator, owner, @intCast(wholes.owners.items.len));
             try wholes.owners.append(self.allocator, owner);
         }
         if (wholes.owners.items.len == 0) return;
-        var borrows = borrowed_from.keyIterator();
-        while (borrows.next()) |name| {
-            var owner = name.*;
-            while (borrowed_from.get(owner)) |source| owner = source;
-            if (wholes.names.get(owner)) |index| try wholes.names.put(self.allocator, name.*, index);
+        var names = borrows.iterator();
+        while (names.next()) |name| {
+            if (wholes.names.get(name.value_ptr.*)) |index| try wholes.names.put(self.allocator, name.key_ptr.*, index);
         }
         wholes.liveness = try LocalLiveness.compute(self.allocator, self.function, &wholes.names, &self.pointer_to_id);
     }
@@ -1394,12 +1459,6 @@ const Analyzer = struct {
             } else done.set(self.local_to_arc_index.get(owner).?);
         }
         if (!done.isEmpty()) try self.recordLocals(&ownership.wholes_done_after, id, &done);
-    }
-
-    /// Whether instruction `k` of `stream` retains one of `locals`.
-    fn isRetainedAt(stream: []const ir.Instruction, k: usize, locals: []const ir.LocalId) bool {
-        if (k >= stream.len or stream[k] != .retain) return false;
-        return std.mem.indexOfScalar(ir.LocalId, locals, stream[k].retain.value) != null;
     }
 
     fn takesPartOf(self: *const Analyzer, instruction: ir.Instruction, whole: u32) bool {
@@ -1481,6 +1540,7 @@ const Analyzer = struct {
             const whole = self.wholes.names.get(scrutinee) orelse continue;
             const id = self.idForStreamInstruction(case.body_instrs, 0);
             if (!self.isDone(whole, id, owners)) continue;
+            self.read_later = &self.liveness.?.live_after[id];
             self.clearOwnsForLocalAndAliases(self.wholes.owners.items[whole], &owners.locals, &owners.consumed_slots);
             try ownership.handed_over.put(self.allocator, id, {});
         }
@@ -1489,6 +1549,7 @@ const Analyzer = struct {
     fn computeOwnedAtRet(self: *Analyzer, ownership: *ArcOwnership) !void {
         if (self.arc_locals.items.len == 0) return;
         try self.findWholes();
+        self.given_away_too_early = try .init(self.allocator, @intCast(self.arc_locals.items.len));
         var owners = Owners{
             .locals = try .init(self.allocator, @intCast(self.arc_locals.items.len)),
             .consumed_slots = undefined,
@@ -1514,10 +1575,12 @@ const Analyzer = struct {
         for (stream, 0..) |*instr, k| {
             const id = self.idForStreamInstruction(stream, k);
             if (instr.* == .case_break) {
+                self.read_later = &self.liveness.?.live_after[id];
                 if (enclosing_case) |join| try self.endWay(join, .{ .case_break = id }, instr.case_break.value, owners);
                 return false;
             }
             if (!try self.forwardOwnsArms(instr, id, owners, enclosing_case, ownership)) return false;
+            self.read_later = self.liveness.?.liveOnceRead(id);
             self.applyOwnsEffect(instr.*, &owners.locals, &owners.consumed_slots);
             if (isReturnEquivalentTerminator(instr.*) and !owners.locals.isEmpty()) {
                 try self.recordLocals(&ownership.owned_at_ret, id, &owners.locals);
@@ -1566,6 +1629,7 @@ const Analyzer = struct {
                 // The call consumes its `.owned` argument slots before either
                 // arm runs: the `__try` variant owns them whether or not a
                 // clause matches (its no-match exit releases them).
+                self.read_later = self.liveness.?.liveOnceRead(id);
                 self.applyCallConsumeEffect(null, x.name, x.args, &owners.locals, &owners.consumed_slots);
                 try self.forwardOwnsArm(&join, id, 0, x.handler_instrs, x.handler_result, owners, enclosing_case, ownership);
                 try self.forwardOwnsArm(&join, id, 1, x.success_instrs, x.success_result, owners, enclosing_case, ownership);
@@ -1656,6 +1720,7 @@ const Analyzer = struct {
         var arm_owners = try owners.clone(self.allocator);
         defer arm_owners.deinit(self.allocator);
         if (!try self.forwardOwnsStream(stream, &arm_owners, enclosing_case, ownership)) return;
+        self.read_later = &self.liveness.?.live_after[branch_id];
         try self.endWay(join, .{ .stream = ArcOwnership.armEndKey(branch_id, child_index) }, result, &arm_owners);
     }
 
@@ -1674,6 +1739,7 @@ const Analyzer = struct {
         var arm_owners = try owners.clone(self.allocator);
         defer arm_owners.deinit(self.allocator);
         if (!try self.forwardOwnsStream(stream, &arm_owners, enclosing_case, ownership)) return;
+        self.read_later = &self.liveness.?.live_after[branch_id];
         if (result) |local| self.clearOwnsForLocalAndAliases(local, &arm_owners.locals, null);
         try self.recordOwnedAtEnd(ownership, .{ .stream = ArcOwnership.armEndKey(branch_id, child_index) }, &arm_owners.locals);
     }
@@ -2089,7 +2155,7 @@ const Analyzer = struct {
                 if (slot < consumed.bit_count) consumed.set(slot);
             }
         }
-        if (self.local_to_arc_index.get(local)) |idx| owns.unset(idx);
+        self.giveAway(local, owns);
         if (self.param_alias_group.get(local)) |aliases| {
             for (aliases) |alias| {
                 if (consumed_owned_param_slots) |consumed| {
@@ -2097,9 +2163,17 @@ const Analyzer = struct {
                         if (slot < consumed.bit_count) consumed.set(slot);
                     }
                 }
-                if (self.local_to_arc_index.get(alias)) |idx| owns.unset(idx);
+                self.giveAway(alias, owns);
             }
         }
+    }
+
+    /// Ends the reference of `local`, if it has one.
+    fn giveAway(self: *Analyzer, local: ir.LocalId, owns: *LocalSet) void {
+        const index = self.local_to_arc_index.get(local) orelse return;
+        if (!owns.contains(index)) return;
+        owns.unset(index);
+        if (self.read_later.?.contains(index)) self.given_away_too_early.?.set(index);
     }
 
     /// Set the call's dest local owns bit when the dest's
@@ -2959,6 +3033,27 @@ fn stripOwnedUncheckedSuffix(method_full: []const u8) []const u8 {
     return method_full;
 }
 
+/// A function of the runtime's `List` or `Map`.
+pub const CollectionMethod = struct {
+    collection: enum { list, map },
+    /// Without the suffix of the `_owned_unchecked` functions.
+    name: []const u8,
+};
+
+/// Splits the name of a function of the runtime's `List` or `Map`, whether it
+/// names the element types or not: `List.get`, `List:i64.get`,
+/// `MapNested:str:list.put`. Null for every other name.
+pub fn collectionMethod(name: []const u8) ?CollectionMethod {
+    const dot_index = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    const prefix = name[0..dot_index];
+    const method = stripOwnedUncheckedSuffix(name[dot_index + 1 ..]);
+    if (isListBuiltinPrefix(prefix)) return .{ .collection = .list, .name = method };
+    const is_map = std.mem.eql(u8, prefix, "Map") or
+        std.mem.startsWith(u8, prefix, "Map:") or
+        std.mem.startsWith(u8, prefix, "MapNested:");
+    return if (is_map) .{ .collection = .map, .name = method } else null;
+}
+
 fn listElementConsumingBuiltinArg(name: []const u8, slot: usize) bool {
     const dot_index = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
     const method = stripOwnedUncheckedSuffix(name[dot_index + 1 ..]);
@@ -2970,6 +3065,9 @@ fn listElementConsumingBuiltinArgWithParts(prefix: []const u8, method: []const u
     if (!isListBuiltinPrefix(prefix)) return false;
     if (std.mem.eql(u8, method, "push")) return slot == 1;
     if (std.mem.eql(u8, method, "set")) return slot == 2;
+    // The first place of the new list takes the value over, and each other one
+    // gets a reference of its own.
+    if (std.mem.eql(u8, method, "new_filled")) return slot == 1;
     return false;
 }
 
@@ -3810,7 +3908,7 @@ pub const UseList = struct {
 /// of an aggregating opcode is a *use* but not an *arm result*, so it
 /// is intentionally NOT yielded here — `collectUses` appends it
 /// separately.
-fn forEachArmResult(
+pub fn forEachArmResult(
     instr: ir.Instruction,
     context: anytype,
     comptime visitFn: fn (ctx: @TypeOf(context), result_local: ir.LocalId) void,
@@ -3942,7 +4040,7 @@ pub fn collectOperands(
         .map_get => |x| {
             try buf.append(allocator, x.map);
             try buf.append(allocator, x.key);
-            try buf.append(allocator, x.default);
+            if (x.default) |default| try buf.append(allocator, default);
         },
         .binary_op => |x| {
             try buf.append(allocator, x.lhs);
@@ -4452,6 +4550,36 @@ test "arc_liveness: identity function returns its borrowed parameter (Phase E.5 
     // return source.
     try std.testing.expectEqual(@as(u32, 0), ownership.return_source_locals.count());
     try std.testing.expectEqual(@as(u32, 0), ownership.consume_share_sites.count());
+}
+
+test "arc_liveness: a closure returns a value that it captured with a new reference" {
+    // The environment of the closure keeps the reference that it has.
+    const source =
+        \\pub struct Test {
+        \\  opaque Handle = String
+        \\
+        \\  pub fn given(h :: Handle) -> Handle {
+        \\    give = fn(_times :: i64) -> Handle { h }
+        \\    give(1)
+        \\  }
+        \\}
+    ;
+    var suite = try TestSuite.init(std.testing.allocator, source);
+    defer suite.deinit();
+
+    const closure = for (suite.ir_program.functions) |*function| {
+        if (function.captures.len == 1) break function;
+    } else return error.MissingFunction;
+    var ownership = try computeArcOwnership(
+        std.testing.allocator,
+        closure,
+        suite.typeStore(),
+        defaultArcManagedTypeId,
+    );
+    defer ownership.deinit(std.testing.allocator);
+
+    try std.testing.expect(ownership.arc_managed_locals.count() > 0);
+    try std.testing.expectEqual(@as(u32, 0), ownership.return_source_locals.count());
 }
 
 test "arc_liveness: branching case last-uses param in both arms" {

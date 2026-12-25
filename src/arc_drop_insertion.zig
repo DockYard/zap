@@ -410,7 +410,11 @@ fn relocateDropsInTopLevelStream(
             drop_local,
         );
         if (last_use) |use_index| {
-            try relocations.append(allocator, .{ .drop = drop_instr, .after_index = use_index });
+            // What the last use took out of the value gets its own reference
+            // first, or a copy.
+            const defined = arc_liveness.collectDefs(stream[use_index]);
+            const is_retained = arc_liveness.isRetainedAt(stream[0..drop_run_start], use_index + 1, defined.slice());
+            try relocations.append(allocator, .{ .drop = drop_instr, .after_index = if (is_retained) use_index + 1 else use_index });
         } else {
             // No use found anywhere in the pre-drop region (an unused owned
             // local, or its only uses are in the terminator args). Leave the
@@ -992,197 +996,19 @@ pub fn rewriteProtocolBoxReleases(
 ) std.mem.Allocator.Error!void {
     if (function.protocol_box_locals.count() == 0) return;
 
-    // FCC Phase 2 clone-on-share: to decide whether a PERSISTENT box retain
-    // is a genuine new-owner SHARE (needs `.protocol_box_share` — a clone
-    // under no-REFCOUNT_V1) or a transient borrow (`.protocol_box_retain` —
-    // a plain refcount bump, balanced by its paired post-call release), the
-    // rewrite needs whole-function visibility: a genuine new owner is a box
-    // value that is bound to a NAMED local (it appears as a `local_set.value`,
-    // e.g. `also = add5` lowers to `copy_value %4 <- %0; retain %4; local_set
-    // %1 <- %4`), whereas a transient dispatch/call receiver is consumed
-    // in-place and never re-bound. Collect the set of box locals that flow
-    // into a `local_set` once, up front, then consult it per retain.
-    var binding_targets: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
-    defer binding_targets.deinit(allocator);
-    try collectBoundLocals(allocator, function, &binding_targets);
-
-    // The binding-target set alone under-approximates the genuine new
-    // owners. A box value is ALSO a genuine second owner when it is
-    // MOVE-consumed rather than re-bound: copied out of an owned aggregate
-    // (e.g. the `{:cont, value, next_state}` tuple returned by
-    // `Enumerable.next`) and then MOVED into a consuming callee (a `.move`
-    // call argument such as `Enum`'s internal `dispose_and_return`, or a
-    // receiver-consuming `unique self` dispatch), while the aggregate slot it
-    // was copied from is ALSO dropped at scope exit. The move-consumer frees
-    // the inner and the slot's scope-exit `.protocol_box_drop` frees it too,
-    // so under a clone-on-share manager the retain must CLONE
-    // (`.protocol_box_share`) — exactly as a non-boxed `.persistent` retain
-    // already does via `shareAnyPersistent`. Without this, such a retain was
-    // downgraded to a no-op `.protocol_box_retain`, the "second owner" aliased
-    // the source's inner, and both frees reclaimed the SAME cell (a
-    // double-free under `Memory.Tracking`; slab corruption under refcount ARC
-    // that surfaces as a later allocation crash when a second instantiation of
-    // the parametric adapter is boxed). A value that is only BORROWED (a
-    // `.share`/`.borrow` dispatch/call receiver, e.g. a boxed `Callable`
-    // closure that is called but not consumed) is NEITHER move-consumed NOR a
-    // binding target, so it correctly stays a transient `.protocol_box_retain`
-    // — cloning it there would leak.
-    //
-    // Whatever else takes a copy of the box over does the same: a tuple, a
-    // struct, a list, a union, another box, and the caller or the branch that a
-    // function or an arm hands it to.
-    var taken_over: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
-    defer taken_over.deinit(allocator);
-    try collectTakenOverLocals(allocator, function, &taken_over);
-
     for (function.body) |*block_const| {
         const block: *ir.Block = @constCast(block_const);
-        try rewriteProtocolBoxReleasesInStream(allocator, function, @constCast(block.instructions), &binding_targets, &taken_over);
+        try rewriteProtocolBoxReleasesInStream(allocator, function, @constCast(block.instructions));
     }
-}
-
-/// Collect every local that appears as the `value` operand of a `local_set`
-/// or was taken out of a tuple, a union or a value that may be nil, anywhere in
-/// the function body (walking nested control-flow streams). Used by
-/// `rewriteProtocolBoxReleases` to recognise a box value that becomes a named
-/// binding, or that what it was taken out of releases as well (a genuine new
-/// owner), versus a transient borrow consumed in place.
-fn collectBoundLocals(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    out: *std.AutoHashMapUnmanaged(ir.LocalId, void),
-) std.mem.Allocator.Error!void {
-    const Ctx = struct {
-        allocator: std.mem.Allocator,
-        out: *std.AutoHashMapUnmanaged(ir.LocalId, void),
-        err: ?std.mem.Allocator.Error = null,
-
-        fn visit(self: *@This(), instr: *const ir.Instruction) void {
-            switch (instr.*) {
-                .local_set => |local_set| self.add(local_set.value),
-                .index_get => |index_get| self.add(index_get.dest),
-                .variant_payload_get => |payload_get| self.add(payload_get.dest),
-                .optional_unwrap => |unwrap| self.add(unwrap.dest),
-                .union_switch => |union_switch| for (union_switch.cases) |case| {
-                    for (case.field_bindings) |binding| self.add(binding.local_index);
-                },
-                else => {},
-            }
-        }
-
-        fn add(self: *@This(), bound: ir.LocalId) void {
-            if (self.err != null) return;
-            self.out.put(self.allocator, bound, {}) catch |err| {
-                self.err = err;
-            };
-        }
-    };
-
-    var ctx = Ctx{ .allocator = allocator, .out = out };
-    try ir.forEachInstruction(allocator, function, &ctx, Ctx.visit);
-    if (ctx.err) |err| return err;
-}
-
-/// Collect every local that something takes over, anywhere in the function body
-/// (walking nested control-flow streams): the `source` of a `move_value`, a
-/// `.move` argument of any call/dispatch, a receiver-consuming protocol
-/// dispatch's receiver, what goes into a tuple, a struct, a list, a union or
-/// another box, and what leaves the function or an arm of a branch. Used by
-/// `rewriteProtocolBoxReleases` to recognise a `.persistent` box retain whose
-/// value is a genuine SECOND OWNER because whoever took it over frees its
-/// inner — the complement of `collectBoundLocals` (a value bound to a named
-/// local). A box value that is only BORROWED (a `.share`/`.borrow` receiver)
-/// is neither and stays a transient `.protocol_box_retain`.
-fn collectTakenOverLocals(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    out: *std.AutoHashMapUnmanaged(ir.LocalId, void),
-) std.mem.Allocator.Error!void {
-    const Ctx = struct {
-        allocator: std.mem.Allocator,
-        out: *std.AutoHashMapUnmanaged(ir.LocalId, void),
-        err: ?std.mem.Allocator.Error = null,
-
-        fn record(self: *@This(), local: ir.LocalId) void {
-            self.out.put(self.allocator, local, {}) catch |err| {
-                self.err = err;
-            };
-        }
-
-        fn recordMoveArgs(self: *@This(), args: []const ir.LocalId, modes: []const ir.ValueMode) void {
-            for (args, 0..) |arg, index| {
-                if (index < modes.len and modes[index] == .move) self.record(arg);
-            }
-        }
-
-        fn visit(self: *@This(), instr: *const ir.Instruction) void {
-            if (self.err != null) return;
-            switch (instr.*) {
-                .move_value => |mv| self.record(mv.source),
-                .call_direct => |c| self.recordMoveArgs(c.args, c.arg_modes),
-                .call_named => |c| self.recordMoveArgs(c.args, c.arg_modes),
-                .call_closure => |c| self.recordMoveArgs(c.args, c.arg_modes),
-                .call_dispatch => |c| self.recordMoveArgs(c.args, c.arg_modes),
-                .call_builtin => |c| self.recordMoveArgs(c.args, c.arg_modes),
-                .protocol_dispatch => |pd| {
-                    self.recordMoveArgs(pd.args, pd.arg_modes);
-                    if (pd.receiver_consuming) self.record(pd.receiver);
-                },
-                .tuple_init => |init| for (init.elements) |element| self.record(element),
-                .list_init => |init| for (init.elements) |element| self.record(element),
-                .list_cons => |cons| {
-                    self.record(cons.head);
-                    self.record(cons.tail);
-                },
-                .struct_init => |init| for (init.fields) |field| self.record(field.value),
-                .union_init => |init| self.record(init.value),
-                .box_as_protocol => |box| self.record(box.value),
-                .ret => |ret| if (ret.value) |value| self.record(value),
-                .cond_return => |ret| if (ret.value) |value| self.record(value),
-                .case_break => |leave| if (leave.value) |value| self.record(value),
-                .if_expr => |branch| {
-                    if (branch.then_result) |result| self.record(result);
-                    if (branch.else_result) |result| self.record(result);
-                },
-                .switch_literal => |branch| {
-                    for (branch.cases) |case| if (case.result) |result| self.record(result);
-                    if (branch.default_result) |result| self.record(result);
-                },
-                .case_block => |branch| {
-                    for (branch.arms) |arm| if (arm.result) |result| self.record(result);
-                    if (branch.default_result) |result| self.record(result);
-                },
-                .switch_return => |branch| {
-                    for (branch.cases) |case| if (case.return_value) |result| self.record(result);
-                    if (branch.default_result) |result| self.record(result);
-                },
-                .union_switch => |branch| if (branch.else_result) |result| self.record(result),
-                .try_call_named => |c| {
-                    self.recordMoveArgs(c.args, c.arg_modes);
-                    if (c.handler_result) |result| self.record(result);
-                    if (c.success_result) |result| self.record(result);
-                },
-                else => {},
-            }
-        }
-    };
-
-    var ctx = Ctx{ .allocator = allocator, .out = out };
-    try ir.forEachInstruction(allocator, function, &ctx, Ctx.visit);
-    if (ctx.err) |err| return err;
 }
 
 fn rewriteProtocolBoxReleasesInStream(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     stream: []ir.Instruction,
-    binding_targets: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-    taken_over: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
 ) std.mem.Allocator.Error!void {
     const Ctx = struct {
         function: *const ir.Function,
-        binding_targets: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-        taken_over: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
 
         fn visit(self: *@This(), instr: *const ir.Instruction) error{OutOfMemory}!ExplicitWalkControl {
             const instr_ptr: *ir.Instruction = @constCast(instr);
@@ -1205,23 +1031,15 @@ fn rewriteProtocolBoxReleasesInStream(
                 // `@compileError` on a 16-byte `ProtocolBox` value — they
                 // accept only single-item pointers).
                 //
-                // FCC Phase 2 distinguishes the two retain PURPOSES that the
-                // generic ARC pipeline records on the box local, because under
-                // a no-REFCOUNT_V1 manager they need different handling:
+                // The two retain PURPOSES that the generic ARC pipeline records
+                // on the box local need different handling where nothing is
+                // counted (no REFCOUNT_V1):
                 //   * `.normal` — a TRANSIENT borrow (call-argument share)
-                //     balanced by a matching post-call `.release`. Flip to
-                //     `.protocol_box_retain` (a real refcount bump under a
-                //     refcount manager; a no-op under no-REFCOUNT_V1, where the
-                //     paired release is also elided). NO clone.
-                //   * `.persistent` — a genuine SECOND OWNER with its own
-                //     scope-exit `.protocol_box_drop` (a binding alias `g = f`,
-                //     a box stashed into a struct field). Flip to
-                //     `.protocol_box_share`, which under no-REFCOUNT_V1 CLONES
-                //     the inner and rebinds the new owner so each owner frees
-                //     its own inner exactly once (no double-free under
-                //     `Memory.Tracking`). Cloning a transient borrow instead
-                //     would leak (its drop is the borrow site's, not a
-                //     scope-exit owner drop).
+                //     balanced by a matching post-call `.release`, which is
+                //     elided there together with the retain. NO clone.
+                //   * `.persistent` — a second owner with its own scope-exit
+                //     `.protocol_box_drop`. It gets a CLONE, so that each owner
+                //     frees its own inner exactly once.
                 // Already-rewritten box retains are left alone (idempotent
                 // re-run guard).
                 .retain => |ret| {
@@ -1229,32 +1047,8 @@ fn rewriteProtocolBoxReleasesInStream(
                     // re-run guard); a non-box retain is left alone too.
                     if (ret.kind != .protocol_box_retain and ret.kind != .protocol_box_share) {
                         if (self.function.protocol_box_locals.get(ret.value)) |protocol_name| {
-                            // A `.persistent` box retain becomes a genuine
-                            // new-owner SHARE (clone under no-REFCOUNT_V1) when
-                            // its value is a real second owner: either bound to
-                            // a named local (a `local_set.value`, e.g.
-                            // `also = add5`) OR taken over — moved into a
-                            // consuming callee / receiver-consuming dispatch
-                            // while the aggregate slot it was copied from is
-                            // also dropped (e.g. `next_state` copied out of the
-                            // `{:cont, ...}` tuple and moved into `Enum`'s
-                            // `dispose_and_return`), put into another value, or
-                            // handed out of an arm or the function while the
-                            // name it was copied from is dropped there. All of
-                            // them reach a genuine second
-                            // free, so under a clone-on-share manager the retain
-                            // must CLONE — mirroring the non-boxed `.persistent`
-                            // path (`shareAnyPersistent`). A `.persistent`
-                            // retain on a box that is neither (a transient
-                            // borrowed dispatch/call receiver consumed in place,
-                            // its scope-exit drop suppressed) stays a plain
-                            // `.protocol_box_retain`; cloning it would leak.
                             const box_kind: ir.RetainKind = switch (ret.kind) {
-                                .persistent => if (self.binding_targets.contains(ret.value) or
-                                    self.taken_over.contains(ret.value))
-                                    .protocol_box_share
-                                else
-                                    .protocol_box_retain,
+                                .persistent => .protocol_box_share,
                                 .normal => .protocol_box_retain,
                                 .protocol_box_retain, .protocol_box_share => unreachable,
                             };
@@ -1274,7 +1068,7 @@ fn rewriteProtocolBoxReleasesInStream(
 
     var walker = ExplicitInstructionWalker.init(allocator);
     defer walker.deinit();
-    var ctx = Ctx{ .function = function, .binding_targets = binding_targets, .taken_over = taken_over };
+    var ctx = Ctx{ .function = function };
     _ = try walker.walkStream(stream, &ctx, Ctx.visit);
 }
 
@@ -1433,12 +1227,10 @@ test "rewriteProtocolBoxReleases rewrites protocol-box retain and release kinds"
     defer arena_obj.deinit();
     const arena = arena_obj.allocator();
 
-    const stream = try arena.alloc(ir.Instruction, 5);
+    const stream = try arena.alloc(ir.Instruction, 3);
     stream[0] = .{ .retain = .{ .value = 0, .kind = .persistent } };
-    stream[1] = .{ .local_set = .{ .dest = 3, .value = 0 } };
-    stream[2] = .{ .retain = .{ .value = 1, .kind = .persistent } };
-    stream[3] = .{ .retain = .{ .value = 2, .kind = .normal } };
-    stream[4] = .{ .release = .{ .value = 0 } };
+    stream[1] = .{ .retain = .{ .value = 1, .kind = .normal } };
+    stream[2] = .{ .release = .{ .value = 0 } };
 
     const blocks = try arena.alloc(ir.Block, 1);
     blocks[0] = .{ .label = 0, .instructions = stream };
@@ -1453,106 +1245,19 @@ test "rewriteProtocolBoxReleases rewrites protocol-box retain and release kinds"
         .body = blocks,
         .is_closure = false,
         .captures = &.{},
-        .local_count = 4,
+        .local_count = 2,
     };
     try function.protocol_box_locals.put(arena, 0, "Callable");
     try function.protocol_box_locals.put(arena, 1, "Callable");
-    try function.protocol_box_locals.put(arena, 2, "Callable");
 
     try rewriteProtocolBoxReleases(arena, &function);
 
     try std.testing.expectEqual(ir.RetainKind.protocol_box_share, stream[0].retain.kind);
     try std.testing.expectEqualStrings("Callable", stream[0].retain.protocol_name orelse return error.TestUnexpectedResult);
-    try std.testing.expectEqual(ir.RetainKind.protocol_box_retain, stream[2].retain.kind);
-    try std.testing.expectEqualStrings("Callable", stream[2].retain.protocol_name orelse return error.TestUnexpectedResult);
-    try std.testing.expectEqual(ir.RetainKind.protocol_box_retain, stream[3].retain.kind);
-    try std.testing.expectEqualStrings("Callable", stream[3].retain.protocol_name orelse return error.TestUnexpectedResult);
-    try std.testing.expectEqual(ir.ReleaseKind.protocol_box_drop, stream[4].release.kind);
-    try std.testing.expectEqualStrings("Callable", stream[4].release.protocol_name orelse return error.TestUnexpectedResult);
-}
-
-test "rewriteProtocolBoxReleases: whatever takes the copy of a box over is a second owner" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    // Each of these keeps what is in the box after the first owner has dropped
-    // it, or hands it to somebody who does.
-    const keeps = try arena.dupe(ir.LocalId, &.{0});
-    const fields = try arena.dupe(ir.StructFieldInit, &.{.{ .name = "box", .value = 0 }});
-    for ([_]ir.Instruction{
-        .{ .tuple_init = .{ .dest = 1, .elements = keeps } },
-        .{ .list_init = .{ .dest = 1, .elements = keeps } },
-        .{ .list_cons = .{ .dest = 1, .head = 0, .tail = 2 } },
-        .{ .struct_init = .{ .dest = 1, .type_name = "Crate", .fields = fields } },
-        .{ .union_init = .{ .dest = 1, .union_type = "Cargo", .variant_name = "Load", .value = 0 } },
-        .{ .box_as_protocol = .{ .dest = 1, .value = 0, .protocol_name = "Other", .target_type_name = "Box", .value_zig_type = .{ .protocol_box = "Callable" } } },
-        .{ .ret = .{ .value = 0 } },
-        .{ .case_break = .{ .value = 0 } },
-    }) |keeper| {
-        const stream = try arena.dupe(ir.Instruction, &.{ .{ .retain = .{ .value = 0, .kind = .persistent } }, keeper });
-        const blocks = try arena.dupe(ir.Block, &.{.{ .label = 0, .instructions = stream }});
-        var function = ir.Function{
-            .id = 0,
-            .name = "box_owner",
-            .scope_id = 0,
-            .arity = 0,
-            .params = &.{},
-            .return_type = .void,
-            .body = blocks,
-            .is_closure = false,
-            .captures = &.{},
-            .local_count = 3,
-        };
-        try function.protocol_box_locals.put(arena, 0, "Callable");
-
-        try rewriteProtocolBoxReleases(arena, &function);
-
-        std.testing.expectEqual(ir.RetainKind.protocol_box_share, stream[0].retain.kind) catch |err| {
-            std.debug.print("in front of {t}\n", .{keeper});
-            return err;
-        };
-    }
-}
-
-test "rewriteProtocolBoxReleases propagates binding-target map insertion OOM" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const stream = try arena.alloc(ir.Instruction, 3);
-    stream[0] = .{ .retain = .{ .value = 0, .kind = .persistent } };
-    stream[1] = .{ .local_set = .{ .dest = 1, .value = 0 } };
-    stream[2] = .{ .release = .{ .value = 0 } };
-
-    const blocks = try arena.alloc(ir.Block, 1);
-    blocks[0] = .{ .label = 0, .instructions = stream };
-
-    var function = ir.Function{
-        .id = 0,
-        .name = "protocol_rewrite_oom",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .void,
-        .body = blocks,
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 2,
-    };
-    try function.protocol_box_locals.put(arena, 0, "Callable");
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        rewriteProtocolBoxReleases(failing_allocator.allocator(), &function),
-    );
-    try std.testing.expect(failing_allocator.has_induced_failure);
-
-    try std.testing.expectEqual(ir.RetainKind.persistent, stream[0].retain.kind);
-    try std.testing.expect(stream[0].retain.protocol_name == null);
-    try std.testing.expectEqual(ir.ReleaseKind.release, stream[2].release.kind);
-    try std.testing.expect(stream[2].release.protocol_name == null);
+    try std.testing.expectEqual(ir.RetainKind.protocol_box_retain, stream[1].retain.kind);
+    try std.testing.expectEqualStrings("Callable", stream[1].retain.protocol_name orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqual(ir.ReleaseKind.protocol_box_drop, stream[2].release.kind);
+    try std.testing.expectEqualStrings("Callable", stream[2].release.protocol_name orelse return error.TestUnexpectedResult);
 }
 
 test "rewriteProtocolBoxReleases walks deep nested child streams iteratively" {
@@ -2690,6 +2395,19 @@ test "arc_drop_insertion: a captured box is dropped after the last use of the cl
         }
     }
     try std.testing.expectEqual(last_call + 1, drop_index orelse return error.MissingDrop);
+}
+
+test "arc_drop_insertion: a value goes only when what was taken out of it last has its copy" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const field_get: ir.Instruction = .{ .field_get = .{ .dest = 1, .object = 0, .field = "items" } };
+    const copy: ir.Instruction = .{ .retain = .{ .value = 1, .kind = .persistent } };
+    const look: ir.Instruction = .{ .list_is_not_empty = .{ .dest = 2, .list = 1 } };
+    const release_items: ir.Instruction = .{ .release = .{ .value = 1 } };
+    const release_whole: ir.Instruction = .{ .release = .{ .value = 0 } };
+    const ret: ir.Instruction = .{ .ret = .{ .value = 2 } };
+    const relocated = try relocateDropsInTopLevelStream(arena_state.allocator(), &.{ field_get, copy, look, release_items, release_whole, ret });
+    try std.testing.expectEqualDeep(@as(?[]const ir.Instruction, &.{ field_get, copy, release_whole, look, release_items, ret }), relocated);
 }
 
 test "arc-drop-verify--02: protocol_box_drop IS still relocated to a top-level last use when no branch uses the box" {

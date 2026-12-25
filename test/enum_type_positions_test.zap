@@ -39,6 +39,31 @@ pub struct EnumTypePositionsTest {
       assert(EnumTypePositionsTest.found_name(EnumTypePositionsTest.find(9)) == "none")
     }
 
+    test("a result that may be nil, compared with a variant") {
+      green = EnumTypePositionsTest.find(2)
+      assert(green == EnumColor.Green)
+      assert(EnumColor.Green == green)
+      assert((green == EnumColor.Red) == false)
+      assert(green != EnumColor.Red)
+      assert(EnumColor.Red != green)
+      assert((green != EnumColor.Green) == false)
+    }
+
+    test("a result that may be nil, compared with a name and with nil") {
+      assert(EnumTypePositionsTest.same_as(EnumTypePositionsTest.find(1), EnumColor.Red))
+      assert(EnumTypePositionsTest.same_as(EnumTypePositionsTest.find(1), EnumColor.Green) == false)
+      assert(EnumTypePositionsTest.same_as(EnumTypePositionsTest.find(9), EnumColor.Red) == false)
+      assert(EnumTypePositionsTest.find(9) == nil)
+      assert(EnumTypePositionsTest.find(1) != nil)
+    }
+
+    test("a result that may be nil, compared with another one") {
+      assert(EnumTypePositionsTest.find(1) == EnumTypePositionsTest.find(1))
+      assert(EnumTypePositionsTest.find(1) != EnumTypePositionsTest.find(2))
+      assert(EnumTypePositionsTest.find(1) != EnumTypePositionsTest.find(9))
+      assert(EnumTypePositionsTest.find(9) == EnumTypePositionsTest.find(8))
+    }
+
     test("a payload of a union") {
       assert(EnumTypePositionsTest.paint_name(EnumPaint.Solid(EnumColor.Red)) == "red")
       assert(EnumTypePositionsTest.paint_name(EnumPaint.Clear) == "clear")
@@ -89,6 +114,10 @@ pub struct EnumTypePositionsTest {
       2 -> EnumColor.Green
       _ -> nil
     }
+  }
+
+  fn same_as(found :: EnumColor | nil, color :: EnumColor) -> Bool {
+    found == color
   }
 
   fn found_name(found :: EnumColor | nil) -> String {

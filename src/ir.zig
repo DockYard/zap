@@ -4,6 +4,7 @@ const ast = @import("ast.zig");
 const types_mod = @import("types.zig");
 const hir_mod = @import("hir.zig");
 const scope_mod = @import("scope.zig");
+const arc_liveness = @import("arc_liveness.zig");
 
 // ============================================================
 // Zig-shaped IR (spec §19)
@@ -230,7 +231,7 @@ pub const VTableReturnGlue = union(enum) {
 
     pub const BoxGlue = struct {
         /// Vtable-instance TypeDef name whose `vtable_addr()` seeds
-        /// the new box (`Enumerable_i64VTable_for_Range`). When it is
+        /// the new box (`Enumerable(i64)VTable_for_Range`). When it is
         /// the name of the instance being emitted, the adapter
         /// references the local constant directly.
         vtable_instance_name: []const u8,
@@ -276,8 +277,8 @@ pub const ProtocolVTableInstanceMethod = struct {
     /// of the slot's name at its arity (`ir.qualifiedFunctionSymbol`:
     /// `display_label/1` is `display__label__1`) — the monomorphized
     /// parametric-target case, whose specialization-mangled group name is
-    /// packed the same way (`List:next__i64` at arity 1 is
-    /// `List_colonnext____i64__1` inside `List`). Null selects the method's
+    /// packed the same way (`List:next(i64)` at arity 1 is
+    /// `List_colonnext(i64)__1` inside `List`). Null selects the method's
     /// own packed local symbol.
     impl_local_symbol: ?[]const u8 = null,
     /// Bridge plan from the impl method's concrete return value to the
@@ -285,6 +286,14 @@ pub const ProtocolVTableInstanceMethod = struct {
     /// pre-existing single-expression `return TargetMod.m(...)` adapter
     /// body.
     return_glue: VTableReturnGlue = .direct,
+
+    /// The local symbol that the impl method is published under in its module:
+    /// `impl_local_symbol`, or the packed symbol of the slot's name and arity.
+    /// The caller owns the result.
+    pub fn implLocalSymbol(self: ProtocolVTableInstanceMethod, allocator: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        if (self.impl_local_symbol) |symbol| return allocator.dupe(u8, symbol);
+        return qualifiedFunctionSymbol(allocator, .{ .function_name = self.slot.name, .arity = self.slot.arity });
+    }
 };
 
 /// Per-impl vtable instance constant. One IR `TypeDef` carries
@@ -332,12 +341,34 @@ pub const ProtocolVTableInstanceDef = struct {
     impl_module: ?[]const u8 = null,
     /// Method-pointer entries in protocol declaration order.
     methods: []const ProtocolVTableInstanceMethod,
+    /// Whether any box of the program can have this vtable. If not, nothing
+    /// calls the methods through it: every call of them is a direct one.
+    /// Assumed until `findBoxedVTables` has looked at the whole program.
+    boxed: bool = true,
 };
 
 pub const Program = struct {
     functions: []const Function,
     type_defs: []const TypeDef,
     entry: ?FunctionId,
+
+    /// The function that `method` of `instance` calls, or null if the program
+    /// has none.
+    pub fn functionOfVTableMethod(
+        self: *const Program,
+        allocator: std.mem.Allocator,
+        instance: ProtocolVTableInstanceDef,
+        method: ProtocolVTableInstanceMethod,
+    ) std.mem.Allocator.Error!?*const Function {
+        const module = instance.impl_module orelse return null;
+        const symbol = try method.implLocalSymbol(allocator);
+        defer allocator.free(symbol);
+        for (self.functions) |*function| {
+            const struct_name = function.struct_name orelse continue;
+            if (std.mem.eql(u8, struct_name, module) and std.mem.eql(u8, function.local_name, symbol)) return function;
+        }
+        return null;
+    }
 };
 
 const CloneError = std.mem.Allocator.Error || error{
@@ -502,102 +533,6 @@ fn isVoidLikeZigType(zig_type: ZigType) bool {
     };
 }
 
-/// Borrow-shape mangled name for a `ZigType` used as a parametric
-/// type argument. Mirrors `types_mod.typeIdMangledNameBorrowed`'s
-/// component-name encoding so per-instantiation synthetic source
-/// file names line up between protocol-vtable emission (this file)
-/// and the type-store mangler (used by `populateAppliedSpecializations`).
-///
-/// Returns null when the argument's shape is one we cannot
-/// participate in a name without a TypeStore handle (e.g. nested
-/// `.applied` forms whose mangling needs recursive type-store
-/// inspection). The caller falls back to the bare base name in
-/// that case.
-fn mangledNameForArgZigType(allocator: std.mem.Allocator, zig_type: ZigType) TypeWalkError!?[]const u8 {
-    var budget = TypeWalkBudget{};
-    return mangledNameForArgZigTypeBudgeted(allocator, zig_type, &budget);
-}
-
-fn mangledNameForArgZigTypeBudgeted(
-    allocator: std.mem.Allocator,
-    zig_type: ZigType,
-    budget: *TypeWalkBudget,
-) TypeWalkError!?[]const u8 {
-    try budget.enter();
-    defer budget.leave();
-
-    return switch (zig_type) {
-        .bool_type => "Bool",
-        .string => "String",
-        .atom => "Atom",
-        .nil => "Nil",
-        .void => "Void",
-        .never => "Never",
-        .term => "Term",
-        .i8 => "i8",
-        .i16 => "i16",
-        .i32 => "i32",
-        .i64 => "i64",
-        .i128 => "i128",
-        .u8 => "u8",
-        .u16 => "u16",
-        .u32 => "u32",
-        .u64 => "u64",
-        .u128 => "u128",
-        .f16 => "f16",
-        .f32 => "f32",
-        .f64 => "f64",
-        .f80 => "f80",
-        .f128 => "f128",
-        .usize => "usize",
-        .isize => "isize",
-        .int => |int_type| try std.fmt.allocPrint(allocator, "{c}{d}", .{
-            @as(u8, if (int_type.signedness == .signed) 'i' else 'u'),
-            int_type.bits,
-        }),
-        // A nominal leaf is the type's name as written, dots kept
-        // (`Socket.Error`, `Stream.Transform`) — the same leaf rule as
-        // `types.typeIdMangledName`, keeping the two manglers aligned. A
-        // composed name is a module name only through
-        // `ast.nativeModuleName`, so it never needs identifier-safe dots,
-        // and flattening them made `Option(Foo.Bar)` and `Option(Foo_Bar)`
-        // one name.
-        .struct_ref => |name| name,
-        .tagged_union => |name| name,
-        // `protocol_constraint(P)` mangles to the bare protocol name
-        // — matches `types.typeIdMangledNameBorrowed`'s mangling so
-        // `Option(Error)` -> `Option_Error` lines up across the IR
-        // pipeline (the per-instantiation `Option_Error` `union_def`
-        // is produced by `populateAppliedSpecializations` under that
-        // same key).
-        .protocol_box => |name| name,
-        // Runtime-native containers mangle to their bare base names,
-        // mirroring `types.typeIdMangledName`'s `.list`/`.map` arms so
-        // vtable-instance names composed here (`<Proto>VTable_for_List`)
-        // agree with the store-mangled `.protocol_box` names carried by
-        // construction and dispatch sites.
-        .list => "List",
-        .map => "Map",
-        // A tuple mangles to `Tuple[_<elem>…]`, matching
-        // `types.typeIdMangledNameBorrowed`'s `.tuple` arm so a
-        // `Callable({i64}, i64)` existential's `.protocol_box` name
-        // (`Callable_Tuple_i64_i64`) lines up between the type-store
-        // mangler (construction/dispatch sites) and the vtable emitter.
-        .tuple => |elements| blk: {
-            var buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer buf.deinit(allocator);
-            try buf.appendSlice(allocator, "Tuple");
-            for (elements) |elem| {
-                try buf.append(allocator, '_');
-                const elem_name = (try mangledNameForArgZigTypeBudgeted(allocator, elem, budget)) orelse return null;
-                try buf.appendSlice(allocator, elem_name);
-            }
-            break :blk try buf.toOwnedSlice(allocator);
-        },
-        else => null,
-    };
-}
-
 fn validateZigTypeStructuralBudget(value: ZigType, budget: *TypeWalkBudget) CloneError!void {
     try budget.enter();
     defer budget.leave();
@@ -697,6 +632,7 @@ fn cloneTypeDef(allocator: std.mem.Allocator, type_def: TypeDef) CloneError!Type
                     null,
                 .impl_module = try cloneOptionalBytes(allocator, vt_inst.impl_module),
                 .methods = try cloneProtocolVTableInstanceMethods(allocator, vt_inst.methods),
+                .boxed = vt_inst.boxed,
             } },
         },
     };
@@ -830,6 +766,60 @@ pub fn zigTypeEql(left: ZigType, right: ZigType) bool {
     };
 }
 
+/// Whether a value can have the type `target_type`, when `value_type` is what
+/// the build knows about the value's type: a part that it does not know is
+/// `.any`. The two ways to lower a union type (`.struct_ref`, `.tagged_union`)
+/// name the same type.
+fn zigTypeCanBe(value_type: ZigType, target_type: ZigType) bool {
+    return switch (value_type) {
+        .any => true,
+        .struct_ref, .tagged_union => |name| switch (target_type) {
+            .struct_ref, .tagged_union => |target_name| std.mem.eql(u8, name, target_name),
+            else => false,
+        },
+        .list => |element| target_type == .list and zigTypeCanBe(element.*, target_type.list.*),
+        .map => |map| target_type == .map and zigTypeCanBe(map.key.*, target_type.map.key.*) and
+            zigTypeCanBe(map.value.*, target_type.map.value.*),
+        .tuple => |elements| target_type == .tuple and elements.len == target_type.tuple.len and
+            for (elements, target_type.tuple) |element, target_element| {
+                if (!zigTypeCanBe(element, target_element)) break false;
+            } else true,
+        else => zigTypeEql(value_type, target_type),
+    };
+}
+
+/// The type of nil where a value of `zig_type` can stand, which may be nil. Null if
+/// the backend has no one type for these values: a function is in a box or in none,
+/// and one in no box has a type of its own if it captured something.
+fn typeOfNil(zig_type: ZigType) ?ZigType {
+    if (zig_type != .optional or zig_type.optional.* == .any or isFunctionOrNil(zig_type)) return null;
+    return zig_type;
+}
+
+/// Whether `zig_type` is a function, in a box or in none, that may be nil.
+pub fn isFunctionOrNil(zig_type: ZigType) bool {
+    return zig_type == .optional and (holdsFunctionInNoBox(zig_type) or countsFunctions(zig_type));
+}
+
+/// Whether the values of `zig_type` are functions in no box, or may be nil besides.
+pub fn holdsFunctionInNoBox(zig_type: ZigType) bool {
+    return zig_type == .function or (zig_type == .optional and zig_type.optional.* == .function);
+}
+
+/// The same for functions in boxes, which are counted.
+fn countsFunctions(zig_type: ZigType) bool {
+    return zigTypeIsBoxedCallable(if (zig_type == .optional) zig_type.optional.* else zig_type);
+}
+
+fn zigTypeIsBoxedCallable(zig_type: ZigType) bool {
+    return zig_type == .protocol_box and isFunctionBox(zig_type.protocol_box);
+}
+
+/// Whether the boxes with the vtables of `family_name` hold functions.
+pub fn isFunctionBox(family_name: []const u8) bool {
+    return std.mem.eql(u8, protocolOfVTableFamily(family_name), "Callable");
+}
+
 /// Optional-payload counterpart of `zigTypeEql` (`null` = unit variant).
 pub fn zigTypeOptionalEql(left: ?ZigType, right: ?ZigType) bool {
     if (left == null and right == null) return true;
@@ -873,7 +863,7 @@ pub const OwnershipClass = enum {
 /// Per-parameter calling convention recorded on every
 /// `Function.params` slot.
 ///
-/// Three variants cover every parameter shape, which is cleaner than
+/// Four variants cover every parameter shape, which is cleaner than
 /// pairing a binary `borrowed|owned` enum with a separate
 /// `is_arc_managed` predicate: the dense form lets a single look-up
 /// answer "what should drop insertion do at scope exit for this
@@ -890,14 +880,37 @@ pub const OwnershipClass = enum {
 ///   must NOT emit a destroy on the parameter local at scope exit.
 /// - `owned`: The callee takes ownership of the value. The caller
 ///   does NOT release after the call, and the callee is responsible
-///   for emitting a `destroy_value` on every CFG path. Reserved for
-///   explicitly-annotated consuming functions; today's stdlib
-///   surface uses no `owned` parameters, so this variant exists for
-///   forward compatibility with Phase H's consume-mode work.
+///   for emitting a `destroy_value` on every CFG path. A `unique`
+///   parameter is owned, and so is one that
+///   `arc_param_convention.inferConventions` promotes.
+/// - `adopted`: The caller lends the value, as for `borrowed`. The
+///   callee takes a reference of its own before its loop starts, and
+///   from there on it owns the parameter, as for `owned`. This is for
+///   a function that has to own the parameter although some of its
+///   callers go through a value: such a call can only lend. A function
+///   with an adopted parameter is always lowered as a loop
+///   (`Function.loopify`).
 pub const ParamConvention = enum {
     trivial,
     borrowed,
     owned,
+    adopted,
+
+    /// Whether the caller keeps the value and only lends it.
+    pub fn callerLends(convention: ParamConvention) bool {
+        return switch (convention) {
+            .borrowed, .adopted => true,
+            .trivial, .owned => false,
+        };
+    }
+
+    /// Whether the callee has to give the value back.
+    pub fn calleeOwns(convention: ParamConvention) bool {
+        return switch (convention) {
+            .owned, .adopted => true,
+            .trivial, .borrowed => false,
+        };
+    }
 };
 
 /// Calling convention for the function's result value.
@@ -943,7 +956,7 @@ pub const Function = struct {
     /// too. Anything that shows a function to a person (the `.zap-symbols`
     /// sidecar behind crash traces and `zap addr2line`) reads this, never a
     /// decoding of the packed symbol. A monomorphized specialization's group
-    /// is named for its specialization (`Enum:map__i64`), so that is its name
+    /// is named for its specialization (`Enum:map(i64)`), so that is its name
     /// here. Empty only for a function built outside the IR builder, which has
     /// no Zap source identity.
     source_name: []const u8 = "",
@@ -2130,7 +2143,7 @@ pub const BoxAsProtocol = struct {
     protocol_name: []const u8,
     /// Mangled target type name as it appears on the vtable
     /// instance constant's suffix (`MyError` for a concrete impl,
-    /// `Box_i64` for a parametric impl specialization). The
+    /// `Box(i64)` for a parametric impl specialization). The
     /// canonical source is the inner's `ZigType.struct_ref` payload
     /// (which `typeIdMangledName`-style mangling produces upstream)
     /// — the IR layer doesn't re-derive it because the same name
@@ -2297,7 +2310,7 @@ pub const ProtocolBoxUnbox = struct {
     protocol_name: []const u8,
     /// Mangled target concrete type name as it appears on the
     /// vtable instance constant's suffix (`MyError` for a concrete
-    /// impl, `Box_i64` for a parametric impl specialization). Same
+    /// impl, `Box(i64)` for a parametric impl specialization). Same
     /// shape `BoxAsProtocol.target_type_name` uses.
     target_type_name: []const u8,
     /// The concrete Zig type the unboxed value is typed as.
@@ -2507,7 +2520,9 @@ pub const MapGet = struct {
     dest: LocalId,
     map: LocalId,
     key: LocalId,
-    default: LocalId,
+    /// What it gives for a key that is not there. Without one the key has to be
+    /// there: the program ends with a match error if it is not.
+    default: ?LocalId,
     /// Type of map keys (used by ZIR to look up the right `Map(K, V)` cell).
     key_type: ZigType = .atom,
     /// Type of map values (used by ZIR to look up the right `Map(K, V)` cell).
@@ -3616,23 +3631,14 @@ pub const RetainKind = enum {
     /// no-REFCOUNT_V1 manager `retain` is a no-op and the borrow is
     /// balanced by the (also-elided) post-call release — no clone needed.
     protocol_box_retain,
-    /// FCC Phase 2 protocol-existential SHARE — a PERSISTENT box retain
-    /// that creates a genuine second owner with its own scope-exit
-    /// `.protocol_box_drop` (a binding alias `g = f`, a box stashed into a
-    /// struct field). Lowers to the per-protocol synthetic
-    /// `<Protocol>VTable.share(box)` helper and REBINDS the new-owner local
-    /// to its result. `share` is comptime-specialized on the active
-    /// manager's reclamation model: under REFCOUNT_V1 and
-    /// INDIVIDUAL_NO_REFCOUNT it returns an independent deep CLONE so
-    /// each owner owns its inner exactly once — required both for the
-    /// `Memory.Tracking` no-double-free contract AND for CONSUMING
-    /// protocol methods (`unique` receivers move the inner's interior
-    /// ownership through the impl, so a second owner aliasing the same
-    /// cell would observe a consumed interior); under BULK_OR_NEVER /
-    /// TRACED it returns the SAME box (pure elision — no individual
-    /// frees exist). Distinct from `.protocol_box_retain` because a
-    /// transient borrow must NOT clone (its drop is paired with the
-    /// borrow site, and a clone there would leak).
+    /// A PERSISTENT box retain: it makes a second owner with its own scope-exit
+    /// `.protocol_box_drop` (another name, a struct with the box in it). The
+    /// local is bound to what that owner holds (`ArcRuntime.shareAnyPersistent`):
+    /// the same box with one reference more, or a clone where nothing is
+    /// counted. A method with a `unique` receiver changes what is in its box,
+    /// but only after it has seen that the box has one owner, or has made a copy
+    /// (`ArcRuntime.boxCellToTakeOver`). Distinct from `.protocol_box_retain`,
+    /// because a transient borrow must NOT clone.
     protocol_box_share,
 };
 
@@ -3859,11 +3865,8 @@ fn isArcManagedInside(
         // devirtualized parametric protocol (`Enumerable(element)`) keeps
         // its `protocol_constraint` PARAM type but never materialises a
         // box, and classifying it ARC-managed trips the V11 verifier on
-        // `Enum.sum`'s share_value. A BOXED parametric existential
-        // (`Callable`) is instead classified owning at the box-dest LOCAL
-        // via its `.protocol_box` ZigType (see `isArcManagedBoxLocal` /
-        // the box-dest stamping in `maybeBoxAsProtocol`), not via this
-        // type-level predicate.
+        // `Enum.sum`'s share_value. Whether a local holds a box is told by
+        // its Zig type (`IrBuilder.isArcManagedLocal`).
         .protocol_constraint => |pc| pc.type_params.len == 0,
         // A recursive struct (a tree) keeps its children in counted cells.
         .struct_type => |struct_type| structTypeUsesRecursiveBoxing(type_store, type_id) or for (struct_type.fields) |field| {
@@ -3913,12 +3916,11 @@ fn isArcManagedPart(
     // Enumerable-devirtualization contract keys boxed-vs-devirtualized at
     // the construction-site LOCAL.
     //
-    // This must NOT be gated on the type arguments being concrete
-    // (`protocolConstraintIsConcreteParametric`): Zap monomorphizes a
-    // generic struct's BODY by use-site substitution rather than by cloning
-    // the struct DECLARATION, so a parametric adapter keeps its declared
-    // field type mentioning the formal `type_var` even for a fully concrete
-    // instantiation. Requiring concreteness here misclassified every such
+    // This must NOT be gated on the type arguments being concrete: Zap
+    // monomorphizes a generic struct's BODY by use-site substitution rather
+    // than by cloning the struct DECLARATION, so a parametric adapter keeps
+    // its declared field type mentioning the formal `type_var` even for a
+    // fully concrete instantiation. Requiring concreteness here misclassified every such
     // instantiation `.trivial`, its param never dropped, and the boxed field
     // LEAKED (invisible under ARC; a `leak summary:` under `Memory.Tracking`)
     // — while the structurally-identical concrete struct was clean.
@@ -3939,32 +3941,6 @@ fn isArcManagedPart(
 /// so its owning `ProtocolBox` must be deep-released by the enclosing
 /// aggregate's drop. Keyed precisely on the `Callable` protocol name so it
 /// never matches the devirtualized `Enumerable` param.
-/// True when the `:zig.` runtime container-builder primitive `name` STORES the
-/// argument at `slot` DIRECTLY into the freshly-built cell — i.e. the slot is a
-/// consuming ELEMENT position (not a borrow). The canonical case is
-/// `:zig.List.cons(value, list)`'s head (slot 0): cons writes `value` into the
-/// new cons cell verbatim, with no `ownElement` clone. The element-encoded
-/// forms (`List:<T>.cons`, `ListNested:<T>.cons`) share the primitive. Slot 1
-/// (the tail list) is excluded here — it is not an element position and a tail
-/// is never a boxed `Callable` value anyway.
-///
-/// Used by the `.builtin` call lowering to clone-on-share a boxed `Callable`
-/// element into an independent owner the cell consumes (the INSERT counterpart
-/// of `List.get`/`reverse`/`next` `ownElement` clone-on-extract). This is the
-/// runtime primitive's ABI, recognised exactly as the same `.builtin` arm
-/// already recognises `List.`/`Map.` method names for type-specialised
-/// encoding — NOT a Zap user-function name.
-fn builtinConsumesElementAtSlot(name: []const u8, slot: usize) bool {
-    if (slot != 0) return false;
-    const dot_index = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
-    const method = name[dot_index + 1 ..];
-    const prefix = name[0..dot_index];
-    if (!std.mem.eql(u8, method, "cons")) return false;
-    return std.mem.eql(u8, prefix, "List") or
-        std.mem.startsWith(u8, prefix, "List:") or
-        std.mem.startsWith(u8, prefix, "ListNested:");
-}
-
 pub fn protocolConstraintIsBoxedCallable(
     type_store: *const types_mod.TypeStore,
     type_id: types_mod.TypeId,
@@ -3987,10 +3963,9 @@ pub fn protocolConstraintIsBoxedCallable(
 /// keys boxed-vs-devirtualized at a construction-site LOCAL, never at a field),
 /// so its owning box must be deep-released by the enclosing struct's drop.
 ///
-/// This deliberately does NOT require concrete type arguments, unlike
-/// `protocolConstraintIsConcreteParametric`. Zap monomorphizes a generic
-/// struct's BODY by use-site substitution rather than by cloning the struct
-/// DECLARATION, so a parametric adapter
+/// This deliberately does NOT require concrete type arguments. Zap
+/// monomorphizes a generic struct's BODY by use-site substitution rather than
+/// by cloning the struct DECLARATION, so a parametric adapter
 /// (`struct Transform(element) { source :: Enumerable(element) }`) keeps its
 /// declared field type mentioning the formal `type_var` even for a fully
 /// concrete instantiation (`Transform(i64)`). The declared field type is what
@@ -4008,77 +3983,6 @@ pub fn protocolConstraintIsParametricBoxedField(
     const typ = type_store.getType(type_id);
     if (typ != .protocol_constraint) return false;
     return typ.protocol_constraint.type_params.len > 0;
-}
-
-/// True when `type_id` is a PARAMETRIC protocol constraint whose type
-/// arguments are all concrete (no free type variables) — the shape of a
-/// genuinely-boxed parametric existential after monomorphization
-/// (`Enumerable(i64)`, `Callable({i64}, i64)`). A constraint still
-/// carrying type variables belongs to a generic body (skipped by IR
-/// emission) or a devirtualized position and never materializes a box.
-pub fn protocolConstraintIsConcreteParametric(
-    type_store: *const types_mod.TypeStore,
-    type_id: types_mod.TypeId,
-) bool {
-    if (type_id >= type_store.types.items.len) return false;
-    const typ = type_store.getType(type_id);
-    if (typ != .protocol_constraint) return false;
-    if (typ.protocol_constraint.type_params.len == 0) return false;
-    for (typ.protocol_constraint.type_params) |arg_type_id| {
-        if (typeIdContainsTypeVar(type_store, arg_type_id, 0)) return false;
-    }
-    return true;
-}
-
-/// Depth-guarded structural scan for a free type variable anywhere in a
-/// type graph. The `depth > types.items.len` cutoff terminates on any
-/// self-referential graph without a visited set (same rationale as
-/// `isArcManagedTypeIdDepth`).
-fn typeIdContainsTypeVar(
-    type_store: *const types_mod.TypeStore,
-    type_id: types_mod.TypeId,
-    depth: usize,
-) bool {
-    if (type_id >= type_store.types.items.len) return false;
-    if (depth > type_store.types.items.len) return false;
-    return switch (type_store.getType(type_id)) {
-        .type_var => true,
-        .list => |list_type| typeIdContainsTypeVar(type_store, list_type.element, depth + 1),
-        .map => |map_type| typeIdContainsTypeVar(type_store, map_type.key, depth + 1) or
-            typeIdContainsTypeVar(type_store, map_type.value, depth + 1),
-        .tuple => |tuple_type| blk: {
-            for (tuple_type.elements) |element| {
-                if (typeIdContainsTypeVar(type_store, element, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        .function => |fn_type| blk: {
-            for (fn_type.params) |param| {
-                if (typeIdContainsTypeVar(type_store, param, depth + 1)) break :blk true;
-            }
-            break :blk typeIdContainsTypeVar(type_store, fn_type.return_type, depth + 1);
-        },
-        .applied => |applied_type| blk: {
-            if (typeIdContainsTypeVar(type_store, applied_type.base, depth + 1)) break :blk true;
-            for (applied_type.args) |arg| {
-                if (typeIdContainsTypeVar(type_store, arg, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        .protocol_constraint => |constraint| blk: {
-            for (constraint.type_params) |arg| {
-                if (typeIdContainsTypeVar(type_store, arg, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        .union_type => |union_type| blk: {
-            for (union_type.members) |member| {
-                if (typeIdContainsTypeVar(type_store, member, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        else => false,
-    };
 }
 
 fn structTypeUsesRecursiveBoxing(type_store: *const types_mod.TypeStore, type_id: types_mod.TypeId) bool {
@@ -4147,22 +4051,13 @@ fn typeReferencesTargetStruct(
     };
 }
 
+/// The type `payload_type_id | nil`, if the table has it. Every type is in it
+/// once, so the payload is this very one: `TypeStore.typeEquals` takes a protocol
+/// for equal to every type.
 fn findOptionalUnionTypeId(type_store: *const types_mod.TypeStore, payload_type_id: types_mod.TypeId) ?types_mod.TypeId {
     for (type_store.types.items, 0..) |candidate_type, candidate_index| {
         if (candidate_type != .union_type) continue;
-        const union_type = candidate_type.union_type;
-        if (union_type.members.len != 2) continue;
-
-        var saw_payload = false;
-        var saw_nil = false;
-        for (union_type.members) |member_type_id| {
-            if (member_type_id == types_mod.TypeStore.NIL) {
-                saw_nil = true;
-            } else if (type_store.typeEquals(member_type_id, payload_type_id)) {
-                saw_payload = true;
-            }
-        }
-        if (saw_payload and saw_nil) return @intCast(candidate_index);
+        if (type_store.optionalPayload(@intCast(candidate_index)) == payload_type_id) return @intCast(candidate_index);
     }
     return null;
 }
@@ -4522,6 +4417,8 @@ pub fn forEachChildStreamWithSlot(
 ///     `Function` whose `source_group_id` is the group).
 ///   * `call_dispatch.group_id` — runtime dispatch over a clause group;
 ///     the same group-id → `Function`(s) resolution applies.
+///   * a method slot of a vtable — a call through a box. Its adapter hands
+///     on what the caller only lent.
 ///   * `program.entry` — the program entry point, invoked by the
 ///     runtime with arguments from outside the analyzed program.
 ///
@@ -4572,22 +4469,75 @@ pub fn collectValueEscapingFunctions(
     // buried in a catch-all arm is not missed.
     for (program.functions) |*function| {
         for (function.body) |block| {
-            try collectEscapingInStream(allocator, program, block.instructions, &result);
+            try collectEscapingInStream(allocator, program, block.instructions, .values_and_dispatch, &result);
         }
     }
+    try markVTableMethodsEscaping(allocator, program, &result);
 
     return result;
 }
+
+/// Mark the functions behind the method slots of the vtables that a box can have.
+fn markVTableMethodsEscaping(
+    allocator: std.mem.Allocator,
+    program: *const Program,
+    result: *ValueEscapingFunctions,
+) error{OutOfMemory}!void {
+    // By the module and the local symbol that the adapter calls them by.
+    const Published = struct { module: []const u8, symbol: []const u8 };
+    const Context = struct {
+        pub fn hash(_: @This(), published: Published) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(published.module);
+            hasher.update(&.{0});
+            hasher.update(published.symbol);
+            return hasher.final();
+        }
+
+        pub fn eql(_: @This(), left: Published, right: Published) bool {
+            return std.mem.eql(u8, left.module, right.module) and std.mem.eql(u8, left.symbol, right.symbol);
+        }
+    };
+    var methods: std.HashMapUnmanaged(Published, void, Context, std.hash_map.default_max_load_percentage) = .empty;
+    defer {
+        var published = methods.keyIterator();
+        while (published.next()) |method| allocator.free(method.symbol);
+        methods.deinit(allocator);
+    }
+    for (program.type_defs) |type_def| {
+        if (type_def.kind != .protocol_vtable_instance_def) continue;
+        const instance = type_def.kind.protocol_vtable_instance_def;
+        if (!instance.boxed) continue;
+        const module = instance.impl_module orelse continue;
+        for (instance.methods) |method| {
+            const symbol = try method.implLocalSymbol(allocator);
+            errdefer allocator.free(symbol);
+            const entry = try methods.getOrPut(allocator, .{ .module = module, .symbol = symbol });
+            if (entry.found_existing) allocator.free(symbol);
+        }
+    }
+    if (methods.count() == 0) return;
+    for (program.functions) |function| {
+        const module = function.struct_name orelse continue;
+        if (!methods.contains(.{ .module = module, .symbol = function.local_name })) continue;
+        try markGroupEscaping(allocator, program, function.source_group_id orelse function.id, result);
+    }
+}
+
+/// The ways around a direct call that `collectEscapingInStream` looks for.
+const EscapeChannels = enum { values, values_and_dispatch };
 
 fn collectEscapingInStream(
     allocator: std.mem.Allocator,
     program: *const Program,
     stream: []const Instruction,
+    channels: EscapeChannels,
     result: *ValueEscapingFunctions,
 ) error{OutOfMemory}!void {
     const Ctx = struct {
         allocator: std.mem.Allocator,
         program: *const Program,
+        channels: EscapeChannels,
         result: *ValueEscapingFunctions,
         err: ?error{OutOfMemory} = null,
 
@@ -4599,7 +4549,7 @@ fn collectEscapingInStream(
                         self_ctx.err = err;
                     };
                 },
-                .call_dispatch => |cd| {
+                .call_dispatch => |cd| if (self_ctx.channels == .values_and_dispatch) {
                     markGroupEscaping(self_ctx.allocator, self_ctx.program, cd.group_id, self_ctx.result) catch |err| {
                         self_ctx.err = err;
                     };
@@ -4608,7 +4558,7 @@ fn collectEscapingInStream(
             }
         }
     };
-    var ctx = Ctx{ .allocator = allocator, .program = program, .result = result };
+    var ctx = Ctx{ .allocator = allocator, .program = program, .channels = channels, .result = result };
     try forEachInstructionInStream(allocator, stream, &ctx, Ctx.visit);
     if (ctx.err) |err| return err;
 }
@@ -4632,6 +4582,148 @@ fn markGroupEscaping(
             }
         }
     }
+}
+
+/// Finds out for each vtable whether a box of `program` can have it
+/// (`ProtocolVTableInstanceDef.boxed`). Every implementation has a vtable, also
+/// if none of its values is ever boxed.
+///
+/// Two things make a box: `box_as_protocol`, and a method that is called
+/// through one and returns a protocol value (`VTableReturnGlue.box`).
+pub fn findBoxedVTables(allocator: std.mem.Allocator, program: *Program) std.mem.Allocator.Error!void {
+    const Search = struct {
+        allocator: std.mem.Allocator,
+        program: *const Program,
+        boxed: std.StringHashMapUnmanaged(void) = .empty,
+        failed: ?std.mem.Allocator.Error = null,
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            if (instruction.* != .box_as_protocol) return;
+            const box = instruction.box_as_protocol;
+            const name = findProtocolImplVTable(self.program, box.protocol_name, box.target_type_name) orelse return;
+            self.add(name) catch |err| {
+                self.failed = err;
+            };
+        }
+
+        fn addBoxesOf(self: *@This(), glue: VTableReturnGlue) std.mem.Allocator.Error!void {
+            switch (glue) {
+                .direct => {},
+                .box => |box| try self.add(box.vtable_instance_name),
+                .tuple => |elements| for (elements) |element| try self.addBoxesOf(element),
+            }
+        }
+
+        fn add(self: *@This(), name: []const u8) std.mem.Allocator.Error!void {
+            try self.boxed.put(self.allocator, name, {});
+        }
+    };
+    var search: Search = .{ .allocator = allocator, .program = program };
+    defer search.boxed.deinit(allocator);
+    for (program.functions) |*function| try forEachInstruction(allocator, function, &search, Search.visit);
+    if (search.failed) |err| return err;
+
+    const type_defs: []TypeDef = @constCast(program.type_defs);
+    var known: usize = 0;
+    while (known != search.boxed.count()) {
+        known = search.boxed.count();
+        for (type_defs) |type_def| {
+            if (type_def.kind != .protocol_vtable_instance_def or !search.boxed.contains(type_def.name)) continue;
+            for (type_def.kind.protocol_vtable_instance_def.methods) |method| try search.addBoxesOf(method.return_glue);
+        }
+    }
+    for (type_defs) |*type_def| {
+        if (type_def.kind == .protocol_vtable_instance_def) type_def.kind.protocol_vtable_instance_def.boxed = search.boxed.contains(type_def.name);
+    }
+}
+
+/// Makes the captured values of a local function its first parameters, if the
+/// function is only ever called directly.
+///
+/// A direct call passes them in front of its arguments. As parameters they
+/// have a convention like any other, and argument and parameter are in the
+/// same place for everything that compares the two. A function that a
+/// `make_closure` anywhere in `program` takes as a value keeps its captures:
+/// they are in the environment of the closure.
+pub fn passCapturesAsParameters(allocator: std.mem.Allocator, program: *Program) std.mem.Allocator.Error!void {
+    var values: ValueEscapingFunctions = .{};
+    defer values.deinit(allocator);
+    for (program.functions) |*function| {
+        for (function.body) |block| try collectEscapingInStream(allocator, program, block.instructions, .values, &values);
+    }
+    const functions: []Function = @constCast(program.functions);
+    for (functions) |*function| {
+        if (function.captures.len != 0 and !values.contains(function.id)) try passFunctionCapturesAsParameters(allocator, function);
+    }
+}
+
+fn passFunctionCapturesAsParameters(allocator: std.mem.Allocator, function: *Function) std.mem.Allocator.Error!void {
+    const Rewrite = struct {
+        allocator: std.mem.Allocator,
+        function: *const Function,
+        /// The entry-local of each captured value. They come before every call
+        /// (`emitCanonicalCaptureLocals`).
+        captured: []LocalId,
+        failed: ?std.mem.Allocator.Error = null,
+
+        fn visit(self: *@This(), const_instruction: *const Instruction) void {
+            const instruction: *Instruction = @constCast(const_instruction);
+            const count: u32 = @intCast(self.captured.len);
+            switch (instruction.*) {
+                .capture_get => |read| {
+                    self.captured[read.index] = read.dest;
+                    instruction.* = .{ .param_get = .{ .dest = read.dest, .index = read.index } };
+                },
+                .param_get => |*read| read.index += count,
+                .switch_return => |*branch| branch.scrutinee_param += count,
+                .union_switch_return => |*branch| branch.scrutinee_param += count,
+                .optional_dispatch => |*branch| branch.scrutinee_param += count,
+                // The function does not know what it captures before its body
+                // is built, so a call of itself passes only the arguments.
+                .tail_call => |*call| if (std.mem.eql(u8, call.name, self.function.name)) {
+                    call.args = self.withCaptured(LocalId, self.captured, call.args) catch return;
+                },
+                .call_named => |*call| if (std.mem.eql(u8, call.name, self.function.name)) self.passOn(call),
+                .call_direct => |*call| if (call.function == self.function.id) self.passOn(call),
+                else => {},
+            }
+        }
+
+        fn passOn(self: *@This(), call: anytype) void {
+            const lent = self.allocator.alloc(ValueMode, self.captured.len) catch |err| {
+                self.failed = err;
+                return;
+            };
+            @memset(lent, .borrow);
+            call.args = self.withCaptured(LocalId, self.captured, call.args) catch return;
+            call.arg_modes = self.withCaptured(ValueMode, lent, call.arg_modes) catch return;
+        }
+
+        fn withCaptured(self: *@This(), comptime T: type, first: []const T, rest: []const T) std.mem.Allocator.Error![]const T {
+            return std.mem.concat(self.allocator, T, &.{ first, rest }) catch |err| {
+                self.failed = err;
+                return err;
+            };
+        }
+    };
+    const count = function.captures.len;
+    var rewrite: Rewrite = .{ .allocator = allocator, .function = function, .captured = try allocator.alloc(LocalId, count) };
+    try forEachInstruction(allocator, function, &rewrite, Rewrite.visit);
+    if (rewrite.failed) |err| return err;
+
+    const params = try allocator.alloc(Param, count + function.params.len);
+    const conventions = try allocator.alloc(ParamConvention, params.len);
+    for (function.captures, rewrite.captured, params[0..count], conventions[0..count]) |capture, local, *param, *convention| {
+        param.* = .{ .name = capture.name, .type_expr = capture.type_expr, .type_id = null, .ownership = capture.ownership };
+        convention.* = if (function.local_ownership[local] == .borrowed) .borrowed else .trivial;
+    }
+    @memcpy(params[count..], function.params);
+    @memcpy(conventions[count..], function.param_conventions);
+    function.params = params;
+    function.param_conventions = conventions;
+    function.captures = &.{};
+    function.is_closure = false;
+    if (bodyContainsTailCall(function.body) and !IrBuilder.isTcoEligible(params, function.return_type)) function.loopify = true;
 }
 
 /// Map a canonical `ChildStreamSlot` back to the analysis-side
@@ -6001,39 +6093,9 @@ pub const IrBuilder = struct {
     /// `noteMaterializedClosureLocal`, propagated source→dest through
     /// `emitLocalGet`. Cleared per function group like `known_local_types`.
     materialized_closure_locals: std.AutoHashMapUnmanaged(LocalId, void),
-    /// FCC Phase 2 — IR locals that hold a GENUINELY-BOXED protocol
-    /// existential whose CURRENT ZigType is `.protocol_box`: the dest of a
-    /// `box_as_protocol` (or an alias of one), OR a call-result local whose
-    /// callee returns an owned box. These OWN a heap-allocated typed inner
-    /// (the closure environment) and need a scope-exit `.protocol_box_drop`.
-    ///
-    /// This is the PRECISE, builder-local, V11-safe ownership discriminator
-    /// for boxed parametric existentials (`Callable` closures):
-    ///   * It only ever contains locals produced by an actual
-    ///     `box_as_protocol` (construction site) or a call to a
-    ///     box-returning callee — never a DEVIRTUALIZED parametric-protocol
-    ///     local (`Enumerable(element)` iteration state in
-    ///     `Enum.count_total_next`), which is produced by `make_closure` /
-    ///     `index_get` / `param_get`, carries a non-box ZigType where it is
-    ///     not boxed, and is NEVER a `box_as_protocol` dest. Keying ownership
-    ///     here (not on the parametric `protocol_constraint` HIR type, which
-    ///     a devirtualized `Enumerable` shares, nor on a whole-program
-    ///     "boxed families" set, which is inconsistent across the
-    ///     stdlib/user per-struct build split) is what keeps ARC verifier
-    ///     V11 from firing on `Enum.*`.
-    ///   * Membership is gated by `localZigTypeIsBox` at every consult so a
-    ///     closure that was boxed then DEVIRTUALIZED by #201/Gap-E to a bare
-    ///     `.function` pointer is excluded (`retainAny` rejects a `fn()`).
-    ///
-    /// Populated by `maybeBoxAsProtocol` (box dest) and the call lowering
-    /// (call-result of a box-returning callee), propagated source→dest
-    /// through `emitLocalGet` / the `local_set` alias path (like
-    /// `materialized_closure_locals`). Read by `isArcManagedLocal`. Cleared
-    /// per function group.
-    boxed_existential_locals: std.AutoHashMapUnmanaged(LocalId, void),
     /// Parametric-protocol instantiation names whose vtable families THIS
     /// build emits — 3.7.c concrete-impl instantiations
-    /// (`Callable_Tuple_i64_i64`, `Enumerable_i64` from `impl
+    /// (`Callable({i64},i64)`, `Enumerable(i64)` from `impl
     /// Enumerable(i64) for Range`) plus 3.7.d boxed parametric-target
     /// instantiations (from the monomorphizer's `BoxedImplSpec` table).
     /// Precomputed by `collectParametricVTableInstantiations` at
@@ -6159,6 +6221,9 @@ pub const IrBuilder = struct {
     /// instead of manufacturing multiple raw `param_get` owners for the same
     /// slot.
     current_param_locals: std.AutoHashMap(u32, LocalId),
+    /// The parameters whose value `lowerClausesSplitAtNil` has taken out, each with
+    /// its local that may be nil.
+    params_before_split: std.AutoHashMapUnmanaged(u32, LocalId) = .empty,
     /// Canonical `capture_get` local for each value captured by the function
     /// currently being lowered, by capture index (`emitCanonicalCaptureLocals`).
     current_capture_locals: std.ArrayListUnmanaged(LocalId) = .empty,
@@ -6184,7 +6249,7 @@ pub const IrBuilder = struct {
     /// Per-instantiation specialization table for every concrete
     /// `.applied { base, args }` TypeId that appears in the TypeStore
     /// at the start of `buildProgram`. Each entry records the
-    /// canonical mangled name (`Box_i64`), the base nominal TypeId,
+    /// canonical mangled name (`Box(i64)`), the base nominal TypeId,
     /// and the substituted field/variant types ready for emission.
     /// Populated once via `populateAppliedSpecializations` so the
     /// IR's `field_get` / `struct_init` lowering, the type_defs
@@ -6196,8 +6261,8 @@ pub const IrBuilder = struct {
     /// `typeIdToZigTypeWithStore` to route a parametric instantiation
     /// to its mangled per-instantiation name.
     applied_id_to_spec: std.AutoHashMap(types_mod.TypeId, usize) = undefined,
-    /// Maps a per-instantiation mangled name (`Box_i64`) to its index
-    /// in `applied_specializations`. Used by `lookupStructFieldHirTypeByName`
+    /// Maps a per-instantiation mangled name (`Box(i64)`) to its index
+    /// in `applied_specializations`. Used by `lookupStructFieldHirType`
     /// and `fieldZigTypeAndStorage` to recover the substituted field
     /// type list when the IR's field-receiver tracker hands them the
     /// post-monomorphization nominal name rather than the parametric
@@ -6206,7 +6271,7 @@ pub const IrBuilder = struct {
 
     /// Phase 4 (effect by inference) — the per-`Callable`-instantiation
     /// `raises` JOIN, keyed by the instantiation's mangled name (e.g.
-    /// `Callable_Tuple_i64`, identical to the `.protocol_box` name a boxed
+    /// `Callable({i64})`, identical to the `.protocol_box` name a boxed
     /// `Callable` value carries via `typeIdToZigTypeWithStore`). Each value
     /// is a per-protocol-method-index `[]bool`: `true` at index `i` when at
     /// least one impl bound to this instantiation has a non-empty inferred
@@ -6243,7 +6308,7 @@ pub const IrBuilder = struct {
         /// In `ScopeGraph.impls`.
         impl_index: usize,
         type_args: []const hir_mod.TypeId,
-        /// The protocol instantiation's name, `Sink_i64`: the one a boxed
+        /// The protocol instantiation's name, `Sink(i64)`: the one a boxed
         /// value's `.protocol_box` carries.
         family_name: []const u8,
         /// What the impl's own functions return, in the order of the
@@ -6313,7 +6378,7 @@ pub const IrBuilder = struct {
         /// Base nominal TypeId — the `struct_type` or `tagged_union`
         /// the `.applied` was built against.
         base_type_id: types_mod.TypeId,
-        /// Owning mangled per-instantiation name (`Box_i64`). Owned by
+        /// Owning mangled per-instantiation name (`Box(i64)`). Owned by
         /// the IR builder's allocator.
         mangled_name: []const u8,
         /// One entry per field (struct) or variant (tagged_union) of
@@ -6415,7 +6480,6 @@ pub const IrBuilder = struct {
             .known_local_types = std.AutoHashMap(LocalId, ZigType).init(allocator),
             .local_hir_types = std.AutoHashMap(LocalId, hir_mod.TypeId).init(allocator),
             .materialized_closure_locals = .empty,
-            .boxed_existential_locals = .empty,
             .owned_transfer_locals = .empty,
             .param_backed_locals = std.AutoHashMap(LocalId, void).init(allocator),
             .borrowed_locals = std.AutoHashMap(LocalId, void).init(allocator),
@@ -6442,12 +6506,12 @@ pub const IrBuilder = struct {
         self.known_local_types.deinit();
         self.local_hir_types.deinit();
         self.materialized_closure_locals.deinit(self.allocator);
-        self.boxed_existential_locals.deinit(self.allocator);
         self.owned_transfer_locals.deinit(self.allocator);
         self.param_backed_locals.deinit();
         self.borrowed_locals.deinit();
         self.term_tuple_locals.deinit();
         self.current_param_locals.deinit();
+        self.params_before_split.deinit(self.allocator);
         self.current_capture_locals.deinit(self.allocator);
         self.synthesized_type_defs.deinit(self.allocator);
         self.union_dispatches.deinit();
@@ -6907,6 +6971,10 @@ pub const IrBuilder = struct {
         args: []const hir_mod.CallArg,
     ) TypeWalkError!?types_mod.TypeId {
         const store_const = self.type_store orelse return self.callTargetReturnType(target, args.len);
+        if (target == .closure) {
+            const closure_type = store_const.getType(try self.typeOfPart(target.closure));
+            return if (closure_type == .function) closure_type.function.return_type else null;
+        }
         const clause = (try self.callTargetClause(target, args.len, args)) orelse return null;
         const return_type = clause.return_type;
         if (!try containsUnresolvedTypeVarForSpecialization(store_const, return_type)) return return_type;
@@ -6938,26 +7006,6 @@ pub const IrBuilder = struct {
         if (zig_type != .any and zig_type != .void) {
             try self.known_local_types.put(dest, zig_type);
         }
-        try self.ownReturnedBox(dest, zig_type);
-    }
-
-    /// FCC Phase 2 — a call whose result ZigType is `.protocol_box`
-    /// returns an OWNED boxed existential (the callee transfers the box;
-    /// a function returning `fn(i64) -> i64` lowers it to
-    /// `.protocol_box(Callable_…)` and its result convention is owned).
-    /// Mark the result local as a boxed owner so the caller's binding
-    /// (`add5 = Maker.make_adder(5)`) gets a scope-exit
-    /// `.protocol_box_drop`. This is the cross-function counterpart of the
-    /// `box_as_protocol` construction-site mark — precise (only
-    /// `.protocol_box`-typed call results, never a devirtualized
-    /// `.function` closure result nor a devirtualized `Enumerable`, which
-    /// `Enum.*` never RETURNS as a box) and builder-local (no
-    /// whole-program "boxed families" set, which is inconsistent across
-    /// the stdlib/user per-struct build split and tripped V11). Bare
-    /// protocol existentials (`-> Error`) are already owned via the
-    /// type-level predicate; marking them here is redundant but harmless.
-    fn ownReturnedBox(self: *IrBuilder, dest: LocalId, result_type: ZigType) !void {
-        if (result_type == .protocol_box) try self.boxed_existential_locals.put(self.allocator, dest, {});
     }
 
     /// True when a `==`/`!=` operand cannot safely use Zig's own `==`, so the
@@ -6993,7 +7041,8 @@ pub const IrBuilder = struct {
     fn typeIdNeedsStructuralEquality(store: *const types_mod.TypeStore, type_id: types_mod.TypeId) bool {
         if (type_id >= store.types.items.len) return false;
         return switch (store.getType(type_id)) {
-            .tuple, .list, .map, .struct_type, .tagged_union => true,
+            .tuple, .list, .map, .struct_type => true,
+            .tagged_union => |tagged_union| tagged_union.hasPayloads(),
             .applied => |applied| typeIdNeedsStructuralEquality(store, applied.base),
             .union_type => |union_type| switch (classifyUnionRepresentation(store, union_type.members)) {
                 .optional => |payload_type_id| typeIdNeedsStructuralEquality(store, payload_type_id),
@@ -7141,21 +7190,49 @@ pub const IrBuilder = struct {
         return self.trueOptionalPayloadTypeId(local_type_id);
     }
 
-    /// The (substituted) payload HIR TypeId of `variant_name` on the union
-    /// the scrutinee local carries — resolved from `local_hir_types`: a
+    /// A part that a value is put together from and taken apart into. The
+    /// fields of a struct go by the struct's name
+    /// (`lookupStructFieldHirType`).
+    const Part = union(enum) {
+        /// Of a tuple.
+        component: usize,
+        /// Of a list.
+        element,
+        /// Of a map.
+        key,
+        value,
+        /// Of a variant of a union.
+        payload: ast.StringId,
+    };
+
+    /// The type that a value of the type `whole` has for one of its parts. Null
+    /// if that is not known, or if it has no such part.
+    fn partType(self: *const IrBuilder, whole: ?types_mod.TypeId, part: Part) ?types_mod.TypeId {
+        const store = self.type_store orelse return null;
+        const type_id = whole orelse return null;
+        if (type_id >= store.types.items.len) return null;
+        const typ = store.getType(type_id);
+        return switch (part) {
+            .component => |index| if (typ == .tuple and index < typ.tuple.elements.len) typ.tuple.elements[index] else null,
+            .element => if (typ == .list) typ.list.element else null,
+            .key => if (typ == .map) typ.map.key else null,
+            .value => if (typ == .map) typ.map.value else null,
+            .payload => |variant_name| self.variantPayloadType(type_id, variant_name),
+        };
+    }
+
+    /// The (substituted) payload HIR TypeId of `variant_name` on a union: a
     /// concrete `.tagged_union` reads the variant directly; an `.applied`
     /// instantiation reads the pre-substituted payload from its
-    /// `AppliedSpecialization`. Returns null for unit variants and
-    /// untracked/non-union scrutinees. Internal to
-    /// `buildUnionSwitchFromVariantNode`.
-    fn unionVariantPayloadHirType(
+    /// `AppliedSpecialization`. Returns null for unit variants and for other
+    /// types.
+    fn variantPayloadType(
         self: *const IrBuilder,
-        scrutinee_local: LocalId,
+        union_type_id: types_mod.TypeId,
         variant_name: ast.StringId,
     ) ?types_mod.TypeId {
         const store = self.type_store orelse return null;
-        const scrutinee_type_id = self.local_hir_types.get(scrutinee_local) orelse return null;
-        switch (store.getType(scrutinee_type_id)) {
+        switch (store.getType(union_type_id)) {
             .tagged_union => |tagged_union_type| {
                 for (tagged_union_type.variants) |variant| {
                     if (variant.name == variant_name) return variant.type_id;
@@ -7165,7 +7242,7 @@ pub const IrBuilder = struct {
             .applied => |applied_type| {
                 const base_type = store.getType(applied_type.base);
                 if (base_type != .tagged_union) return null;
-                const spec_index = self.applied_id_to_spec.get(scrutinee_type_id) orelse return null;
+                const spec_index = self.applied_id_to_spec.get(union_type_id) orelse return null;
                 const spec = self.applied_specializations.items[spec_index];
                 for (base_type.tagged_union.variants, 0..) |variant, variant_index| {
                     if (variant.name != variant_name) continue;
@@ -7566,9 +7643,9 @@ pub const IrBuilder = struct {
         storage: FieldStorage,
     } {
         const ts = self.type_store orelse return null;
-        // Per-instantiation form (`Box_i64`): the precomputed
+        // Per-instantiation form (`Box(i64)`): the precomputed
         // substituted ZigType list is the authoritative source —
-        // walking `ts.types.items` for `Box_i64` would find nothing
+        // walking `ts.types.items` for `Box(i64)` would find nothing
         // because the TypeStore only carries the parametric base
         // `Box` plus the `.applied` cache entry; neither has the
         // post-substitution field shape recorded.
@@ -7580,7 +7657,7 @@ pub const IrBuilder = struct {
                 if (!std.mem.eql(u8, fname, field_name)) continue;
                 const field_zig_type = spec.substituted_field_zig_types[i];
                 // The cycle-detection owner is the per-instantiation
-                // name (`Box_i64`) — that's what a recursive
+                // name (`Box(i64)`) — that's what a recursive
                 // `value :: Box(i64)` field would carry as its
                 // post-substitution struct_ref, so a self-referential
                 // parametric struct still correctly lowers to
@@ -7920,14 +7997,14 @@ pub const IrBuilder = struct {
         //   2. `.applied { base, args }` — per-instantiation forms
         //      produced by parametric struct/union literals. Each
         //      gets its own TypeDef under the canonical mangled name
-        //      (`Box_i64`, `Pair_i64_String`), with field/variant
+        //      (`Box(i64)`, `Pair(i64,String)`), with field/variant
         //      types substituted through the precomputed specialization
         //      table.
         //   3. Parametric *templates* (`struct_type` / `tagged_union`
         //      with `type_params.len > 0`) — explicitly SKIPPED. They
         //      have no runtime layout (their field types still contain
         //      type variables) and emitting them would either crash
-        //      the ZIR layer or shadow the concrete `Box_i64` form.
+        //      the ZIR layer or shadow the concrete `Box(i64)` form.
         var type_defs: std.ArrayList(TypeDef) = .empty;
         if (self.type_store) |ts| {
             for (ts.types.items, 0..) |typ, type_index| {
@@ -8067,7 +8144,8 @@ pub const IrBuilder = struct {
     /// (`prepareCallArgumentLocal`). The argument a union-dispatched callee
     /// (`callee_dispatch`) switches on is wrapped into the callee's union
     /// first (`wrapUnionDispatchArgument`), and the union -- a value of
-    /// its own, owning the wrapped payload -- is what is prepared.
+    /// its own, owning the wrapped payload -- is what is prepared. So is the
+    /// protocol value that a struct becomes (`argumentAsParameterType`).
     fn prepareCallArgument(
         self: *IrBuilder,
         target: hir_mod.CallTarget,
@@ -8078,16 +8156,141 @@ pub const IrBuilder = struct {
         facts: CallArgumentFacts,
         lowered: *LoweredCallArguments,
     ) !void {
-        const wrapped_local = (try self.wrapUnionDispatchArgument(callee_dispatch, arg_index, arg_local, facts)) orelse
+        if (try self.wrapUnionDispatchArgument(callee_dispatch, arg_index, arg_local, facts)) |wrapped_local| {
+            // The union has no HIR expression or type of its own: its tracked
+            // Zig type classifies it (`isArcManagedLocal`).
+            return self.prepareCallArgumentLocal(target, arity, arg_index, wrapped_local, .{
+                .mode = facts.mode,
+                .expr = null,
+                .expected_type = types_mod.TypeStore.UNKNOWN,
+                .ownership_type = types_mod.TypeStore.UNKNOWN,
+            }, lowered);
+        }
+        const parameter_type = self.callTargetExpectedType(target, arity, arg_index) orelse facts.expected_type;
+        const converted_local = (try self.argumentAsParameterType(parameter_type, arg_local, facts)) orelse
             return self.prepareCallArgumentLocal(target, arity, arg_index, arg_local, facts, lowered);
-        // The union has no HIR expression or type of its own: its tracked
-        // Zig type classifies it (`isArcManagedLocal`).
-        return self.prepareCallArgumentLocal(target, arity, arg_index, wrapped_local, .{
+        return self.prepareCallArgumentLocal(target, arity, arg_index, converted_local, .{
             .mode = facts.mode,
             .expr = null,
-            .expected_type = types_mod.TypeStore.UNKNOWN,
-            .ownership_type = types_mod.TypeStore.UNKNOWN,
+            .expected_type = facts.expected_type,
+            .ownership_type = parameter_type,
         }, lowered);
+    }
+
+    /// The value of the type `parameter_type` that a call makes of `arg_local`:
+    /// a protocol value of a struct, or for nil the nil of a type whose values
+    /// may be nil, which goes into a slot like any other of them. The same for a
+    /// function in no box where one in a box is counted. Null if the argument is
+    /// passed as it is.
+    fn argumentAsParameterType(
+        self: *IrBuilder,
+        parameter_type: types_mod.TypeId,
+        arg_local: LocalId,
+        facts: CallArgumentFacts,
+    ) !?LocalId {
+        if (parameter_type == types_mod.TypeStore.UNKNOWN or parameter_type == types_mod.TypeStore.ERROR) return null;
+        const zig_type = try typeIdToZigTypeWithStore(parameter_type, self.type_store);
+        switch (zig_type) {
+            .protocol_box => {
+                if (try self.typeToBox(arg_local, zig_type) == null) return null;
+                const value_local = try self.ownedCallArgument(arg_local, facts);
+                const box_local = try self.maybeBoxAsProtocol(value_local, zig_type);
+                return if (box_local == value_local) null else box_local;
+            },
+            .optional => |payload_type| {
+                if (payload_type.* != .any and self.local_hir_types.get(arg_local) == types_mod.TypeStore.NIL) {
+                    const nil_local = self.newLocal();
+                    try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = nil_local, .optional_type = typeOfNil(zig_type) } });
+                    try self.local_hir_types.put(nil_local, parameter_type);
+                    try self.known_local_types.put(nil_local, zig_type);
+                    return nil_local;
+                }
+                const function = (try self.functionForPlace(arg_local, parameter_type, zig_type)) orelse return null;
+                try self.current_instrs.append(self.allocator, function);
+                return primaryDefinedLocal(&function);
+            },
+            else => return null,
+        }
+    }
+
+    /// What makes a value for a place of the type `place_type` out of `function`: a
+    /// function in no box, for a place where a function is in a box and is counted. The
+    /// parameter of a function takes a function in any form, so it may be in a box all
+    /// the same, which belongs to somebody else. The place gets a reference of its own.
+    /// Null if `function` goes there as it is.
+    fn functionForPlace(self: *IrBuilder, function: LocalId, place_type: ?types_mod.TypeId, place_zig_type: ZigType) !?Instruction {
+        if (!countsFunctions(place_zig_type) or !try self.isFunctionInNoBox(function)) return null;
+        const owner = self.newLocal();
+        if (place_type) |type_id| try self.local_hir_types.put(owner, type_id);
+        try self.known_local_types.put(owner, place_zig_type);
+        return .{ .call_builtin = .{
+            .dest = owner,
+            .name = if (place_zig_type == .optional) "Kernel.ownFunctionOrNil" else "Kernel.ownFunction",
+            .args = try self.allocator.dupe(LocalId, &.{function}),
+            .arg_modes = try self.allocator.dupe(ValueMode, &.{.borrow}),
+            .result_type = place_zig_type,
+            .runtime_bridge = true,
+        } };
+    }
+
+    /// `value` as a place of the type `place_type` takes it: a function as
+    /// `functionForPlace` makes it, a struct in a box of the place's protocol.
+    fn valueForPlace(self: *IrBuilder, value: LocalId, place_type: ?types_mod.TypeId, place_zig_type: ZigType) anyerror!LocalId {
+        if (try self.functionForPlace(value, place_type, place_zig_type)) |function| {
+            try self.current_instrs.append(self.allocator, function);
+            return primaryDefinedLocal(&function).?;
+        }
+        return self.maybeBoxAsProtocol(value, place_zig_type);
+    }
+
+    /// The type that a tuple literal of the type `tuple_type` has where it stands, if a
+    /// component of it is a function in no box and is counted there
+    /// (`functionForPlace`). Null if its own type is as good.
+    fn tupleTypeInPlace(self: *const IrBuilder, tuple_type: types_mod.TypeId) TypeWalkError!?types_mod.TypeId {
+        const store = self.type_store orelse return null;
+        const expected_type = self.current_expected_type orelse return null;
+        const place_type = store.optionalPayload(expected_type) orelse expected_type;
+        if (store.getType(tuple_type) != .tuple or store.getType(place_type) != .tuple) return null;
+        const components = store.getType(tuple_type).tuple.elements;
+        const place_components = store.getType(place_type).tuple.elements;
+        if (components.len != place_components.len) return null;
+        for (components, place_components) |component, place_component| {
+            if (component == place_component) continue;
+            if (!countsFunctions(try typeIdToZigTypeWithStore(place_component, store))) return null;
+            if (component != types_mod.TypeStore.NIL and !holdsFunctionInNoBox(try typeIdToZigTypeWithStore(component, store))) return null;
+        }
+        return if (tuple_type == place_type) null else place_type;
+    }
+
+    /// The type of `local` in the backend, `.any` if nothing is known about it.
+    fn zigTypeOfLocal(self: *const IrBuilder, local: LocalId) TypeWalkError!ZigType {
+        if (self.known_local_types.get(local)) |zig_type| return zig_type;
+        return typeIdToZigTypeWithStore(self.local_hir_types.get(local) orelse return .any, self.type_store);
+    }
+
+    /// Whether `local` is a function in no box, or one that may be nil.
+    fn isFunctionInNoBox(self: *const IrBuilder, local: LocalId) TypeWalkError!bool {
+        return !self.isArcManagedLocal(local) and holdsFunctionInNoBox(try self.zigTypeOfLocal(local));
+    }
+
+    /// Whether `function` is a function, which never is nil, and `other` is nil. The
+    /// backend compares nil only with a value that may be nil.
+    fn areFunctionAndNil(self: *const IrBuilder, function: LocalId, other: LocalId) TypeWalkError!bool {
+        if (self.local_hir_types.get(other) != types_mod.TypeStore.NIL) return false;
+        const zig_type = try self.zigTypeOfLocal(function);
+        return zig_type == .function or zigTypeIsBoxedCallable(zig_type);
+    }
+
+    /// The argument as a value of the caller's own, which something that takes
+    /// it over can have. The value of a freshly lowered argument is one. A local
+    /// that is read elsewhere too -- an argument lowered for borrowing, or a
+    /// `~>` step's piped value, which the catch basin receives -- is read
+    /// through a `local_get`: a copy, or a move at its last use.
+    fn ownedCallArgument(self: *IrBuilder, arg_local: LocalId, facts: CallArgumentFacts) !LocalId {
+        if (facts.expr != null and facts.mode != .borrow) return arg_local;
+        const read_local = self.newLocal();
+        try self.emitLocalGet(read_local, arg_local);
+        return read_local;
     }
 
     /// Append the local `arg_local` to `lowered` as argument `arg_index` of
@@ -8105,36 +8308,10 @@ pub const IrBuilder = struct {
     ) !void {
         const arg_ownership_type = facts.ownership_type;
         const arg_expr_type = if (facts.expr) |arg_expr| arg_expr.type_id else types_mod.TypeStore.UNKNOWN;
-        // A `.move` arg whose value will be auto-boxed into a
-        // `ProtocolBox` (the target slot is `.protocol_box`) must
-        // NOT move the pre-box concrete value here: that value is a
-        // stack struct (`.trivial`), and moving it produces a
-        // `.trivial` move dest that trips ARC verifier V11. The
-        // OWNING value is the box, constructed below by
-        // `maybeBoxAsProtocol`; the ownership transfer (`move_value`)
-        // is emitted there, over the box local. So pass the raw
-        // value through unchanged here and let the post-box move
-        // carry the `.move` semantics.
-        const arg_autoboxes = blk_box: {
-            const tgt = self.callTargetExpectedType(target, arity, arg_index) orelse facts.expected_type;
-            if (tgt == types_mod.TypeStore.UNKNOWN or tgt == types_mod.TypeStore.ERROR) break :blk_box false;
-            break :blk_box (try typeIdToZigTypeWithStore(tgt, self.type_store)) == .protocol_box;
-        };
         const lowered_arg = switch (facts.mode) {
             .move => blk: {
-                // Partial-move fix: a concrete-parametric protocol
-                // box extracted from a struct field and CONSUMED
-                // here is an unretained borrow of the parent's
-                // field. Route it through the manager-adaptive
-                // clone-on-share so the consume owns its own inner
-                // and does not steal the reference the parent's
-                // scope-exit whole-struct drop re-releases (the
-                // boxed-existential-field double-free). A no-op for
-                // every non-box / non-field-extracted `.move` arg.
-                const consume_local = if (facts.expr) |arg_expr| try self.cloneConsumedBoxFieldExtraction(arg_local, arg_expr) else arg_local;
-                if (arg_autoboxes) break :blk consume_local;
                 const should_move_arc = blk_move: {
-                    if (self.owned_transfer_locals.contains(consume_local)) {
+                    if (self.owned_transfer_locals.contains(arg_local)) {
                         break :blk_move true;
                     }
                     const target_ownership_type = self.callTargetExpectedType(target, arity, arg_index) orelse facts.expected_type;
@@ -8156,13 +8333,13 @@ pub const IrBuilder = struct {
                     {
                         break :blk_move true;
                     }
-                    break :blk_move self.isArcManagedLocal(consume_local);
+                    break :blk_move self.isArcManagedLocal(arg_local);
                 };
-                if (!should_move_arc) break :blk consume_local;
+                if (!should_move_arc) break :blk arg_local;
                 const moved_local = self.next_local;
                 self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{ .move_value = .{ .dest = moved_local, .source = consume_local } });
-                try self.recordMoveValueMetadata(moved_local, consume_local);
+                try self.current_instrs.append(self.allocator, .{ .move_value = .{ .dest = moved_local, .source = arg_local } });
+                try self.recordMoveValueMetadata(moved_local, arg_local);
                 break :blk moved_local;
             },
             .share => blk: {
@@ -8286,73 +8463,9 @@ pub const IrBuilder = struct {
         try lowered.slot_facts.append(self.allocator, facts);
     }
 
-    /// Finish a call's prepared arguments in place: box a concrete value
-    /// passed to a protocol-typed slot, and widen a numeric argument
-    /// narrower than its slot.
-    fn finishCallArguments(self: *IrBuilder, target: hir_mod.CallTarget, arity: usize, lowered: *LoweredCallArguments) !void {
-        // Phase 1.2.5 Gap 2 follow-up: call-site auto-boxing into
-        // a `runtime.ProtocolBox`. When the target parameter slot
-        // is typed as `.protocol_box(P)` (a `protocol_constraint`
-        // function parameter) and the supplied argument is a
-        // concrete struct value implementing `P`, wrap it via
-        // `maybeBoxAsProtocol`. The struct-literal and union-
-        // variant lowering paths already auto-box at construction
-        // sites; this extends the same coercion to ordinary call
-        // arguments. Without it, calling `Demo.walk(%Outer{})`
-        // against `pub fn walk(e :: Error)` passes the bare
-        // concrete value where a ProtocolBox is expected, and
-        // downstream lowering attempts to emit a
-        // `zap_runtime.Error` namespace member that does not
-        // exist.
-        if (self.type_store) |ts| {
-            for (lowered.slot_facts.items, 0..) |facts, i| {
-                const target_expected_type =
-                    self.callTargetExpectedType(target, arity, i) orelse
-                    facts.expected_type;
-                if (target_expected_type == types_mod.TypeStore.UNKNOWN) continue;
-                if (target_expected_type == types_mod.TypeStore.ERROR) continue;
-                const expected_zig_type = try typeIdToZigTypeWithStore(target_expected_type, ts);
-                if (expected_zig_type != .protocol_box) continue;
-                const boxed = try self.maybeBoxAsProtocol(lowered.args.items[i], expected_zig_type);
-                lowered.args.items[i] = boxed;
-                // Ownership transfer of a freshly-boxed `.move` argument.
-                // The `.move`/`.share`/`.borrow` arg-shape branch above
-                // ran on the PRE-box concrete value (a stack struct — no
-                // ARC handling); `maybeBoxAsProtocol` constructed the
-                // owning `ProtocolBox` HERE. A `.move` arg whose value
-                // is auto-boxed therefore never emitted the
-                // `move_value` that ownership transfer requires, so the
-                // box kept a scope-exit release in the caller. Emit the
-                // move now over the box local: its `+1` transfers into
-                // the call, the move clears the caller's scope-exit
-                // release, and V7 sees a `.move` producer for the
-                // callee's `.owned` slot. This closes the
-                // recoverable-raise side-channel double-free —
-                // `Kernel.recoverable_raise(box)` is a `.move` arg into
-                // the `.owned` wrapper slot, so the raising scope must
-                // NOT also drop the box (the recovered box is the sole
-                // owner). `moved_box` inherits the box's
-                // `known_local_types` AND `local_hir_types` so
-                // `computeLocalOwnership` classifies it `.owned` (the
-                // box's HIR type is the `protocol_constraint` stamped by
-                // `maybeBoxAsProtocol`); without the HIR type it would
-                // be `.trivial` and trip ARC verifier V11. Gated on the
-                // box carrying that HIR type so the move only fires for
-                // genuinely owned boxes.
-                if (i < lowered.arg_modes.items.len and lowered.arg_modes.items[i] == .move) {
-                    if (self.local_hir_types.get(boxed)) |_| {
-                        const moved_box = self.next_local;
-                        self.next_local += 1;
-                        try self.current_instrs.append(self.allocator, .{
-                            .move_value = .{ .dest = moved_box, .source = boxed },
-                        });
-                        try self.recordMoveValueMetadata(moved_box, boxed);
-                        lowered.args.items[i] = moved_box;
-                    }
-                }
-            }
-        }
-
+    /// Widen the prepared numeric arguments of a call that are narrower than
+    /// their slots.
+    fn widenCallArguments(self: *IrBuilder, lowered: *LoweredCallArguments) !void {
         // Implicit numeric widening: insert int_widen/float_widen
         // when an arg's type is narrower than the expected param type.
         if (self.type_store) |ts| {
@@ -8394,10 +8507,6 @@ pub const IrBuilder = struct {
     /// any aggregate owns what it is built from, and the caller prepares it
     /// as an ordinary argument: shared and released after the call, or
     /// moved -- a self tail call hands the payload to the next iteration.
-    /// The value of a freshly lowered argument is stored as is. A local
-    /// that is read elsewhere too -- an argument lowered for borrowing, or
-    /// a `~>` step's piped value, which the catch basin receives -- is
-    /// stored through a `local_get`: a copy, or a move at its last use.
     fn wrapUnionDispatchArgument(
         self: *IrBuilder,
         callee_dispatch: ?UnionDispatchInfo,
@@ -8420,12 +8529,7 @@ pub const IrBuilder = struct {
             }
             return null;
         };
-        const payload_local = if (facts.expr == null or facts.mode == .borrow) blk: {
-            const read_local = self.next_local;
-            self.next_local += 1;
-            try self.emitLocalGet(read_local, arg_local);
-            break :blk read_local;
-        } else arg_local;
+        const payload_local = try self.ownedCallArgument(arg_local, facts);
         const wrapped = self.next_local;
         self.next_local += 1;
         try self.current_instrs.append(self.allocator, .{
@@ -8465,7 +8569,7 @@ pub const IrBuilder = struct {
             const arg_local = try self.lowerCallArgumentExpr(call.target, arity, arg_index, arg);
             try self.prepareCallArgument(call.target, callee_dispatch, arity, arg_index, arg_local, try self.callArgumentFacts(arg), &lowered);
         }
-        try self.finishCallArguments(call.target, arity, &lowered);
+        try self.widenCallArguments(&lowered);
         return lowered;
     }
 
@@ -8523,7 +8627,6 @@ pub const IrBuilder = struct {
         self.known_local_types.clearRetainingCapacity();
         self.local_hir_types.clearRetainingCapacity();
         self.materialized_closure_locals.clearRetainingCapacity();
-        self.boxed_existential_locals.clearRetainingCapacity();
         self.owned_transfer_locals.clearRetainingCapacity();
         self.param_backed_locals.clearRetainingCapacity();
         self.borrowed_locals.clearRetainingCapacity();
@@ -8745,8 +8848,8 @@ pub const IrBuilder = struct {
     /// `buildFunctionGroup` (→ `buildTypedClauseEntrypoint` / the inline-group
     /// path) resets every per-function map at its start
     /// (`clearRetainingCapacity` on `known_local_types`, `local_hir_types`,
-    /// `materialized_closure_locals`, `boxed_existential_locals`,
-    /// `owned_transfer_locals`, `param_backed_locals`,
+    /// `materialized_closure_locals`, `owned_transfer_locals`,
+    /// `param_backed_locals`,
     /// `borrowed_locals`, `term_tuple_locals`, and resets the
     /// `current_param_*` lists). Those maps drive `computeLocalOwnership` /
     /// `snapshotProtocolBoxLocals` — which run at the ENCLOSING function's
@@ -8754,7 +8857,7 @@ pub const IrBuilder = struct {
     /// `Enum.map` callback) WIPES the enclosing function's tracking state, so
     /// a boxed-`Callable` local bound BEFORE the nested closure (`f =
     /// make_adder(5)` followed by `Enum.map([..], fn(x){..})`) loses its
-    /// `boxed_existential_locals` membership and is mis-classified `.trivial`:
+    /// type and is mis-classified `.trivial`:
     /// no scope-exit `.protocol_box_drop` (a leak under `Memory.Tracking`) and
     /// a borrow (not a retain) at its dispatch site. Save/restore the FULL set
     /// so ownership analysis is independent of where the nested closure
@@ -8783,7 +8886,6 @@ pub const IrBuilder = struct {
         const saved_known_local_types = self.known_local_types;
         const saved_local_hir_types = self.local_hir_types;
         const saved_materialized_closure_locals = self.materialized_closure_locals;
-        const saved_boxed_existential_locals = self.boxed_existential_locals;
         const saved_owned_transfer_locals = self.owned_transfer_locals;
         const saved_param_backed_locals = self.param_backed_locals;
         const saved_borrowed_locals = self.borrowed_locals;
@@ -8792,12 +8894,12 @@ pub const IrBuilder = struct {
         const saved_current_param_hir_types = self.current_param_hir_types;
         const saved_current_param_unique_owners = self.current_param_unique_owners;
         const saved_current_param_locals = self.current_param_locals;
+        const saved_params_before_split = self.params_before_split;
         const saved_current_capture_locals = self.current_capture_locals;
         self.current_instrs = .empty;
         self.known_local_types = std.AutoHashMap(LocalId, ZigType).init(self.allocator);
         self.local_hir_types = std.AutoHashMap(LocalId, hir_mod.TypeId).init(self.allocator);
         self.materialized_closure_locals = .empty;
-        self.boxed_existential_locals = .empty;
         self.owned_transfer_locals = .empty;
         self.param_backed_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
         self.borrowed_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
@@ -8806,6 +8908,7 @@ pub const IrBuilder = struct {
         self.current_param_hir_types = .empty;
         self.current_param_unique_owners = .empty;
         self.current_param_locals = std.AutoHashMap(u32, LocalId).init(self.allocator);
+        self.params_before_split = .empty;
         self.current_capture_locals = .empty;
         defer {
             self.known_local_types.deinit();
@@ -8814,8 +8917,6 @@ pub const IrBuilder = struct {
             self.local_hir_types = saved_local_hir_types;
             self.materialized_closure_locals.deinit(self.allocator);
             self.materialized_closure_locals = saved_materialized_closure_locals;
-            self.boxed_existential_locals.deinit(self.allocator);
-            self.boxed_existential_locals = saved_boxed_existential_locals;
             self.owned_transfer_locals.deinit(self.allocator);
             self.owned_transfer_locals = saved_owned_transfer_locals;
             self.param_backed_locals.deinit();
@@ -8832,6 +8933,8 @@ pub const IrBuilder = struct {
             self.current_param_unique_owners = saved_current_param_unique_owners;
             self.current_param_locals.deinit();
             self.current_param_locals = saved_current_param_locals;
+            self.params_before_split.deinit(self.allocator);
+            self.params_before_split = saved_params_before_split;
             self.current_capture_locals.deinit(self.allocator);
             self.current_capture_locals = saved_current_capture_locals;
             // Restore the enclosing function's raise-effect context (see the
@@ -8883,7 +8986,6 @@ pub const IrBuilder = struct {
         self.known_local_types.clearRetainingCapacity();
         self.local_hir_types.clearRetainingCapacity();
         self.materialized_closure_locals.clearRetainingCapacity();
-        self.boxed_existential_locals.clearRetainingCapacity();
         self.owned_transfer_locals.clearRetainingCapacity();
         self.param_backed_locals.clearRetainingCapacity();
         self.borrowed_locals.clearRetainingCapacity();
@@ -8968,10 +9070,13 @@ pub const IrBuilder = struct {
                 optional_payload_type = optional_candidate.payload_type;
                 optional_payload_type_id = optional_candidate.payload_type_id;
             } else if (try self.clauseParamTypesDiffer(group, i)) {
+                resolved_type_id = try self.commonClauseParamType(group, i);
+                const common_type: ZigType = if (resolved_type_id) |type_id| try typeIdToZigTypeWithStore(type_id, self.type_store) else .any;
                 deinitConstructedZigType(self.allocator, resolved_type);
-                resolved_type = .any;
-                resolved_type_id = null;
+                resolved_type = common_type;
             }
+            // Nil says nothing about what the other clauses take.
+            const known_type_id = resolved_type_id orelse if (param.type_id == types_mod.TypeStore.NIL) types_mod.TypeStore.UNKNOWN else param.type_id;
             const ir_param = Param{
                 .name = name,
                 .type_expr = resolved_type,
@@ -8981,7 +9086,7 @@ pub const IrBuilder = struct {
             };
             params.appendAssumeCapacity(ir_param);
             self.current_param_types.appendAssumeCapacity(resolved_type);
-            self.current_param_hir_types.appendAssumeCapacity(resolved_type_id orelse param.type_id);
+            self.current_param_hir_types.appendAssumeCapacity(known_type_id);
             self.current_param_unique_owners.appendAssumeCapacity(self.paramHasExplicitUniqueOwnershipUnit(.{
                 .name = name,
                 .type_expr = resolved_type,
@@ -9150,8 +9255,7 @@ pub const IrBuilder = struct {
             self.known_local_types.clearRetainingCapacity();
             self.local_hir_types.clearRetainingCapacity();
             self.materialized_closure_locals.clearRetainingCapacity();
-            self.boxed_existential_locals.clearRetainingCapacity();
-                self.owned_transfer_locals.clearRetainingCapacity();
+            self.owned_transfer_locals.clearRetainingCapacity();
             self.param_backed_locals.clearRetainingCapacity();
             self.borrowed_locals.clearRetainingCapacity();
             self.term_tuple_locals.clearRetainingCapacity();
@@ -10590,7 +10694,7 @@ pub const IrBuilder = struct {
                 },
             });
         } else {
-            try self.lowerClauseDecisionTree(group, group.clauses, null);
+            try self.lowerClauseDecisionTree(group, group.clauses, &.{});
         }
     }
 
@@ -10699,43 +10803,34 @@ pub const IrBuilder = struct {
 
         try self.current_param_locals.put(param_index, branch_local);
         defer _ = self.current_param_locals.remove(param_index);
-        try self.lowerClauseDecisionTree(group, branch_clauses, .{
-            .param_index = param_index,
-            .nil_literal_matches = parameter == .nil,
-        });
+        try self.lowerClauseDecisionTree(group, branch_clauses, if (parameter == .nil) &.{param_index} else &.{});
         return try frame.takeOwnedSliceAndRestore();
     }
-
-    /// The dispatch parameter a branch of a sum-parameter dispatch has
-    /// already narrowed: in the nil branch the `nil` literal pattern at its
-    /// column matches the branch's every value.
-    const NarrowedDispatchColumn = struct {
-        param_index: u32,
-        nil_literal_matches: bool,
-    };
 
     /// Lower the decision tree over `clauses` -- every parameter pattern and
     /// guard, first match in source order -- into `current_instrs`: each leaf
     /// binds its clause's patterns and returns its body; the fall-through
     /// ends in the clause no-match (`clauseNoMatchInstruction`). The tree's
     /// scrutinee for each column is the parameter's current local
-    /// (`parameterScrutineeMap`). Within a sum-dispatch branch, `narrowed`
-    /// names the column the branch already decided.
+    /// (`parameterScrutineeMap`). The parameters `nil_columns` are known to be
+    /// nil already, so the `nil` pattern there matches.
     fn lowerClauseDecisionTree(
         self: *IrBuilder,
         group: *const hir_mod.FunctionGroup,
         clauses: []const hir_mod.Clause,
-        narrowed: ?NarrowedDispatchColumn,
-    ) !void {
+        nil_columns: []const u32,
+    ) anyerror!void {
+        if (clauses.len == 0) return self.current_instrs.append(self.allocator, self.clauseNoMatchInstruction());
+        if (self.columnToSplitAtNil(clauses)) |param_index| {
+            return self.lowerClausesSplitAtNil(group, clauses, nil_columns, param_index);
+        }
         var pattern_rows: std.ArrayList(hir_mod.PatternRow) = .empty;
         for (clauses, 0..) |clause, clause_idx| {
             var pats: std.ArrayList(?*const hir_mod.MatchPattern) = .empty;
             for (clause.params, 0..) |param, param_index| {
-                const branch_matches_every_value = if (narrowed) |column|
-                    column.nil_literal_matches and column.param_index == param_index and isNilLiteralPattern(param.pattern)
-                else
-                    false;
-                try pats.append(self.allocator, if (branch_matches_every_value) null else param.pattern);
+                const matches_every_value = isNilLiteralPattern(param.pattern) and
+                    std.mem.indexOfScalar(u32, nil_columns, @intCast(param_index)) != null;
+                try pats.append(self.allocator, if (matches_every_value) null else param.pattern);
             }
             try pattern_rows.append(self.allocator, .{
                 .patterns = try pats.toOwnedSlice(self.allocator),
@@ -10768,6 +10863,58 @@ pub const IrBuilder = struct {
         defer scrutinee_map.deinit();
 
         try self.lowerDecisionTreeForDispatchWithSpan(decision, clauses, &scrutinee_map, patternMatrixSpanForFunctionGroup(group));
+    }
+
+    /// The first parameter that may be nil although one of `clauses` takes only a
+    /// value that is there.
+    fn columnToSplitAtNil(self: *const IrBuilder, clauses: []const hir_mod.Clause) ?u32 {
+        for (0..clauses[0].params.len) |param_index| {
+            const param_local = self.current_param_locals.get(@intCast(param_index)) orelse continue;
+            if (self.trueOptionalPayloadTypeIdForLocal(param_local) == null) continue;
+            for (clauses) |clause| if (self.takesOnlyAValue(clause.params[param_index])) return @intCast(param_index);
+        }
+        return null;
+    }
+
+    /// `lowerClauseDecisionTree` for a parameter that `columnToSplitAtNil` found: the
+    /// clauses that take nil first, for nil, and behind them the others, which get
+    /// the value taken out. A clause whose type has nil in it is among both.
+    fn lowerClausesSplitAtNil(
+        self: *IrBuilder,
+        group: *const hir_mod.FunctionGroup,
+        clauses: []const hir_mod.Clause,
+        nil_columns: []const u32,
+        param_index: u32,
+    ) anyerror!void {
+        var nil_clauses: std.ArrayListUnmanaged(hir_mod.Clause) = .empty;
+        defer nil_clauses.deinit(self.allocator);
+        var value_clauses: std.ArrayListUnmanaged(hir_mod.Clause) = .empty;
+        defer value_clauses.deinit(self.allocator);
+        for (clauses) |clause| {
+            const param = clause.params[param_index];
+            if (!self.takesOnlyAValue(param)) try nil_clauses.append(self.allocator, clause);
+            if (!isOptionalDispatchNilParam(param)) try value_clauses.append(self.allocator, clause);
+        }
+
+        const param_local = try self.parameterLocal(param_index);
+        const is_nil = try self.emitSubPatternCheck(param_local, .nil);
+        {
+            var frame = self.pushInstructionBuffer();
+            errdefer frame.discardAndRestore();
+            const columns = try std.mem.concat(self.allocator, u32, &.{ nil_columns, &.{param_index} });
+            defer self.allocator.free(columns);
+            try self.lowerClauseDecisionTree(group, nil_clauses.items, columns);
+            const nil_body = try frame.takeOwnedSliceAndRestore();
+            try self.current_instrs.append(self.allocator, .{ .guard_block = .{ .condition = is_nil, .body = nil_body } });
+        }
+
+        const value_local = (try self.takeOutOptionalPayload(param_local)).?;
+        if (self.owned_transfer_locals.contains(param_local)) try self.owned_transfer_locals.put(self.allocator, value_local, {});
+        try self.current_param_locals.put(param_index, value_local);
+        defer self.current_param_locals.putAssumeCapacity(param_index, param_local);
+        try self.params_before_split.put(self.allocator, param_index, param_local);
+        defer _ = self.params_before_split.remove(param_index);
+        try self.lowerClauseDecisionTree(group, value_clauses.items, nil_columns);
     }
 
     /// How `buildFunctionGroup` lowers the choice among `group`'s clauses.
@@ -10825,6 +10972,11 @@ pub const IrBuilder = struct {
             .optional_variant, .union_variant => |index| index,
             else => unreachable,
         };
+        for (0..group.arity) |other_index| {
+            if (other_index == param_index or !try self.clauseParamTypesDiffer(group, other_index)) continue;
+            // Nil may get to a clause that takes only a value there.
+            for (group.clauses) |clause| if (self.takesOnlyAValue(clause.params[other_index])) return true;
+        }
         for (group.clauses) |*clause| {
             const branch = try self.sumDispatchBranchOf(clause, dispatch);
             const branch_accepts_every_value = for (group.clauses) |*candidate| {
@@ -10853,6 +11005,33 @@ pub const IrBuilder = struct {
                 !std.mem.eql(u8, first_type.struct_ref, other_type.struct_ref)) return true;
         }
         return false;
+    }
+
+    /// One type for all values that the clauses of `group` take for parameter
+    /// `param_index`: `T | nil` where one head is nil and another one takes a `T`.
+    /// Null if there is none.
+    fn commonClauseParamType(self: *IrBuilder, group: *const hir_mod.FunctionGroup, param_index: usize) TypeWalkError!?types_mod.TypeId {
+        const store = @constCast(self.type_store orelse return null);
+        var common: types_mod.TypeId = types_mod.TypeStore.NEVER;
+        for (group.clauses) |clause| {
+            if (param_index >= clause.params.len) return null;
+            const param = clause.params[param_index];
+            const is_nil = isNilLiteralPattern(param.pattern) and store.optionalPayload(param.type_id) == null;
+            common = try store.commonType(common, if (is_nil) types_mod.TypeStore.NIL else param.type_id) orelse return null;
+        }
+        return common;
+    }
+
+    /// Whether the clause with the parameter `param` runs only for a value that is
+    /// there: its pattern is one for a value, or its type has no nil in it.
+    fn takesOnlyAValue(self: *const IrBuilder, param: hir_mod.TypedParam) bool {
+        if (isOptionalDispatchNilParam(param)) return false;
+        if (param.pattern) |pattern| switch (pattern.*) {
+            .wildcard, .fresh_bind, .repeated_bind, .lexical_pin => {},
+            .literal, .tuple, .list, .list_cons, .struct_match, .map_match, .binary_match, .tagged_variant_match => return true,
+        };
+        if (param.type_id == types_mod.TypeStore.UNKNOWN or param.type_id == types_mod.TypeStore.ERROR) return false;
+        return self.trueOptionalPayloadTypeId(param.type_id) == null;
     }
 
     /// Check if multi-clause function can emit switch_return for integer literals.
@@ -10952,6 +11131,7 @@ pub const IrBuilder = struct {
     ///  - fewer than two clauses
     ///  - no `TypeStore` (unit-test path with raw IR)
     ///  - more than one distinct non-nil payload type
+    ///  - a clause takes nil besides a value
     ///  - all clauses are nil (degenerate) or all payload (no optional)
     fn canOptionalDispatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup, param_idx: u32) TypeWalkError!?OptionalDispatchCandidate {
         if (group.clauses.len < 2) return null;
@@ -10971,6 +11151,8 @@ pub const IrBuilder = struct {
             }
 
             if (tid == types_mod.TypeStore.UNKNOWN or tid == types_mod.TypeStore.ERROR) return null;
+            // `f(nil)` and `f(t :: T | nil)`: the second clause takes nil as well.
+            if (ts.optionalPayload(tid) != null) return null;
             if (payload_type_id) |existing| {
                 if (!ts.typeEquals(existing, tid)) return null;
             } else {
@@ -12164,9 +12346,6 @@ pub const IrBuilder = struct {
     const ActiveDecisionBindingStorage = struct {
         source: DecisionBindingStorageSource,
         storage: *const DecisionBindingStorageMap,
-        /// The scrutinee ids of the elements of each tuple that the function
-        /// clauses' decision tree has taken apart, by the tuple's scrutinee id.
-        tuple_elements: ?*std.AutoHashMapUnmanaged(u32, []const u32) = null,
     };
 
     /// Resolves a binary segment `size(name)` reference to the local that
@@ -13002,74 +13181,31 @@ pub const IrBuilder = struct {
     /// destructured String elements.
     fn emitTupleBindings(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         for (clause.tuple_bindings) |binding| {
-            // Get the param (the tuple)
-            const tuple_local = self.next_local;
-            self.next_local += 1;
-            try self.current_instrs.append(self.allocator, .{
-                .param_get = .{ .dest = tuple_local, .index = binding.param_index },
-            });
             // The clause's declared parameter types are authoritative after
             // monomorphization (mirrors the `param_get` lowering at
             // `lowerExpr`).
             if (binding.param_index >= clause.params.len) return error.MalformedDecisionTree;
             const tuple_hir = clause.params[binding.param_index].type_id;
-            const tuple_type = try typeIdToZigTypeWithStore(tuple_hir, self.type_store);
-            if (tuple_type != .any) try self.known_local_types.put(tuple_local, tuple_type);
             // Extract the element into the binding's local index
-            try self.takeOutTupleElement(binding.local_index, tuple_local, tuple_hir, binding.element_index);
+            try self.takeOutTupleElement(binding.local_index, try self.parameterLocal(binding.param_index), tuple_hir, binding.element_index);
         }
     }
 
     /// Emit field_get instructions to populate struct binding locals.
     fn emitStructBindings(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         for (clause.struct_bindings) |binding| {
-            const struct_local = self.next_local;
-            self.next_local += 1;
-            try self.current_instrs.append(self.allocator, .{
-                .param_get = .{ .dest = struct_local, .index = binding.param_index },
-            });
-            // Track the param's struct type so the field_get lookup
-            // resolves the nominal type and can attach storage info.
-            const struct_name = self.interner.get(binding.struct_type);
-            try self.known_local_types.put(struct_local, .{ .struct_ref = struct_name });
-            const field_name = self.interner.get(binding.field_name);
-            const info = try self.fieldZigTypeAndStorage(struct_name, field_name);
-            // Plumb the field's HIR type onto the destructured local so
-            // `emitArcRetainOnAggregateExtract` can detect an ARC-managed
-            // extraction. Mirrors the equivalent plumbing for tuple
-            // bindings.
-            if (self.lookupStructFieldHirType(binding.struct_type, binding.field_name)) |field_hir_type| {
-                try self.local_hir_types.put(binding.local_index, field_hir_type);
-            }
-            try self.current_instrs.append(self.allocator, .{
-                .field_get = .{
-                    .dest = binding.local_index,
-                    .object = struct_local,
-                    .field = field_name,
-                    .struct_type = struct_name,
-                },
-            });
-            // Retain the extracted ARC value: a plain struct's
-            // `field_get` lowers to `field_val`, which never bumps the
-            // cell's refcount. Without this retain, multiple struct
-            // destructures of distinct parents that share the same
-            // underlying ARC pointer would each fire a scope-exit
-            // release against a single +1.
-            try self.emitArcRetainOnAggregateExtract(binding.local_index);
-            if (info) |i| {
-                try self.known_local_types.put(binding.local_index, i.type_expr);
-            }
+            // The pattern only names the struct, `Box`. The parameter's type names
+            // the instantiation, `Box([i64])`, and so the types of its fields.
+            if (binding.param_index >= clause.params.len) return error.MalformedDecisionTree;
+            const param_type = try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store);
+            const struct_name = if (param_type == .struct_ref) param_type.struct_ref else self.interner.get(binding.struct_type);
+            try self.takeOutStructField(binding.local_index, try self.parameterLocal(binding.param_index), struct_name, self.interner.get(binding.field_name));
         }
     }
 
     fn emitMapBindings(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         for (clause.map_bindings) |binding| {
-            // Get the param (the map)
-            const map_local = self.next_local;
-            self.next_local += 1;
-            try self.current_instrs.append(self.allocator, .{
-                .param_get = .{ .dest = map_local, .index = binding.param_index },
-            });
+            const map_local = try self.parameterLocal(binding.param_index);
             // Resolve the map's key/value types from the clause's
             // declared parameter type so the ZIR emitter instantiates
             // the right `Map(K, V)` cell for the runtime call. Without
@@ -13078,72 +13214,22 @@ pub const IrBuilder = struct {
                 try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store)
             else
                 ZigType.any;
-            const key_type: ZigType = if (param_type == .map) param_type.map.key.* else .atom;
-            const value_type: ZigType = if (param_type == .map) param_type.map.value.* else .i64;
-            // Track the binding's value type so `var_ref` lookups against
-            // the destructured local emit correctly-typed downstream
-            // instructions (e.g. string concat, arithmetic).
-            try self.known_local_types.put(binding.local_index, value_type);
-            // Track the param's map type so subsequent `map_get` locals
-            // resolved through this same param_get path see the right
-            // K/V (e.g. for `Map.get` calls in the body).
-            if (param_type != .any) {
-                try self.known_local_types.put(map_local, param_type);
-            }
+            const map_type_id = if (binding.param_index < clause.params.len) clause.params[binding.param_index].type_id else null;
             // Lower the key expression to get the key local
             const key_local = try self.lowerExpr(binding.key_expr);
-            // Create a default value matching the map's value type. The
-            // pattern destructure semantically assumes the key exists,
-            // so the default is unreachable at runtime — but the
-            // compiler still type-checks it against the runtime
-            // `Map(K, V).get` signature, so we must produce a value of
-            // the right Zig type or the call won't typecheck.
-            const default_local = try self.emitDefaultValueForType(value_type);
-            // Plumb the map's value HIR type onto the destructured
-            // local so `emitArcRetainOnAggregateExtract` can detect an
-            // ARC-managed extraction. Without this, an extracted map
-            // value of an ARC-managed type (List, Map, recursive
-            // struct, etc.) reaches `arc_managed_locals` only via
-            // `local_ownership` derived from `local_hir_types` — and
-            // the latter would be unset, classifying the local as
-            // `.trivial` and silencing every downstream retain/release
-            // emission. This is the same bug shape that produced the
-            // binarytrees ~12 GB leak (commit 122bf73).
-            if (binding.param_index < clause.params.len) {
-                const param_hir_type = clause.params[binding.param_index].type_id;
-                if (self.type_store) |ts| {
-                    if (ts.getType(param_hir_type) == .map) {
-                        const value_hir_type = ts.getType(param_hir_type).map.value;
-                        try self.local_hir_types.put(binding.local_index, value_hir_type);
-                    }
-                }
-            }
-            // Extract the value via map_get
-            try self.current_instrs.append(self.allocator, .{
-                .map_get = .{
-                    .dest = binding.local_index,
-                    .map = map_local,
-                    .key = key_local,
-                    .default = default_local,
-                    .key_type = key_type,
-                    .value_type = value_type,
-                },
-            });
-            // Retain the extracted ARC value at the IR level. The
-            // matching scope-exit `.release` is inserted by
-            // `arc_drop_insertion` once the binding's local enters
-            // `arc_managed_locals` (via the `local_hir_types`
-            // plumbing above).
-            try self.emitArcRetainOnAggregateExtract(binding.local_index);
+            try self.takeOutMapValue(binding.local_index, map_local, key_local, self.mapTypes(param_type, map_type_id));
         }
     }
 
-    /// Emit a default value of the given Zig type for use as `Map(K, V).get`'s
-    /// `default` parameter when destructuring assumes key presence. The
-    /// concrete runtime never observes this value (the get hits the existing
-    /// entry), but the call must still typecheck through the monomorphised
-    /// `Map(K, V).get` signature.
-    fn emitDefaultValueForType(self: *IrBuilder, value_type: ZigType) !LocalId {
+    /// Emit what a pattern that has not looked for the key takes out of a map
+    /// that does not have it, if values of the type have such a default. There
+    /// is no list, map, struct, tuple, union or protocol value that could stand
+    /// for one that is missing.
+    fn emitDefaultValueForType(self: *IrBuilder, value_type: ZigType) !?LocalId {
+        switch (value_type) {
+            .list, .map, .struct_ref, .tuple, .tagged_union, .protocol_box, .optional, .function, .ptr, .term => return null,
+            else => {},
+        }
         const default_local = self.next_local;
         self.next_local += 1;
         switch (value_type) {
@@ -14302,7 +14388,8 @@ pub const IrBuilder = struct {
     /// multi-arm branch merge (see the call site in `emitRescueArmBody`).
     ///
     /// The tail shapes that need coercion are a nil beside a value, which is the
-    /// nil of the joined type (`BranchResults`), and bare integer/float literals,
+    /// nil of the joined type, a function in no box where the joined type counts one
+    /// in a box (`BranchResults` for both), and bare integer/float literals,
     /// which the `int_lit`/`float_lit` lowering emits UNTYPED (a
     /// `comptime_int`/`comptime_float`) for the default `i64`/`f64`. Such a
     /// comptime-only value cannot flow across the runtime arm-vs-arm `condbr`
@@ -14343,11 +14430,16 @@ pub const IrBuilder = struct {
             return tail;
         }
         const joined_zig = try typeIdToZigTypeWithStore(joined_type, self.type_store);
+        if (try self.functionForPlace(tail, joined_type, joined_zig)) |function| {
+            try target.append(self.allocator, function);
+            return primaryDefinedLocal(&function).?;
+        }
         if (joined_zig == .optional) {
             const tail_type = self.known_local_types.get(tail) orelse return tail;
             if (tail_type != .nil) return tail;
+            const nil_type = typeOfNil(joined_zig) orelse return tail;
             const typed_nil = self.newLocal();
-            try target.append(self.allocator, .{ .const_nil = .{ .dest = typed_nil, .optional_type = joined_zig } });
+            try target.append(self.allocator, .{ .const_nil = .{ .dest = typed_nil, .optional_type = nil_type } });
             return typed_nil;
         }
 
@@ -14830,18 +14922,8 @@ pub const IrBuilder = struct {
 
         switch (decision.*) {
             .success => |leaf| {
-                const arm = case_arms[leaf.body_index];
-                // Emit only scrutinee bindings (whole-value binds like `v -> v`).
-                // Extracted bindings (tuple/list/struct/map elements) are handled
-                // by bind nodes in the decision tree path, which resolve to the
-                // correct decomposed locals.
-                for (arm.bindings) |binding| {
-                    if (binding.kind == .scrutinee) {
-                        const scr_local = scrutinee_map.get(0) orelse return error.UnresolvedScrutinee;
-                        try self.emitLocalGet(binding.local_index, scr_local);
-                    }
-                }
-                const body_result = try self.lowerBlock(arm.body);
+                // The `bind` nodes on the way here have bound the arm's names.
+                const body_result = try self.lowerBlock(case_arms[leaf.body_index].body);
                 try self.current_instrs.append(self.allocator, .{
                     .case_break = .{ .value = body_result },
                 });
@@ -14997,8 +15079,7 @@ pub const IrBuilder = struct {
                 // is read from `@TypeOf(list)` instead of the stale declared
                 // element type.
                 const dispatch_via_helper = self.localBackedByParam(scrutinee_local);
-                const elem_type = self.listElementTypeForLocal(scrutinee_local) orelse
-                    if (dispatch_via_helper) ZigType.any else return error.ListElementTypeUnavailable;
+                const elem_type = try self.elementTypeToRead(scrutinee_local, dispatch_via_helper);
                 const len_check_local = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
@@ -15010,10 +15091,7 @@ pub const IrBuilder = struct {
                 while (i < cl.expected_length) : (i += 1) {
                     const elem_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{ .dest = elem_local, .list = scrutinee_local, .index = i, .element_type = elem_type, .via_helper = dispatch_via_helper },
-                    });
-                    try self.known_local_types.put(elem_local, elem_type);
+                    try self.takeOutListElement(elem_local, scrutinee_local, i, dispatch_via_helper);
                     // When the list is param-backed AND its declared element
                     // type is a tuple, the actual runtime element is a tuple
                     // whose components may have been Term-promoted (the param
@@ -15039,13 +15117,11 @@ pub const IrBuilder = struct {
             },
             .check_list_cons => |clc| {
                 const scrutinee_local = try self.resolveScrutinee(clc.scrutinee, scrutinee_map);
-                const scrutinee_list_type = self.known_local_types.get(scrutinee_local) orelse .any;
                 // Same param-backed dispatch shim as check_list — route
                 // through the type-derived list helpers when the scrutinee
                 // came from a param so the runtime element type is honored.
                 const dispatch_via_helper = self.localBackedByParam(scrutinee_local);
-                const elem_type = self.listElementTypeForLocal(scrutinee_local) orelse
-                    if (dispatch_via_helper) ZigType.any else return error.ListElementTypeUnavailable;
+                const elem_type = try self.elementTypeToRead(scrutinee_local, dispatch_via_helper);
                 const len_check_local = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
@@ -15064,27 +15140,12 @@ pub const IrBuilder = struct {
                 while (i < clc.head_count) : (i += 1) {
                     const head_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{ .dest = head_local, .list = scrutinee_local, .index = i, .element_type = elem_type, .via_helper = dispatch_via_helper },
-                    });
-                    try self.known_local_types.put(head_local, elem_type);
-                    // Phase H.1: propagate the HIR element type so any
-                    // downstream local_get/share_value chain that flows
-                    // from this head into a function argument sees a
-                    // consistent ARC-managed status. Without this, the
-                    // chain falls back to `.trivial` and the verifier's
-                    // V2 invariant rejects the matching post-call
-                    // release once `.list` joins the ARC-managed set.
-                    try self.recordListChildHirType(scrutinee_local, head_local, .element);
+                    try self.takeOutListElement(head_local, scrutinee_local, i, dispatch_via_helper);
                     try scrutinee_map.put(clc.head_scrutinee_ids[i], head_local);
                 }
                 const tail_local = self.next_local;
                 self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .list_tail = .{ .dest = tail_local, .list = scrutinee_local, .element_type = elem_type, .start_index = clc.head_count, .via_helper = dispatch_via_helper },
-                });
-                try self.known_local_types.put(tail_local, scrutinee_list_type);
-                try self.recordListChildHirType(scrutinee_local, tail_local, .list);
+                try self.takeOutListTail(tail_local, scrutinee_local, clc.head_count, dispatch_via_helper);
                 try scrutinee_map.put(clc.tail_scrutinee_id, tail_local);
                 try self.lowerDecisionTreeForCaseNode(clc.success, case_arms, scrutinee_map, dest, span);
                 const success_body = try frame.takeOwnedSliceAndRestore();
@@ -15174,48 +15235,7 @@ pub const IrBuilder = struct {
                 for (es.fields) |fe| {
                     const field_local = self.next_local;
                     self.next_local += 1;
-                    const field_name = self.interner.get(fe.field_name);
-                    const field_info = if (struct_type) |sname|
-                        try self.fieldZigTypeAndStorage(sname, field_name)
-                    else
-                        null;
-                    // Plumb the field's HIR type onto the destructured
-                    // local so the matching `emitArcRetainOnAggregateExtract`
-                    // call below can detect ARC-managed extractions
-                    // (boxed-recursive struct types like `Tree | nil`
-                    // included). Without this, the field-extracted
-                    // local has no recorded HIR type,
-                    // `isArcManagedLocal` returns its conservative-
-                    // false default, and no `.retain` IR is emitted —
-                    // leaving the runtime's `retainAnyOpt` (formerly
-                    // emitted from the ZIR backend) without a matching
-                    // IR-level release. This is the binarytrees-class
-                    // leak: ~610M tree nodes never freed because the
-                    // field-extracted child locals never reached
-                    // `arc_managed_locals` and never got a scope-exit
-                    // `.release`.
-                    if (struct_type) |sname| {
-                        if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                            try self.local_hir_types.put(field_local, field_hir_type);
-                        }
-                    }
-                    try self.current_instrs.append(self.allocator, .{
-                        .field_get = .{
-                            .dest = field_local,
-                            .object = scrutinee_local,
-                            .field = field_name,
-                            .struct_type = struct_type,
-                        },
-                    });
-                    // Retain the extracted ARC value at the IR level.
-                    // The matching `.release` is inserted by
-                    // `arc_drop_insertion` once the field-extracted
-                    // local enters `arc_managed_locals` (via the
-                    // `local_hir_types` plumbing above).
-                    try self.emitArcRetainOnAggregateExtract(field_local);
-                    if (field_info) |i| {
-                        try self.known_local_types.put(field_local, i.type_expr);
-                    }
+                    try self.takeOutStructField(field_local, scrutinee_local, struct_type, self.interner.get(fe.field_name));
                     try scrutinee_map.put(fe.scrutinee_id, field_local);
                 }
                 try self.lowerDecisionTreeForCaseNode(es.success, case_arms, scrutinee_map, dest, span);
@@ -15248,12 +15268,7 @@ pub const IrBuilder = struct {
     /// reads it at (`resolveMapPatternExtraction`).
     const MapPatternExtraction = struct {
         scrutinee_local: LocalId,
-        key_type: ZigType,
-        value_type: ZigType,
-        /// The map's value HIR type, so an extracted value of an ARC-managed
-        /// type (List, Map, recursive struct, ...) joins `arc_managed_locals`
-        /// (the fix shape of commit ce5e715 for `emitMapBindings`).
-        value_hir_type: ?hir_mod.TypeId,
+        types: MapTypes,
     };
 
     /// Resolve the map an `extract_map` decision node matches and the key
@@ -15265,20 +15280,7 @@ pub const IrBuilder = struct {
         scrutinee_map: *std.AutoHashMap(u32, LocalId),
     ) !MapPatternExtraction {
         const scrutinee_local = try self.resolveScrutinee(extract_map.scrutinee, scrutinee_map);
-        const map_zig_type = self.known_local_types.get(scrutinee_local) orelse ZigType.any;
-        const value_hir_type: ?hir_mod.TypeId = blk: {
-            const ts = self.type_store orelse break :blk null;
-            const scrutinee_hir = self.local_hir_types.get(scrutinee_local) orelse break :blk null;
-            const t = ts.getType(scrutinee_hir);
-            if (t != .map) break :blk null;
-            break :blk t.map.value;
-        };
-        return .{
-            .scrutinee_local = scrutinee_local,
-            .key_type = if (map_zig_type == .map) map_zig_type.map.key.* else .atom,
-            .value_type = if (map_zig_type == .map) map_zig_type.map.value.* else .i64,
-            .value_hir_type = value_hir_type,
-        };
+        return .{ .scrutinee_local = scrutinee_local, .types = self.mapTypesOfLocal(scrutinee_local) };
     }
 
     /// Emit a `map_has_key` check for every key of an `extract_map` node and
@@ -15304,8 +15306,8 @@ pub const IrBuilder = struct {
                     .dest = has_key_local,
                     .map = extraction.scrutinee_local,
                     .key = key_local,
-                    .key_type = extraction.key_type,
-                    .value_type = extraction.value_type,
+                    .key_type = extraction.types.key,
+                    .value_type = extraction.types.value,
                 },
             });
             presence_condition = if (presence_condition) |previous|
@@ -15327,24 +15329,9 @@ pub const IrBuilder = struct {
     ) !void {
         for (keys) |key_extraction| {
             const key_local = try self.lowerExpr(key_extraction.key);
-            const default_local = try self.emitDefaultValueForType(extraction.value_type);
             const value_local = self.next_local;
             self.next_local += 1;
-            if (extraction.value_hir_type) |value_hir_type| {
-                try self.local_hir_types.put(value_local, value_hir_type);
-            }
-            try self.current_instrs.append(self.allocator, .{
-                .map_get = .{
-                    .dest = value_local,
-                    .map = extraction.scrutinee_local,
-                    .key = key_local,
-                    .default = default_local,
-                    .key_type = extraction.key_type,
-                    .value_type = extraction.value_type,
-                },
-            });
-            try self.emitArcRetainOnAggregateExtract(value_local);
-            try self.known_local_types.put(value_local, extraction.value_type);
+            try self.takeOutMapValue(value_local, extraction.scrutinee_local, key_local, extraction.types);
             try scrutinee_map.put(key_extraction.scrutinee_id, value_local);
         }
     }
@@ -15378,14 +15365,11 @@ pub const IrBuilder = struct {
                 .function_clauses = clauses,
             });
             defer storage.deinit();
-            var tuple_elements: std.AutoHashMapUnmanaged(u32, []const u32) = .empty;
-            defer tuple_elements.deinit(self.allocator);
 
             const saved_storage = self.active_decision_binding_storage;
             self.active_decision_binding_storage = .{
                 .source = .{ .function_clauses = clauses },
                 .storage = &storage,
-                .tuple_elements = &tuple_elements,
             };
             defer self.active_decision_binding_storage = saved_storage;
 
@@ -15404,100 +15388,9 @@ pub const IrBuilder = struct {
 
         switch (decision.*) {
             .success => |leaf| {
+                // Everything that the head asks for has been checked on the way
+                // here, and the `bind` nodes there have bound its names.
                 const clause = &clauses[leaf.body_index];
-                // The check that led here has taken the tuple apart already.
-                const tuple_elements = self.active_decision_binding_storage.?.tuple_elements.?;
-                for (clause.tuple_bindings) |binding| {
-                    const element_ids = tuple_elements.get(binding.param_index) orelse return error.MalformedDecisionTree;
-                    if (binding.element_index >= element_ids.len) return error.MalformedDecisionTree;
-                    const element_local = scrutinee_map.get(element_ids[binding.element_index]) orelse return error.UnresolvedScrutinee;
-                    try self.emitLocalGet(binding.local_index, element_local);
-                }
-                // Emit list element bindings
-                for (clause.list_bindings) |binding| {
-                    if (self.known_local_types.contains(binding.local_index)) continue;
-                    const list_local = scrutinee_map.get(binding.param_index) orelse blk: {
-                        const pl = self.next_local;
-                        self.next_local += 1;
-                        try self.current_instrs.append(self.allocator, .{
-                            .param_get = .{ .dest = pl, .index = binding.param_index },
-                        });
-                        // Track fallback param's type so listElementTypeForLocal works
-                        if (binding.param_index < clause.params.len) {
-                            const param_type = try typeIdToZigTypeWithStore(clause.params[binding.param_index].type_id, self.type_store);
-                            if (param_type != .any) {
-                                try self.known_local_types.put(pl, param_type);
-                            }
-                            // Propagate the param's HIR type so downstream
-                            // chains (local_get, share_value, release) see
-                            // the correct ARC-managed status. Without this,
-                            // the fallback-param local's hir type stays
-                            // unset and any reuse of `binding.local_index`
-                            // via local_get below cannot inherit the
-                            // expected list HIR type.
-                            try self.local_hir_types.put(pl, clause.params[binding.param_index].type_id);
-                        }
-                        break :blk pl;
-                    };
-                    const list_elem_type = self.listElementTypeForLocal(list_local) orelse
-                        return error.ListElementTypeUnavailable;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{
-                            .dest = binding.local_index,
-                            .list = list_local,
-                            .index = binding.element_index,
-                            .element_type = list_elem_type,
-                        },
-                    });
-                    try self.known_local_types.put(binding.local_index, list_elem_type);
-                    // Phase H.1: propagate the HIR element type onto the
-                    // binding local. Without this, the binding's
-                    // `local_hir_types` entry stays at whatever the local
-                    // id had been used for previously (often non-ARC),
-                    // which causes `isArcManagedLocal(binding)` to return
-                    // false and breaks any downstream
-                    // share_value/release chain whose source flows from
-                    // this binding. Pulled from the list's recorded HIR
-                    // type via the type-store's `.list.element` field.
-                    try self.recordListChildHirType(list_local, binding.local_index, .element);
-                }
-                // Emit cons tail bindings: copy decision tree tail locals to binding locals
-                for (clause.cons_tail_bindings) |binding| {
-                    if (self.known_local_types.contains(binding.local_index)) continue;
-                    // The tail was extracted by check_list_cons and stored in scrutinee_map.
-                    // Find the tail local and copy it to the binding's local_index.
-                    // The scrutinee_map maps scrutinee IDs → locals, but we need to find
-                    // the tail by param_index. Look for the list param's tail local.
-                    const list_local = scrutinee_map.get(binding.param_index) orelse continue;
-                    // The tail is the list local itself (after head extraction, the remaining
-                    // scrutinee entries represent tails). Search for a tail scrutinee.
-                    // For simplicity, use list_tail on the original list to get the tail.
-                    const list_elem_type = self.listElementTypeForLocal(list_local) orelse
-                        return error.ListElementTypeUnavailable;
-                    const scrutinee_list_type = self.known_local_types.get(list_local) orelse .any;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_tail = .{ .dest = binding.local_index, .list = list_local, .element_type = list_elem_type, .start_index = binding.start_index },
-                    });
-                    try self.known_local_types.put(binding.local_index, scrutinee_list_type);
-                    // Phase H.1: propagate the HIR list type onto the
-                    // tail binding local. The tail of a list has the
-                    // same list HIR type as the source list — pull it
-                    // from the source's recorded `local_hir_types`
-                    // entry. Without this, the binding's hir type
-                    // stays unset (or stale from a prior reuse of the
-                    // local id), and the downstream
-                    // share_value/release path fires on a local whose
-                    // ownership class is computed as `.trivial`,
-                    // tripping the verifier's V2 invariant once
-                    // `.list` joins the ARC-managed type set.
-                    try self.recordListChildHirType(list_local, binding.local_index, .list);
-                }
-                // Every structural condition and binary extraction on this
-                // route has already executed in its decision node. Rechecking
-                // the selected clause here would create a competing dispatch
-                // path and could turn an impossible second check into a
-                // match_fail instead of following the compiled continuation.
-                // The fields of a struct have their names, too.
                 const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
                 try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
             },
@@ -15630,11 +15523,6 @@ pub const IrBuilder = struct {
                     if (i >= ct.element_scrutinee_ids.len) return error.MalformedDecisionTree;
                     try scrutinee_map.put(ct.element_scrutinee_ids[i], elem_local);
                 }
-                try self.active_decision_binding_storage.?.tuple_elements.?.put(
-                    self.allocator,
-                    decisionScrutineeId(ct.scrutinee) orelse return error.UnresolvedScrutinee,
-                    ct.element_scrutinee_ids,
-                );
                 try self.lowerDecisionTreeForDispatch(ct.success, clauses, scrutinee_map);
                 const success_body = try frame.takeOwnedSliceAndRestore();
                 try self.current_instrs.append(self.allocator, .{
@@ -15644,8 +15532,7 @@ pub const IrBuilder = struct {
             },
             .check_list => |cl| {
                 const scrutinee_local = try self.resolveScrutinee(cl.scrutinee, scrutinee_map);
-                const elem_type = self.listElementTypeForLocal(scrutinee_local) orelse
-                    return error.ListElementTypeUnavailable;
+                const elem_type = try self.elementTypeToRead(scrutinee_local, false);
                 // Emit: __local_N = scrutinee.len == expected_length
                 const len_check_local = self.next_local;
                 self.next_local += 1;
@@ -15659,11 +15546,7 @@ pub const IrBuilder = struct {
                 while (i < cl.expected_length) : (i += 1) {
                     const elem_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{ .dest = elem_local, .list = scrutinee_local, .index = i, .element_type = elem_type },
-                    });
-                    try self.known_local_types.put(elem_local, elem_type);
-                    try self.recordListChildHirType(scrutinee_local, elem_local, .element);
+                    try self.takeOutListElement(elem_local, scrutinee_local, i, false);
                     // audit ir-3--06: use the pattern compiler's authoritative
                     // per-element scrutinee IDs (the case path already does this
                     // at the sibling check_list arm). The old
@@ -15684,9 +15567,7 @@ pub const IrBuilder = struct {
             },
             .check_list_cons => |clc| {
                 const scrutinee_local = try self.resolveScrutinee(clc.scrutinee, scrutinee_map);
-                const elem_type = self.listElementTypeForLocal(scrutinee_local) orelse
-                    return error.ListElementTypeUnavailable;
-                const scrutinee_list_type = self.known_local_types.get(scrutinee_local) orelse .any;
+                const elem_type = try self.elementTypeToRead(scrutinee_local, false);
                 const len_check_local = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
@@ -15704,20 +15585,12 @@ pub const IrBuilder = struct {
                 while (i < clc.head_count) : (i += 1) {
                     const head_local = self.next_local;
                     self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .list_get = .{ .dest = head_local, .list = scrutinee_local, .index = i, .element_type = elem_type },
-                    });
-                    try self.known_local_types.put(head_local, elem_type);
-                    try self.recordListChildHirType(scrutinee_local, head_local, .element);
+                    try self.takeOutListElement(head_local, scrutinee_local, i, false);
                     try scrutinee_map.put(clc.head_scrutinee_ids[i], head_local);
                 }
                 const tail_local = self.next_local;
                 self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .list_tail = .{ .dest = tail_local, .list = scrutinee_local, .element_type = elem_type, .start_index = clc.head_count },
-                });
-                try self.known_local_types.put(tail_local, scrutinee_list_type);
-                try self.recordListChildHirType(scrutinee_local, tail_local, .list);
+                try self.takeOutListTail(tail_local, scrutinee_local, clc.head_count, false);
                 try scrutinee_map.put(clc.tail_scrutinee_id, tail_local);
 
                 try self.lowerDecisionTreeForDispatch(clc.success, clauses, scrutinee_map);
@@ -15806,7 +15679,15 @@ pub const IrBuilder = struct {
                         if (source_scrutinee_id != parameter_index) return error.MalformedDecisionTree;
                         const canonical_local = self.current_param_locals.get(parameter_index) orelse
                             return error.MissingPatternBindingStorage;
-                        if (scrutinee_local != canonical_local) return error.MalformedDecisionTree;
+                        // Behind a check for nil a clause whose type has nil in it
+                        // still gets a value of that type.
+                        const named_local = if (self.takesOnlyAValue(clauses[storage.owner_index].params[parameter_index]))
+                            scrutinee_local
+                        else
+                            self.params_before_split.get(parameter_index) orelse scrutinee_local;
+                        try self.current_param_locals.put(parameter_index, named_local);
+                        defer self.current_param_locals.putAssumeCapacity(parameter_index, canonical_local);
+                        return self.lowerDecisionTreeForDispatch(bind_node.next, clauses, scrutinee_map);
                     },
                     .local => |binding_local| {
                         try self.emitLocalGet(binding_local, scrutinee_local);
@@ -15821,36 +15702,7 @@ pub const IrBuilder = struct {
                 for (es.fields) |fe| {
                     const field_local = self.next_local;
                     self.next_local += 1;
-                    const field_name = self.interner.get(fe.field_name);
-                    const field_info = if (struct_type) |sname|
-                        try self.fieldZigTypeAndStorage(sname, field_name)
-                    else
-                        null;
-                    // See parallel comment in lowerDecisionTreeForCase's
-                    // extract_struct arm: this plumbing is what closes
-                    // the binarytrees-class leak by exposing the field-
-                    // extracted local's HIR type to
-                    // `emitArcRetainOnAggregateExtract`, which then
-                    // emits an explicit `.retain` IR that
-                    // `arc_drop_insertion` balances with a matching
-                    // scope-exit `.release`.
-                    if (struct_type) |sname| {
-                        if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                            try self.local_hir_types.put(field_local, field_hir_type);
-                        }
-                    }
-                    try self.current_instrs.append(self.allocator, .{
-                        .field_get = .{
-                            .dest = field_local,
-                            .object = scrutinee_local,
-                            .field = field_name,
-                            .struct_type = struct_type,
-                        },
-                    });
-                    try self.emitArcRetainOnAggregateExtract(field_local);
-                    if (field_info) |i| {
-                        try self.known_local_types.put(field_local, i.type_expr);
-                    }
+                    try self.takeOutStructField(field_local, scrutinee_local, struct_type, self.interner.get(fe.field_name));
                     try scrutinee_map.put(fe.scrutinee_id, field_local);
                 }
                 try self.lowerDecisionTreeForDispatch(es.success, clauses, scrutinee_map);
@@ -16069,7 +15921,9 @@ pub const IrBuilder = struct {
                                     isConcreteIntegerZigType(block_zig) and
                                     outer != block_result_type;
                             };
-                            if (!keep_outer_integer) {
+                            // The declared type also counts a function in a tuple that
+                            // the tuple's own type has in no box.
+                            if (!keep_outer_integer and try self.tupleTypeInPlace(block_result_type) == null) {
                                 self.current_expected_type = block_result_type;
                             }
                         }
@@ -16080,30 +15934,7 @@ pub const IrBuilder = struct {
                     last_local = try self.lowerExpr(expr);
                 },
                 .local_set => |ls| {
-                    // The expected-type context for a let-binding's RHS is the
-                    // binding's *own* declared value type — never the enclosing
-                    // function's return type. When a function body is lowered
-                    // via `lowerBlockExpecting`, `current_expected_type` holds
-                    // that return type for the whole block scope so a tail
-                    // literal narrows to it (see the `.expr` arm below). A
-                    // non-tail `name = <int literal>` must NOT inherit that:
-                    // a bare integer literal with no genuine type-expectation
-                    // site defaults to `i64` per the language spec. Mirror the
-                    // call-argument loop and scope `current_expected_type` to
-                    // the binding's value type (the type-checker concretized
-                    // any annotation or inferred type onto `ls.value.type_id`),
-                    // or clear it to `null` when that type is not a usable
-                    // concrete context — so the literal falls back to `i64`
-                    // rather than the leaked return type.
-                    const val = blk: {
-                        const saved_expected_type = self.current_expected_type;
-                        self.current_expected_type = if (try self.usableContextType(ls.value.type_id)) |usable_type_id|
-                            usable_type_id
-                        else
-                            null;
-                        defer self.current_expected_type = saved_expected_type;
-                        break :blk try self.lowerExpr(ls.value);
-                    };
+                    const val = try self.lowerNamedValue(ls);
                     // Skip redundant self-assignment (e.g., struct init already in the right local)
                     if (val != ls.index) {
                         try self.current_instrs.append(self.allocator, .{
@@ -16138,6 +15969,59 @@ pub const IrBuilder = struct {
         return last_local;
     }
 
+    /// Lowers `expr`, which becomes a part of another value, where it has the type
+    /// `part_type`. What is expected of the whole says nothing about a part. A
+    /// place that takes any value of some kind says nothing about it either.
+    fn lowerPart(self: *IrBuilder, expr: *const hir_mod.Expr, part_type: ?types_mod.TypeId) anyerror!LocalId {
+        const saved_expected_type = self.current_expected_type;
+        defer self.current_expected_type = saved_expected_type;
+        self.current_expected_type = null;
+        if (part_type) |type_id| {
+            switch (try typeIdToZigTypeWithStore(type_id, self.type_store)) {
+                .term, .protocol_box => {},
+                else => self.current_expected_type = try self.usableContextType(type_id),
+            }
+        }
+        return self.lowerExpr(expr);
+    }
+
+    /// Lowers a closure that has a struct of its own, and boxes it there: wherever
+    /// it goes from here, it is a `Callable`. Null if `expr` is none.
+    fn lowerBoxedClosure(self: *IrBuilder, expr: *const hir_mod.Expr) anyerror!?LocalId {
+        if (expr.kind != .struct_init or expr.kind.struct_init.type_id == expr.type_id) return null;
+        const box_type = try typeIdToZigTypeWithStore(expr.type_id, self.type_store);
+        if (box_type != .protocol_box) return null;
+        var closure = expr.*;
+        closure.type_id = expr.kind.struct_init.type_id;
+        const box = try self.maybeBoxAsProtocol(try self.lowerPart(&closure, null), box_type);
+        try self.local_hir_types.put(box, expr.type_id);
+        return box;
+    }
+
+    /// Lowers the value that `local_set` gives a name to.
+    ///
+    /// The expected-type context for a let-binding's RHS is the
+    /// binding's *own* declared value type — never the enclosing
+    /// function's return type. When a function body is lowered
+    /// via `lowerBlockExpecting`, `current_expected_type` holds
+    /// that return type for the whole block scope so a tail
+    /// literal narrows to it (see `lowerBlock`). A
+    /// non-tail `name = <int literal>` must NOT inherit that:
+    /// a bare integer literal with no genuine type-expectation
+    /// site defaults to `i64` per the language spec. Mirror the
+    /// call-argument loop and scope `current_expected_type` to
+    /// the binding's value type (the type-checker concretized
+    /// any annotation or inferred type onto `local_set.value.type_id`),
+    /// or clear it to `null` when that type is not a usable
+    /// concrete context — so the literal falls back to `i64`
+    /// rather than the leaked return type.
+    fn lowerNamedValue(self: *IrBuilder, local_set: hir_mod.LocalSet) anyerror!LocalId {
+        const saved_expected_type = self.current_expected_type;
+        defer self.current_expected_type = saved_expected_type;
+        self.current_expected_type = try self.usableContextType(local_set.value.type_id);
+        return self.lowerExpr(local_set.value);
+    }
+
     fn lowerBlockExpecting(
         self: *IrBuilder,
         block: *const hir_mod.Block,
@@ -16155,7 +16039,7 @@ pub const IrBuilder = struct {
         // Return-position coercion for a protocol-existential return type
         // (`-> Error`, ZigType `.protocol_box`), whose declaration the ZIR
         // backend emits explicitly as `zap_runtime.ProtocolBox`. The body's
-        // tail value must therefore be a `ProtocolBox`. Two tail shapes need
+        // tail value must therefore be a `ProtocolBox`. Three tail shapes need
         // help:
         //
         //   * A concrete impl struct (a body that constructs `%E{}`): box it
@@ -16176,6 +16060,9 @@ pub const IrBuilder = struct {
         //     dead-edge coercion does. This keeps the explicit ProtocolBox
         //     return type sound for both `take_recoverable_raise` (bridge
         //     result already a box) and abort-tailed bodies.
+        //
+        //   * A function in no box, where the caller gets one that it counts
+        //     (`functionForPlace`).
         if (result) |result_local| {
             if (expected_type) |type_id| {
                 const expected_zig = try typeIdToZigTypeWithStore(type_id, self.type_store);
@@ -16191,55 +16078,148 @@ pub const IrBuilder = struct {
                         try self.known_local_types.put(placeholder, expected_zig);
                         return placeholder;
                     }
-                    return try self.maybeBoxAsProtocol(result_local, expected_zig);
                 }
+                return try self.valueForPlace(result_local, type_id, expected_zig);
             }
         }
         return result;
     }
 
-    /// Phase H.1: kind of HIR-type relationship between a list local
-    /// and a child binding produced by pattern destructuring or
-    /// decision-tree extraction. Used by `recordListChildHirType` to
-    /// pick the correct extraction (`.element` -> the list's element
-    /// type; `.list` -> the same list type as the source).
-    const ListChildKind = enum { element, list };
+    /// What a part of a list is: one of its elements, or a list like it.
+    const ListPartKind = enum { element, list };
 
-    /// Look up the HIR type recorded for `list_local` and propagate
-    /// the appropriate child type onto `child_local`. For `.element`,
-    /// the child receives the list's element TypeId; for `.list`, the
-    /// child receives the same list TypeId (e.g. tail bindings whose
-    /// type matches the source list).
-    ///
-    /// Phase H.1: this is the load-bearing fix that lets list-child
-    /// bindings (head extraction, tail extraction) participate in the
-    /// same ARC-managed classification as their source. Without it,
-    /// the binding's `local_hir_types` entry stays unset (or stale
-    /// from a prior reuse of the local id), and any downstream
-    /// `share_value`/`release` chain whose source flows from this
-    /// binding fires on a local whose ownership class is `.trivial`
-    /// — tripping the verifier's V2 invariant the moment `.list`
-    /// joins the ARC-managed type set.
-    ///
-    /// Silent no-op when the source's HIR type is unknown or not a
-    /// list — the conservative fallback preserves existing behavior
-    /// for non-list scrutinees and makes the helper safe to call from
-    /// every list-extraction site.
-    fn recordListChildHirType(
+    // What a pattern, in a head, an arm or an assignment, and an expression take
+    // out of a value goes through one function for each kind of part. It gives
+    // the part the type that the whole has for it, and makes it an owner. Without
+    // that type the part would not be counted.
+
+    /// Takes the element `index` out of `list_local`. The runtime gives it a
+    /// reference of its own.
+    fn takeOutListElement(self: *IrBuilder, element_local: LocalId, list_local: LocalId, index: u32, via_helper: bool) !void {
+        try self.current_instrs.append(self.allocator, .{
+            .list_get = .{
+                .dest = element_local,
+                .list = list_local,
+                .index = index,
+                .element_type = try self.elementTypeToRead(list_local, via_helper),
+                .via_helper = via_helper,
+            },
+        });
+        try self.recordListPartType(list_local, element_local, .element);
+    }
+
+    /// Takes what is behind the first `start_index` elements out of
+    /// `list_local`: a list of its own.
+    fn takeOutListTail(self: *IrBuilder, tail_local: LocalId, list_local: LocalId, start_index: u32, via_helper: bool) !void {
+        try self.current_instrs.append(self.allocator, .{
+            .list_tail = .{
+                .dest = tail_local,
+                .list = list_local,
+                .element_type = try self.elementTypeToRead(list_local, via_helper),
+                .start_index = start_index,
+                .via_helper = via_helper,
+            },
+        });
+        try self.recordListPartType(list_local, tail_local, .list);
+    }
+
+    /// The type to read the elements of `list_local` with. Only the runtime's
+    /// helpers can do without one.
+    fn elementTypeToRead(self: *const IrBuilder, list_local: LocalId, via_helper: bool) !ZigType {
+        return self.listElementTypeForLocal(list_local) orelse
+            if (via_helper) .any else error.ListElementTypeUnavailable;
+    }
+
+    /// Gives an element or the rest of `list_local` the type that the list has
+    /// for it.
+    fn recordListPartType(
         self: *IrBuilder,
         list_local: LocalId,
-        child_local: LocalId,
-        kind: ListChildKind,
+        part_local: LocalId,
+        kind: ListPartKind,
     ) !void {
-        const list_hir = self.local_hir_types.get(list_local) orelse return;
-        const store = self.type_store orelse return;
-        if (list_hir >= store.types.items.len) return;
-        const list_type = store.getType(list_hir);
-        if (list_type != .list) return;
-        switch (kind) {
-            .element => try self.local_hir_types.put(child_local, list_type.list.element),
-            .list => try self.local_hir_types.put(child_local, list_hir),
+        const list_zig_type = self.known_local_types.get(list_local) orelse ZigType.any;
+        try self.known_local_types.put(part_local, switch (kind) {
+            .element => if (list_zig_type == .list) list_zig_type.list.* else .any,
+            .list => list_zig_type,
+        });
+        const list_type = self.local_hir_types.get(list_local) orelse return;
+        const element_type = self.partType(list_type, .element) orelse return;
+        try self.local_hir_types.put(part_local, switch (kind) {
+            .element => element_type,
+            .list => list_type,
+        });
+    }
+
+    /// The types of the keys and values of a map.
+    const MapTypes = struct {
+        key: ZigType,
+        value: ZigType,
+        value_type_id: ?hir_mod.TypeId,
+    };
+
+    /// A map without a known type has atoms for its keys and numbers for its
+    /// values.
+    fn mapTypes(self: *const IrBuilder, zig_type: ZigType, type_id: ?hir_mod.TypeId) MapTypes {
+        return .{
+            .key = if (zig_type == .map) zig_type.map.key.* else .atom,
+            .value = if (zig_type == .map) zig_type.map.value.* else .i64,
+            .value_type_id = self.partType(type_id, .value),
+        };
+    }
+
+    fn mapTypesOfLocal(self: *const IrBuilder, map_local: LocalId) MapTypes {
+        return self.mapTypes(self.known_local_types.get(map_local) orelse .any, self.local_hir_types.get(map_local));
+    }
+
+    /// Takes the value of the key `key_local` out of `map_local`. The runtime
+    /// gives it a reference of its own.
+    ///
+    fn takeOutMapValue(self: *IrBuilder, value_local: LocalId, map_local: LocalId, key_local: LocalId, types: MapTypes) !void {
+        const default_local = try self.emitDefaultValueForType(types.value);
+        try self.current_instrs.append(self.allocator, .{
+            .map_get = .{
+                .dest = value_local,
+                .map = map_local,
+                .key = key_local,
+                .default = default_local,
+                .key_type = types.key,
+                .value_type = types.value,
+            },
+        });
+        try self.known_local_types.put(value_local, types.value);
+        if (types.value_type_id) |type_id| try self.local_hir_types.put(value_local, type_id);
+    }
+
+    /// Takes the field `field_name` out of `struct_local`, which holds a
+    /// `struct_name` if that is known, and makes `field_local` an owner of it.
+    ///
+    /// The type is the one that the declaration of the struct gives the field.
+    /// The type checker may have left it open.
+    fn takeOutStructField(
+        self: *IrBuilder,
+        field_local: LocalId,
+        struct_local: LocalId,
+        struct_name: ?[]const u8,
+        field_name: []const u8,
+    ) !void {
+        if (struct_name) |name| {
+            if (self.lookupStructFieldHirType(name, field_name)) |field_type| {
+                try self.local_hir_types.put(field_local, field_type);
+            }
+            if (try self.fieldZigTypeAndStorage(name, field_name)) |info| {
+                try self.known_local_types.put(field_local, info.type_expr);
+            }
         }
+        try self.current_instrs.append(self.allocator, .{
+            .field_get = .{
+                .dest = field_local,
+                .object = struct_local,
+                .field = field_name,
+                .struct_type = struct_name,
+            },
+        });
+        try self.emitArcRetainOnAggregateExtract(field_local);
     }
 
     /// Makes `part`, which has just been taken out of a tuple, a union or a
@@ -16255,13 +16235,6 @@ pub const IrBuilder = struct {
         try self.local_hir_types.put(part, type_id);
         if (zig_type != .any and zig_type != .void) {
             try self.known_local_types.put(part, zig_type);
-        }
-        // A part of a parametric protocol type is a box, as in
-        // `isArcManagedPart`; the type of the local alone does not tell.
-        if (self.type_store) |store| {
-            if (zig_type == .protocol_box and protocolConstraintIsParametricBoxedField(store, type_id)) {
-                try self.boxed_existential_locals.put(self.allocator, part, {});
-            }
         }
         try self.emitArcRetainOnAggregateExtract(part);
     }
@@ -16302,18 +16275,17 @@ pub const IrBuilder = struct {
         maybe_tuple_hir: ?hir_mod.TypeId,
         element_index: u32,
     ) !void {
-        const tuple_hir = maybe_tuple_hir orelse return;
-        const ts = self.type_store orelse return;
-        const tuple_type = ts.getType(tuple_hir);
-        if (tuple_type != .tuple) return self.emitArcRetainOnAggregateExtract(elem_local);
-        if (element_index >= tuple_type.tuple.elements.len) return;
-        try self.ownPart(elem_local, tuple_type.tuple.elements[element_index]);
+        if (maybe_tuple_hir == null) return;
+        if (self.partType(maybe_tuple_hir, .{ .component = element_index })) |element_type| {
+            return self.ownPart(elem_local, element_type);
+        }
+        try self.emitArcRetainOnAggregateExtract(elem_local);
     }
 
     /// `ownPart` for the payload of the variant `variant_name` of a union.
     fn ownUnionPayload(self: *IrBuilder, payload_local: LocalId, union_local: LocalId, variant_name: ast.StringId) !void {
-        const payload_type_id = self.unionVariantPayloadHirType(union_local, variant_name) orelse return;
-        try self.ownPart(payload_local, payload_type_id);
+        const payload_type = self.partType(self.local_hir_types.get(union_local), .{ .payload = variant_name }) orelse return;
+        try self.ownPart(payload_local, payload_type);
     }
 
     fn isArcManagedType(self: *const IrBuilder, type_id: hir_mod.TypeId) bool {
@@ -16330,51 +16302,21 @@ pub const IrBuilder = struct {
         return isArcManagedTypeId(store, type_id);
     }
 
-    /// Returns whether the value held in `local` is ARC-managed at the
-    /// HIR-type level, consulting `local_hir_types`. Returns `false` if
-    /// no HIR type was recorded for the local — this is a conservative
-    /// default that avoids spurious retains on locals whose types we
-    /// genuinely don't know.
+    /// Returns whether the value held in `local` is ARC-managed, which its
+    /// types tell. Returns `false` if no type was recorded for the local —
+    /// this is a conservative default that avoids spurious retains on locals
+    /// whose types we genuinely don't know.
     fn isArcManagedLocal(self: *const IrBuilder, local: LocalId) bool {
-        // FCC Phase 2 — a GENUINELY-BOXED protocol existential (dest of a
-        // `box_as_protocol`, an alias of one, or a call-result of a
-        // box-returning callee) OWNS a heap-allocated typed inner and needs
-        // a scope-exit drop. Recognised via the precise construction-site
-        // set `boxed_existential_locals`, GATED on the local's current
-        // ZigType still being `.protocol_box` (so a closure that was boxed
-        // then DEVIRTUALIZED by #201/Gap-E to a bare `.function` pointer is
-        // excluded — `retainAny`/`releaseAny` reject a `fn()` value). The
-        // type-level `isArcManagedType` deliberately returns false for the
-        // parametric `protocol_constraint` HIR type these carry (a
-        // devirtualized `Enumerable(element)` shares that type), so the
-        // boxed case must be recognised through this construction-site
-        // signal — never the type alone (which would trip ARC verifier V11
-        // on `Enum.count_total_next`'s devirtualized iteration state).
-        if (self.boxed_existential_locals.contains(local) and self.localZigTypeIsBox(local)) {
-            return true;
-        }
-        if (self.localIsParamBackedBoxedCallable(local)) {
-            return true;
+        // The HIR type of a value whose implementation the compiler has chosen
+        // may still be the protocol's. Only a box has the Zig type of one.
+        if (self.known_local_types.get(local)) |zig_type| {
+            if (zig_type == .protocol_box and self.isArcManagedZigType(zig_type)) return true;
         }
         if (self.localIsArcManagedDispatchUnion(local)) {
             return true;
         }
         const hir_type = self.local_hir_types.get(local) orelse return false;
         return self.isArcManagedType(hir_type);
-    }
-
-    fn localIsParamBackedBoxedCallable(self: *const IrBuilder, local: LocalId) bool {
-        if (!self.param_backed_locals.contains(local)) return false;
-        const zig_type = self.known_local_types.get(local) orelse return false;
-        if (self.zigTypeIsBoxedCallable(zig_type)) return true;
-        // Generalized to every protocol family with an emitted vtable: a
-        // parameter whose FINAL (post-monomorphization) ZigType is a
-        // `.protocol_box` of a real vtable family is a genuine box the
-        // caller transferred — a devirtualized value's specialized
-        // parameter carries its concrete type (`.list`, `.struct_ref`)
-        // instead, so it never matches here.
-        if (zig_type != .protocol_box) return false;
-        return self.protocolHasVTable(zig_type.protocol_box);
     }
 
     fn localHasVoidLikeType(self: *const IrBuilder, local: LocalId) TypeWalkError!bool {
@@ -16385,57 +16327,16 @@ pub const IrBuilder = struct {
         return isVoidLikeZigType((try typeIdToZigTypeWithStore(hir_type, self.type_store)));
     }
 
-    /// FCC Phase 2 — true iff `local`'s tracked ZigType is `.protocol_box`
-    /// (a genuinely-boxed protocol existential right now). False for a
-    /// DEVIRTUALIZED `.function` closure (#201/Gap-E) or any non-box local.
-    /// Gates the boxed-existential ARC ownership signal so a closure that
-    /// was boxed then devirtualized to a bare fn pointer is not mis-managed.
-    fn localZigTypeIsBox(self: *const IrBuilder, local: LocalId) bool {
-        const zig_type = self.known_local_types.get(local) orelse return false;
-        return zig_type == .protocol_box;
-    }
-
-    /// Look up the TypeId of `field_name` on the struct named
-    /// `struct_name_id`. Returns null when the type store is missing,
-    /// the struct cannot be resolved, or the field name is not a
-    /// member. Used by the destructuring helpers (`emitStructBindings`,
-    /// pattern-match field bindings) to plumb the field's HIR type
-    /// onto the destructured local so `isArcManagedLocal` can detect
-    /// ARC-managed extractions.
+    /// The type that `field_name` has in the struct `struct_name`. Returns null
+    /// when the type store is missing, the struct cannot be resolved, or the
+    /// field name is not a member.
     fn lookupStructFieldHirType(
-        self: *const IrBuilder,
-        struct_name_id: ast.StringId,
-        field_name_id: ast.StringId,
-    ) ?hir_mod.TypeId {
-        const ts = self.type_store orelse return null;
-        const struct_type_id = ts.name_to_type.get(struct_name_id) orelse return null;
-        const struct_type = ts.getType(struct_type_id);
-        if (struct_type != .struct_type) return null;
-        for (struct_type.struct_type.fields) |f| {
-            if (f.name == field_name_id) return f.type_id;
-        }
-        return null;
-    }
-
-    /// String-keyed analogue of `lookupStructFieldHirType`. The
-    /// multi-clause dispatch decision-tree lowering paths
-    /// (`lowerDecisionTreeForCase`, `lowerDecisionTreeForDispatch`)
-    /// resolve the receiver's struct type via
-    /// `structTypeForFieldReceiver`, which returns `?[]const u8`
-    /// (a borrowed string) rather than an `ast.StringId`. Linear-
-    /// scanning the type store by name lets those paths populate
-    /// `local_hir_types` for the field-extracted local without
-    /// having to round-trip the strings through the interner. The
-    /// alternative — interning the strings just to call
-    /// `lookupStructFieldHirType` — would mutate the interner
-    /// during IR build, which the interner's contract forbids.
-    fn lookupStructFieldHirTypeByName(
         self: *const IrBuilder,
         struct_name: []const u8,
         field_name: []const u8,
     ) ?hir_mod.TypeId {
         const ts = self.type_store orelse return null;
-        // Per-instantiation form (`Box_i64`): consult the
+        // Per-instantiation form (`Box(i64)`): consult the
         // precomputed specialization table so the field type comes
         // back substituted (i64) rather than the parametric base's
         // declared type variable (t).
@@ -16477,8 +16378,7 @@ pub const IrBuilder = struct {
         const hir_convention = defaultParamConvention(self.type_store, param.type_id);
         if (param.ownership_explicit) {
             const has_managed_runtime = hir_convention != .trivial or
-                self.isArcManagedZigType(param.type_expr) or
-                self.zigTypeIsBoxedCallable(param.type_expr);
+                self.isArcManagedZigType(param.type_expr);
             switch (param.ownership) {
                 .unique => return if (has_managed_runtime or self.paramTypeIsProtocolConstraint(param) or self.paramIsErasedAny(param)) .owned else .trivial,
                 .borrowed => return if (has_managed_runtime) .borrowed else .trivial,
@@ -16486,7 +16386,6 @@ pub const IrBuilder = struct {
             }
         }
         if (hir_convention != .trivial) return hir_convention;
-        if (self.zigTypeIsBoxedCallable(param.type_expr)) return .borrowed;
         return if (self.isArcManagedZigType(param.type_expr)) .borrowed else .trivial;
     }
 
@@ -16495,7 +16394,6 @@ pub const IrBuilder = struct {
         const hir_convention = defaultParamConvention(self.type_store, param.type_id);
         return hir_convention != .trivial or
             self.isArcManagedZigType(param.type_expr) or
-            self.zigTypeIsBoxedCallable(param.type_expr) or
             self.typeIdIsProtocolConstraint(param.type_id) or
             self.paramIsErasedAny(param);
     }
@@ -16595,7 +16493,7 @@ pub const IrBuilder = struct {
             // ZigType as ARC-managed would route `arc_drop_insertion`
             // toward a `drop` helper that doesn't exist; explicitly
             // exclude them here by consulting the scope graph.
-            .protocol_box => |protocol_name| self.protocolHasVTable(protocol_name),
+            .protocol_box => |protocol_name| self.protocolHasVTable(protocol_name) or zigTypeIsBoxedCallable(type_expr),
             .optional => |inner| self.isArcManagedZigType(inner.*),
             .ptr => |pointee| self.isArcManagedZigType(pointee.*),
             .struct_ref => |type_name| blk: {
@@ -16799,7 +16697,7 @@ pub const IrBuilder = struct {
     }
 
     /// The name of the instantiation of `proto_entry` with `type_args`:
-    /// `Callable` with `{i64}` and `i64` is `Callable_Tuple_i64_i64`. It is
+    /// `Callable` with `{i64}` and `i64` is `Callable({i64},i64)`. It is
     /// the name that `typeIdMangledName` gives the instantiation's own type,
     /// so the one in the `.protocol_box` of a boxed value. The caller owns it.
     fn protocolInstantiationName(
@@ -16810,23 +16708,14 @@ pub const IrBuilder = struct {
     ) TypeWalkError![]const u8 {
         const protocol_type_name = try self.declarationTypeName(proto_entry.name);
         defer protocol_type_name.deinit(self.allocator);
-        var name: std.ArrayListUnmanaged(u8) = .empty;
-        defer name.deinit(self.allocator);
-        try name.appendSlice(self.allocator, protocol_type_name.bytes());
-        for (type_args) |type_arg| {
-            const type_arg_name = try types_mod.typeIdMangledName(self.allocator, store, type_arg);
-            defer self.allocator.free(type_arg_name);
-            try name.append(self.allocator, '_');
-            try name.appendSlice(self.allocator, type_arg_name);
-        }
-        return name.toOwnedSlice(self.allocator);
+        return try types_mod.instanceTypeName(self.allocator, store, protocol_type_name.bytes(), type_args);
     }
 
     /// Walk the TypeStore once and populate `applied_specializations`
     /// plus the two indexes (`applied_id_to_spec`, `applied_name_to_spec`).
     /// Called at the start of `buildProgram` so every downstream IR
     /// pass — `lowerExpr` for `struct_init`/`field_get`,
-    /// `resolveTypeName`, `lookupStructFieldHirTypeByName`,
+    /// `resolveTypeName`, `lookupStructFieldHirType`,
     /// `fieldZigTypeAndStorage`, and the per-instantiation TypeDef
     /// emitter — can consult the same precomputed map. Per-instantiation
     /// substitution runs exactly once per `.applied { base, args }`
@@ -16841,22 +16730,6 @@ pub const IrBuilder = struct {
     /// silently skipped — they cannot have field/variant lists to
     /// substitute, and the type checker rejects such constructions
     /// upstream.
-    ///
-    /// **Mangled-name collision risk.** The mangling scheme
-    /// (`typeIdMangledName`) joins base + args with `_`, matching
-    /// the monomorphizer's function-specialization scheme. A user
-    /// who declares a concrete struct under a name that matches a
-    /// parametric instantiation's mangled form (`pub struct Box_i64`
-    /// while also using `Box(i64)` elsewhere) would produce two
-    /// `TypeDef` entries with the same name — a defect surface that
-    /// downstream layers cannot disambiguate. Detecting and reporting
-    /// the collision as a Zap-level diagnostic is tracked as a
-    /// follow-up; for now the `StringHashMap.put` here would
-    /// overwrite the concrete-struct index with the parametric one,
-    /// which is consistent with the IR's category ordering (concrete
-    /// first, applied second) but is not a deliberate semantic. The
-    /// collision is exceedingly unlikely in practice — Zap struct
-    /// names use PascalCase and a literal `Box_i64` is not idiomatic.
     ///
     /// `.applied` entries whose args still contain a type
     /// variable are also skipped: those are *partial* instantiations
@@ -16930,7 +16803,7 @@ pub const IrBuilder = struct {
     /// For every concrete-target impl of a PARAMETRIC protocol (the
     /// `Callable` closure impls, plus any hand-written parametric-protocol
     /// impl with a concrete target), the key is the instantiation's mangled
-    /// name (`Callable_Tuple_i64` — the same string a boxed value carries as
+    /// name (`Callable({i64})` — the same string a boxed value carries as
     /// its `.protocol_box` ZigType, so the dispatch site can look it up
     /// directly). The value is a per-protocol-method-index `[]bool`: index
     /// `i` is `true` when ANY impl bound to this instantiation has a
@@ -16992,7 +16865,7 @@ pub const IrBuilder = struct {
     ///     the populator emits one instance per applied specialization
     ///     `.applied { Bar, [<args>] }` discovered through
     ///     `applied_specializations`, using the mangled per-
-    ///     instantiation name (`Bar_i64`) as the target suffix; its
+    ///     instantiation name (`Bar(i64)`) as the target suffix; its
     ///     adapters reach each method's packed local symbol through
     ///     the defining struct's module (`impl_module`).
     ///
@@ -17116,7 +16989,7 @@ pub const IrBuilder = struct {
         // Each `impl Callable({A}, R) for T` supplies concrete type args
         // (`ParametricProtocolImpl.type_args`), which stand for the protocol's
         // formal names (`args`, `result`). Emit one
-        // `<Proto>_<arg0>_<arg1>VTable` struct (deduped by instantiation
+        // `Callable({A},R)VTable` struct (deduped by instantiation
         // across impls that share the same args) plus one
         // `<...>VTable_for_<Target>` instance per impl. The instantiation's
         // name is `typeIdMangledName`'s, so the construction site
@@ -17195,6 +17068,40 @@ pub const IrBuilder = struct {
                 &emitted_boxed_instances,
             );
         }
+
+        // ── 3.7.e: instantiations that no impl supplies ───────────
+        // No box has such a vtable, but a function that would call through it
+        // has to compile: a program may only pass nil for its callback.
+        const CalledFamily = struct {
+            name: []const u8,
+            protocol: *const scope_mod.ProtocolEntry,
+            type_args: []const hir_mod.TypeId,
+
+            fn lessThan(_: void, left: @This(), right: @This()) bool {
+                return std.mem.lessThan(u8, left.name, right.name);
+            }
+        };
+        var called_families: std.ArrayListUnmanaged(CalledFamily) = .empty;
+        defer {
+            for (called_families.items) |family| self.allocator.free(family.name);
+            called_families.deinit(self.allocator);
+        }
+        var instantiations = self.protocol_vtables.method_types.keyIterator();
+        while (instantiations.next()) |instantiation| {
+            if (instantiation.type_args.len == 0 or try typeArgsAreGeneric(self.type_store.?, instantiation.type_args)) continue;
+            const proto_entry = for (graph.protocols.items) |*entry| {
+                if (entry.decl == instantiation.protocol) break entry;
+            } else continue;
+            const family_name = try self.protocolInstantiationName(proto_entry, instantiation.type_args, self.type_store.?);
+            errdefer self.allocator.free(family_name);
+            try called_families.append(self.allocator, .{ .name = family_name, .protocol = proto_entry, .type_args = instantiation.type_args });
+        }
+        // The table has no order of its own.
+        std.mem.sort(CalledFamily, called_families.items, {}, CalledFamily.lessThan);
+        for (called_families.items) |family| {
+            if (emitted_parametric_vtables.contains(family.name)) continue;
+            try self.emitProtocolVTableDef(type_defs, family.protocol, family.name, family.type_args);
+        }
     }
 
     /// Emit the `protocol_vtable_instance_def` for one `BoxedImplSpec`
@@ -17211,8 +17118,9 @@ pub const IrBuilder = struct {
         spec: hir_mod.BoxedImplSpec,
         emitted_instances: *std.StringHashMap(void),
     ) !void {
-        const target_zig_type = try typeIdToZigTypeWithStore(spec.target_type_id, self.type_store);
-        const target_name = (try mangledNameForArgZigType(self.allocator, target_zig_type)) orelse return;
+        const store = self.type_store orelse return;
+        const target_zig_type = try typeIdToZigTypeWithStore(spec.target_type_id, store);
+        const target_name = try types_mod.typeIdMangledName(self.allocator, store, spec.target_type_id);
         const instance_type_name = try protocolVTableInstanceName(self.allocator, spec.protocol_instantiation, target_name);
         if (emitted_instances.contains(instance_type_name)) {
             self.allocator.free(instance_type_name);
@@ -17224,7 +17132,7 @@ pub const IrBuilder = struct {
             try emitted_instances.put(emitted_key, {});
         }
 
-        // A struct-shaped target (`Box_i64`) is importable by name — the
+        // A struct-shaped target (`Box(i64)`) is importable by name — the
         // adapter reaches the concrete type via `@import("<name>")`, so
         // `target_zig_type` stays null. A runtime-native container target
         // (`List(i64)`) has no file of its own; carry its value-shape
@@ -17446,11 +17354,14 @@ pub const IrBuilder = struct {
                 // whose method signature spells the protocol type) — no
                 // bridge needed.
                 if (impl_zig == .protocol_box) return .direct;
-                const impl_mangled = (try mangledNameForArgZigType(self.allocator, impl_zig)) orelse return .direct;
-                const instance_name = try protocolVTableInstanceName(self.allocator, box_protocol_name, impl_mangled);
+                const boxed_target_name = switch (impl_zig) {
+                    .struct_ref, .tagged_union => |type_name| type_name,
+                    else => (try self.boxedImplTargetName(box_protocol_name, impl_zig)) orelse return .direct,
+                };
+                const instance_name = try protocolVTableInstanceName(self.allocator, box_protocol_name, boxed_target_name);
                 const reuse = receiver_consuming and
                     !reuse_claimed.* and
-                    std.mem.eql(u8, impl_mangled, target_name);
+                    std.mem.eql(u8, boxed_target_name, target_name);
                 if (reuse) reuse_claimed.* = true;
                 return .{ .box = .{
                     .vtable_instance_name = instance_name,
@@ -17481,6 +17392,25 @@ pub const IrBuilder = struct {
             },
             else => return .direct,
         }
+    }
+
+    /// The name of the type for which an impl with a parametric target
+    /// (`impl Enumerable(member) for List(member)`) supplies the vtable
+    /// instance of `protocol_instantiation` that a value of `value_type` is
+    /// boxed with, or null when no such impl takes the value.
+    fn boxedImplTargetName(
+        self: *IrBuilder,
+        protocol_instantiation: []const u8,
+        value_type: ZigType,
+    ) TypeWalkError!?[]const u8 {
+        if (value_type == .any) return null;
+        const store = self.type_store orelse return null;
+        for (self.boxed_impl_specs) |spec| {
+            if (!std.mem.eql(u8, spec.protocol_instantiation, protocol_instantiation)) continue;
+            if (!zigTypeCanBe(value_type, try typeIdToZigTypeWithStore(spec.target_type_id, store))) continue;
+            return try types_mod.typeIdMangledName(self.allocator, store, spec.target_type_id);
+        }
+        return null;
     }
 
     /// Resolve the base nominal struct/tagged-union name for an
@@ -17523,7 +17453,10 @@ pub const IrBuilder = struct {
             proto_entry.decl.functions.len,
         );
         for (methods, 0..) |*method, method_index| {
-            method.* = .{ .slot = try self.protocolVTableSlot(proto_entry, method_index, protocol_name, &.{}) };
+            method.* = .{
+                .slot = try self.protocolVTableSlot(proto_entry, method_index, protocol_name, &.{}),
+                .receiver_consuming = protocolMethodConsumesReceiver(proto_entry, method_index),
+            };
         }
 
         try type_defs.append(self.allocator, .{
@@ -17574,38 +17507,6 @@ pub const IrBuilder = struct {
         return .{ .owned = try name.joinedWith(self.allocator, self.interner, ".") };
     }
 
-    fn protocolNameFamilyPrefixLength(
-        self: *const IrBuilder,
-        name: ast.StructName,
-        family_name: []const u8,
-    ) ?usize {
-        const matched_len = self.protocolNamePrefixLengthInText(name, family_name) orelse return null;
-        if (matched_len == family_name.len) return matched_len;
-        if (family_name[matched_len] == '_') return matched_len;
-        return null;
-    }
-
-    fn protocolNamePrefixLengthInText(
-        self: *const IrBuilder,
-        name: ast.StructName,
-        text: []const u8,
-    ) ?usize {
-        var offset: usize = 0;
-        if (name.parts.len == 0) return if (text.len == 0) 0 else null;
-        for (name.parts, 0..) |part, part_index| {
-            if (part_index > 0) {
-                // A multi-part protocol name appears in TEXT as its type
-                // name (`declarationTypeName`): its parts joined by `.`.
-                if (offset >= text.len or text[offset] != '.') return null;
-                offset += 1;
-            }
-            const part_text = self.interner.get(part);
-            if (!std.mem.startsWith(u8, text[offset..], part_text)) return null;
-            offset += part_text.len;
-        }
-        return offset;
-    }
-
     /// FCC unified model: lower an implicit closure call `f(args...)` whose
     /// callee is a boxed `Callable({A...}, R)` existential to a
     /// `protocol_dispatch` through the box vtable `call` slot. The `Callable`
@@ -17630,35 +17531,12 @@ pub const IrBuilder = struct {
             try typeIdToZigTypeWithStore(callee.type_id, self.type_store);
         if (callee_zig != .protocol_box) return false;
         const box_name = callee_zig.protocol_box;
-        const base_protocol = self.baseProtocolName(box_name);
+        const base_protocol = protocolOfVTableFamily(box_name);
         if (!std.mem.eql(u8, base_protocol, "Callable")) return false;
 
-        // FCC unified model — inline boxed-`Callable` invocation owns its box.
-        // When the callee is a FRESH box produced by a CALL (the inline
-        // `List.get(ops, i)(v)` extracts a CLONED boxed element — an owned
-        // single-use `ProtocolBox` — and immediately dispatches on it), the
-        // dispatch receiver below is a BORROW, so nothing else owns or frees
-        // that box. It must be recorded as a boxed-existential OWNER so
-        // `computeLocalOwnership` classifies it `.owned` and `arc_drop_insertion`
-        // schedules its scope-exit `.protocol_box_drop` (otherwise the cloned
-        // element leaks under `Memory.Tracking` — the box's `known_local_types`
-        // is `.protocol_box` here even when the call-result type-flow did not
-        // mark it at `trackCallResultType` time, because the inline `List.get`
-        // return type was not substituted to `Callable` without a binding).
-        // A binding-REFERENCE callee (`f0(v)` where `f0` is a local/param) is
-        // EXCLUDED: a bound local is already a recorded owner (its own
-        // scope-exit drop), and a borrowed PARAM (`f(v)` in the crux) is owned
-        // by the caller and must never be promoted to an owner here (that would
-        // double-free with the caller). Keyed on the callee EXPRESSION being a
-        // call — exact, no use-count lookahead.
-        switch (callee.kind) {
-            .call => {
-                if (!self.param_backed_locals.contains(callee_local)) {
-                    try self.boxed_existential_locals.put(self.allocator, callee_local, {});
-                }
-            },
-            else => {},
-        }
+        // The result of a generic call, as in `List.get(ops, i)(v)`, may have
+        // no type yet. It has to be released like any other box.
+        try self.known_local_types.put(callee_local, callee_zig);
 
         // Resolve the `Callable` existential TypeId so the method slot's
         // parametric return type (`result`) and the `args` tuple type resolve
@@ -17936,7 +17814,7 @@ pub const IrBuilder = struct {
     }
 
     /// Look up the per-instantiation specialization for a mangled
-    /// per-instantiation name (`Box_i64`). Returns `null` when the
+    /// per-instantiation name (`Box(i64)`). Returns `null` when the
     /// name does not correspond to a known `.applied` form — callers
     /// fall back to the original parametric-or-concrete struct lookup
     /// path in that case (every name that is not a per-instantiation
@@ -17965,10 +17843,10 @@ pub const IrBuilder = struct {
 
     fn resolveNominalTypeId(self: *const IrBuilder, type_name: []const u8) ?types_mod.TypeId {
         const store = self.type_store orelse return null;
-        // A mangled per-instantiation name (`Box_i64`) resolves to its
+        // A mangled per-instantiation name (`Box(i64)`) resolves to its
         // canonical `.applied` TypeId — that's the runtime-bearing
         // identity. Without this arm an `Outer` struct that holds a
-        // `Box_i64`-typed field would fail to look up the field
+        // `Box(i64)`-typed field would fail to look up the field
         // through `resolveNominalTypeId` and the auto-deref / ARC
         // routing would default to the safe-but-pessimistic path.
         if (self.applied_name_to_spec.get(type_name)) |idx| {
@@ -18053,6 +17931,10 @@ pub const IrBuilder = struct {
     /// backend finds one type for the values that meet behind a branch, and it
     /// has a list as an optional pointer. Beside one, a nil without a type is the
     /// null of that pointer, an empty list.
+    ///
+    /// What the branch yields belongs to the frame. A function in no box belongs to
+    /// nobody, so where the branch yields one that is counted, the arm hands over a
+    /// reference of its own (`functionForPlace`).
     const BranchResults = struct {
         builder: *IrBuilder,
         /// The locals that hold a closure which refers to counted values of the
@@ -18071,8 +17953,9 @@ pub const IrBuilder = struct {
                 const with_children = try mapChildStreams(allocator, &instruction, self, rewriteChildStream);
                 if (with_children) |with_rewritten_children| instruction = with_rewritten_children;
                 const closure = try self.pairClosure(&instruction);
+                const has_functions = closure == null and try self.ownFunctions(&instruction);
 
-                const changed = has_typed_nils or with_children != null or closure != null;
+                const changed = has_typed_nils or with_children != null or closure != null or has_functions;
                 if (changed and rewritten.items.len == 0) try rewritten.appendSlice(allocator, stream[0..index]);
                 if (changed or rewritten.items.len != 0) try rewritten.append(allocator, instruction);
                 if (closure) |left| {
@@ -18155,6 +18038,28 @@ pub const IrBuilder = struct {
             try self.closures.put(builder.allocator, left.closure, owners);
         }
 
+        /// Makes owners of the functions that leave `branch` in no box, if it yields one
+        /// that is counted. Returns whether there are any.
+        fn ownFunctions(self: *BranchResults, branch: *Instruction) !bool {
+            const builder = self.builder;
+            const dest = branchDest(branch) orelse return false;
+            const type_id = builder.local_hir_types.get(dest.*) orelse return false;
+            var functions = OwnedFunctions{ .builder = builder, .type_id = type_id, .zig_type = try typeIdToZigTypeWithStore(type_id, builder.type_store) };
+            var ways = WaysOut(OwnedFunctions){ .allocator = builder.allocator, .results = &functions };
+            try ways.rewrite(branch);
+            return ways.changed;
+        }
+
+        const OwnedFunctions = struct {
+            builder: *IrBuilder,
+            type_id: types_mod.TypeId,
+            zig_type: ZigType,
+
+            fn replacement(self: *OwnedFunctions, _: []const Instruction, result: LocalId) !?Instruction {
+                return self.builder.functionForPlace(result, self.type_id, self.zig_type);
+            }
+        };
+
         /// Gives the nils that leave `branch` the type of its value, if that may
         /// be nil. Returns whether there are any.
         fn typeNils(self: *BranchResults, branch: *Instruction) !bool {
@@ -18162,9 +18067,8 @@ pub const IrBuilder = struct {
             const dest = branchDest(branch) orelse return false;
             const type_id = builder.local_hir_types.get(dest.*) orelse return false;
             if (builder.trueOptionalPayloadTypeId(type_id) == null) return false;
-            const zig_type = try typeIdToZigTypeWithStore(type_id, builder.type_store);
-            if (zig_type != .optional or zig_type.optional.* == .any) return false;
-            var nils = TypedNils{ .builder = builder, .type_id = type_id, .zig_type = zig_type };
+            const nil_type = typeOfNil(try typeIdToZigTypeWithStore(type_id, builder.type_store)) orelse return false;
+            var nils = TypedNils{ .builder = builder, .type_id = type_id, .zig_type = nil_type };
             var ways = WaysOut(TypedNils){ .allocator = builder.allocator, .results = &nils };
             try ways.rewrite(branch);
             return ways.changed;
@@ -18257,7 +18161,7 @@ pub const IrBuilder = struct {
 
             /// Rewrites the `case_break`s that leave the `case_block`, not those of
             /// a `case_block` inside of it.
-            fn leaveByBreak(self: *Self, stream: []const Instruction) std.mem.Allocator.Error!?[]const Instruction {
+            fn leaveByBreak(self: *Self, stream: []const Instruction) TypeWalkError!?[]const Instruction {
                 var rewritten: std.ArrayListUnmanaged(Instruction) = .empty;
                 errdefer rewritten.deinit(self.allocator);
                 for (stream, 0..) |*original, index| {
@@ -18286,7 +18190,7 @@ pub const IrBuilder = struct {
                 return try rewritten.toOwnedSlice(self.allocator);
             }
 
-            fn leaveChildByBreak(self: *Self, child: ChildStream) std.mem.Allocator.Error!?[]const Instruction {
+            fn leaveChildByBreak(self: *Self, child: ChildStream) TypeWalkError!?[]const Instruction {
                 return self.leaveByBreak(child.stream);
             }
         };
@@ -18302,7 +18206,6 @@ pub const IrBuilder = struct {
         const copy = self.newLocal();
         if (self.known_local_types.get(local)) |zig_type| try self.known_local_types.put(copy, zig_type);
         if (self.local_hir_types.get(local)) |type_id| try self.local_hir_types.put(copy, type_id);
-        if (self.boxed_existential_locals.contains(local)) try self.boxed_existential_locals.put(self.allocator, copy, {});
         if (self.param_backed_locals.contains(local)) try self.param_backed_locals.put(copy, {});
         return copy;
     }
@@ -18365,24 +18268,9 @@ pub const IrBuilder = struct {
             if (entry.value_ptr.* != .protocol_box) continue;
             const protocol_name = entry.value_ptr.protocol_box;
             const local = entry.key_ptr.*;
-            // A box local's release must route through the synthetic
-            // `<Protocol>VTable.drop(box)` helper, which only exists when a
-            // vtable was emitted for the family. Two families qualify:
-            //   * a BARE protocol with an emitted per-protocol vtable
-            //     (`protocolHasVTable`), and
-            //   * FCC Phase 2: a PARAMETRIC family local that is GENUINELY
-            //     BOXED (`boxed_existential_locals`) — boxing implies a
-            //     registered concrete `impl P for T`, for which
-            //     `populateProtocolVTables` (3.7.c) emits a
-            //     `<mangled>VTable_for_<T>` instance with a `__box_header__`
-            //     drop, so the helper is guaranteed to exist.
-            // A DEVIRTUALIZED parametric `.protocol_box` local (e.g. the
-            // `Enumerable` iteration state in `Enum.count_total_next`) is
-            // NOT in `boxed_existential_locals`, so it is correctly skipped —
-            // no spurious `.protocol_box_drop` against a non-box value.
-            const has_vtable = self.protocolHasVTable(protocol_name) or
-                self.boxed_existential_locals.contains(local);
-            if (!has_vtable) continue;
+            // The release goes through the `drop` of a vtable, so there has
+            // to be one.
+            if (!self.isArcManagedZigType(entry.value_ptr.*)) continue;
             {
                 const protocol_name_copy = try cloneBytes(self.allocator, protocol_name);
                 errdefer self.allocator.free(protocol_name_copy);
@@ -18479,16 +18367,6 @@ pub const IrBuilder = struct {
         if (self.materialized_closure_locals.contains(source)) {
             try self.materialized_closure_locals.put(self.allocator, dest, {});
         }
-        // FCC Phase 2 — propagate the boxed-existential owner marker across
-        // the alias. `also = add5` makes `also` an INDEPENDENT owner of the
-        // box; `isArcManagedLocal(source)` is now true (the box source), so
-        // the `.retain` above already fired, and the alias dest needs its
-        // own scope-exit `.protocol_box_drop` — which only happens if `dest`
-        // is also classified owned. Mirrors the `materialized_closure_locals`
-        // propagation.
-        if (self.boxed_existential_locals.contains(source)) {
-            try self.boxed_existential_locals.put(self.allocator, dest, {});
-        }
     }
 
     /// Propagate metadata across a `.local_set{dest, value=source}` alias.
@@ -18496,10 +18374,9 @@ pub const IrBuilder = struct {
     /// `local_set` does not manufacture a new runtime value; it binds another
     /// local name to the source local's current value. Type and ownership
     /// sidecars must therefore move with the alias. In particular, a boxed
-    /// protocol existential must keep both its `.protocol_box` ZigType and its
-    /// boxed-owner marker so later ARC/drop passes can rewrite releases to
-    /// `<Protocol>VTable.drop(box)` instead of treating the box as an ordinary
-    /// ARC pointer.
+    /// protocol existential must keep its `.protocol_box` ZigType so later
+    /// ARC/drop passes can rewrite releases to `<Protocol>VTable.drop(box)`
+    /// instead of treating the box as an ordinary ARC pointer.
     fn recordLocalSetAliasMetadata(self: *IrBuilder, dest: LocalId, source: LocalId) !void {
         if (self.known_local_types.get(source)) |src_type| {
             try self.known_local_types.put(dest, src_type);
@@ -18513,9 +18390,6 @@ pub const IrBuilder = struct {
         if (self.materialized_closure_locals.contains(source)) {
             try self.materialized_closure_locals.put(self.allocator, dest, {});
         }
-        if (self.boxed_existential_locals.contains(source)) {
-            try self.boxed_existential_locals.put(self.allocator, dest, {});
-        }
     }
 
     /// Propagate value sidecars across an ownership transfer.
@@ -18523,10 +18397,9 @@ pub const IrBuilder = struct {
     /// A `.move_value` creates a fresh local that holds the same runtime value
     /// the source held, while later ARC liveness clears the source's owns bit at
     /// the move site. Static metadata must therefore follow the destination:
-    /// without the HIR type or precise boxed-existential marker,
-    /// `computeLocalOwnership` can classify the move destination as
-    /// `.trivial`, violating the verifier's V11 contract even though the IR
-    /// correctly transfers an owned value.
+    /// without its types, `computeLocalOwnership` can classify the move
+    /// destination as `.trivial`, violating the verifier's V11 contract even
+    /// though the IR correctly transfers an owned value.
     fn recordMoveValueMetadata(self: *IrBuilder, dest: LocalId, source: LocalId) !void {
         try self.owned_transfer_locals.put(self.allocator, source, {});
         try self.owned_transfer_locals.put(self.allocator, dest, {});
@@ -18541,9 +18414,6 @@ pub const IrBuilder = struct {
         }
         if (self.materialized_closure_locals.contains(source)) {
             try self.materialized_closure_locals.put(self.allocator, dest, {});
-        }
-        if (self.boxed_existential_locals.contains(source)) {
-            try self.boxed_existential_locals.put(self.allocator, dest, {});
         }
         if (self.term_tuple_locals.get(source)) |tuple_type| {
             try self.term_tuple_locals.put(dest, tuple_type);
@@ -18560,11 +18430,15 @@ pub const IrBuilder = struct {
         errdefer scrutinee_map.deinit();
         for (0..arity) |i| {
             const param_index: u32 = @intCast(i);
-            const param_local = self.current_param_locals.get(param_index) orelse
-                return error.MissingPatternBindingStorage;
-            try scrutinee_map.put(param_index, param_local);
+            try scrutinee_map.put(param_index, try self.parameterLocal(param_index));
         }
         return scrutinee_map;
+    }
+
+    /// The canonical entry-local of a parameter whose pattern is taken apart
+    /// (`emitCanonicalParamLocals`).
+    fn parameterLocal(self: *const IrBuilder, param_index: u32) !LocalId {
+        return self.current_param_locals.get(param_index) orelse error.MissingPatternBindingStorage;
     }
 
     /// Emit one entry-local for each function parameter.
@@ -19315,7 +19189,7 @@ pub const IrBuilder = struct {
         variant_name: []const u8,
     ) TypeWalkError!?ZigType {
         const ts = self.type_store orelse return null;
-        // Per-instantiation form (`Option_Error`): substituted
+        // Per-instantiation form (`Option(Error)`): substituted
         // payloads live in the applied-spec cache.
         if (self.appliedSpecializationByMangledName(union_type_name)) |spec| {
             const base = ts.getType(spec.base_type_id);
@@ -19342,6 +19216,69 @@ pub const IrBuilder = struct {
             }
         }
         return null;
+    }
+
+    /// The type of the value in `value_local`, if it may have to go into a box
+    /// for a slot of the type `expected_zig_type`. Null if the slot takes no box,
+    /// if the value is one, or if nobody knows its type.
+    fn typeToBox(self: *IrBuilder, value_local: LocalId, expected_zig_type: ZigType) !?ZigType {
+        if (expected_zig_type != .protocol_box) return null;
+        const expected_protocol = expected_zig_type.protocol_box;
+
+        // Path 0 (HIR-authoritative already-boxed check): if the value's HIR
+        // type is the `protocol_constraint(<expected_protocol>)` existential,
+        // the value IS a `runtime.ProtocolBox` at runtime — no second wrap.
+        // The HIR type is the source of truth here; we must consult it BEFORE
+        // the ZigType because the ZigType can be a stale/failed resolution.
+        //
+        // This is the #186 fix: in the `zap test` whole-stdlib incremental
+        // build, a value typed `protocol_constraint(Error)` in HIR can carry a
+        // `known_local_types` ZigType of `struct_ref("UnknownType")` — the
+        // `resolveTypeName` fallback for a type the daemon's merged store
+        // couldn't name. Without this HIR check, the ZigType path below would
+        // see a non-`protocol_box`, non-impl `struct_ref`, pass the value
+        // through un-boxed, and emit a raw struct (the `do_raise`
+        // abort value at the raise call site) into an `Error` parameter —
+        // tripping Sema's `expected zap_runtime.ProtocolBox, found
+        // <abort-struct>`. The boxed existential needs
+        // no further boxing regardless of how its ZigType resolved.
+        if (self.type_store) |ts| {
+            if (self.local_hir_types.get(value_local)) |hir_type_id| {
+                const hir_type = ts.getType(hir_type_id);
+                if (hir_type == .protocol_constraint) {
+                    const value_protocol = ts.interner.get(hir_type.protocol_constraint.protocol_name);
+                    if (std.mem.eql(u8, value_protocol, expected_protocol)) {
+                        // Ensure downstream emission sees the box ZigType even
+                        // if a stale `struct_ref` was recorded.
+                        try self.known_local_types.put(value_local, expected_zig_type);
+                        return null;
+                    }
+                }
+            }
+        }
+
+        // Discover the value local's actual ZigType. When the value
+        // bypassed `known_local_types` (e.g. a cross-struct call argument
+        // whose local came from a `local_get`/`param_get` alias chain that
+        // tracked only the HIR type), recover the ZigType from the HIR-type
+        // map. This is what lets `Demo.walk(outer)` see that `outer`'s value
+        // is already a `protocol_box` (so no re-box) or a concrete struct
+        // (so it can be boxed) instead of silently bailing. The recovered
+        // ZigType is also recorded back so downstream emission sees a
+        // consistent box type for the local.
+        const value_zig_type = self.known_local_types.get(value_local) orelse blk: {
+            const hir_type = self.local_hir_types.get(value_local) orelse return null;
+            const recovered = try typeIdToZigTypeWithStore(hir_type, self.type_store);
+            if (recovered == .any) return null;
+            try self.known_local_types.put(value_local, recovered);
+            break :blk recovered;
+        };
+
+        // Path 2: already a protocol box (possibly from an upstream
+        // coercion or a parameter typed as `Foo` where Foo is a
+        // protocol). No second wrap. A box of another protocol is passed
+        // through; Sema rejects it at the type level.
+        return if (value_zig_type == .protocol_box) null else value_zig_type;
     }
 
     /// Phase 1.2.5.c construction-site auto-boxing detector. Given a
@@ -19378,83 +19315,21 @@ pub const IrBuilder = struct {
         value_local: LocalId,
         expected_zig_type: ZigType,
     ) anyerror!LocalId {
-        // Path 1: not a protocol-box slot.
-        if (expected_zig_type != .protocol_box) return value_local;
+        // Paths 1 and 2: not a protocol-box slot, or a box already.
+        const value_zig_type = (try self.typeToBox(value_local, expected_zig_type)) orelse return value_local;
         const expected_protocol = expected_zig_type.protocol_box;
-
-        // Path 0 (HIR-authoritative already-boxed check): if the value's HIR
-        // type is the `protocol_constraint(<expected_protocol>)` existential,
-        // the value IS a `runtime.ProtocolBox` at runtime — no second wrap.
-        // The HIR type is the source of truth here; we must consult it BEFORE
-        // the ZigType because the ZigType can be a stale/failed resolution.
-        //
-        // This is the #186 fix: in the `zap test` whole-stdlib incremental
-        // build, a value typed `protocol_constraint(Error)` in HIR can carry a
-        // `known_local_types` ZigType of `struct_ref("UnknownType")` — the
-        // `resolveTypeName` fallback for a type the daemon's merged store
-        // couldn't name. Without this HIR check, the ZigType path below would
-        // see a non-`protocol_box`, non-impl `struct_ref`, pass the value
-        // through un-boxed, and emit a raw struct (the `do_raise`
-        // abort value at the raise call site) into an `Error` parameter —
-        // tripping Sema's `expected zap_runtime.ProtocolBox, found
-        // <abort-struct>`. The boxed existential needs
-        // no further boxing regardless of how its ZigType resolved.
-        if (self.type_store) |ts| {
-            if (self.local_hir_types.get(value_local)) |hir_type_id| {
-                const hir_type = ts.getType(hir_type_id);
-                if (hir_type == .protocol_constraint) {
-                    const value_protocol = ts.interner.get(hir_type.protocol_constraint.protocol_name);
-                    if (std.mem.eql(u8, value_protocol, expected_protocol)) {
-                        // Ensure downstream emission sees the box ZigType even
-                        // if a stale `struct_ref` was recorded.
-                        try self.known_local_types.put(value_local, expected_zig_type);
-                        return value_local;
-                    }
-                }
-            }
-        }
-
-        // Discover the value local's actual ZigType. When the value
-        // bypassed `known_local_types` (e.g. a cross-struct call argument
-        // whose local came from a `local_get`/`param_get` alias chain that
-        // tracked only the HIR type), recover the ZigType from the HIR-type
-        // map. This is what lets `Demo.walk(outer)` see that `outer`'s value
-        // is already a `protocol_box` (so no re-box) or a concrete struct
-        // (so it can be boxed) instead of silently bailing. The recovered
-        // ZigType is also recorded back so downstream emission sees a
-        // consistent box type for the local.
-        const value_zig_type = self.known_local_types.get(value_local) orelse blk: {
-            const hir_type = self.local_hir_types.get(value_local) orelse return value_local;
-            const recovered = try typeIdToZigTypeWithStore(hir_type, self.type_store);
-            if (recovered == .any) return value_local;
-            try self.known_local_types.put(value_local, recovered);
-            break :blk recovered;
-        };
-
-        // Path 2: already a protocol box (possibly from an upstream
-        // coercion or a parameter typed as `Foo` where Foo is a
-        // protocol). No second wrap.
-        if (value_zig_type == .protocol_box) {
-            if (std.mem.eql(u8, value_zig_type.protocol_box, expected_protocol)) {
-                return value_local;
-            }
-            // Mismatched protocol box (Foo-typed value flowing into
-            // a Bar-typed slot). Pass through; Sema rejects at the
-            // type level.
-            return value_local;
-        }
 
         // Path 3: concrete value with a registered impl — either a
         // concrete `impl P for T` matched through the scope graph, or a
         // parametric-target impl bound to this instantiation through the
         // monomorphizer's `BoxedImplSpec` table (which covers
         // runtime-native container targets like `List(i64)` and
-        // per-instantiation struct targets like `Box_i64`).
+        // per-instantiation struct targets like `Box(i64)`).
         //
         // `expected_protocol` is the vtable-family name carried by
         // the `.protocol_box` ZigType: for a BARE protocol it IS the
         // protocol name (`Error`); for a PARAMETRIC protocol it is the
-        // mangled per-instantiation name (`Callable_Tuple_i64_i64`). The
+        // mangled per-instantiation name (`Callable({i64},i64)`). The
         // impl, the interned protocol id, and the `protocol_constraint`
         // HIR type are all keyed on the BASE protocol name, so resolve it
         // first. The mangled `expected_protocol` is still used for the
@@ -19462,7 +19337,7 @@ pub const IrBuilder = struct {
         // construction site keys on it — 3.7.c/3.7.d emit
         // `<mangled>VTable_for_<Target>`).
         const graph = self.scope_graph orelse return value_local;
-        const base_protocol = self.baseProtocolName(expected_protocol);
+        const base_protocol = protocolOfVTableFamily(expected_protocol);
         const protocol_id = self.interner.lookupExisting(base_protocol) orelse return value_local;
 
         const target_name: []const u8 = concrete: {
@@ -19518,24 +19393,7 @@ pub const IrBuilder = struct {
                 }
             }
             break :concrete null;
-        } orelse boxed_spec: {
-            // Parametric-target impls: match the value's mangled type
-            // name against each spec's substituted target for this
-            // exact protocol instantiation. The HIR checker already
-            // verified the value satisfies the constraint, so a
-            // base-name match (`List`, `Map`, `Box_i64`) identifies the
-            // impl unambiguously.
-            const value_mangled = (try mangledNameForArgZigType(self.allocator, value_zig_type)) orelse
-                return value_local;
-            for (self.boxed_impl_specs) |spec| {
-                if (!std.mem.eql(u8, spec.protocol_instantiation, expected_protocol)) continue;
-                const spec_target_zig = try typeIdToZigTypeWithStore(spec.target_type_id, self.type_store);
-                const spec_target_mangled = (try mangledNameForArgZigType(self.allocator, spec_target_zig)) orelse
-                    continue;
-                if (std.mem.eql(u8, value_mangled, spec_target_mangled)) break :boxed_spec spec_target_mangled;
-            }
-            return value_local;
-        };
+        } orelse (try self.boxedImplTargetName(expected_protocol, value_zig_type)) orelse return value_local;
 
         // Emit a fresh local for the box's dest. The IR
         // construction-site detector owns the local allocation here
@@ -19558,20 +19416,6 @@ pub const IrBuilder = struct {
         // field promotion) see the right shape.
         try self.known_local_types.put(box_dest, expected_zig_type);
 
-        // FCC Phase 2 — record the box dest as a genuinely-boxed existential
-        // (the precise construction-site ownership signal). Reaching this
-        // point proves the value was actually boxed (Path 3: a concrete
-        // struct with a registered `impl <base_protocol> for <target>`
-        // coerced into a `.protocol_box` slot), so `populateProtocolVTables`
-        // emits a `<Protocol>VTable_for_<Target>` instance with a
-        // `__box_header__.drop` (bare protocols via 3.7.b, parametric
-        // `Callable` via 3.7.c). `isArcManagedLocal` reads this set
-        // (ZigType-gated) to classify the box `.owned` and schedule a
-        // scope-exit `.protocol_box_drop`. A devirtualized
-        // `Enumerable(element)` value never reaches this boxing site, so it
-        // never enters the set (no ARC verifier V11 regression).
-        try self.boxed_existential_locals.put(self.allocator, box_dest, {});
-
         // Record the box dest's HIR type as the protocol's
         // `protocol_constraint` so the ARC ownership pass classifies the
         // box as an OWNED local that needs a scope-exit drop. Without
@@ -19589,321 +19433,6 @@ pub const IrBuilder = struct {
             try self.local_hir_types.put(box_dest, constraint_type_id);
         }
         return box_dest;
-    }
-
-    /// FCC unified model — clone-on-share a boxed `Callable` value flowing
-    /// into an OWNING aggregate slot (a struct field, closure-env field,
-    /// list/cons element, map value, or union payload) when the value is a
-    /// REFERENCE to an existing binding rather than a fresh single-use
-    /// construction.
-    ///
-    /// A boxed `Callable` stored into an owning aggregate makes the aggregate
-    /// a genuine NEW OWNER of the box: the aggregate's drop deep-releases the
-    /// boxed field (via `structTypeHasArcManagedField` / the box-in-container
-    /// deep-release walk). So the box stored there must be an INDEPENDENT
-    /// owner, exactly as a binding alias (`g = box`) is:
-    ///   * a no-REFCOUNT_V1 manager gets an independent inner CLONE (the
-    ///     aggregate-drop frees the clone, the source binding/param frees the
-    ///     original — no double-free under `Memory.Tracking`);
-    ///   * a refcount manager bumps the inner's refcount.
-    /// This is the SAME `.protocol_box_share` clone-on-share that
-    /// `RetainKind.protocol_box_share` documents for "a box stashed into a
-    /// struct field"; it was previously only emitted for binding aliases.
-    ///
-    /// The move-vs-clone discriminator is the SOURCE EXPRESSION KIND, which
-    /// is exact and needs no use-count lookahead:
-    ///   * a binding REFERENCE (`local_get` / `param_get` / `capture_get`)
-    ///     reads a box another owner (the binding or the borrowed param)
-    ///     still holds, so the aggregate must clone — otherwise it aliases
-    ///     and double-frees the source's inner.
-    ///   * any OTHER expression (a call producing a fresh box, an inline
-    ///     closure literal, a freshly-boxed concrete struct) is a fresh
-    ///     single-use owner whose ownership transfers (moves) cleanly into
-    ///     the aggregate — no clone (the `#201`/Gap-E and fresh-box-in-list
-    ///     paths, which already balance, are untouched).
-    ///
-    /// Returns the LocalId to store into the aggregate: the fresh clone owner
-    /// when a clone was emitted, otherwise `value_local` unchanged. Boxing of
-    /// a concrete struct value is applied first via `maybeBoxAsProtocol`, so
-    /// callers pass the raw field/element value and the field/element's
-    /// expected ZigType.
-    fn boxedCallableAggregateOwnerLocal(
-        self: *IrBuilder,
-        value_local: LocalId,
-        value_expr: *const hir_mod.Expr,
-        expected_zig_type: ZigType,
-    ) anyerror!LocalId {
-        const boxed_local = try self.maybeBoxAsProtocol(value_local, expected_zig_type);
-
-        // A boxed CONCRETE-PARAMETRIC existential stored into an owning
-        // aggregate needs the independent-owner clone-on-share — not just
-        // `Callable`, but every parametric box: `Enumerable(i64)` / `Stage(...)`
-        // stored into a struct field (the Stream `Transform` adapter's
-        // `source` / `stage`, or the `%Adapter{source: next_source, …}`
-        // rebuild in a consuming `next`) are equally boxed existentials whose
-        // aggregate becomes a NEW OWNER. Without the clone the stored box
-        // ALIASES the source's inner; when the source box is separately
-        // released (`.protocol_box_drop`), a clone-on-share manager
-        // (`Memory.Tracking`) frees the inner the aggregate still points at —
-        // a dangling clone-of-freed on the next deep-walk (the store-side
-        // mirror of the consumed-field double-free). Under a refcount manager
-        // the share is an inner refcount bump, so this is correct there too.
-        //
-        // A devirtualized `.function` closure (the #201/Gap-E direct path) is a
-        // bare code pointer with no heap inner — nothing to clone. A BARE
-        // protocol box (`Error`) reaches owning aggregates through its own
-        // already-correct ownership paths and is excluded (it is not
-        // concrete-parametric).
-        const boxed_zig = self.known_local_types.get(boxed_local) orelse return boxed_local;
-        if (boxed_zig != .protocol_box) return boxed_local;
-        const is_owner_clone_box = blk_box: {
-            // Concrete-parametric existential (Enumerable/Stage/Callable) —
-            // keyed on the box's HIR `protocol_constraint` type, never a name.
-            if (self.type_store) |store| {
-                if (self.local_hir_types.get(boxed_local)) |hir_type| {
-                    if (protocolConstraintIsConcreteParametric(store, hir_type)) break :blk_box true;
-                }
-            }
-            // Fallback: recognise `Callable` by its box-family name even when
-            // the HIR `protocol_constraint` type is not carried on the local
-            // (the pre-existing Callable-only contract, preserved exactly).
-            break :blk_box std.mem.eql(u8, self.baseProtocolName(boxed_zig.protocol_box), "Callable");
-        };
-        if (!is_owner_clone_box) return boxed_local;
-
-        const is_callable_box = std.mem.eql(u8, self.baseProtocolName(boxed_zig.protocol_box), "Callable");
-
-        // A CONCRETE-PARAMETRIC non-`Callable` box (Enumerable / Stage) stored
-        // into an aggregate is ALWAYS a BORROW of an owner released elsewhere:
-        //   * a struct-FIELD read (`%S{f: x.field}`) — the parent `x` still owns
-        //     the field and re-releases it at its scope-exit whole-struct drop;
-        //   * a pattern-bound dispatch-result element (`%S{f: next_source}`) —
-        //     `next_source` is a borrow of the tuple element the caller releases
-        //     at its `.protocol_box_drop`.
-        // Both need an INDEPENDENT owner materialized IN PLACE (share-rebind the
-        // extraction), NOT the `copy_value`-into-a-fresh-local clone used for a
-        // genuine owner binding below: the extraction is `.trivial`, so a
-        // `copy_value` from it trips ARC verifier V11, and marking the borrow
-        // `.owned` to satisfy V11 leaves a SPURIOUS second owner of the borrowed
-        // inner that the borrow's real owner ALSO frees — a double-free / leak
-        // under a clone-on-share manager (`Memory.Tracking`). The in-place share
-        // turns the borrow itself into the aggregate's independent owner (the
-        // aggregate-store-consumes rule clears its owns bit at the store, so it
-        // gets no scope-exit drop). A FRESH box (call result, literal) already
-        // owns its inner and moves in unchanged.
-        if (!is_callable_box) {
-            // The read of a name that owns its box has given this local a
-            // reference of its own.
-            if (self.isArcManagedLocal(boxed_local)) return boxed_local;
-            return switch (value_expr.kind) {
-                // A struct-FIELD read (`%S{f: x.field}`) borrows a field the
-                // parent `x` still owns and re-releases at its whole-struct
-                // drop; a pattern-bound / re-read LOCAL or a closure CAPTURE is
-                // likewise released by its own owner's scope-exit drop. Each
-                // needs an INDEPENDENT owner materialized in place so the store
-                // and the source-owner's drop do not both free one inner.
-                .field_get, .local_get, .capture_get => try self.shareBoxExtractionInPlace(boxed_local),
-                // A bare `.param_get` is a `unique`/owned box PARAMETER — the
-                // caller transferred sole ownership into this function and it is
-                // MOVED into the aggregate (no other owner re-releases it). It
-                // has NO balancing scope-exit drop, so cloning it here would
-                // materialize a second inner and ORPHAN the moved-in original —
-                // a leak under a clone-on-share manager (`Memory.Tracking`); the
-                // aggregate simply takes the moved box unchanged. (A box read
-                // through an intermediate binding is `.local_get`, handled
-                // above with its balancing drop.)
-                else => boxed_local,
-            };
-        }
-
-        // `Callable` (unchanged pre-existing contract): only a genuine owner
-        // BINDING (`g = make_adder(5)`, whose box value may be read again)
-        // clones via `copy_value` + share so the source binding keeps its own
-        // inner; a fresh box or a field read passes through unchanged.
-        const is_binding_reference = switch (value_expr.kind) {
-            .local_get, .param_get, .capture_get => true,
-            else => false,
-        };
-        if (!is_binding_reference) return boxed_local;
-
-        // The clone's `copy_value` reads the source box, so ARC-verifier V11
-        // requires the SOURCE local to be ARC-classified (non-`.trivial`). A
-        // boxed-`Callable` PARAMETER is already `.borrowed` (its
-        // `defaultParamConvention` was taught the `Callable` exception); a
-        // boxed-`Callable` LOCAL binding (a `g = make_adder(5)` alias whose
-        // box value is read again here) must be recognised as a box OWNER.
-        // The latter is normally propagated into `boxed_existential_locals`
-        // through `emitLocalGet`, but a read whose source-tracking did not
-        // carry the marker (the daemon/Zest merged-store path) can leave it
-        // `.trivial`. Record the source defensively when it is NOT param-
-        // backed — a non-param boxed-`Callable` local that owns its inner is
-        // `.owned`; a param read stays `.borrowed` (never promoted to an
-        // owner, which would double-free with the caller).
-        if (!self.param_backed_locals.contains(boxed_local)) {
-            try self.boxed_existential_locals.put(self.allocator, boxed_local, {});
-        }
-
-        // Materialize an independent owner: copy the 16-byte `ProtocolBox`
-        // value into a fresh local, then emit a `.protocol_box_share` retain
-        // that REBINDS the fresh local via the comptime-specialized
-        // `<Protocol>VTable.share` helper — a refcount bump (REFCOUNTED), an
-        // independent clone (INDIVIDUAL_NO_REFCOUNT), or an identity no-op
-        // (BULK_OR_NEVER / TRACED) — leaving the source binding/param's box
-        // untouched. The IR op itself is cap-independent; the model split lives
-        // entirely in the runtime helper.
-        const clone_local = self.next_local;
-        self.next_local += 1;
-        try self.current_instrs.append(self.allocator, .{
-            .copy_value = .{ .dest = clone_local, .source = boxed_local },
-        });
-        try self.current_instrs.append(self.allocator, .{
-            .retain = .{
-                .value = clone_local,
-                .kind = .protocol_box_share,
-                .protocol_name = try cloneBytes(self.allocator, boxed_zig.protocol_box),
-            },
-        });
-        try self.known_local_types.put(clone_local, boxed_zig);
-        if (self.local_hir_types.get(boxed_local)) |hir_type| {
-            try self.local_hir_types.put(clone_local, hir_type);
-        }
-        // The clone is a genuinely-boxed existential OWNER (it owns the cloned
-        // inner). Record it in `boxed_existential_locals` (ZigType-gated to
-        // `.protocol_box`) so `isArcManagedLocal` classifies it `.owned` —
-        // both for ARC-verifier V11 (the `copy_value` dest must be non-
-        // `.trivial`) and so the aggregate-store-consumes rule in
-        // `arc_liveness.applyOwnsEffect` clears its owns bit AT THE
-        // struct_init/list_init/union_init store (the aggregate takes
-        // ownership). The clone therefore gets NO separate scope-exit drop;
-        // the enclosing aggregate's drop deep-releases the boxed field/element
-        // exactly once. This mirrors a fresh `box_as_protocol` dest moved into
-        // an aggregate — the only difference is the clone's inner is a copy of
-        // the borrowed source's, not a freshly-constructed one.
-        try self.boxed_existential_locals.put(self.allocator, clone_local, {});
-        return clone_local;
-    }
-
-    /// Partial-move / consumed-box-field clone-on-share. A concrete-parametric
-    /// protocol-box value read out of a STRUCT FIELD (`adapter.source`, typed
-    /// `Enumerable(i64)` / `Stage(...)`) and then CONSUMED — moved into a
-    /// `unique`-receiver protocol dispatch (`Enumerable.next(self.source)`) or
-    /// an `.owned` box parameter — is an UNRETAINED BORROW of the parent
-    /// struct's field. `field_get` does NOT retain a concrete-parametric box
-    /// (`isArcManagedTypeId` deliberately classifies a parametric
-    /// `protocol_constraint` as non-ARC — the V11 Enumerable-devirtualization
-    /// contract — so `emitArcRetainOnAggregateExtract` short-circuits; a BARE
-    /// protocol field IS retained at extraction and is excluded below).
-    ///
-    /// Consuming that borrow steals the parent's SINGLE reference to the box
-    /// inner, which the parent's scope-exit whole-struct drop
-    /// (`ArcRuntime.releaseChildrenAny` → `releaseProtocolBoxValue`) then
-    /// re-releases — a double free (REFCOUNT_V1 `assert(prev > 0)` at
-    /// `arc/manager.zig`), because the compiler does not track partial
-    /// (per-field) moves of a struct value. (The sibling failure mode: when
-    /// the parent is a box-only / box+scalar struct it is misclassified
-    /// `.trivial`, never drops, and its OTHER owned fields LEAK.)
-    ///
-    /// The fix routes the consumed extraction through the SAME manager-adaptive
-    /// clone-on-share (`<Protocol>VTable.share`) that a box STORED into an
-    /// aggregate uses (`boxedCallableAggregateOwnerLocal`) and that
-    /// `ProtocolDispatch.receiver_consuming` documents for "a non-last-use read
-    /// feeding the receiver": under a refcount manager `share` bumps the
-    /// inner's refcount and returns the same box (identity rebind); under a
-    /// clone-on-share manager (`Memory.Tracking`) it returns an INDEPENDENT
-    /// CLONE. Either way the consumed value becomes its OWN owner — the consume
-    /// balances against it and the parent's field stays owned, released exactly
-    /// once by the parent's drop. The clone gets no separate scope-exit drop:
-    /// the `receiver_consuming` liveness rule (`arc_liveness`) — or the
-    /// `.owned`-argument transfer for a consuming function call — clears its
-    /// owns bit at the consume, so the consume is its sole release.
-    ///
-    /// GENERAL over any concrete-parametric protocol box field (Enumerable,
-    /// Stage, a boxed `Callable` field, …); keyed on the `field_get` origin
-    /// plus the concrete-parametric-box type, NEVER on a struct or protocol
-    /// name. A bare-protocol field, a fresh box (call result), a binding/param
-    /// owner, and every non-box value pass through unchanged.
-    fn cloneConsumedBoxFieldExtraction(
-        self: *IrBuilder,
-        value_local: LocalId,
-        value_expr: *const hir_mod.Expr,
-    ) anyerror!LocalId {
-        // Only a value read directly out of a struct FIELD is an unretained
-        // borrow of a parent-owned box. A fresh box (call result), a
-        // binding/param owner, or any other source already owns (or cleanly
-        // transfers) its inner, so the existing move machinery is correct.
-        if (value_expr.kind != .field_get) return value_local;
-
-        // Must be a protocol box at the ZigType level (concrete-parametric
-        // Enumerable/Stage/Callable fields resolve to `.protocol_box`).
-        const value_zig = self.known_local_types.get(value_local) orelse return value_local;
-        if (value_zig != .protocol_box) return value_local;
-
-        // Must be a CONCRETE-PARAMETRIC protocol constraint — precisely the box
-        // fields `field_get` does NOT retain. A BARE protocol field (`Error`)
-        // IS retained at extraction (`isArcManagedTypeId` true), so cloning it
-        // here would over-retain and leak; exclude it.
-        const store = self.type_store orelse return value_local;
-        const value_hir = self.local_hir_types.get(value_local) orelse value_expr.type_id;
-        if (!protocolConstraintIsConcreteParametric(store, value_hir)) return value_local;
-
-        return try self.shareBoxExtractionInPlace(value_local);
-    }
-
-    /// Turn a borrowed protocol-box extraction into a genuine INDEPENDENT owner
-    /// IN PLACE via the manager-adaptive share helper. The `.protocol_box_share`
-    /// retain REBINDS `value_local` to `<Protocol>VTable.share(box)`: a refcount
-    /// bump returning the SAME box under a refcount manager (identity rebind),
-    /// an independent inner CLONE under a clone-on-share manager
-    /// (`Memory.Tracking`). Retaining the extraction in place — rather than
-    /// `copy_value`-ing it into a fresh local — is deliberate: the extraction is
-    /// `.trivial`, so a `copy_value` from it would trip ARC verifier V11
-    /// (`.copy_value` source must be non-`.trivial`), and marking the borrow
-    /// itself `.owned` to satisfy V11 would leave a spurious SECOND owner of the
-    /// borrowed inner that the borrow's real owner also frees (a double-free /
-    /// leak under a clone-on-share manager). The in-place share turns the borrow
-    /// into the sole new owner with no extra dataflow edge. Classifying it
-    /// non-`.trivial` (via `boxed_existential_locals`) makes
-    /// `computeLocalOwnership` treat it `.owned`; the consuming site — a
-    /// `receiver_consuming` dispatch, an `.owned`-argument transfer, or the
-    /// aggregate-store-consumes rule — clears its owns bit at the consume/store,
-    /// so it gets NO separate scope-exit drop and the consume/store is its sole
-    /// release, exactly balancing the share.
-    fn shareBoxExtractionInPlace(self: *IrBuilder, value_local: LocalId) anyerror!LocalId {
-        const value_zig = self.known_local_types.get(value_local) orelse return value_local;
-        if (value_zig != .protocol_box) return value_local;
-        try self.current_instrs.append(self.allocator, .{
-            .retain = .{
-                .value = value_local,
-                .kind = .protocol_box_share,
-                .protocol_name = try cloneBytes(self.allocator, value_zig.protocol_box),
-            },
-        });
-        try self.boxed_existential_locals.put(self.allocator, value_local, {});
-        return value_local;
-    }
-
-    /// Resolve the BASE protocol name from a vtable-family name carried by
-    /// a `.protocol_box` ZigType. A BARE protocol's family name IS its
-    /// name (`Error` -> `Error`). A PARAMETRIC protocol's family name is
-    /// the mangled per-instantiation form (`Callable_Tuple_i64_i64`); the
-    /// base is the longest registered protocol name that the family name
-    /// equals or begins with at a `<Proto>_` boundary. Falls back to the
-    /// input when no registered protocol matches (it is then used as-is,
-    /// which still fails the downstream `lookupExisting` gracefully).
-    fn baseProtocolName(self: *const IrBuilder, family_name: []const u8) []const u8 {
-        const graph = self.scope_graph orelse return family_name;
-        var best_len: ?usize = null;
-        for (graph.protocols.items) |proto_entry| {
-            const prefix_len = self.protocolNameFamilyPrefixLength(proto_entry.name, family_name) orelse continue;
-            if (prefix_len == family_name.len) return family_name;
-            if (best_len == null or prefix_len > best_len.?) best_len = prefix_len;
-        }
-        return if (best_len) |len| family_name[0..len] else family_name;
-    }
-
-    fn zigTypeIsBoxedCallable(self: *const IrBuilder, zig_type: ZigType) bool {
-        if (zig_type != .protocol_box) return false;
-        return std.mem.eql(u8, self.baseProtocolName(zig_type.protocol_box), "Callable");
     }
 
     /// Find the `protocol_constraint` TypeId in the store whose protocol
@@ -19930,6 +19459,7 @@ pub const IrBuilder = struct {
     }
 
     fn lowerExpr(self: *IrBuilder, expr: *const hir_mod.Expr) anyerror!LocalId {
+        if (try self.lowerBoxedClosure(expr)) |box| return box;
         const tracked_hir_type = try self.effectiveTrackedHirType(expr);
 
         // Case expressions need binding locals reserved before dest allocation
@@ -20119,6 +19649,12 @@ pub const IrBuilder = struct {
                 const lhs = try self.lowerExpr(bin.lhs);
                 const rhs = try self.lowerExpr(bin.rhs);
                 try self.local_hir_types.put(dest, try self.binaryResultHirType(expr.type_id, lhs, rhs));
+                if ((bin.op == .equal or bin.op == .not_equal) and
+                    (try self.areFunctionAndNil(lhs, rhs) or try self.areFunctionAndNil(rhs, lhs)))
+                {
+                    try self.current_instrs.append(self.allocator, .{ .const_bool = .{ .dest = dest, .value = bin.op == .not_equal } });
+                    return dest;
+                }
                 // Detect string comparison — Zig needs std.mem.eql, not ==
                 const lhs_is_string = if (self.known_local_types.get(lhs)) |t| t == .string else (bin.lhs.type_id == types_mod.TypeStore.STRING);
                 const rhs_is_string = if (self.known_local_types.get(rhs)) |t| t == .string else (bin.rhs.type_id == types_mod.TypeStore.STRING);
@@ -20226,7 +19762,7 @@ pub const IrBuilder = struct {
                     const arg_local = try self.lowerCallArgumentExpr(call.target, call.args.len, arg_index, arg);
                     try self.prepareCallArgument(call.target, callee_dispatch, call.args.len, arg_index, arg_local, try self.callArgumentFacts(arg), &lowered_arguments);
                 }
-                try self.finishCallArguments(call.target, call.args.len, &lowered_arguments);
+                try self.widenCallArguments(&lowered_arguments);
                 lowered_arguments.slot_facts.deinit(self.allocator);
                 var args = lowered_arguments.args;
                 var arg_modes = lowered_arguments.arg_modes;
@@ -20268,20 +19804,19 @@ pub const IrBuilder = struct {
                         if (nc.struct_name) |mod| dispatch_blk: {
                             if (args.items.len == 0) break :dispatch_blk;
                             const receiver_local = args.items[0];
+                            // The checker does not know yet what a generic
+                            // function gives, which may be the receiver.
+                            const receiver_type = try self.typeOfPart(call.args[0].expr);
                             const receiver_zig_type =
                                 self.known_local_types.get(receiver_local) orelse
-                                try typeIdToZigTypeWithStore(
-                                    call.args[0].expr.type_id,
-                                    self.type_store,
-                                );
+                                try typeIdToZigTypeWithStore(receiver_type, self.type_store);
                             if (receiver_zig_type != .protocol_box) break :dispatch_blk;
                             const box_name = receiver_zig_type.protocol_box;
                             // The box name is either the bare protocol name
-                            // (a BARE protocol like `Error`) or a mangled
-                            // per-instantiation name (`Callable_Tuple_i64_i64`)
-                            // for a PARAMETRIC protocol. Accept both: an exact
-                            // match, or a mangled name whose `<Proto>_` prefix
-                            // is the call's protocol `mod`. The dispatch's
+                            // (a BARE protocol like `Error`) or the name of an
+                            // instantiation (`Callable({i64},i64)`) of a
+                            // PARAMETRIC protocol. Either has to belong to the
+                            // call's protocol `mod`. The dispatch's
                             // vtable-module key is the box name (so the right
                             // per-instantiation vtable is imported), while the
                             // method slot is looked up on the bare protocol.
@@ -20297,16 +19832,12 @@ pub const IrBuilder = struct {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 error.InvalidStructSymbolPrefix => break :dispatch_blk,
                             };
-                            const exact = std.mem.eql(u8, box_name, protocol_type_name);
-                            const parametric = !exact and
-                                std.mem.startsWith(u8, box_name, protocol_type_name) and
-                                box_name.len > protocol_type_name.len and box_name[protocol_type_name.len] == '_';
-                            if (!exact and !parametric) break :dispatch_blk;
+                            if (!std.mem.eql(u8, protocolOfVTableFamily(box_name), protocol_type_name)) break :dispatch_blk;
 
                             const slot = (try self.findProtocolMethodSlotForReceiver(
                                 protocol_type_name,
                                 nc.name,
-                                call.args[0].expr.type_id,
+                                receiver_type,
                             )) orelse break :dispatch_blk;
 
                             // The receiver flows in as the implicit
@@ -20408,7 +19939,8 @@ pub const IrBuilder = struct {
 
                         const lowered_args = try args.toOwnedSlice(self.allocator);
                         const lowered_modes = try arg_modes.toOwnedSlice(self.allocator);
-                        const return_type = try self.closureReturnType(expr.type_id, callee_local);
+                        const result_type = try self.resolvedCallReturnType(call.target, call.args) orelse expr.type_id;
+                        const return_type = try self.closureReturnType(result_type, callee_local);
                         const closure_raises = self.closureCalleeRaises(callee);
                         const callee_bare_fn = self.closureCalleeIsMaterializedValue(callee, callee_local);
                         try self.current_instrs.append(self.allocator, .{
@@ -20417,7 +19949,6 @@ pub const IrBuilder = struct {
                         if (return_type != .any and return_type != .void) {
                             try self.known_local_types.put(dest, return_type);
                         }
-                        try self.ownReturnedBox(dest, return_type);
                         // #201 — when the invoked closure's type carries the
                         // `raises` effect, its body returned
                         // `error{ZapRaise}!T` in `dest`. Unwrap it in place to
@@ -20584,54 +20115,19 @@ pub const IrBuilder = struct {
                             break :blk map_resolved;
                         } else map_resolved;
 
-                        // FCC container-builder element clone-on-share (the
-                        // filter/reject double-free fix). A consuming
-                        // container-builder runtime call (`:zig.List.cons`'s
-                        // head, slot 0) STORES its boxed `Callable` element
-                        // DIRECTLY into the freshly-built cell (no `ownElement`
-                        // clone), CONSUMING it (`alwaysConsumingBuiltinArg`
-                        // clears the arg's owns bit in `applyOwnsEffect`). The
-                        // ONLY caller of `:zig.List.cons` is the `lib/list.zap`
-                        // `List.prepend(list, value)` wrapper, where the element
-                        // is its `value` PARAMETER — which the caller passes by
-                        // borrow (the wrapper's slot stays `.borrowed`) and the
-                        // caller scope-exit-drops. Under no-REFCOUNT_V1 the cell
-                        // and the caller would then both free ONE inner — a
-                        // `List.reverse`/`ownElement` SIGSEGV. So the element
-                        // must become an INDEPENDENT owner the cell consumes:
-                        // route it through `boxedCallableAggregateOwnerLocal`,
-                        // the SAME clone-on-share the `list_cons`/`list_init` IR
-                        // nodes use (a binding-reference box — `param_get` here
-                        // — is deep-cloned; a fresh box moves in unchanged). The
-                        // clone is recorded as a boxed-existential owner and the
-                        // builtin's element consume (`alwaysConsumingBuiltinArg`)
-                        // clears its owns bit, so it gets NO separate scope-exit
-                        // drop — the cell's deep-release frees the clone's inner
-                        // exactly once, independent of the borrowed source. This
-                        // is the INSERT counterpart of `List.get`/`reverse`/`next`
-                        // `ownElement` clone-on-EXTRACT. Keyed on the `Callable`
-                        // box (a `[i64]`/`[String]` element is `.trivial`/arena,
-                        // never `.protocol_box`; an `Error` box is a different
-                        // protocol name `boxedCallableAggregateOwnerLocal`
-                        // rejects).
-                        for (lowered_args, 0..) |arg_local, slot| {
-                            if (!builtinConsumesElementAtSlot(resolved_name, slot)) continue;
-                            const arg_zig = self.known_local_types.get(arg_local) orelse continue;
-                            if (arg_zig != .protocol_box) continue;
-                            if (slot >= call.args.len) continue;
-                            lowered_args[slot] = try self.boxedCallableAggregateOwnerLocal(
-                                arg_local,
-                                call.args[slot].expr,
-                                arg_zig,
-                            );
-                        }
-
                         // Track the call result's type from the HIR expression.
                         // The ZIR backend also consumes this metadata for
                         // constructor-style generic runtime calls such as
                         // `List.new_empty(capacity)`, where there is no receiver
-                        // argument to recover `List(T)` from.
-                        const call_result_type = try typeIdToZigTypeWithStore(tracked_hir_type, self.type_store);
+                        // argument to recover `List(T)` from. If the expression
+                        // has none, a call that changes a list or a map makes
+                        // one of the same type.
+                        const result_hir_type = try self.usableContextType(tracked_hir_type) orelse of_receiver: {
+                            const receiver = arc_liveness.ownedMutatingBuiltinSlot(name) orelse break :of_receiver tracked_hir_type;
+                            break :of_receiver self.local_hir_types.get(lowered_args[receiver]) orelse tracked_hir_type;
+                        };
+                        try self.local_hir_types.put(dest, result_hir_type);
+                        const call_result_type = try typeIdToZigTypeWithStore(result_hir_type, self.type_store);
                         try self.current_instrs.append(self.allocator, .{
                             .call_builtin = .{
                                 .dest = dest,
@@ -20652,7 +20148,6 @@ pub const IrBuilder = struct {
                         if (call_result_type != .any and call_result_type != .void) {
                             try self.known_local_types.put(dest, call_result_type);
                         }
-                        try self.ownReturnedBox(dest, call_result_type);
                     },
                 }
                 // Phase 3.b: when the callee carries the `raises` effect it
@@ -20691,18 +20186,27 @@ pub const IrBuilder = struct {
                 unreachable;
             },
             .tuple_init => |elems| {
+                const tuple_type = try self.tupleTypeInPlace(tracked_hir_type) orelse tracked_hir_type;
+                try self.local_hir_types.put(dest, tuple_type);
                 var locals: std.ArrayList(LocalId) = .empty;
                 defer locals.deinit(self.allocator);
                 var elem_zig_types: std.ArrayList(ZigType) = .empty;
                 defer elem_zig_types.deinit(self.allocator);
-                for (elems) |elem| {
-                    const raw_local = try self.lowerExpr(elem);
+                for (elems, 0..) |elem, index| {
+                    const component_type = self.partType(tuple_type, .{ .component = index });
+                    const raw_local = try self.lowerPart(elem, component_type);
                     // A bare `comptime_int`/`comptime_float` literal field would
                     // make this tuple comptime-only, tripping Zig's
                     // "comptime-only type depends on runtime control flow" once
                     // the tuple flows through a runtime `if`/`case` merge.
                     // Concretize such literal fields to their `i64`/`f64` type.
-                    const local = try self.concretizeAggregateNumericElement(raw_local, elem);
+                    var local = try self.concretizeAggregateNumericElement(raw_local, elem);
+                    if (component_type) |type_id| {
+                        if (try self.functionForPlace(local, type_id, try typeIdToZigTypeWithStore(type_id, self.type_store))) |function| {
+                            try self.current_instrs.append(self.allocator, function);
+                            local = primaryDefinedLocal(&function).?;
+                        }
+                    }
                     try locals.append(self.allocator, local);
                     try elem_zig_types.append(self.allocator, self.known_local_types.get(local) orelse .any);
                 }
@@ -20755,7 +20259,7 @@ pub const IrBuilder = struct {
                 var locals: std.ArrayList(LocalId) = .empty;
                 defer locals.deinit(self.allocator);
                 for (elems) |elem| {
-                    try locals.append(self.allocator, try self.lowerExpr(elem));
+                    try locals.append(self.allocator, try self.lowerPart(elem, self.partType(tracked_hir_type, .element)));
                 }
                 var elements_owner: ?[]LocalId = try locals.toOwnedSlice(self.allocator);
                 locals = .empty;
@@ -20773,17 +20277,10 @@ pub const IrBuilder = struct {
                 // existential (`[fn(i64) -> i64]` -> `[Callable(...)]`),
                 // box each concrete element value (a `%__closure_N` struct
                 // or any other concrete `impl Callable` value) into the
-                // existential so the list is homogeneous. A list is an OWNING
-                // aggregate, so a boxed `Callable` element REFERENCED from an
-                // existing binding/param is clone-on-shared into an
-                // independent owner (the list-drop deep-releases its own
-                // clone, the source binding/param frees the original); a fresh
-                // boxed element moves in. `maybeBoxAsProtocol` is a no-op for
-                // an element already boxed.
-                if (elem_type == .protocol_box) {
-                    for (elements_owner.?, elems) |*elem_local, elem_expr| {
-                        elem_local.* = try self.boxedCallableAggregateOwnerLocal(elem_local.*, elem_expr, elem_type);
-                    }
+                // existential so the list is homogeneous. `maybeBoxAsProtocol`
+                // is a no-op for an element already boxed.
+                for (elements_owner.?) |*elem_local| {
+                    elem_local.* = try self.valueForPlace(elem_local.*, self.partType(tracked_hir_type, .element), elem_type);
                 }
 
                 try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
@@ -20797,19 +20294,13 @@ pub const IrBuilder = struct {
                 elements_owner = null;
             },
             .list_cons => |lc| {
-                var head = try self.lowerExpr(lc.head);
-                const tail = try self.lowerExpr(lc.tail);
+                const head_value = try self.lowerPart(lc.head, self.partType(tracked_hir_type, .element));
+                const tail = try self.lowerPart(lc.tail, tracked_hir_type);
                 const fallback_elem_type = self.listElementTypeFromTailLocal(tail) orelse
-                    self.listElementTypeFromLocal(head);
+                    self.listElementTypeFromLocal(head_value);
                 const elem_type = try self.chooseListElementType(expr.type_id, fallback_elem_type orelse .any);
                 if (elem_type == .any and fallback_elem_type == null) return error.ListElementTypeUnavailable;
-                // FCC unified model: a cons cell is an OWNING aggregate slot
-                // for its head, so a boxed `Callable` head REFERENCED from an
-                // existing binding/param is clone-on-shared into an
-                // independent owner (a fresh boxed head moves in unchanged).
-                if (elem_type == .protocol_box) {
-                    head = try self.boxedCallableAggregateOwnerLocal(head, lc.head, elem_type);
-                }
+                const head = try self.valueForPlace(head_value, self.partType(tracked_hir_type, .element), elem_type);
                 try self.current_instrs.append(self.allocator, .{
                     .list_cons = .{ .dest = dest, .head = head, .tail = tail, .element_type = elem_type },
                 });
@@ -20859,13 +20350,14 @@ pub const IrBuilder = struct {
             .block => |blk| {
                 // Lower each statement in the block; result is the last expression value.
                 var last_local: ?LocalId = null;
-                for (blk.stmts) |stmt| {
+                for (blk.stmts, 0..) |stmt, stmt_index| {
                     switch (stmt) {
+                        // Only the last value is the block's.
                         .expr => |e| {
-                            last_local = try self.lowerExpr(e);
+                            last_local = if (stmt_index + 1 == blk.stmts.len) try self.lowerExpr(e) else try self.lowerPart(e, null);
                         },
                         .local_set => |ls| {
-                            const val = try self.lowerExpr(ls.value);
+                            const val = try self.lowerNamedValue(ls);
                             try self.current_instrs.append(self.allocator, .{
                                 .local_set = .{ .dest = ls.index, .value = val },
                             });
@@ -20886,6 +20378,7 @@ pub const IrBuilder = struct {
                     try self.current_instrs.append(self.allocator, .{
                         .local_set = .{ .dest = dest, .value = ll },
                     });
+                    if (self.known_local_types.get(ll)) |zig_type| try self.known_local_types.put(dest, zig_type);
                 } else {
                     try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = dest } });
                 }
@@ -20904,15 +20397,11 @@ pub const IrBuilder = struct {
                 var ir_fields: std.ArrayList(StructFieldInit) = .empty;
                 defer ir_fields.deinit(self.allocator);
                 for (si.fields) |field| {
-                    var val = try self.lowerExpr(field.value);
                     const field_name_str = self.interner.get(field.name);
+                    const field_type = self.lookupStructFieldHirType(struct_type_name, field_name_str);
+                    var val = try self.lowerPart(field.value, field_type);
                     if (try self.fieldZigTypeAndStorage(struct_type_name, field_name_str)) |field_info| {
-                        // FCC unified model: a struct field (incl. a
-                        // closure-env capture field) is an OWNING aggregate
-                        // slot, so a boxed `Callable` REFERENCED from an
-                        // existing binding/param is clone-on-shared into an
-                        // independent owner; a fresh boxed value moves in.
-                        val = try self.boxedCallableAggregateOwnerLocal(val, field.value, field_info.type_expr);
+                        val = try self.valueForPlace(val, field_type, field_info.type_expr);
                     }
                     try ir_fields.append(self.allocator, .{
                         .name = field_name_str,
@@ -21018,7 +20507,8 @@ pub const IrBuilder = struct {
                 return pipe_val;
             },
             .union_init => |ui| {
-                var value_local = try self.lowerExpr(ui.value);
+                const payload_type = self.partType(ui.union_type_id, .{ .payload = ui.variant_name });
+                var value_local = try self.lowerPart(ui.value, payload_type);
                 const type_name = self.resolveTypeName(ui.union_type_id);
                 const variant_name_str = self.interner.get(ui.variant_name);
                 // Phase 1.2.5.c: when the variant's payload is typed
@@ -21028,11 +20518,7 @@ pub const IrBuilder = struct {
                 // implementing P, wrap the value in a
                 // `runtime.ProtocolBox` via `box_as_protocol`.
                 if (try self.variantPayloadZigTypeByName(type_name, variant_name_str)) |variant_payload_type| {
-                    // FCC unified model: a tagged-union payload is an OWNING
-                    // aggregate slot, so a boxed `Callable` payload REFERENCED
-                    // from an existing binding/param is clone-on-shared into an
-                    // independent owner; a fresh boxed payload moves in.
-                    value_local = try self.boxedCallableAggregateOwnerLocal(value_local, ui.value, variant_payload_type);
+                    value_local = try self.valueForPlace(value_local, payload_type, variant_payload_type);
                 }
                 try self.current_instrs.append(self.allocator, .{
                     .union_init = .{
@@ -21049,6 +20535,7 @@ pub const IrBuilder = struct {
                 var typed = try_rescue;
                 typed.result_type_id = try self.usableContextType(try_rescue.result_type_id) orelse tracked_hir_type;
                 try self.lowerTryRescue(typed, dest);
+                try self.trackCallResultType(dest, typed.result_type_id);
             },
             .field_get => |fg| {
                 // Check for enum variant access (object is nil_lit placeholder with enum type)
@@ -21071,14 +20558,7 @@ pub const IrBuilder = struct {
                         // own union-constructor HIR path). An ALL-unit union is
                         // instead an `enum_def` represented as a `u32` atom set,
                         // so it keeps the `enum_literal` path below.
-                        var union_has_payload_variant = false;
-                        for (typ.tagged_union.variants) |variant| {
-                            if (variant.type_id != null) {
-                                union_has_payload_variant = true;
-                                break;
-                            }
-                        }
-                        if (union_has_payload_variant) {
+                        if (typ.tagged_union.hasPayloads()) {
                             const void_payload_local = self.next_local;
                             self.next_local += 1;
                             try self.current_instrs.append(self.allocator, .{ .const_nil = .{ .dest = void_payload_local } });
@@ -21110,7 +20590,7 @@ pub const IrBuilder = struct {
                     // `nil_lit` carrying the `.applied { base = TaggedUnion, args }`
                     // TypeId. Route this through `enum_literal` with the
                     // per-instantiation mangled name so the ZIR layer
-                    // can resolve `@import("Option_i64").Option_i64.<Variant>`
+                    // can resolve `@import("Option(i64)").Option(i64).<Variant>`
                     // — distinct from the concrete-tagged-union case
                     // above (which uses the bare declaration name).
                     if (typ == .applied) {
@@ -21121,7 +20601,7 @@ pub const IrBuilder = struct {
                                 // consumed by ZIR via `emitStructTypeRef`
                                 // when the variant is unit-only. Carry
                                 // the per-instantiation mangled name
-                                // (`Option_i64`) so the synthetic
+                                // (`Option(i64)`) so the synthetic
                                 // source file from Step 3.6 resolves
                                 // the union type.
                                 const type_name = self.resolveTypeName(fg.object.type_id);
@@ -21138,60 +20618,7 @@ pub const IrBuilder = struct {
                     }
                 }
                 const obj = try self.lowerExpr(fg.object);
-                const field_name = self.interner.get(fg.field);
-                const struct_type = self.structTypeForFieldReceiver(obj);
-                // If the HIR type checker did not resolve the field
-                // access to a concrete TypeId (it stays `UNKNOWN`),
-                // fall back to the field's declared type from the
-                // struct definition. Without this, a `t.left` access
-                // on a `Tree { left :: Tree | nil }` value records
-                // `local_hir_types[dest] = UNKNOWN`, and
-                // `emitArcRetainOnAggregateExtract` short-circuits
-                // because `isArcManagedTypeId(UNKNOWN)` is false. The
-                // resulting missed retain is the binarytrees-class
-                // leak: ~610M tree nodes never freed because their
-                // field-extracted child locals never reached
-                // `arc_managed_locals`.
-                if (struct_type) |sname| {
-                    if (self.lookupStructFieldHirTypeByName(sname, field_name)) |field_hir_type| {
-                        try self.local_hir_types.put(dest, field_hir_type);
-                    }
-                }
-                try self.current_instrs.append(self.allocator, .{
-                    .field_get = .{
-                        .dest = dest,
-                        .object = obj,
-                        .field = field_name,
-                        .struct_type = struct_type,
-                    },
-                });
-                // Retain the extracted ARC value at the IR level. A plain
-                // (non-ARC) struct's `field_get` lowers to `field_val`, which
-                // never bumps the cell's refcount. Mirrors the tuple
-                // `index_get` retain — multiple field reads from distinct
-                // parents that share the underlying ARC pointer would
-                // otherwise share a single +1 and double-free at scope exit.
-                //
-                // ARC-managed parent aggregates (Map, List) extract via
-                // dedicated opcodes (`map_get`, `list_head`, …) whose runtime
-                // helpers retain children internally, so they never reach
-                // this `.field_get` site.
-                //
-                // Indirect-storage recursive struct fields (`?Tree.left` in
-                // a `Tree { left :: Tree | nil, … }` shape) ARE handled here:
-                // `isArcManagedTypeId` returns true for boxed-recursive
-                // struct types via `structTypeUsesRecursiveBoxing`, so the
-                // helper emits `.retain` IR. The matching scope-exit
-                // `.release` is emitted by `arc_drop_insertion`. The ZIR
-                // `.field_get` lowering performs only the storage-shape
-                // auto-deref (`?*const T → ?T`); no ZIR-level retain
-                // emission. (Phase 1 Class A.)
-                try self.emitArcRetainOnAggregateExtract(dest);
-                if (struct_type) |sname| {
-                    if (try self.fieldZigTypeAndStorage(sname, field_name)) |info| {
-                        try self.known_local_types.put(dest, info.type_expr);
-                    }
-                }
+                try self.takeOutStructField(dest, obj, self.structTypeForFieldReceiver(obj), self.interner.get(fg.field));
             },
             .tuple_index_get => |tig| {
                 const obj = try self.lowerReadOnlyExpr(tig.object);
@@ -21201,96 +20628,47 @@ pub const IrBuilder = struct {
             },
             .list_index_get => |lig| {
                 const list_local = try self.lowerExpr(lig.list);
-                const elem_type = self.listElementTypeForLocal(list_local) orelse
-                    return error.ListElementTypeUnavailable;
-                try self.current_instrs.append(self.allocator, .{
-                    .list_get = .{ .dest = dest, .list = list_local, .index = lig.index, .element_type = elem_type },
-                });
-                try self.known_local_types.put(dest, elem_type);
+                try self.takeOutListElement(dest, list_local, lig.index, false);
             },
             .list_head_get => |lhg| {
                 const list_local = try self.lowerExpr(lhg.list);
-                const elem_type = self.listElementTypeForLocal(list_local) orelse
-                    return error.ListElementTypeUnavailable;
                 try self.current_instrs.append(self.allocator, .{
-                    .list_head = .{ .dest = dest, .list = list_local, .element_type = elem_type },
+                    .list_head = .{ .dest = dest, .list = list_local, .element_type = try self.elementTypeToRead(list_local, false) },
                 });
-                try self.known_local_types.put(dest, elem_type);
+                try self.recordListPartType(list_local, dest, .element);
             },
             .list_tail_get => |ltg| {
                 const list_local = try self.lowerExpr(ltg.list);
-                const elem_type = self.listElementTypeForLocal(list_local) orelse
-                    return error.ListElementTypeUnavailable;
-                try self.current_instrs.append(self.allocator, .{
-                    .list_tail = .{ .dest = dest, .list = list_local, .element_type = elem_type, .start_index = ltg.start_index },
-                });
-                if (self.known_local_types.get(list_local)) |list_type| {
-                    try self.known_local_types.put(dest, list_type);
-                }
+                try self.takeOutListTail(dest, list_local, ltg.start_index, false);
             },
             .map_value_get => |mvg| {
                 const map_local = try self.lowerExpr(mvg.map);
                 const key_local = try self.lowerExpr(mvg.key);
-                // Pull the map's K/V from the lowered map's known
-                // type so ZIR resolves the right `Map(K, V)` cell.
-                // Default to atom→i64 for legacy callers.
-                const map_zig_type = self.known_local_types.get(map_local) orelse ZigType.any;
-                const key_type: ZigType = if (map_zig_type == .map) map_zig_type.map.key.* else .atom;
-                const value_type: ZigType = if (map_zig_type == .map) map_zig_type.map.value.* else .i64;
-                // Use a synthesized default matching the value type.
-                // Destructure assumes the key exists, so the runtime
-                // never observes this — it just has to typecheck.
-                const default_local = try self.emitDefaultValueForType(value_type);
-                try self.current_instrs.append(self.allocator, .{
-                    .map_get = .{
-                        .dest = dest,
-                        .map = map_local,
-                        .key = key_local,
-                        .default = default_local,
-                        .key_type = key_type,
-                        .value_type = value_type,
-                    },
-                });
-                try self.known_local_types.put(dest, value_type);
+                try self.takeOutMapValue(dest, map_local, key_local, self.mapTypesOfLocal(map_local));
             },
             .map_init => |entries| {
                 var ir_entries: std.ArrayList(MapEntry) = .empty;
                 defer ir_entries.deinit(self.allocator);
                 // Read key/value types from the unified map type computed in
                 // HIR (which already collapses disagreeing scalars to TERM and
-                // unifies tuple shapes component-wise). Fall back to the first
-                // entry's types only when HIR couldn't fix a unified type.
+                // unifies tuple shapes component-wise), or from what its
+                // entries say where it has the result of a generic call. Fall
+                // back to the first entry's types only when there is no such
+                // type.
                 var key_type: ZigType = .atom;
                 var value_type: ZigType = .i64;
-                blk: {
-                    if (self.type_store) |ts| {
-                        if (expr.type_id < ts.types.items.len) {
-                            const map_t = ts.types.items[expr.type_id];
-                            if (map_t == .map) {
-                                key_type = try typeIdToZigTypeWithStore(map_t.map.key, self.type_store);
-                                value_type = try typeIdToZigTypeWithStore(map_t.map.value, self.type_store);
-                                break :blk;
-                            }
-                        }
-                    }
-                    if (entries.len > 0) {
-                        key_type = try typeIdToZigTypeWithStore(entries[0].key.type_id, self.type_store);
-                        value_type = try typeIdToZigTypeWithStore(entries[0].value.type_id, self.type_store);
-                    }
+                const map_type_id = if (self.partType(tracked_hir_type, .key) != null) tracked_hir_type else expr.type_id;
+                if (self.partType(map_type_id, .key)) |key_type_id| {
+                    key_type = try typeIdToZigTypeWithStore(key_type_id, self.type_store);
+                    value_type = try typeIdToZigTypeWithStore(self.partType(map_type_id, .value).?, self.type_store);
+                } else if (entries.len > 0) {
+                    key_type = try typeIdToZigTypeWithStore(entries[0].key.type_id, self.type_store);
+                    value_type = try typeIdToZigTypeWithStore(entries[0].value.type_id, self.type_store);
                 }
                 for (entries) |entry| {
-                    const key = try self.lowerExpr(entry.key);
-                    var value = try self.lowerExpr(entry.value);
-                    // FCC unified model: a map is an OWNING aggregate slot for
-                    // its values, so a boxed `Callable` value REFERENCED from
-                    // an existing binding/param is clone-on-shared into an
-                    // independent owner; a fresh boxed value moves in. (A
-                    // `Map(Atom, fn(i64) -> i64)` value type lowers to
-                    // `.protocol_box(Callable_…)` via the residual-4 type
-                    // flow.)
-                    if (value_type == .protocol_box) {
-                        value = try self.boxedCallableAggregateOwnerLocal(value, entry.value, value_type);
-                    }
+                    const key = try self.lowerPart(entry.key, self.partType(tracked_hir_type, .key));
+                    const value_type_id = self.partType(tracked_hir_type, .value);
+                    const value = try self.valueForPlace(try self.lowerPart(entry.value, value_type_id), value_type_id, value_type);
                     try ir_entries.append(self.allocator, .{ .key = key, .value = value });
                 }
                 try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
@@ -21425,7 +20803,7 @@ pub const IrBuilder = struct {
                 .applied => {
                     // Route an `.applied` instantiation to its
                     // canonical per-instantiation mangled name
-                    // (`Box_i64`). The ZIR layer emits one struct
+                    // (`Box(i64)`). The ZIR layer emits one struct
                     // type per instantiation, so the IR's
                     // `struct_init.type_name` and `field_get.struct_type`
                     // strings must carry the per-instantiation name
@@ -21710,24 +21088,13 @@ pub const IrBuilder = struct {
     }
 };
 
-/// Convert a Zap function name into a Zig-safe identifier.
-///
-/// Zig identifiers allow `[A-Za-z0-9_]` (plus `?`/`!` in Zap-specific
-/// positions which Zig's parser tolerates in @"..." form here). Operator
-/// chars (`+ - * / < > = ! | & ^ ~ % @ # $ . :`) are not Zig identifier
-/// chars, so any name containing them — `+`, `==`, or composite names like
-/// `Kernel_==__i64` produced by monomorphization — must be rewritten.
-///
-/// Strategy: per-char inline replacement. Each unsafe char becomes
-/// `_<spelled-out>` (e.g., `=` → `_eq`, `+` → `_plus`). Safe chars pass
-/// through verbatim. Returns the input unchanged when no mangling is needed.
 /// Look up the per-impl vtable instance constant name for a
 /// `(protocol_name, target_type_name)` pair (Phase 1.2.5.c). Walks
 /// the program's `protocol_vtable_instance_def` TypeDefs — populated
 /// by `populateProtocolVTables` from `pub impl` declarations — and
 /// returns the matching instance's TypeDef name (e.g.
 /// `"ErrorVTable_for_MyError"` for `impl Error for MyError`, or
-/// `"ErrorVTable_for_Box_i64"` for a parametric impl specialization).
+/// `"ErrorVTable_for_Box(i64)"` for a parametric impl specialization).
 ///
 /// Construction-site lowering (`box_as_protocol` -> ZIR) uses this
 /// to resolve the vtable constant's symbol so it can take the
@@ -21743,7 +21110,7 @@ pub const IrBuilder = struct {
 /// compared byte-for-byte against the instance def's stored fields,
 /// matching the canonical mangled forms emitted by
 /// `emitProtocolVTableInstance` (concrete: `"MyError"`; parametric
-/// specialization: `"Box_i64"`).
+/// specialization: `"Box(i64)"`).
 /// Look up the `(method_index, method_arity)` for a named method on
 /// a named protocol, by scanning the program's `protocol_vtable_def`
 /// TypeDefs (populated by `populateProtocolVTables`). `method_index`
@@ -21800,7 +21167,7 @@ pub fn findProtocolMethodSlot(
 /// The IR type name of the vtable type of the protocol family
 /// `family_name`: `{family}VTable`. A family is a bare protocol's type name
 /// (`Socket.Stream`) or a parametric protocol instantiation's name
-/// (`Callable_Tuple_i64_i64`), the name a boxed value's `.protocol_box`
+/// (`Callable({i64},i64)`), the name a boxed value's `.protocol_box`
 /// carries. Its module is `ast.nativeModuleName` of this name. Every
 /// producer and consumer of a vtable type name composes it here. The caller
 /// owns the returned slice.
@@ -21810,7 +21177,7 @@ pub fn protocolVTableTypeName(allocator: std.mem.Allocator, family_name: []const
 
 /// The IR type name of the vtable instance of the protocol family
 /// `family_name` for the target type `target_type_name` (a declaration's type
-/// name `Foo.Bar`, or a specialization's `Box_i64`):
+/// name `Foo.Bar`, or a specialization's `Box(i64)`):
 /// `{family}VTable_for_{target}`. Its module is `ast.nativeModuleName` of
 /// this name. Every producer and consumer of a vtable instance name composes
 /// it here. The caller owns the returned slice.
@@ -21820,6 +21187,13 @@ pub fn protocolVTableInstanceName(
     target_type_name: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
     return std.fmt.allocPrint(allocator, "{s}VTable_for_{s}", .{ family_name, target_type_name });
+}
+
+/// The type name of the protocol of the vtable family `family_name`: a protocol
+/// without type parameters is its own family, and an instantiation of one with
+/// parameters (`Callable({i64},i64)`) has a family of its own.
+fn protocolOfVTableFamily(family_name: []const u8) []const u8 {
+    return types_mod.type_name_spelling.withoutArguments(family_name);
 }
 
 pub fn findProtocolImplVTable(
@@ -21840,10 +21214,16 @@ pub fn findProtocolImplVTable(
     return null;
 }
 
-pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
-    if (name.len == 0) return name;
+/// `function_name` as it is spelled in the function's native symbol: every
+/// character that is in no identifier is spelled out (`==` is `_eq_eq`). The
+/// types that the name of a specialization has behind the declared name
+/// (`push([i64])`, `types.specializedFunctionName`) stay as they are: crash
+/// traces and other tools show them, and no declared name contains their `(`.
+/// Returns `function_name` itself when that is its spelling.
+pub fn mangleSymbolForZig(allocator: std.mem.Allocator, function_name: []const u8) ![]const u8 {
+    const declared_name = types_mod.type_name_spelling.withoutArguments(function_name);
     var needs_mangle = false;
-    for (name) |c| {
+    for (declared_name) |c| {
         switch (c) {
             'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => {},
             else => {
@@ -21852,7 +21232,7 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
             },
         }
     }
-    if (!needs_mangle) return name;
+    if (!needs_mangle) return function_name;
 
     // Injective encoding (P1-02-A): identifier `_` escapes to `__` so an
     // operator mangle (`+` → `_plus`) can never collide with a literal
@@ -21863,7 +21243,7 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
-    for (name) |c| {
+    for (declared_name) |c| {
         switch (c) {
             'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => try buf.append(allocator, c),
             '_' => try buf.appendSlice(allocator, "__"),
@@ -21887,6 +21267,7 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
             else => try buf.appendSlice(allocator, "_x"),
         }
     }
+    try buf.appendSlice(allocator, function_name[declared_name.len..]);
     return try buf.toOwnedSlice(allocator);
 }
 
@@ -22615,13 +21996,7 @@ fn classifyUnionRepresentation(
         return .{ .optional = non_nil_member.? };
     }
 
-    if (members.len == 0) return .general;
-    for (members) |member_id| {
-        if (member_id >= type_store.types.items.len) return .general;
-        const member = type_store.getType(member_id);
-        if (member != .tuple or member.tuple.tag == null) return .general;
-    }
-    return .tagged_tuple;
+    return if (type_store.areTaggedTuples(members)) .tagged_tuple else .general;
 }
 
 /// The synthesized Zig type name for a structural TAGGED-TUPLE union —
@@ -22711,10 +22086,10 @@ fn typeIdToZigTypeWithStoreBudgeted(
                             // An `.applied { base, args }` parametric
                             // instantiation lowers to a `.struct_ref`
                             // whose name is the canonical mangled
-                            // form (`Box_i64`, `Pair_i64_String`).
+                            // form (`Box(i64)`, `Pair(i64,String)`).
                             // The IR emits one per-instantiation
                             // TypeDef under this same name, so the
-                            // ZIR backend's `@import("Box_i64")`
+                            // ZIR backend's `@import("Box(i64)")`
                             // resolves to the right struct/union
                             // type. Allocating the mangled name on
                             // the TypeStore allocator matches every
@@ -22814,7 +22189,7 @@ fn typeIdToZigTypeWithStoreBudgeted(
                             // (one `ErrorVTable`); a PARAMETRIC protocol
                             // (`Callable(args, result)`) uses the
                             // per-instantiation mangled name
-                            // (`Callable_Tuple_i64_i64`) so each
+                            // (`Callable({i64},i64)`) so each
                             // instantiation gets its own vtable with the
                             // concrete method signature. `typeIdMangledName`
                             // produces the bare name for the zero-type-param
@@ -25737,6 +25112,34 @@ test "ownership metadata: synthetic optional recursive params use borrowed conve
     try std.testing.expectEqual(ParamConvention.borrowed, conventions_without_type_id[0]);
 }
 
+test "the type of a value that may be nil is the one with this very payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var interner = ast.StringInterner.init(alloc);
+    var store = try types_mod.TypeStore.init(alloc, &interner);
+
+    const TypeStore = types_mod.TypeStore;
+    const held = try store.addType(.{ .protocol_constraint = .{
+        .protocol_name = try interner.intern("Held"),
+        .type_params = &.{TypeStore.I64},
+    } });
+    const terms = try store.addType(.{ .list = .{ .element = TypeStore.TERM } });
+    const numbers = try store.addType(.{ .list = .{ .element = TypeStore.I64 } });
+    // `TypeStore.typeEquals` takes the first three for every type or for every
+    // list. They stand in the table before the others.
+    const payloads = [_]types_mod.TypeId{ held, TypeStore.TERM, terms, TypeStore.I64, numbers };
+    try std.testing.expectEqual(@as(?types_mod.TypeId, null), findOptionalUnionTypeId(&store, TypeStore.I64));
+    for (payloads, 0..) |payload, index| {
+        const members = if (index % 2 == 0) [_]types_mod.TypeId{ payload, TypeStore.NIL } else [_]types_mod.TypeId{ TypeStore.NIL, payload };
+        const optional = try store.addType(.{ .union_type = .{ .members = try alloc.dupe(types_mod.TypeId, &members) } });
+        try std.testing.expectEqual(@as(?types_mod.TypeId, optional), findOptionalUnionTypeId(&store, payload));
+        for (payloads[index + 1 ..]) |missing| {
+            try std.testing.expectEqual(@as(?types_mod.TypeId, null), findOptionalUnionTypeId(&store, missing));
+        }
+    }
+}
+
 test "ownership metadata: explicit unique erased any parameter remains owned" {
     var interner = ast.StringInterner.init(std.testing.allocator);
     defer interner.deinit();
@@ -25784,7 +25187,7 @@ test "ownership metadata: boxed Callable param without HIR type stays ARC-classi
 
     const boxed_callable_param = Param{
         .name = "__arg_0",
-        .type_expr = .{ .protocol_box = "Callable_Tuple_i64_i64" },
+        .type_expr = .{ .protocol_box = "Callable({i64},i64)" },
         .type_id = null,
     };
 
@@ -26278,7 +25681,6 @@ test "Phase E.5 Gap 5: arc_managed_locals registers map_init / list_init / call 
 
     // Now run arc_liveness and assert the call dest is in
     // arc_managed_locals.
-    const arc_liveness = @import("arc_liveness.zig");
     var ownership = try arc_liveness.computeArcOwnership(
         std.testing.allocator,
         func,
@@ -27334,8 +26736,8 @@ test "IR emits full multi-segment protocol vtable names" {
 
 test "IR emits per-instantiation TypeDef for each parametric struct applied form" {
     // Two distinct .applied { Box, i64 } / { Box, String } TypeIds must
-    // each produce a TypeDef with the canonical mangled name (Box_i64 /
-    // Box_String) and the substituted field type. The parametric
+    // each produce a TypeDef with the canonical mangled name (Box(i64) /
+    // Box(String)) and the substituted field type. The parametric
     // template `Box` itself must NOT be emitted as a runtime TypeDef:
     // it has no layout (its `value :: T` field still carries a type
     // variable).
@@ -27368,7 +26770,7 @@ test "IR emits per-instantiation TypeDef for each parametric struct applied form
 
     // Each concrete instantiation must appear, with its substituted
     // field shape.
-    const box_i64 = findTypeDefByName(program, "Box_i64") orelse
+    const box_i64 = findTypeDefByName(program, "Box(i64)") orelse
         return error.MissingBoxI64;
     try std.testing.expect(box_i64.kind == .struct_def);
     const box_i64_def = box_i64.kind.struct_def;
@@ -27376,7 +26778,7 @@ test "IR emits per-instantiation TypeDef for each parametric struct applied form
     try std.testing.expectEqualStrings("value", box_i64_def.fields[0].name);
     try std.testing.expectEqual(ZigType.i64, box_i64_def.fields[0].type_expr);
 
-    const box_string = findTypeDefByName(program, "Box_String") orelse
+    const box_string = findTypeDefByName(program, "Box(String)") orelse
         return error.MissingBoxString;
     try std.testing.expect(box_string.kind == .struct_def);
     const box_string_def = box_string.kind.struct_def;
@@ -27389,7 +26791,7 @@ test "IR struct_init for parametric literal names its per-instantiation type" {
     // The HIR `.struct_init` carries the canonical .applied TypeId.
     // The IR `lowerExpr` for struct_init resolves that TypeId through
     // `resolveTypeName`, which must produce the mangled per-
-    // instantiation form (Box_i64) so the ZIR backend imports the
+    // instantiation form (Box(i64)) so the ZIR backend imports the
     // right struct type. Without per-instantiation routing every
     // instantiation would collapse onto the parametric base name
     // ("Box") and field offsets would mismatch.
@@ -27424,10 +26826,10 @@ test "IR struct_init for parametric literal names its per-instantiation type" {
             for (block.instructions) |instr| {
                 if (instr != .struct_init) continue;
                 if (is_int) {
-                    try std.testing.expectEqualStrings("Box_i64", instr.struct_init.type_name);
+                    try std.testing.expectEqualStrings("Box(i64)", instr.struct_init.type_name);
                     saw_int_init = true;
                 } else {
-                    try std.testing.expectEqualStrings("Box_String", instr.struct_init.type_name);
+                    try std.testing.expectEqualStrings("Box(String)", instr.struct_init.type_name);
                     saw_str_init = true;
                 }
             }
@@ -27440,7 +26842,7 @@ test "IR struct_init for parametric literal names its per-instantiation type" {
 test "IR emits per-instantiation TypeDef for tagged-union applied forms" {
     // A parametric `union Maybe(t) { Some(t), None }` should produce a
     // distinct per-instantiation enum/union TypeDef for each concrete
-    // arg: Maybe_i64 with a u32-or-i64 variant, Maybe_String with a
+    // arg: Maybe(i64) with a u32-or-i64 variant, Maybe(String) with a
     // u32-or-String variant. The parametric template itself must not
     // appear as a runtime TypeDef.
     const source =
@@ -27466,9 +26868,9 @@ test "IR emits per-instantiation TypeDef for tagged-union applied forms" {
     const program = try buildIrProgramForParametricTest(alloc, source, &interner);
 
     try std.testing.expect(findTypeDefByName(program, "Maybe") == null);
-    const maybe_i64 = findTypeDefByName(program, "Maybe_i64") orelse
+    const maybe_i64 = findTypeDefByName(program, "Maybe(i64)") orelse
         return error.MissingMaybeI64;
-    const maybe_string = findTypeDefByName(program, "Maybe_String") orelse
+    const maybe_string = findTypeDefByName(program, "Maybe(String)") orelse
         return error.MissingMaybeString;
     // Concrete tagged unions with payload-bearing variants lower to
     // `union_def`; pure-unit ones lower to `enum_def`. `Maybe(t)` has
@@ -27502,7 +26904,7 @@ test "IR emits per-instantiation TypeDef for tagged-union applied forms" {
 
 test "IR per-instantiation TypeDef substitutes nested field types" {
     // `Pair(a, b) { left :: a, right :: b }` instantiated as
-    // `Pair(i64, String)` must produce a single Pair_i64_String TypeDef
+    // `Pair(i64, String)` must produce a single `Pair(i64,String)` TypeDef
     // whose two field types are i64 and String respectively — proves
     // the substitution map walks every field, not just the first.
     const source =
@@ -27525,7 +26927,7 @@ test "IR per-instantiation TypeDef substitutes nested field types" {
     const program = try buildIrProgramForParametricTest(alloc, source, &interner);
 
     try std.testing.expect(findTypeDefByName(program, "Pair") == null);
-    const pair = findTypeDefByName(program, "Pair_i64_String") orelse
+    const pair = findTypeDefByName(program, "Pair(i64,String)") orelse
         return error.MissingPairI64String;
     try std.testing.expect(pair.kind == .struct_def);
     const fields = pair.kind.struct_def.fields;
@@ -27540,7 +26942,7 @@ test "IR per-instantiation TypeDef substitutes nested field types" {
 test "IR field_get on parametric receiver carries per-instantiation struct_type" {
     // After `b :: Box(i64)` flows through `b.value`, the IR's
     // `field_get` instruction must record `struct_type =
-    // \"Box_i64\"` — not the parametric base name `Box`. The ZIR
+    // \"Box(i64)\"` — not the parametric base name `Box`. The ZIR
     // backend imports the per-instantiation ZIR file by this name,
     // and field offsets / ARC ownership decisions all key off it.
     const source =
@@ -27576,8 +26978,8 @@ test "IR field_get on parametric receiver carries per-instantiation struct_type"
             for (block.instructions) |instr| {
                 if (instr != .field_get) continue;
                 const struct_type = instr.field_get.struct_type orelse continue;
-                if (is_int and std.mem.eql(u8, struct_type, "Box_i64")) saw_int_fg = true;
-                if (is_str and std.mem.eql(u8, struct_type, "Box_String")) saw_str_fg = true;
+                if (is_int and std.mem.eql(u8, struct_type, "Box(i64)")) saw_int_fg = true;
+                if (is_str and std.mem.eql(u8, struct_type, "Box(String)")) saw_str_fg = true;
             }
         }
     }
@@ -27646,9 +27048,9 @@ test "IR builder's applied specialization table indexes by name and TypeId" {
     _ = try ir_builder.buildProgram(post_mono);
 
     // Both per-instantiation mangled names are indexed.
-    const box_i64_spec = ir_builder.appliedSpecializationByMangledName("Box_i64") orelse
+    const box_i64_spec = ir_builder.appliedSpecializationByMangledName("Box(i64)") orelse
         return error.MissingBoxI64Spec;
-    const box_str_spec = ir_builder.appliedSpecializationByMangledName("Box_String") orelse
+    const box_str_spec = ir_builder.appliedSpecializationByMangledName("Box(String)") orelse
         return error.MissingBoxStringSpec;
 
     // The two specializations carry distinct applied TypeIds and
@@ -27660,7 +27062,7 @@ test "IR builder's applied specialization table indexes by name and TypeId" {
     try std.testing.expectEqual(ZigType.string, box_str_spec.substituted_field_zig_types[0]);
 
     // The HIR-side substituted field TypeIds match the canonical
-    // primitive TypeIds — this is what `lookupStructFieldHirTypeByName`
+    // primitive TypeIds — this is what `lookupStructFieldHirType`
     // returns to the IR's ARC-management classifier.
     try std.testing.expectEqual(types_mod.TypeStore.I64, box_i64_spec.substituted_field_hir_types[0]);
     try std.testing.expectEqual(types_mod.TypeStore.STRING, box_str_spec.substituted_field_hir_types[0]);
@@ -27928,7 +27330,7 @@ test "CD-03: a protocol method has one result type: in its impl, in its vtable s
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
     var mismatched = false;
-    for ([_][]const u8{ "Closer", "Sink_String", "Sink_i64" }) |family_name| {
+    for ([_][]const u8{ "Closer", "Sink(String)", "Sink(i64)" }) |family_name| {
         const vtable = findTypeDefByName(program, try protocolVTableTypeName(alloc, family_name)) orelse return error.MissingVTable;
         const slot = vtable.kind.protocol_vtable_def.methods[0];
         if (!zigTypeEql(.nil, slot.return_type)) {
@@ -28153,7 +27555,7 @@ test "D2: a concrete impl's vtable instance names the module its target's functi
     const cases = [_]struct { instance_name: []const u8, impl_module: []const u8, method_local_name: []const u8 }{
         .{ .instance_name = "LabelVTable_for_Foo_Bar", .impl_module = "Foo__Bar", .method_local_name = "display__label__1" },
         .{ .instance_name = "LabelVTable_for_Tool.Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "display__label__1" },
-        .{ .instance_name = "Holder_StringVTable_for_Tool.Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "held__1" },
+        .{ .instance_name = "Holder(String)VTable_for_Tool.Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "held__1" },
     };
     for (cases) |case| {
         const instance = findTypeDefByName(program, case.instance_name) orelse return error.MissingVTableInstance;
@@ -28167,6 +27569,61 @@ test "D2: a concrete impl's vtable instance names the module its target's functi
             if (std.mem.eql(u8, struct_name, impl_module) and std.mem.eql(u8, function.local_name, case.method_local_name)) method_found = true;
         }
         try std.testing.expect(method_found);
+    }
+}
+
+test "two instantiations of a protocol never share a vtable" {
+    // The type arguments of each pair had one name, and so the instantiations.
+    // Only the first one got a vtable type, and both impls filled it.
+    const pairs = [_][2][]const u8{
+        .{ "{[i64]}", "{[String]}" },
+        .{ "{%{Atom => i64}}", "{%{Atom => String}}" },
+        .{ "{{i64, i64}, i64}", "{{i64, i64, i64}}" },
+        .{ "{Foo_Bar}", "{Foo, Bar}" },
+        .{ "{usize}", "{u64}" },
+    };
+    for (pairs) |pair| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const source = try std.fmt.allocPrint(alloc,
+            \\pub protocol Caller(args, result) {{
+            \\  fn call(caller, arguments :: args) -> result
+            \\}}
+            \\pub struct Foo {{ value :: i64 }}
+            \\pub struct Bar {{ value :: i64 }}
+            \\pub struct Foo_Bar {{ value :: i64 }}
+            \\pub struct First {{ value :: i64 }}
+            \\pub struct Second {{ value :: i64 }}
+            \\pub impl Caller({s}, i64) for First {{
+            \\  pub fn call(first :: First, _arguments :: {s}) -> i64 {{ first.value }}
+            \\}}
+            \\pub impl Caller({s}, i64) for Second {{
+            \\  pub fn call(second :: Second, _arguments :: {s}) -> i64 {{ second.value }}
+            \\}}
+            \\
+        , .{ pair[0], pair[0], pair[1], pair[1] });
+
+        var interner: *ast.StringInterner = undefined;
+        var graph: *const scope_mod.ScopeGraph = undefined;
+        const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+        var first_family: []const u8 = "";
+        var second_family: []const u8 = "";
+        for (program.type_defs) |type_def| switch (type_def.kind) {
+            .protocol_vtable_instance_def => |instance| {
+                if (std.mem.eql(u8, instance.target_type_name, "First")) first_family = instance.protocol_name;
+                if (std.mem.eql(u8, instance.target_type_name, "Second")) second_family = instance.protocol_name;
+            },
+            else => {},
+        };
+        if (std.mem.eql(u8, first_family, second_family)) {
+            std.debug.print("Caller({s}, i64) and Caller({s}, i64) are both `{s}`\n", .{ pair[0], pair[1], first_family });
+            return error.TestSharedName;
+        }
+        for ([_][]const u8{ first_family, second_family }) |family| {
+            const vtable = findTypeDefByName(program, try protocolVTableTypeName(alloc, family)) orelse return error.MissingVTable;
+            try std.testing.expect(vtable.kind == .protocol_vtable_def);
+        }
     }
 }
 
@@ -28305,7 +27762,7 @@ test "module-naming: a boxed parametric target of a dotted struct names its defi
             if (type_def.kind != .protocol_vtable_instance_def) continue;
             const inst_def = type_def.kind.protocol_vtable_instance_def;
             if (!std.mem.startsWith(u8, inst_def.target_type_name, case.target_prefix)) continue;
-            if (!std.mem.eql(u8, inst_def.protocol_name, "Probe.Holder_i64")) continue;
+            if (!std.mem.eql(u8, inst_def.protocol_name, "Probe.Holder(i64)")) continue;
             found = true;
             const impl_module = inst_def.impl_module orelse return error.TestUnexpectedResult;
             try std.testing.expectEqualStrings(case.impl_module, impl_module);
@@ -28319,7 +27776,7 @@ test "module-naming: a boxed parametric target of a dotted struct names its defi
             try std.testing.expect(method_found);
         }
         if (!found) {
-            std.debug.print("no Probe.Holder_i64 instance for target {s}\n", .{case.target_prefix});
+            std.debug.print("no Probe.Holder(i64) instance for target {s}\n", .{case.target_prefix});
             return error.MissingVTableInstance;
         }
     }
@@ -28329,7 +27786,7 @@ test "sidecar-names: a monomorphized specialization carries its generic group's 
     // A specialization is named by its mangled specialization name so its
     // symbol is distinct, but its source identity is the generic function's:
     // a crash trace through `Mapper.pick_first` at `i64` must print
-    // `Mapper.pick_first`, not `Mapper_pick_first__i64`. The specialization
+    // `Mapper.pick_first`, not `Mapper:pick_first(i64)`. The specialization
     // is emitted in its calling struct (`UseSite`), which does not declare
     // `pick_first`, so the struct it prints is its declaring struct
     // (`Mapper`), kept apart from the struct it is emitted in.
@@ -28451,11 +27908,10 @@ test "IR vtable emission survives Program.clone (deep-copy correctness)" {
 // ============================================================
 
 test "typeIdMangledName lowers protocol_constraint to its protocol bare name" {
-    // The mangler joins per-instantiation argument names with `_`, so
-    // `Option(Error)` must mangle to `Option_Error`. Until 1.2.5.b
-    // the `.protocol_constraint` arm fell through to the `T` default,
-    // which produced the wrong joined form `Option_T` and collapsed
-    // every protocol-existential instantiation onto a single name.
+    // The name of an instance has the names of its type arguments in it, so
+    // `Option(Error)` must have the protocol's. Until 1.2.5.b the
+    // `.protocol_constraint` arm fell through to a default, which gave every
+    // instance for a protocol existential one name.
     var interner_local = ast.StringInterner.init(std.testing.allocator);
     defer interner_local.deinit();
     var store = try types_mod.TypeStore.init(std.testing.allocator, &interner_local);
@@ -28793,15 +28249,15 @@ test "IR emits per-instantiation TypeDef for Option(Error)-shaped applied form" 
     // The acid test: an applied form whose argument is a
     // `protocol_constraint` (the Phase 1.2 `Error` protocol) must
     // produce a per-instantiation `union_def` TypeDef named
-    // `Option_Error` whose `Some` variant carries the runtime
+    // `Option(Error)` whose `Some` variant carries the runtime
     // ProtocolBox payload. Before 1.2.5.b the filter in
     // `populateAppliedSpecializations` treated protocol_constraint as
     // unresolved-type-var and skipped the entire instantiation, so
-    // no `Option_Error` TypeDef was emitted and any field of that
+    // no `Option(Error)` TypeDef was emitted and any field of that
     // type fell back to `anytype` at the ZIR layer.
     //
     // The Zap program declares a custom protocol + impl + a struct
-    // field of type `Option(Foo)`. The IR must surface `Option_Foo`
+    // field of type `Option(Foo)`. The IR must surface `Option(Foo)`
     // as a `union_def` whose `Some` variant lowers to
     // `zap_runtime.ProtocolBox`.
     const source =
@@ -28833,8 +28289,8 @@ test "IR emits per-instantiation TypeDef for Option(Error)-shaped applied form" 
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
     // The parametric template `Option` must not appear as a runtime
-    // TypeDef — only the per-instantiation `Option_Foo` form should.
-    const option_foo = findTypeDefByName(program, "Option_Foo") orelse
+    // TypeDef — only the per-instantiation `Option(Foo)` form should.
+    const option_foo = findTypeDefByName(program, "Option(Foo)") orelse
         return error.MissingOptionFoo;
     // Option(t) is a parametric tagged union with one payload variant
     // (`Some :: t`) and one unit variant (`None`), so its per-
@@ -28858,7 +28314,7 @@ test "IR emits per-instantiation TypeDef for Option(Error)-shaped applied form" 
 test "IR renders importable payload type for Option over a plain user struct" {
     // Root-cause pin for the `Option(<user struct>)` miscompile/ICE
     // (concurrency plan item 6.2 follow-on). A parametric union
-    // specialization like `Option_Marker` lives in its own synthetic
+    // specialization like `Option(Marker)` lives in its own synthetic
     // Zig module (Step 3.6), which has NO lexical access to any other
     // Zap emission — a bare `Marker` payload identifier fails AstGen
     // with "use of undeclared identifier". The ZIR-injection pipeline
@@ -28892,7 +28348,7 @@ test "IR renders importable payload type for Option over a plain user struct" {
     var graph: *const scope_mod.ScopeGraph = undefined;
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
-    const option_marker = findTypeDefByName(program, "Option_Marker") orelse
+    const option_marker = findTypeDefByName(program, "Option(Marker)") orelse
         return error.MissingOptionMarker;
     try std.testing.expect(option_marker.kind == .union_def);
     const option_marker_def = option_marker.kind.union_def;
@@ -28905,7 +28361,7 @@ test "IR renders importable payload type for Option over a plain user struct" {
     const some_payload_type = option_marker_def.variants[some_idx].payload_type orelse
         return error.MissingSomePayloadType;
     // The payload MUST be the nominal struct reference: the typed ZIR
-    // emission resolves it inside the synthetic `Option_Marker` module
+    // emission resolves it inside the synthetic `Option(Marker)` module
     // via an `@import` instruction (file-IS-struct convention — the
     // import itself is the struct type).
     try std.testing.expect(some_payload_type == .struct_ref);
@@ -28922,7 +28378,7 @@ test "IR emits per-instantiation vtables for parametric impls" {
     // The Zap source declares a concrete protocol with a parametric
     // impl against `Tag(t)` and a use site that instantiates
     // `Tag(i64)`. The IR's `applied_specializations` table picks up
-    // the `Tag_i64` mangled name (driven by 1.2.5.b's
+    // the `Tag(i64)` mangled name (driven by 1.2.5.b's
     // `populateAppliedSpecializations` filter, which is now correct
     // for protocol_constraint-bearing applied forms). The
     // parametric-impl populator walks every applied specialization
@@ -28962,12 +28418,12 @@ test "IR emits per-instantiation vtables for parametric impls" {
     // The parametric impl must surface as a vtable instance per
     // applied target instantiation, named after the mangled
     // per-instantiation target.
-    const instance = findTypeDefByName(program, "MarkVTable_for_Tag_i64") orelse
+    const instance = findTypeDefByName(program, "MarkVTable_for_Tag(i64)") orelse
         return error.MissingMarkVTableForTagI64;
     try std.testing.expect(instance.kind == .protocol_vtable_instance_def);
     const inst_def = instance.kind.protocol_vtable_instance_def;
     try std.testing.expectEqualStrings("Mark", inst_def.protocol_name);
-    try std.testing.expectEqualStrings("Tag_i64", inst_def.target_type_name);
+    try std.testing.expectEqualStrings("Tag(i64)", inst_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), inst_def.methods.len);
     try std.testing.expectEqualStrings("label", inst_def.methods[0].slot.name);
 }
@@ -29009,29 +28465,6 @@ fn testDeepUnaryZigType(
         };
     }
     return current;
-}
-
-fn testDeepTupleZigType(allocator: std.mem.Allocator, depth: usize) !ZigType {
-    var current: ZigType = .i64;
-    var remaining = depth;
-    while (remaining != 0) : (remaining -= 1) {
-        const elements = try allocator.alloc(ZigType, 1);
-        elements[0] = current;
-        current = .{ .tuple = elements };
-    }
-    return current;
-}
-
-test "P4J2: ZigType mangling reports structural budget for deep tuple graphs" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const deep_type = try testDeepTupleZigType(alloc, max_ir_type_walk_depth + 1);
-    try std.testing.expectError(
-        error.IrStructuralBudgetExceeded,
-        mangledNameForArgZigType(alloc, deep_type),
-    );
 }
 
 test "P4J2: cloneZigType reports structural budget for deep ZigType graphs" {
@@ -29366,6 +28799,42 @@ test "what a call through a box returns in a tuple has an owner" {
     try std.testing.expectEqual(OwnershipClass.owned, owner);
 }
 
+test "what a runtime call makes of a list or a map is counted like that one" {
+    // Nothing declares the type of these names.
+    const source =
+        \\pub struct Longer {
+        \\  pub fn twice(values :: [i64], value :: i64) -> [i64] {
+        \\    longer = :zig.List.push(values, value)
+        \\    longest = :zig.List.push(longer, value)
+        \\    longest
+        \\  }
+        \\
+        \\  pub fn unused(counts :: %{i64 => i64}) -> %{i64 => i64} {
+        \\    _more = :zig.Map.put(counts, 1, 2)
+        \\    counts
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var calls: usize = 0;
+    for (program.functions) |func| {
+        for (func.body[0].instructions) |instruction| {
+            if (instruction != .call_builtin) continue;
+            try std.testing.expectEqual(OwnershipClass.owned, func.local_ownership[instruction.call_builtin.dest]);
+            calls += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), calls);
+}
+
 test "a box that goes from a name into a struct gets one reference for it" {
     // Reading the name gives the box a reference of its own. Nobody would give
     // a second one back.
@@ -29438,7 +28907,8 @@ test "a box that goes from a name into a struct gets one reference for it" {
 
 test "a nil that leaves an arm is the nil of what the branch yields" {
     // Without a type it would be the null of the list beside it, an empty list.
-    // The same for a nil under a name.
+    // The same for a nil under a name. Beside a function in no box nil has no type:
+    // a closure that captured something has a type of its own.
     const source =
         \\pub struct Shelf {
         \\  pub fn numbers(seed :: i64) -> [i64] | nil {
@@ -29449,6 +28919,14 @@ test "a nil that leaves an arm is the nil of what the branch yields" {
         \\      _ -> [seed]
         \\    }
         \\    found
+        \\  }
+        \\
+        \\  pub fn missing(seed :: i64, change :: fn(i64) -> i64) -> Bool {
+        \\    work = case seed {
+        \\      0 -> nil
+        \\      _ -> change
+        \\    }
+        \\    work == nil
         \\  }
         \\}
     ;
@@ -29462,17 +28940,92 @@ test "a nil that leaves an arm is the nil of what the branch yields" {
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
     const TypedNils = struct {
-        count: usize = 0,
+        of_lists: usize = 0,
+        of_functions: usize = 0,
 
         fn visit(self: *@This(), instruction: *const Instruction) void {
             if (instruction.* != .const_nil) return;
             const optional_type = instruction.const_nil.optional_type orelse return;
-            if (optional_type == .optional and optional_type.optional.* == .list) self.count += 1;
+            if (optional_type != .optional) return;
+            switch (optional_type.optional.*) {
+                .list => self.of_lists += 1,
+                .function => self.of_functions += 1,
+                else => {},
+            }
         }
     };
     var typed_nils = TypedNils{};
-    try forEachInstruction(alloc, &program.functions[0], &typed_nils, TypedNils.visit);
-    try std.testing.expectEqual(@as(usize, 2), typed_nils.count);
+    for (program.functions) |*function| try forEachInstruction(alloc, function, &typed_nils, TypedNils.visit);
+    try std.testing.expectEqual(@as(usize, 2), typed_nils.of_lists);
+    try std.testing.expectEqual(@as(usize, 0), typed_nils.of_functions);
+}
+
+test "a name of an arm or of a head is bound once" {
+    // A second binding loses the reference that the first one has taken. Each
+    // arm and each clause here is lowered on one way, so that every name has
+    // one definition.
+    const source =
+        \\pub struct Names {
+        \\  pub fn arms(items :: [i64], seed :: i64) -> [i64] {
+        \\    case items {
+        \\      whole if seed > 3 -> whole
+        \\      other -> other
+        \\    }
+        \\  }
+        \\
+        \\  pub fn tuples({first, 0} :: {[i64], i64}) -> [i64] {
+        \\    first
+        \\  }
+        \\
+        \\  pub fn tuples({second, _} :: {[i64], i64}) -> [i64] {
+        \\    second
+        \\  }
+        \\
+        \\  pub fn lists([] :: [[i64]]) -> [i64] {
+        \\    []
+        \\  }
+        \\
+        \\  pub fn lists([first | rest] :: [[i64]]) -> [i64] {
+        \\    case rest {
+        \\      [] -> first
+        \\      _ -> Names.lists(rest)
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const Bindings = struct {
+        names: *std.AutoHashMap(LocalId, void),
+        bound_twice: usize = 0,
+        failed: ?anyerror = null,
+
+        fn visit(self: *@This(), instruction: *const Instruction) void {
+            const alias = aliasEdge(instruction.*) orelse return;
+            const known = self.names.getOrPut(alias.dest) catch |err| {
+                self.failed = err;
+                return;
+            };
+            if (known.found_existing) self.bound_twice += 1;
+        }
+    };
+    for (program.functions) |*function| {
+        var names = std.AutoHashMap(LocalId, void).init(alloc);
+        var bindings = Bindings{ .names = &names };
+        try forEachInstruction(alloc, function, &bindings, Bindings.visit);
+        if (bindings.failed) |err| return err;
+        std.testing.expectEqual(@as(usize, 0), bindings.bound_twice) catch |err| {
+            std.debug.print("in {s}\n", .{function.name});
+            return err;
+        };
+    }
 }
 
 test "protocol_dispatch Nil return leaves destination ownership trivial" {
@@ -29760,12 +29313,68 @@ test "stale-symbols: a rescue arm that re-raises inside an enclosing try is a re
     try std.testing.expectEqual(@as(usize, 0), context.noreturn_branches_ending_in_recoverable_raise);
 }
 
+test "findBoxedVTables: a box is made by an instruction, or by a method that is called through a box" {
+    const Def = struct { name: []const u8, returns: VTableReturnGlue = .direct, boxed: bool };
+    const boxOf = struct {
+        fn boxOf(comptime name: []const u8) VTableReturnGlue {
+            return .{ .box = .{ .vtable_instance_name = name, .reuse_receiver_cell = false } };
+        }
+    }.boxOf;
+    const defs = [_]Def{
+        // Boxed two steps after the first one, before which it stands.
+        .{ .name = "ShowVTable_for_Third", .boxed = true },
+        .{ .name = "ShowVTable_for_First", .returns = .{ .tuple = &.{ .direct, .{ .tuple = &.{boxOf("ShowVTable_for_Second")} } } }, .boxed = true },
+        .{ .name = "ShowVTable_for_Second", .returns = boxOf("ShowVTable_for_Third"), .boxed = true },
+        // The same type in a box of another protocol.
+        .{ .name = "HideVTable_for_First", .boxed = false },
+        // Nothing calls the method that would make the box.
+        .{ .name = "ShowVTable_for_Fourth", .returns = boxOf("ShowVTable_for_Fifth"), .boxed = false },
+        .{ .name = "ShowVTable_for_Fifth", .boxed = false },
+    };
+    var methods: [defs.len][1]ProtocolVTableInstanceMethod = undefined;
+    var type_defs: [defs.len]TypeDef = undefined;
+    for (&type_defs, &methods, defs) |*type_def, *method, def| {
+        method.* = .{.{ .slot = .{ .name = "of", .arity = 1, .extra_param_types = &.{}, .return_type = .any }, .return_glue = def.returns }};
+        type_def.* = .{ .name = def.name, .kind = .{ .protocol_vtable_instance_def = .{
+            .protocol_name = def.name[0..4],
+            .target_type_name = def.name["ShowVTable_for_".len..],
+            .methods = method,
+        } } };
+    }
+    const box: Instruction = .{ .box_as_protocol = .{ .dest = 1, .value = 0, .protocol_name = "Show", .target_type_name = "First", .value_zig_type = .any } };
+    const unknown: Instruction = .{ .box_as_protocol = .{ .dest = 1, .value = 0, .protocol_name = "Show", .target_type_name = "Sixth", .value_zig_type = .any } };
+    const blocks = [_]Block{.{ .label = 0, .instructions = &.{ unknown, .{ .guard_block = .{ .condition = 0, .body = &.{box} } } } }};
+    const functions = [_]Function{.{
+        .id = 0,
+        .name = "boxes",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .void,
+        .body = &blocks,
+        .is_closure = false,
+        .captures = &.{},
+    }};
+
+    var program = Program{ .functions = &functions, .type_defs = &type_defs, .entry = null };
+    try findBoxedVTables(std.testing.allocator, &program);
+    for (type_defs, defs) |type_def, def| {
+        errdefer std.debug.print("{s}\n", .{def.name});
+        try std.testing.expectEqual(def.boxed, type_def.kind.protocol_vtable_instance_def.boxed);
+    }
+
+    // It looks at the program anew: without the box there is none.
+    program.functions = &.{};
+    try findBoxedVTables(std.testing.allocator, &program);
+    for (type_defs) |type_def| try std.testing.expect(!type_def.kind.protocol_vtable_instance_def.boxed);
+}
+
 test "findProtocolImplVTable resolves parametric specialization" {
     // A parametric impl `impl Logger for Tagged(t)` instantiated at
     // `Tagged(i64)` produces an instance `LoggerVTable_for_Tagged_i64`.
     // The lookup must accept the mangled per-instantiation target
     // name — that's the form the construction-site lowering produces
-    // when boxing a `Tagged_i64` value.
+    // when boxing a `Tagged(i64)` value.
     const source =
         \\pub protocol Logger {
         \\  fn log(l) -> String
@@ -29791,9 +29400,9 @@ test "findProtocolImplVTable resolves parametric specialization" {
     var graph: *const scope_mod.ScopeGraph = undefined;
     const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
 
-    const vt_name = findProtocolImplVTable(&program, "Logger", "Tagged_i64") orelse
+    const vt_name = findProtocolImplVTable(&program, "Logger", "Tagged(i64)") orelse
         return error.MissingLoggerForTaggedI64;
-    try std.testing.expectEqualStrings("LoggerVTable_for_Tagged_i64", vt_name);
+    try std.testing.expectEqualStrings("LoggerVTable_for_Tagged(i64)", vt_name);
 }
 
 // ============================================================
@@ -30266,6 +29875,115 @@ test "collectValueEscapingFunctions: make_closure / call_dispatch / entry escape
     try std.testing.expect(!escaping.contains(50));
 }
 
+test "collectValueEscapingFunctions: a method in a vtable is called through boxes" {
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    const slot = ProtocolVTableMethod{ .name = "amount", .arity = 1, .extra_param_types = &.{}, .return_type = .i64 };
+    const slot_symbol = try qualifiedFunctionSymbol(arena, .{ .function_name = "amount", .arity = 1 });
+    var functions: [4]Function = undefined;
+    for (&functions, 1.., [_]struct { module: []const u8, symbol: []const u8 }{
+        .{ .module = "Holder", .symbol = slot_symbol },
+        // Another function of the target, and another module's `amount`.
+        .{ .module = "Holder", .symbol = "weight__1" },
+        .{ .module = "Crate", .symbol = slot_symbol },
+        // The impl of a parametric target has a symbol of its own.
+        .{ .module = "List", .symbol = "List_colonamount____i64__1" },
+    }) |*function, id, published| {
+        function.* = try buildEscapeTestFunction(arena, @intCast(id), published.symbol, null, &.{});
+        function.struct_name = published.module;
+        function.local_name = published.symbol;
+    }
+    const type_defs = [_]TypeDef{
+        .{ .name = "GrowingVTable_for_Holder", .kind = .{ .protocol_vtable_instance_def = .{
+            .protocol_name = "Growing",
+            .target_type_name = "Holder",
+            .impl_module = "Holder",
+            .methods = &.{.{ .slot = slot }},
+        } } },
+        .{ .name = "GrowingVTable_for_List", .kind = .{ .protocol_vtable_instance_def = .{
+            .protocol_name = "Growing",
+            .target_type_name = "List(i64)",
+            .impl_module = "List",
+            .methods = &.{.{ .slot = slot, .impl_local_symbol = "List_colonamount____i64__1" }},
+        } } },
+    };
+    const program = Program{ .functions = &functions, .type_defs = &type_defs, .entry = null };
+
+    var escaping = try collectValueEscapingFunctions(std.testing.allocator, &program);
+    defer escaping.deinit(std.testing.allocator);
+
+    for ([_]bool{ true, false, false, true }, 1..) |through_a_box, id| {
+        try std.testing.expectEqual(through_a_box, escaping.contains(@intCast(id)));
+    }
+}
+
+test "passCapturesAsParameters: what a function captured comes first among its parameters" {
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    // Both functions capture a list and a number and take a list. `local` calls
+    // itself, once last and once not, and `valued` is also taken as a value.
+    const list: ZigType = .{ .list = &.i64 };
+    const captures = try arena.dupe(Capture, &.{
+        .{ .name = "__cap_0", .type_expr = list, .ownership = .shared },
+        .{ .name = "__cap_1", .type_expr = .i64, .ownership = .shared },
+    });
+    const params = try arena.dupe(Param, &.{.{ .name = "__arg_0", .type_expr = list }});
+    const own_args = try arena.dupe(LocalId, &.{0});
+    const nested = try arena.dupe(Instruction, &.{
+        .{ .param_get = .{ .dest = 4, .index = 0 } },
+        .{ .tail_call = .{ .name = "local", .args = own_args } },
+    });
+    var functions: [3]Function = undefined;
+    for (functions[0..2], [_][]const u8{ "local", "valued" }, 10..) |*function, name, id| {
+        function.* = try buildEscapeTestFunction(arena, @intCast(id), name, null, &.{
+            .{ .param_get = .{ .dest = 0, .index = 0 } },
+            .{ .capture_get = .{ .dest = 1, .index = 0 } },
+            .{ .capture_get = .{ .dest = 2, .index = 1 } },
+            .{ .call_direct = .{ .dest = 3, .function = @intCast(id), .args = own_args, .arg_modes = &.{.share} } },
+            .{ .guard_block = .{ .condition = 0, .body = try arena.dupe(Instruction, nested) } },
+            .{ .switch_return = .{ .scrutinee_param = 0, .cases = &.{}, .default_instrs = &.{}, .default_result = null } },
+        });
+        function.captures = captures;
+        function.params = params;
+        function.param_conventions = try arena.dupe(ParamConvention, &.{.owned});
+        function.local_ownership = try arena.dupe(OwnershipClass, &.{ .owned, .borrowed, .trivial, .trivial });
+        function.is_closure = true;
+    }
+    functions[2] = try buildEscapeTestFunction(arena, 30, "around", null, &.{
+        .{ .make_closure = .{ .dest = 0, .function = 11, .captures = &.{} } },
+        .{ .call_direct = .{ .dest = 1, .function = 10, .args = try arena.dupe(LocalId, &.{ 5, 6, 7 }), .arg_modes = &.{ .borrow, .borrow, .share } } },
+    });
+    var program = Program{ .functions = &functions, .type_defs = &.{}, .entry = null };
+
+    try passCapturesAsParameters(arena, &program);
+
+    const local = functions[0];
+    try std.testing.expectEqual(@as(usize, 0), local.captures.len);
+    try std.testing.expect(!local.is_closure);
+    try std.testing.expectEqualSlices(ParamConvention, &.{ .borrowed, .trivial, .owned }, local.param_conventions);
+    try std.testing.expectEqualStrings("__cap_1", local.params[1].name);
+    try std.testing.expectEqualStrings("__arg_0", local.params[2].name);
+    const body = local.body[0].instructions;
+    for ([_]u32{ 2, 0, 1 }, body[0..3]) |index, read| try std.testing.expectEqual(index, read.param_get.index);
+    try std.testing.expectEqualSlices(LocalId, &.{ 1, 2, 0 }, body[3].call_direct.args);
+    try std.testing.expectEqualSlices(ValueMode, &.{ .borrow, .borrow, .share }, body[3].call_direct.arg_modes);
+    try std.testing.expectEqual(@as(u32, 2), body[4].guard_block.body[0].param_get.index);
+    try std.testing.expectEqualSlices(LocalId, &.{ 1, 2, 0 }, body[4].guard_block.body[1].tail_call.args);
+    try std.testing.expectEqual(@as(u32, 2), body[5].switch_return.scrutinee_param);
+    // No tail call can carry a list.
+    try std.testing.expect(local.loopify);
+
+    // The environment of the closure has what the other one captured.
+    const valued = functions[1];
+    try std.testing.expectEqual(@as(usize, 2), valued.captures.len);
+    try std.testing.expectEqual(@as(usize, 1), valued.params.len);
+    try std.testing.expect(valued.body[0].instructions[1] == .capture_get);
+}
+
 test "collectValueEscapingFunctions handles 16k nested child streams without native recursion" {
     var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_obj.deinit();
@@ -30558,6 +30276,27 @@ test "a nil clause beside one binding payload clause dispatches on the optional"
     , "f");
     try std.testing.expectEqual(GroupDispatch{ .optional_variant = 0 }, facts.dispatch);
     try std.testing.expect(!facts.can_fail);
+}
+
+test "a clause behind one for nil that takes nil as well is not left out for nil" {
+    const facts = try groupDispatchFactsForTest(
+        \\pub struct Test {
+        \\  fn f(nil, 5 :: i64) -> i64 { 0 }
+        \\  fn f(_value :: i64 | nil, _count :: i64) -> i64 { 1 }
+        \\}
+    , "f");
+    try std.testing.expectEqual(@as(GroupDispatch, .decision_tree), facts.dispatch);
+}
+
+test "a value or nil in a second parameter can miss the clauses that take a value there" {
+    inline for (.{ .{ "i64", true }, .{ "i64 | nil", false } }) |case| {
+        const facts = try groupDispatchFactsForTest("pub struct Test {\n" ++
+            "  fn f(nil, nil) -> i64 { 0 }\n" ++
+            "  fn f(nil, right :: i64 | nil) -> i64 { 1 }\n" ++
+            "  fn f(left :: i64, _right :: " ++ case[0] ++ ") -> i64 { left }\n}\n", "f");
+        try std.testing.expectEqual(GroupDispatch{ .optional_variant = 0 }, facts.dispatch);
+        try std.testing.expectEqual(case[1], facts.can_fail);
+    }
 }
 
 test "clauses told apart only by parameter type are one entrypoint per clause" {
@@ -36817,9 +36556,13 @@ test "P1-02-A: symbol mangling is injective over adversarial operator and unders
         "a:b",     "a_colon", "a_b",      "a__b",   "_",
         "__",      "___",     "x",        "x_y",    "x__y",
     };
+    const specializations = [_][]const u8{
+        "a(i64)",       "a_(i64)",       "a:b(i64)",     "a:b_(i64)",    "a:b([i64])",
+        "a:b(Foo_Bar)", "a:b(Foo__Bar)", "a:b(Foo,Bar)", "a:b(Foo.Bar)", "a:b__Foo(Bar)",
+    };
     var mangled: std.StringHashMapUnmanaged(void) = .empty;
     defer mangled.deinit(alloc);
-    for (corpus) |name| {
+    for (corpus ++ specializations) |name| {
         const form = try mangleSymbolForZig(alloc, name);
         const gop = try mangled.getOrPut(alloc, form);
         if (gop.found_existing) {
@@ -36968,7 +36711,7 @@ test "an overload specialization's only clause keeps its atom literal check" {
     defer arena.deinit();
     var interner: *ast.StringInterner = undefined;
     const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
-    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo_colonsend____clause__0") > 0);
+    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo_colonsend____clause__0(") > 0);
 }
 
 test "a function's only clause that matches every argument lowers without a match failure" {

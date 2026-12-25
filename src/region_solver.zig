@@ -635,7 +635,7 @@ pub const UseDefInfo = struct {
                 try info.recordDef(mg.dest, block);
                 try info.recordUse(mg.map, block);
                 try info.recordUse(mg.key, block);
-                try info.recordUse(mg.default, block);
+                if (mg.default) |default| try info.recordUse(default, block);
             },
 
             // Arithmetic / logic.

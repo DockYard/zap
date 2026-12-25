@@ -3,7 +3,6 @@ const ir = @import("ir.zig");
 const arc_liveness = @import("arc_liveness.zig");
 const uniqueness_analysis = @import("uniqueness.zig");
 const uniqueness_interprocedural = @import("uniqueness_interprocedural.zig");
-const uniqueness_signature = @import("uniqueness_signature.zig");
 
 // ============================================================
 // ARC ownership verifier.
@@ -92,6 +91,11 @@ const uniqueness_signature = @import("uniqueness_signature.zig");
 //   V12. `.capture_get`'s local MUST NOT be `.owned`. The value belongs to
 //       the closure's environment, which outlives every call; a call that
 //       owned it would release it when it returns.
+//   V13. A `.tail_call` MUST fill a slot that the function owns with an
+//       `.owned` local, and a `.borrowed` slot with anything but one.
+//       Behind a tail call there is no place for a release: the next round
+//       gives back what it owns, and nobody gives back an owned value that
+//       it only borrows.
 //
 // On any violation, `verify` emits a Swift-OSSA-style diagnostic
 // via `std.log.err` and returns `error.ArcInvariantViolation`. The
@@ -155,34 +159,26 @@ pub fn verifyWithFixpoint(
     program: *const ir.Program,
     fixpoint: ?*const uniqueness_interprocedural.ProgramUniqueness,
 ) VerifyError!void {
-    return verifyFull(allocator, function, program, fixpoint, null, null);
+    return verifyFull(allocator, function, program, fixpoint, null);
 }
 
-/// Full-context variant of `verifyWithFixpoint`. Threads the same
-/// `signatures` and per-function `ownership` table that the per-
-/// function uniqueness rewrite pass (`analyzeUniquenessFull`) used to
-/// decide which `_owned_unchecked` sites to emit. Without these the
-/// verifier observes the legacy intraprocedural conservative form and
-/// rejects every site whose uniqueness depends on Phase 2.5 tuple
-/// destructure propagation or callee return-component synthesis.
-///
-/// The verifier and the rewriter must observe the same information,
-/// otherwise the verifier flags sites the rewriter legitimately
-/// produced. The rewriter's `signatures` and `fn_ownership` inputs
-/// are the canonical witness; pass-through here keeps both in lockstep.
+/// Variant of `verifyWithFixpoint` that also takes the per-function
+/// `ownership` table. The rewrite to the `_owned_unchecked` functions
+/// (`uniqueness.analyzeUniquenessWithOwnership`) uses both, so the
+/// verifier has to get both as well, or it would reject calls that were
+/// rewritten rightly.
 pub fn verifyFull(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     program: *const ir.Program,
     fixpoint: ?*const uniqueness_interprocedural.ProgramUniqueness,
-    signatures: ?*const uniqueness_signature.ProgramSignatures,
     ownership: ?*const arc_liveness.ArcOwnership,
 ) VerifyError!void {
     var ctx = VerifyContext{ .allocator = allocator, .function = function, .program = program };
     for (function.body) |block| {
         try verifyStream(&ctx, block.instructions);
     }
-    try runUniquenessCheckFull(allocator, function, program, fixpoint, signatures, ownership);
+    try runUniquenessCheck(allocator, function, fixpoint, ownership);
 }
 
 /// Per-verification context. Phase E.9 V7 added the `program`
@@ -526,7 +522,7 @@ fn verifyCallSiteConventions(
                         return error.ArcInvariantViolation;
                     }
                 },
-                .borrowed => {
+                .borrowed, .adopted => {
                     if (producer_kind == .move) {
                         emitV7Diagnostic(ctx.function, index, slot, conv, producer_kind);
                         return error.ArcInvariantViolation;
@@ -1064,6 +1060,23 @@ fn verifyInstruction(
             }
         },
 
+        // V13: the next round gives back exactly the slots that the function
+        // owns.
+        .tail_call => |tc| {
+            const conventions = lookupConventionByName(ctx.program, tc.name) orelse function.param_conventions;
+            for (tc.args, 0..) |arg, slot| {
+                if (slot >= conventions.len) break;
+                const class = ownershipOf(function, arg);
+                const message: []const u8 = switch (conventions[slot]) {
+                    .trivial => continue,
+                    .borrowed => if (class == .owned) "the next round only borrows this slot, so nobody would give back the owned value in it" else continue,
+                    .owned, .adopted => if (class == .borrowed) "the next round gives back what is in this slot, so it must not be a borrowed value" else continue,
+                };
+                emitDiagnostic(function, "V13", message, arg, "tail_call");
+                return error.ArcInvariantViolation;
+            }
+        },
+
         // V6: move_value transfers an existing +1 from source to dest.
         .move_value => |mv| {
             if (ownershipOf(function, mv.source) != .owned) {
@@ -1240,18 +1253,7 @@ fn checkReturnValue(
 fn runUniquenessCheck(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
-    program: *const ir.Program,
     fixpoint: ?*const uniqueness_interprocedural.ProgramUniqueness,
-) VerifyError!void {
-    return runUniquenessCheckFull(allocator, function, program, fixpoint, null, null);
-}
-
-fn runUniquenessCheckFull(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    program: *const ir.Program,
-    fixpoint: ?*const uniqueness_interprocedural.ProgramUniqueness,
-    signatures: ?*const uniqueness_signature.ProgramSignatures,
     ownership: ?*const arc_liveness.ArcOwnership,
 ) VerifyError!void {
     // Fast path: scan the function for any unchecked call before
@@ -1260,12 +1262,10 @@ fn runUniquenessCheckFull(
     // those keeps verifier overhead minimal.
     if (!try hasUncheckedCallSite(allocator, function)) return;
 
-    var uniqueness = uniqueness_analysis.analyzeUniquenessFull(
+    var uniqueness = uniqueness_analysis.analyzeUniquenessWithOwnership(
         allocator,
         function,
-        program,
         fixpoint,
-        signatures,
         ownership,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1744,6 +1744,37 @@ test "arc_verifier: rejects a captured value that the call owns (V12)" {
         } else {
             try testing.expectError(error.ArcInvariantViolation, result);
         }
+    }
+}
+
+test "arc_verifier: a tail call fills each slot for whoever gives it back (V13)" {
+    // V13: behind a tail call nothing can be released any more. An owned value
+    // in a slot that the next round only borrows is lost, and a borrowed one in
+    // a slot that the next round gives back is given back twice.
+    const allocator = testing.allocator;
+    const instrs = [_]ir.Instruction{
+        .{ .tail_call = .{ .name = "test_v13", .args = &.{0} } },
+    };
+    const cases = [_]struct { convention: ir.ParamConvention, class: ir.OwnershipClass, accepted: bool }{
+        .{ .convention = .borrowed, .class = .borrowed, .accepted = true },
+        .{ .convention = .borrowed, .class = .owned, .accepted = false },
+        .{ .convention = .owned, .class = .owned, .accepted = true },
+        .{ .convention = .owned, .class = .borrowed, .accepted = false },
+        .{ .convention = .adopted, .class = .owned, .accepted = true },
+        .{ .convention = .adopted, .class = .borrowed, .accepted = false },
+        .{ .convention = .trivial, .class = .trivial, .accepted = true },
+        // Nothing but a value without references is of no class: nil, say.
+        .{ .convention = .borrowed, .class = .trivial, .accepted = true },
+        .{ .convention = .owned, .class = .trivial, .accepted = true },
+    };
+    for (cases) |case| {
+        var guard = SuppressDiagnostics.init();
+        defer guard.deinit();
+        var function = try buildTestFunction(allocator, "test_v13", &instrs, &.{case.class}, &.{case.convention}, .trivial);
+        defer freeTestFunction(allocator, &function);
+
+        const result = verifyFunctionStandalone(allocator, &function);
+        if (case.accepted) try result else try testing.expectError(error.ArcInvariantViolation, result);
     }
 }
 
@@ -2584,7 +2615,7 @@ fn buildV7Program(
     };
     const target_local_ownership = try allocator.dupe(ir.OwnershipClass, &[_]ir.OwnershipClass{
         switch (target_conv) {
-            .owned, .borrowed => .owned,
+            .owned, .borrowed, .adopted => .owned,
             .trivial => .trivial,
         },
     });
@@ -3613,7 +3644,7 @@ fn v8SeedOwnedParams(state: *V8State, function: *const ir.Function) error{OutOfM
         try v8SeedFromStream(state.allocator, block.instructions, &resolved);
     }
     for (function.param_conventions, 0..) |conv, i| {
-        if (conv != .owned) continue;
+        if (!conv.calleeOwns()) continue;
         const param_index: u32 = @intCast(i);
         if (resolved.get(param_index)) |dest_local| {
             try state.retain(dest_local);
@@ -4194,7 +4225,7 @@ fn v9IsOwnedParamLocal(
         if (entry.value_ptr.* != target) continue;
         const param_index = entry.key_ptr.*;
         if (param_index >= function.param_conventions.len) continue;
-        if (function.param_conventions[param_index] == .owned) return true;
+        if (function.param_conventions[param_index].calleeOwns()) return true;
     }
     return false;
 }
@@ -4439,15 +4470,16 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///
 ///     1. `.retain` IR handler `retainAny` branch (kind=.normal):
 ///        1 × "retainAny"
-///     2. `.retain` IR handler `shareAnyPersistent` branch
-///        (kind=.persistent): 1 × "shareAnyPersistent". The persistent
-///        retain creates a genuine second owner and REBINDS the new-owner
-///        local to the share result — under REFCOUNTED a refcount bump
-///        returning the same value (identity), under `individual_no_refcount`
-///        + `clone_on_share` an independent clone-on-share so each owner
-///        reaches a single free. (Was `retainAnyPersistent`, which
-///        `shareAnyPersistent` now wraps; the canonical-dispatch count is
-///        unchanged.)
+///     2. `emitSecondOwner`: 1 × "shareAnyPersistent". `beginLoopification`
+///        calls it for each parameter that the function adopts
+///        (`ir.ParamConvention.adopted`), once, in front of the loop, where
+///        the IR has no place for an instruction. The `.retain` IR
+///        handler calls it for the kinds `.persistent` and
+///        `.protocol_box_share`, which create a genuine second owner, and
+///        REBINDS the new-owner local to the result — under REFCOUNTED a
+///        refcount bump returning the same value (identity), under
+///        `individual_no_refcount` + `clone_on_share` an independent
+///        clone-on-share so each owner reaches a single free.
 ///     3. `.release` IR handler deep branch: 1 × "releaseAny"
 ///        (kind=.release)
 ///     4. `.reset` IR handler: 1 × "resetAny"
@@ -4469,17 +4501,23 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///        disposal the deleted text-source vtable adapters emitted as
 ///        staged source text (P0-08 — the IR carries the ownership
 ///        decision, the adapter is its single lowering point).
+///     7. `emitBoxHelperCall`: 1 × "releaseAny", 1 × "retainAny". The
+///        `.release` and `.retain` IR handlers call it for the kinds
+///        `.protocol_box_drop` and `.protocol_box_retain`. The boxes of
+///        other protocols go through the helpers of their vtable's module.
+///        The value of a function's box may be a function in no box, which
+///        only a call that takes any value can do nothing for.
 ///
-/// Total expected: 6 — the permanent floor. Every retain / release
+/// Total expected: 8 — the permanent floor. Every retain / release
 /// / reset / reuse_alloc runtime call now passes through exactly one
-/// of the six canonical dispatch points above. The phase 2/3 IR-
+/// of the seven canonical dispatch points above. The phase 2/3 IR-
 /// source-of-truth invariant is enforced: a runtime ARC operation
 /// is observable iff the IR contains a corresponding `.retain` /
 /// `.release` / `.reset` / `.reuse_alloc` opcode (or a construction
 /// instruction with `reuse_token` set, which lowers via
 /// `emitReuseAllocCall`, or a consuming protocol-method adapter,
 /// which lowers via `emitVTableMethodAdapter`).
-const v10_expected_total: usize = 6;
+const v10_expected_total: usize = 8;
 
 test "V10: zir_builder.zig forbidden ARC emissions match phase-tracked allowlist" {
     const observed = v10CountForbiddenEmissions(v10_zir_builder_source, false);

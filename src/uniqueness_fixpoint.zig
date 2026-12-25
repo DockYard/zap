@@ -168,6 +168,22 @@ pub fn computeSignaturesWithOwnership(
     return signatures;
 }
 
+/// The functions of `program`, each after the functions that it calls, as far
+/// as recursion allows. The caller owns the slice.
+pub fn calleesFirst(allocator: std.mem.Allocator, program: *const ir.Program) std.mem.Allocator.Error![]const ir.FunctionId {
+    var name_to_id: std.StringHashMapUnmanaged(ir.FunctionId) = .empty;
+    defer name_to_id.deinit(allocator);
+    for (program.functions) |function| try name_to_id.put(allocator, function.name, function.id);
+    var graph = try buildCallGraph(allocator, program, &name_to_id);
+    defer graph.deinit(allocator);
+    var sccs = try computeSccs(allocator, program, &graph);
+    defer sccs.deinit(allocator);
+    var order: std.ArrayListUnmanaged(ir.FunctionId) = .empty;
+    errdefer order.deinit(allocator);
+    for (sccs.components.items) |component| try order.appendSlice(allocator, component);
+    return order.toOwnedSlice(allocator);
+}
+
 // ============================================================
 // Direct-call graph construction
 // ============================================================

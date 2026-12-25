@@ -261,6 +261,15 @@ pub const Type = union(enum) {
         /// builds a `SubstitutionMap` binding `type_params[i]` -> `args[i]`
         /// and applies it through variant payload types.
         type_params: []const TypeId = &.{},
+
+        /// Whether a variant carries something. The values of a union without
+        /// payloads are the atoms of its variants' names.
+        pub fn hasPayloads(self: TaggedUnionType) bool {
+            for (self.variants) |variant| {
+                if (variant.type_id != null) return true;
+            }
+            return false;
+        }
     };
     pub const TaggedUnionVariant = struct {
         name: ast.StringId,
@@ -382,6 +391,11 @@ pub const TypeStore = struct {
     /// lowers such a call to exactly this clause, so a `where` bound -- which
     /// only the checker judges -- can never be bypassed by a second selection.
     call_clause_selections: std.AutoHashMapUnmanaged(*const ast.Expr, CallClauseSelection) = .empty,
+    /// The instance that each literal of a generic struct without type
+    /// arguments is, as its fields tell it: `%Crate{value: [1]}` is a
+    /// `Crate([i64])`. The type checker records it. The HIR builder takes it
+    /// where the place of the literal does not ask for another instance.
+    literal_instances: std.AutoHashMapUnmanaged(*const ast.Expr, TypeId) = .empty,
     /// Whole-program `raises` call graph: caller row-key → the set of
     /// callee row-keys it invokes (both keyed by the same stable
     /// `"<Struct>.<method>/<arity>"` string as `inferred_raises`). Recorded
@@ -510,6 +524,7 @@ pub const TypeStore = struct {
         self.inferred_signatures.deinit();
         self.variable_bounds.deinit(self.allocator);
         self.call_clause_selections.deinit(self.allocator);
+        self.literal_instances.deinit(self.allocator);
         var raises_it = self.inferred_raises.valueIterator();
         while (raises_it.next()) |row| self.allocator.free(row.*);
         self.inferred_raises.deinit();
@@ -633,22 +648,32 @@ pub const TypeStore = struct {
         return null;
     }
 
-    /// Whether a value of type `actual` may be nil where `expected` knows no nil.
-    /// `typeEquals` takes a union and each of its members for equal.
-    fn losesNil(self: *const TypeStore, actual: TypeId, expected: TypeId) bool {
-        if (self.optionalPayload(actual) == null) return false;
-        return switch (self.getType(expected)) {
-            .union_type => |union_type| std.mem.indexOfScalar(TypeId, union_type.members, NIL) == null,
-            .nil_type, .term_type, .never, .protocol_constraint => false,
-            else => true,
+    /// Whether the type `type_id` says that its value may be nil.
+    fn mayBeNil(self: *const TypeStore, type_id: TypeId) bool {
+        return switch (self.getType(type_id)) {
+            .union_type => |union_type| std.mem.indexOfScalar(TypeId, union_type.members, NIL) != null,
+            .nil_type => true,
+            else => false,
+        };
+    }
+
+    /// Whether nil fits where a value of the type `type_id` is wanted.
+    /// `typeEquals` cannot tell: it takes a union and each of its members for
+    /// equal, and a type variable for every type.
+    fn takesNil(self: *const TypeStore, type_id: TypeId) bool {
+        return self.mayBeNil(type_id) or switch (self.getType(type_id)) {
+            .term_type, .never, .protocol_constraint => true,
+            else => false,
         };
     }
 
     /// The type of a value that has the type `one` on one way through a branch
     /// and the type `other` on another: what is nil on one way may be nil behind
-    /// the branch. Null if the two have no such type.
+    /// the branch, and a way that raises has no value. Null if the two have no
+    /// such type.
     pub fn commonType(self: *TypeStore, one: TypeId, other: TypeId) TypeGraphError!?TypeId {
-        if (one == other) return one;
+        if (one == other or other == NEVER) return one;
+        if (one == NEVER) return other;
         if (one == NIL) return self.orNil(other);
         if (other == NIL) return self.orNil(one);
         if (self.optionalPayload(one) == other) return one;
@@ -656,11 +681,11 @@ pub const TypeStore = struct {
         return null;
     }
 
-    /// The type `type_id | nil`. Null for a type that is not known yet -- nothing
-    /// replaces the type variables in a union -- and for one without values.
+    /// The type `type_id | nil`. Null for a type that is not known yet: nothing
+    /// replaces the type variables in a union (#637).
     fn orNil(self: *TypeStore, type_id: TypeId) TypeGraphError!?TypeId {
         switch (self.getType(type_id)) {
-            .unknown, .error_type, .never => return null,
+            .unknown, .error_type => return null,
             .union_type => |union_type| if (std.mem.indexOfScalar(TypeId, union_type.members, NIL) != null) return type_id,
             else => if (try self.containsTypeVars(type_id)) return null,
         }
@@ -670,7 +695,7 @@ pub const TypeStore = struct {
 
     /// `addType` for a type that holds `owned_type_ids`, a slice of the store's
     /// allocator. The slice is freed if the store has that type already.
-    pub fn addTypeWithOwnedTypeIds(self: *TypeStore, typ: Type, owned_type_ids: ?[]TypeId) TypeGraphError!TypeId {
+    pub fn addTypeWithOwnedTypeIds(self: *TypeStore, typ: Type, owned_type_ids: ?[]TypeId) std.mem.Allocator.Error!TypeId {
         errdefer if (owned_type_ids) |items| self.allocator.free(items);
         const previous_type_count = self.types.items.len;
         const new_type_id = try self.addType(typ);
@@ -937,6 +962,95 @@ pub const TypeStore = struct {
         return try substitutions.applyToType(self, field_type);
     }
 
+    /// The value of a struct's field, by its type.
+    pub const FieldValueType = struct {
+        name: ast.StringId,
+        type_id: TypeId,
+    };
+
+    /// The instance of the generic struct `declaration` that the values of its
+    /// fields tell: a `Crate` whose `value` is a list of numbers is a
+    /// `Crate([i64])`. Null if it is no generic struct, or if they do not tell all of
+    /// its type arguments. Nil does not tell one.
+    pub fn instanceToldBy(self: *TypeStore, declaration: TypeId, values: []const FieldValueType) TypeGraphError!?TypeId {
+        const typ = self.getType(declaration);
+        if (typ != .struct_type or typ.struct_type.type_params.len == 0) return null;
+        const struct_type = typ.struct_type;
+        var told = SubstitutionMap.init(self.allocator);
+        defer told.deinit();
+        for (values) |value| {
+            const declared_type = for (struct_type.fields) |declared| {
+                if (declared.name == value.name) break declared.type_id;
+            } else continue;
+            if (try self.hasUntoldInstance(value.type_id)) return null;
+            if (!try self.unify(declared_type, value.type_id, &told)) return null;
+        }
+        const args = try self.allocator.alloc(TypeId, struct_type.type_params.len);
+        errdefer self.allocator.free(args);
+        for (struct_type.type_params, args) |param, *arg| {
+            arg.* = try told.applyToType(self, param);
+            if (arg.* == param or arg.* == UNKNOWN or arg.* == NIL) {
+                self.allocator.free(args);
+                return null;
+            }
+        }
+        return try self.addTypeWithOwnedTypeIds(.{ .applied = .{ .base = declaration, .args = args } }, args);
+    }
+
+    /// Whether `type_id` is a generic struct or union without type arguments, or has
+    /// one in it: nobody knows yet which instance that is.
+    fn hasUntoldInstance(self: *const TypeStore, type_id: TypeId) TypeGraphError!bool {
+        var budget = TypeGraphBudget.init(default_type_graph_limits);
+        return self.hasUntoldInstanceBudgeted(type_id, 0, &budget);
+    }
+
+    fn hasUntoldInstanceBudgeted(self: *const TypeStore, type_id: TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        try budget.enter(depth);
+        return switch (self.getType(type_id)) {
+            .struct_type => |struct_type| struct_type.type_params.len > 0,
+            .tagged_union => |tagged_union| tagged_union.type_params.len > 0,
+            .list => |list_type| self.anyHasUntoldInstance(&.{list_type.element}, depth, budget),
+            .map => |map_type| self.anyHasUntoldInstance(&.{ map_type.key, map_type.value }, depth, budget),
+            .tuple => |tuple_type| self.anyHasUntoldInstance(tuple_type.elements, depth, budget),
+            .union_type => |union_type| self.anyHasUntoldInstance(union_type.members, depth, budget),
+            .applied => |applied_type| self.anyHasUntoldInstance(applied_type.args, depth, budget),
+            else => false,
+        };
+    }
+
+    fn anyHasUntoldInstance(self: *const TypeStore, parts: []const TypeId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        for (parts) |part| if (try self.hasUntoldInstanceBudgeted(part, try budget.childDepth(depth), budget)) return true;
+        return false;
+    }
+
+    /// The type that a function has where it shares a place with others: in a
+    /// field, a collection or a union. There it is a box, a `Callable`, which has
+    /// one type for all functions with these parameters and this result. What a
+    /// closure captured makes it a type of its own otherwise. Every other type
+    /// stays what it is.
+    pub fn boxedFunctionType(self: *TypeStore, type_id: TypeId) std.mem.Allocator.Error!TypeId {
+        const typ = self.getType(type_id);
+        if (typ != .function) return type_id;
+        const params = try self.allocator.dupe(TypeId, typ.function.params);
+        const arguments = try self.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = params } }, params);
+        const type_params = try self.allocator.dupe(TypeId, &.{ arguments, typ.function.return_type });
+        return try self.addTypeWithOwnedTypeIds(.{ .protocol_constraint = .{
+            .protocol_name = try self.interner.intern("Callable"),
+            .type_params = type_params,
+        } }, type_params);
+    }
+
+    /// Whether every one of `members` is a tuple with a literal tag. A union of
+    /// such tuples has a definition of its own, with a variant for each tag.
+    pub fn areTaggedTuples(self: *const TypeStore, members: []const TypeId) bool {
+        for (members) |member_id| {
+            if (member_id >= self.types.items.len) return false;
+            const member = self.getType(member_id);
+            if (member != .tuple or member.tuple.tag == null) return false;
+        }
+        return members.len > 0;
+    }
+
     /// Phase 3.b — the canonical `inferred_raises` key for a function
     /// identified by its owning struct's packed symbol prefix
     /// (`ast.StructName.symbolPrefix`: `Zap.ListTest`, `Foo__Bar`; null for
@@ -1072,13 +1186,12 @@ pub const TypeStore = struct {
         return try self.addType(.{ .type_var = var_id });
     }
 
-    /// Resolve a type name string to a TypeId
     /// Resolve the fixed builtin type names and `any`, the name for a value of
     /// every type -- every name whose identity is independent of the store's
-    /// contents. Const and allocation-free, so it is shared by the publishing
-    /// `resolveTypeName` and the read-only `lookupTypeName`. Returns null for a
-    /// canonical arbitrary-width spelling, which both callers then handle
-    /// differently.
+    /// contents. Const and allocation-free, so that `resolveTypeName`, which
+    /// publishes new types, shares it with callers that only read the store.
+    /// Returns null for a canonical arbitrary-width spelling, which the callers
+    /// handle differently.
     fn resolveBuiltinTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
         _ = self;
         // `Term` is the surface name for the dynamic-value type that
@@ -1123,19 +1236,6 @@ pub const TypeStore = struct {
         if (self.resolveBuiltinTypeName(name)) |type_id| return type_id;
         if (parseCanonicalIntegerTypeName(name)) |int_type| {
             return try self.resolveIntegerTypeName(int_type, name);
-        }
-        return null;
-    }
-
-    /// Read-only type-name resolution for consumers holding a `*const` store
-    /// (IR lowering runs after publication). Identical to `resolveTypeName`
-    /// except a canonical width that has not yet been published resolves to
-    /// null instead of being published.
-    pub fn lookupTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
-        if (self.resolveBuiltinTypeName(name)) |type_id| return type_id;
-        if (parseCanonicalIntegerTypeName(name)) |_| {
-            const name_id = self.interner.lookupExisting(name) orelse return null;
-            return self.name_to_type.get(name_id);
         }
         return null;
     }
@@ -1622,6 +1722,13 @@ pub const TypeStore = struct {
                 if (ta.tuple.elements.len != tb.tuple.elements.len) break :blk false;
                 for (ta.tuple.elements, tb.tuple.elements) |ea, eb| {
                     if (!self.typeEqualsModuloCallable(ea, eb)) break :blk false;
+                }
+                break :blk true;
+            },
+            .union_type => blk: {
+                if (ta.union_type.members.len != tb.union_type.members.len) break :blk false;
+                for (ta.union_type.members, tb.union_type.members) |ma, mb| {
+                    if (!self.typeEqualsModuloCallable(ma, mb)) break :blk false;
                 }
                 break :blk true;
             },
@@ -2540,42 +2647,78 @@ const TypeMangleLimits = struct {
 
 const default_type_mangle_limits = TypeMangleLimits{};
 
-const TypeMangleBudget = struct {
-    max_depth: usize,
-    remaining_nodes: usize,
-
-    fn init(limits: TypeMangleLimits) TypeMangleBudget {
-        return .{
-            .max_depth = limits.max_depth,
-            .remaining_nodes = limits.max_nodes,
-        };
+/// How the names of types are spelled: the way a program writes the types,
+/// without the spaces. A `walker` goes through a type and the types it is made
+/// of, in whatever form it has them. `walker.append(text)` puts `text` at the
+/// end of the name, and `walker.appendType(part)` puts the name of a part there.
+///
+/// Such a name says everything about its type. A word (`i64`, `Net.Error`) ends
+/// at the first character that no word has. Every other type starts with a
+/// character or a lowercase word of its own, separates its parts, and ends with
+/// a bracket or with its last part. So no two types share a name, and no name
+/// of a declared type is the name of a composed one.
+pub const type_name_spelling = struct {
+    /// `[i64]`
+    pub fn list(walker: anytype, element: anytype) !void {
+        try walker.append("[");
+        try walker.appendType(element);
+        try walker.append("]");
     }
 
-    fn enter(self: *TypeMangleBudget) TypeMangleError!void {
-        if (self.remaining_nodes == 0) return error.TypeMangleNodeLimitExceeded;
-        self.remaining_nodes -= 1;
+    /// `%{Atom=>i64}`
+    pub fn map(walker: anytype, key: anytype, value: anytype) !void {
+        try walker.append("%{");
+        try walker.appendType(key);
+        try walker.append("=>");
+        try walker.appendType(value);
+        try walker.append("}");
     }
 
-    fn childDepth(self: *const TypeMangleBudget, depth: usize) TypeMangleError!usize {
-        if (depth >= self.max_depth) return error.TypeMangleDepthLimitExceeded;
-        return depth + 1;
+    /// `{i64,String}`
+    pub fn tuple(walker: anytype, elements: anytype) !void {
+        try walker.append("{");
+        try separatedByCommas(walker, elements);
+        try walker.append("}");
+    }
+
+    /// `(i64,String)`, which `Pair(i64,String)` has after the name of the
+    /// declared type.
+    pub fn arguments(walker: anytype, type_args: anytype) !void {
+        try walker.append("(");
+        try separatedByCommas(walker, type_args);
+        try walker.append(")");
+    }
+
+    fn separatedByCommas(walker: anytype, parts: anytype) !void {
+        for (parts, 0..) |part, index| {
+            if (index > 0) try walker.append(",");
+            try walker.appendType(part);
+        }
+    }
+
+    /// The name before the arguments: `Pair` of `Pair(i64,String)`, and `Pair`
+    /// of `Pair`. `name` is that of a declared type or of an instance of one.
+    pub fn withoutArguments(name: []const u8) []const u8 {
+        return name[0 .. std.mem.indexOfScalar(u8, name, '(') orelse name.len];
     }
 };
 
-/// Canonical mangled name for any `TypeId`. Public so the IR builder,
-/// ZIR backend, and symbol-table emitter share one identity convention
-/// with the monomorphizer's per-specialization naming
-/// (`monomorphize.mangleName` composes function specialization names on
-/// top of this).
+/// The name of the definition that `type_id` has in the compiled program: the
+/// type as a program writes it, without the spaces (see `type_name_spelling`).
+/// The IR, the backend and the vtables of protocols name types with it, and a
+/// module is named after its type (`ast.nativeModuleName`).
 ///
-/// The returned slice is always allocated from `allocator`; callers own
-/// it and must free it with the same allocator. Structural type graphs
-/// are traversed with explicit depth and node budgets, so pathological
-/// names fail with `TypeMangleDepthLimitExceeded` or
-/// `TypeMangleNodeLimitExceeded` instead of risking native stack
-/// exhaustion. Every current `Type` tag has an explicit component
-/// spelling; new tags must be added here rather than silently falling
-/// back to a placeholder.
+/// Types that share a definition share its name. Those are the types that only
+/// the literal tag of a tuple tells apart: `{:ok, i64}`, `{:error, i64}` and
+/// `{Atom, i64}` are the same pair at run time, and the checker takes the first
+/// two where the third is expected. A union of tagged tuples is not among them.
+/// It has a variant for each tag, and every such union has a definition of its
+/// own, so its name keeps all tags in it.
+///
+/// The caller owns the returned slice. Structural type graphs are traversed
+/// with explicit depth and node budgets, so pathological names fail with
+/// `TypeMangleDepthLimitExceeded` or `TypeMangleNodeLimitExceeded` instead of
+/// risking native stack exhaustion.
 pub fn typeIdMangledName(
     allocator: std.mem.Allocator,
     store: *const TypeStore,
@@ -2590,210 +2733,195 @@ fn typeIdMangledNameWithLimits(
     type_id: TypeId,
     limits: TypeMangleLimits,
 ) TypeMangleError![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-
-    var budget = TypeMangleBudget.init(limits);
-    try appendTypeIdMangledName(allocator, store, type_id, 0, &budget, &buf);
-    return try buf.toOwnedSlice(allocator);
+    var walker = TypeNameWalker.init(allocator, store, .in_unions, limits);
+    defer walker.name.deinit(allocator);
+    try walker.appendType(type_id);
+    return walker.name.toOwnedSlice(allocator);
 }
 
-fn appendTypeIdMangledName(
+/// The name of the instance of the declared type `declared_name` with
+/// `type_args`, which is `typeIdMangledName` of the instance's own type.
+/// The caller owns the returned slice.
+pub fn instanceTypeName(
     allocator: std.mem.Allocator,
     store: *const TypeStore,
-    type_id: TypeId,
-    depth: usize,
-    budget: *TypeMangleBudget,
-    buf: *std.ArrayListUnmanaged(u8),
-) TypeMangleError!void {
-    try budget.enter();
-    const typ = store.getType(type_id);
-    switch (typ) {
-        .int => |int_type| {
-            // Every width mangles to its canonical spelling, so `u13`/`i65535`
-            // get distinct, reversible symbols instead of colliding on "int".
-            var width_buffer: [8]u8 = undefined;
-            const name = std.fmt.bufPrint(&width_buffer, "{c}{d}", .{
-                @as(u8, if (int_type.signedness == .signed) 'i' else 'u'),
-                int_type.bits,
-            }) catch unreachable; // "i65535" is 6 bytes; 8 always suffices.
-            try buf.appendSlice(allocator, name);
-        },
-        .float => |float_type| {
-            const name = switch (float_type.bits) {
-                16 => @as([]const u8, "f16"),
-                32 => @as([]const u8, "f32"),
-                64 => @as([]const u8, "f64"),
-                80 => @as([]const u8, "f80"),
-                128 => @as([]const u8, "f128"),
-                else => @as([]const u8, "float"),
-            };
-            try buf.appendSlice(allocator, name);
-        },
-        .bool_type => try buf.appendSlice(allocator, "Bool"),
-        .string_type => try buf.appendSlice(allocator, "String"),
-        .atom_type => try buf.appendSlice(allocator, "Atom"),
-        .nil_type => try buf.appendSlice(allocator, "Nil"),
-        .never => try buf.appendSlice(allocator, "Never"),
-        .term_type => try buf.appendSlice(allocator, "Term"),
-        .list => try buf.appendSlice(allocator, "List"),
-        .map => try buf.appendSlice(allocator, "Map"),
-        .tuple => |tup| blk: {
-            // Encode tuple element types so two tuples that differ only
-            // by element type mangle to DISTINCT names. This is what lets
-            // a parametric protocol existential (`Callable`) produce a
-            // distinct per-instantiation vtable for `Callable({i64}, i64)`
-            // vs `Callable({String}, Bool)` — the `args` tuple is the
-            // protocol's first type argument. Shape: `Tuple[_<elem>…]`;
-            // the empty tuple `{}` (zero-arg closure) mangles to bare
-            // `Tuple`, distinct from any non-empty tuple.
-            try buf.appendSlice(allocator, "Tuple");
-            for (tup.elements) |elem| {
-                try buf.append(allocator, '_');
-                try appendTypeIdMangledName(
-                    allocator,
-                    store,
-                    elem,
-                    try budget.childDepth(depth),
-                    budget,
-                    buf,
-                );
-            }
-            break :blk;
-        },
-        .function => |ft| blk: {
-            // #201 — encode the function type's effect AND signature so
-            // two closure types that differ only by their `raises`
-            // effect (or by parameter/return types) mangle to DISTINCT
-            // names. Without this, `() -> i64` and `() -> i64 raises`
-            // both collapse to `Fn`, and the monomorphizer's two
-            // per-effect `apply` instances emit under the same Zig
-            // symbol — a name collision that cross-binds the pure and
-            // raising call sites. Shape: `Fn[Raises]_<param…>_ret_<ret>`.
-            try buf.appendSlice(allocator, if (ft.raises) @as([]const u8, "FnRaises") else @as([]const u8, "Fn"));
-            for (ft.params) |param| {
-                try buf.append(allocator, '_');
-                try appendTypeIdMangledName(
-                    allocator,
-                    store,
-                    param,
-                    try budget.childDepth(depth),
-                    budget,
-                    buf,
-                );
-            }
-            try buf.appendSlice(allocator, "_ret_");
-            try appendTypeIdMangledName(
-                allocator,
-                store,
-                ft.return_type,
-                try budget.childDepth(depth),
-                budget,
-                buf,
-            );
-            break :blk;
-        },
-        .unknown => try buf.appendSlice(allocator, "Any"),
-        .error_type => try buf.appendSlice(allocator, "Error"),
-        // A nominal leaf is the type's name as written, dots kept (the
-        // lib namespacing convention: `Socket.Error`,
-        // `Stream.Transform`), the same leaf rule as
-        // `ir.mangledNameForArgZigType`. A composed name
-        // (`Result_String_Socket.Error`) becomes a module name only
-        // through `ast.nativeModuleName`, so its dots need not be
-        // identifier-safe; flattening them made `Option(Foo.Bar)` and
-        // `Option(Foo_Bar)` one name.
-        .struct_type => |st| try buf.appendSlice(allocator, @constCast(store).interner.get(st.name)),
-        .tagged_union => |tu| try buf.appendSlice(allocator, @constCast(store).interner.get(tu.name)),
-        .opaque_type => |ot| try buf.appendSlice(allocator, @constCast(store).interner.get(ot.name)),
-        // A protocol existential mangles to the protocol's bare name —
-        // so `Option(Error)` joins to `Option_Error`, matching the
-        // per-instantiation TypeDef the IR emits for it (Phase 1.2.5.b).
-        //
-        // BARE protocols (no type-params, e.g. `Error`) mangle to just
-        // the protocol name — their vtable shape is fixed, so one
-        // `ErrorVTable` serves every boxed `Error`.
-        //
-        // PARAMETRIC protocols (`Callable(args, result)`) DO append the
-        // instantiation's type arguments: the method signatures depend on
-        // the type args (`Callable.call` returns `result` and takes an
-        // `args` tuple), so `Callable({i64}, i64)` needs a DISTINCT vtable
-        // from `Callable({String}, Bool)`. Shape: `<Proto>_<arg0>_<arg1>`
-        // (FCC Phase 1 — parameterized protocol as a boxed existential).
-        .protocol_constraint => |pc| blk: {
-            const proto_name = @constCast(store).interner.get(pc.protocol_name);
-            if (pc.type_params.len == 0) {
-                try buf.appendSlice(allocator, proto_name);
-                break :blk;
-            }
-            try buf.appendSlice(allocator, proto_name);
-            for (pc.type_params) |arg| {
-                try buf.append(allocator, '_');
-                try appendTypeIdMangledName(
-                    allocator,
-                    store,
-                    arg,
-                    try budget.childDepth(depth),
-                    budget,
-                    buf,
-                );
-            }
-            break :blk;
-        },
-        .applied => |ap| blk: {
-            // Compose `<Base>_<Arg0>_<Arg1>...` so two distinct
-            // instantiations of the same parametric base produce
-            // distinct names. Nested parametrics flatten the same
-            // way: `Box(Box(i64))` -> `Box_Box_i64`.
-            try appendTypeIdMangledName(
-                allocator,
-                store,
-                ap.base,
-                try budget.childDepth(depth),
-                budget,
-                buf,
-            );
-            for (ap.args) |arg| {
-                try buf.append(allocator, '_');
-                try appendTypeIdMangledName(
-                    allocator,
-                    store,
-                    arg,
-                    try budget.childDepth(depth),
-                    budget,
-                    buf,
-                );
-            }
-            break :blk;
-        },
-        .union_type => |ut| blk: {
-            // Anonymous union annotations (`A | B`) can appear inside
-            // otherwise concrete type graphs, including stdlib manifest
-            // declarations loaded during build.zap CTFE. They lower to a
-            // concrete ABI shape (`?T` for nullable unions, `anytype` for
-            // general unions today), so they need a stable structural name
-            // when used as a parametric/protocol identity component.
-            try buf.appendSlice(allocator, "Union");
-            for (ut.members) |member| {
-                try buf.append(allocator, '_');
-                try appendTypeIdMangledName(
-                    allocator,
-                    store,
-                    member,
-                    try budget.childDepth(depth),
-                    budget,
-                    buf,
-                );
-            }
-            break :blk;
-        },
-        .type_var => |var_id| {
-            const var_name = try std.fmt.allocPrint(allocator, "TypeVar{d}", .{var_id});
-            defer allocator.free(var_name);
-            try buf.appendSlice(allocator, var_name);
-        },
-    }
+    declared_name: []const u8,
+    type_args: []const TypeId,
+) TypeMangleError![]u8 {
+    return nameWithArguments(allocator, store, .in_unions, declared_name, type_args);
 }
+
+/// The name of the generic function `function_name` specialized for
+/// `type_args`: `push([i64])`. No other function has it, since a declared
+/// function has no bracket in its name.
+///
+/// Unlike the name of a definition it keeps the literal tag of every tuple. The
+/// functions for `{:ok, i64}` and `{:error, i64}` can differ, because a call that
+/// names its struct selects its clause in each specialization. The caller owns
+/// the returned slice.
+pub fn specializedFunctionName(
+    allocator: std.mem.Allocator,
+    store: *const TypeStore,
+    function_name: []const u8,
+    type_args: []const TypeId,
+) TypeMangleError![]u8 {
+    return nameWithArguments(allocator, store, .everywhere, function_name, type_args);
+}
+
+fn nameWithArguments(
+    allocator: std.mem.Allocator,
+    store: *const TypeStore,
+    tuple_tags: TypeNameWalker.TupleTags,
+    name: []const u8,
+    type_args: []const TypeId,
+) TypeMangleError![]u8 {
+    var walker = TypeNameWalker.init(allocator, store, tuple_tags, default_type_mangle_limits);
+    defer walker.name.deinit(allocator);
+    try walker.append(name);
+    if (type_args.len > 0) try type_name_spelling.arguments(&walker, type_args);
+    return walker.name.toOwnedSlice(allocator);
+}
+
+/// Writes the names of the types in a `TypeStore`.
+const TypeNameWalker = struct {
+    allocator: std.mem.Allocator,
+    store: *const TypeStore,
+    tuple_tags: TupleTags,
+    max_depth: usize,
+    remaining_nodes: usize,
+    depth: usize = 0,
+    name: std.ArrayListUnmanaged(u8) = .empty,
+
+    /// Which tuples keep their literal tag in the name: those in a union of
+    /// tagged tuples, or all of them.
+    const TupleTags = enum { in_unions, everywhere };
+
+    fn init(
+        allocator: std.mem.Allocator,
+        store: *const TypeStore,
+        tuple_tags: TupleTags,
+        limits: TypeMangleLimits,
+    ) TypeNameWalker {
+        return .{
+            .allocator = allocator,
+            .store = store,
+            .tuple_tags = tuple_tags,
+            .max_depth = limits.max_depth,
+            .remaining_nodes = limits.max_nodes,
+        };
+    }
+
+    fn append(self: *TypeNameWalker, text: []const u8) TypeMangleError!void {
+        try self.name.appendSlice(self.allocator, text);
+    }
+
+    fn enter(self: *TypeNameWalker) TypeMangleError!void {
+        if (self.depth > self.max_depth) return error.TypeMangleDepthLimitExceeded;
+        if (self.remaining_nodes == 0) return error.TypeMangleNodeLimitExceeded;
+        self.remaining_nodes -= 1;
+        self.depth += 1;
+    }
+
+    fn leave(self: *TypeNameWalker) void {
+        self.depth -= 1;
+    }
+
+    fn appendType(self: *TypeNameWalker, type_id: TypeId) TypeMangleError!void {
+        try self.enter();
+        defer self.leave();
+        switch (self.store.getType(type_id)) {
+            .int => |int_type| switch (type_id) {
+                // Types of their own, with the width and the sign of others.
+                TypeStore.USIZE => try self.append("usize"),
+                TypeStore.ISIZE => try self.append("isize"),
+                else => {
+                    var name_buffer: [8]u8 = undefined;
+                    try self.append(TypeStore.canonicalIntegerName(&name_buffer, int_type));
+                },
+            },
+            .float => |float_type| try self.name.print(self.allocator, "f{d}", .{float_type.bits}),
+            .bool_type => try self.append("Bool"),
+            .string_type => try self.append("String"),
+            .atom_type => try self.append("Atom"),
+            .nil_type => try self.append("Nil"),
+            .never => try self.append("Never"),
+            .term_type => try self.append("Term"),
+            .unknown => try self.append("any"),
+            .error_type => try self.append("error"),
+            .type_var => |variable| try self.name.print(self.allocator, "var{d}", .{variable}),
+            .struct_type => |struct_type| try self.append(self.store.interner.get(struct_type.name)),
+            .tagged_union => |tagged_union| try self.append(self.store.interner.get(tagged_union.name)),
+            .opaque_type => |opaque_type| try self.append(self.store.interner.get(opaque_type.name)),
+            .protocol_constraint => |constraint| {
+                try self.append(self.store.interner.get(constraint.protocol_name));
+                if (constraint.type_params.len > 0) try type_name_spelling.arguments(self, constraint.type_params);
+            },
+            .applied => |applied| {
+                try self.appendType(applied.base);
+                try type_name_spelling.arguments(self, applied.args);
+            },
+            .list => |list| try type_name_spelling.list(self, list.element),
+            .map => |map| try type_name_spelling.map(self, map.key, map.value),
+            .tuple => |tuple| switch (self.tuple_tags) {
+                .in_unions => try type_name_spelling.tuple(self, tuple.elements),
+                .everywhere => try self.appendTupleWithTag(tuple),
+            },
+            .union_type => |union_type| try self.appendUnion(union_type.members),
+            .function => |function| try self.appendFunction(function),
+        }
+    }
+
+    /// `(i64|String)`. The brackets are there wherever a union is.
+    fn appendUnion(self: *TypeNameWalker, members: []const TypeId) TypeMangleError!void {
+        const outer_tuple_tags = self.tuple_tags;
+        defer self.tuple_tags = outer_tuple_tags;
+        if (self.store.areTaggedTuples(members)) self.tuple_tags = .everywhere;
+
+        try self.append("(");
+        for (members, 0..) |member, index| {
+            if (index > 0) try self.append("|");
+            try self.appendType(member);
+        }
+        try self.append(")");
+    }
+
+    /// `{:ok,i64}`. The tag stands for the first element, an atom.
+    fn appendTupleWithTag(self: *TypeNameWalker, tuple: Type.TupleType) TypeMangleError!void {
+        const tag = tuple.tag orelse return type_name_spelling.tuple(self, tuple.elements);
+        try self.append("{:");
+        for (self.store.interner.get(tag)) |byte| switch (byte) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '?', '!' => try self.append(&.{byte}),
+            else => try self.name.print(self.allocator, "%{x:0>2}", .{byte}),
+        };
+        for (tuple.elements[1..]) |element| {
+            try self.append(",");
+            try self.appendType(element);
+        }
+        try self.append("}");
+    }
+
+    /// `fn(unique [i64],String)->Bool`, or `fn!(String)->Bool` for a function
+    /// that may raise. What it may raise is for the checker alone.
+    fn appendFunction(self: *TypeNameWalker, function: Type.FunctionType) TypeMangleError!void {
+        try self.append(if (function.raises) "fn!(" else "fn(");
+        for (function.params, 0..) |param, index| {
+            if (index > 0) try self.append(",");
+            if (function.param_ownerships) |ownerships| try self.appendOwnership(ownerships[index]);
+            try self.appendType(param);
+        }
+        try self.append(")->");
+        try self.appendOwnership(function.return_ownership);
+        try self.appendType(function.return_type);
+    }
+
+    fn appendOwnership(self: *TypeNameWalker, ownership: Ownership) TypeMangleError!void {
+        switch (ownership) {
+            .shared => {},
+            .unique => try self.append("unique "),
+            .borrowed => try self.append("borrowed "),
+        }
+    }
+};
 
 // ============================================================
 // Type checker
@@ -2851,6 +2979,11 @@ pub const TypeChecker = struct {
     /// step's function matches, so the step shares it: a unique parameter
     /// cannot consume it (`applyCallOwnershipWithSafeParams`).
     catch_basin_piped_values: std.ArrayList(*const ast.Expr) = .empty,
+    /// The branches that may give nil beside a value whose type has a type
+    /// variable in it, and the names of their values. The type of such a branch
+    /// cannot say so: nothing replaces the type variables in a union (#637).
+    branches_that_hide_nil: std.AutoHashMapUnmanaged(*const ast.Expr, void) = .empty,
+    names_that_hide_nil: std.AutoHashMapUnmanaged(scope_mod.BindingId, void) = .empty,
     analysis_context: ?*const escape_lattice.AnalysisContext,
     analysis_program: ?*const ir.Program,
 
@@ -3127,6 +3260,8 @@ pub const TypeChecker = struct {
         self.bound_struct_names.deinit(self.allocator);
         self.ownership_bindings.deinit();
         self.catch_basin_piped_values.deinit(self.allocator);
+        self.branches_that_hide_nil.deinit(self.allocator);
+        self.names_that_hide_nil.deinit(self.allocator);
         self.type_var_scope.deinit();
         self.eager_helper_in_flight.deinit();
         self.alias_resolution_stack.deinit(self.allocator);
@@ -3358,15 +3493,7 @@ pub const TypeChecker = struct {
                     return;
                 }
                 for (sp.fields) |field| {
-                    var field_type: TypeId = TypeStore.UNKNOWN;
-                    if (parent_typ == .struct_type) {
-                        for (parent_typ.struct_type.fields) |sf| {
-                            if (sf.name == field.name) {
-                                field_type = sf.type_id;
-                                break;
-                            }
-                        }
-                    }
+                    const field_type = try self.store.structFieldType(parent_type, field.name) orelse TypeStore.UNKNOWN;
                     try self.recordAssignmentBindingTypesWithOwnership(field.pattern, field_type, parent_ownership, source_span);
                 }
             },
@@ -3485,51 +3612,11 @@ pub const TypeChecker = struct {
                     }
                     return;
                 }
-                // For a parametric receiver — `case b { %Box{value: v} -> v }`
-                // where `b :: Box(i64)` — look through `.applied { base, args }`
-                // to the underlying struct_type and build the per-
-                // instantiation substitution. Each bound field's
-                // declared type is then rewritten through that
-                // substitution so the pattern variable's binding type
-                // carries the concrete instantiation (`v :: i64`) rather
-                // than the raw type variable that lives on the
-                // declaration. Without this the binding records
-                // UNKNOWN and any body expression depending on `v`'s
-                // concrete type falls back to unconstrained dispatch.
-                const struct_shape, const subs_opt = blk: {
-                    if (parent_typ == .struct_type) {
-                        break :blk .{ parent_typ.struct_type, @as(?SubstitutionMap, null) };
-                    }
-                    if (parent_typ == .applied) {
-                        const base_typ = self.store.getType(parent_typ.applied.base);
-                        if (base_typ != .struct_type) break :blk .{ Type.StructType{ .name = 0, .fields = &.{} }, @as(?SubstitutionMap, null) };
-                        const decl_struct = base_typ.struct_type;
-                        var subs = SubstitutionMap.init(self.allocator);
-                        const pair_count = @min(decl_struct.type_params.len, parent_typ.applied.args.len);
-                        for (decl_struct.type_params[0..pair_count], parent_typ.applied.args[0..pair_count]) |formal_id, arg_id| {
-                            const formal_typ = self.store.getType(formal_id);
-                            if (formal_typ != .type_var) continue;
-                            try subs.bind(formal_typ.type_var, arg_id);
-                        }
-                        break :blk .{ decl_struct, @as(?SubstitutionMap, subs) };
-                    }
-                    break :blk .{ Type.StructType{ .name = 0, .fields = &.{} }, @as(?SubstitutionMap, null) };
-                };
-                var subs_mut = subs_opt;
-                defer if (subs_mut) |*owned| owned.deinit();
+                // The fields of an instance of a parametric struct have the
+                // types of the instance: `v :: i64` in `case b { %Box{value: v}
+                // -> v }` with `b :: Box(i64)`.
                 for (sp.fields) |field| {
-                    var field_type: TypeId = TypeStore.UNKNOWN;
-                    for (struct_shape.fields) |sf| {
-                        if (sf.name == field.name) {
-                            field_type = sf.type_id;
-                            break;
-                        }
-                    }
-                    if (subs_mut) |*subs| {
-                        if (field_type != TypeStore.UNKNOWN) {
-                            field_type = try subs.applyToType(self.store, field_type);
-                        }
-                    }
+                    const field_type = try self.store.structFieldType(parent_type, field.name) orelse TypeStore.UNKNOWN;
                     try self.recordCasePatternBindingTypesWithOwnership(field.pattern, field_type, parent_ownership, source_span);
                 }
             },
@@ -3620,12 +3707,58 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// The type of a branch whose ways so far have the type `joined`, with one
-    /// more of the type `way`. The first way whose type is known speaks for all,
-    /// but for nil: beside a list it says that there may be none.
-    fn typeWithWay(self: *TypeChecker, joined: TypeId, way: TypeId) TypeGraphError!TypeId {
-        if (joined == TypeStore.UNKNOWN) return way;
-        return try self.store.commonType(joined, way) orelse joined;
+    /// The type of a branch, found way by way.
+    const BranchType = struct {
+        /// The type of the ways so far. Without any there is no value.
+        type_id: TypeId = TypeStore.NEVER,
+        /// Whether one of them gives nil and `type_id` does not say so.
+        hides_nil: bool = false,
+    };
+
+    /// Adds a way that goes through `body` and gives a value of the type `way`.
+    /// The first way whose type is known speaks for all, but for nil: beside a
+    /// list it says that there may be none.
+    fn addWay(self: *TypeChecker, branch: *BranchType, body: []const ast.Stmt, way: TypeId) TypeGraphError!void {
+        if (way == TypeStore.NEVER) return;
+        if (self.blockHidesNil(body)) branch.hides_nil = true;
+        const type_id = branch.type_id;
+        if (type_id == TypeStore.UNKNOWN) {
+            branch.type_id = way;
+        } else if (try self.store.commonType(type_id, way)) |common_type| {
+            branch.type_id = common_type;
+        } else if (type_id == TypeStore.NIL and try self.store.containsTypeVars(way)) {
+            branch.* = .{ .type_id = way, .hides_nil = true };
+        } else if (self.store.mayBeNil(way) and try self.store.containsTypeVars(type_id)) {
+            branch.hides_nil = true;
+        }
+    }
+
+    /// The type of the branch `expr`, once all of its ways are in `branch`.
+    fn finishBranch(self: *TypeChecker, expr: *const ast.Expr, branch: BranchType) !TypeId {
+        if (branch.hides_nil) try self.branches_that_hide_nil.put(self.allocator, expr, {});
+        return branch.type_id;
+    }
+
+    /// Whether the value of `expr` may be nil and its type does not say so.
+    fn hidesNil(self: *const TypeChecker, expr: *const ast.Expr) bool {
+        return switch (expr.*) {
+            .block => |block| self.blockHidesNil(block.stmts),
+            .type_annotated => |annotated| self.hidesNil(annotated.expr),
+            .var_ref => if (self.graph.referenceOccurrence(expr)) |binding_id|
+                self.names_that_hide_nil.contains(binding_id)
+            else
+                false,
+            else => self.branches_that_hide_nil.contains(expr),
+        };
+    }
+
+    fn blockHidesNil(self: *const TypeChecker, body: []const ast.Stmt) bool {
+        if (body.len == 0) return false;
+        return switch (body[body.len - 1]) {
+            .expr => |expr| self.hidesNil(expr),
+            .assignment => |assignment| self.hidesNil(assignment.value),
+            else => false,
+        };
     }
 
     fn casePatternIsTopLevelBind(pattern: *const ast.Pattern) bool {
@@ -4140,6 +4273,25 @@ pub const TypeChecker = struct {
             .block => |block_expr| {
                 return try self.classifyBlockTailAdoption(block_expr.stmts, expected);
             },
+            // A literal of a generic struct without type arguments is the
+            // instance that is wanted, if its fields fit there.
+            .struct_expr => |struct_expr| {
+                if (expected_type != .applied or struct_expr.type_args.len > 0) return .not_a_literal;
+                const type_name = (try self.structTypeName(struct_expr.struct_name)) orelse return .not_a_literal;
+                if (self.store.name_to_type.get(type_name) != expected_type.applied.base) return .not_a_literal;
+                var any_adopts = false;
+                for (struct_expr.fields) |field| {
+                    const field_expected = try self.store.structFieldType(expected, field.name) orelse return .not_a_literal;
+                    switch (try self.classifyArgLiteralAdoption(field.value, field_expected)) {
+                        .adopts => any_adopts = true,
+                        .overflow => |o| return .{ .overflow = o },
+                        .not_a_literal => if (!(try self.nonLiteralSiblingSatisfies(field.value, field_expected))) return .not_a_literal,
+                    }
+                }
+                return if (any_adopts) .adopts else .not_a_literal;
+            },
+            // No value comes from here, so none is left that does not fit.
+            .raise_expr, .panic_expr => return .adopts,
             else => return .not_a_literal,
         }
     }
@@ -5213,6 +5365,19 @@ pub const TypeChecker = struct {
 
         const expected_type = self.store.getType(expected);
         const actual_type = self.store.getType(actual);
+        if (expected != actual and self.isUnionWithProtocol(expected)) {
+            // Each value that there can be goes to a member that takes it.
+            const only_value = [_]TypeId{actual};
+            const values: []const TypeId = if (actual_type == .union_type) actual_type.union_type.members else &only_value;
+            var worst_cost: u32 = 0;
+            for (values) |value| {
+                const cost = for (expected_type.union_type.members) |member| {
+                    if (try self.callMatchCostWithSubs(value, member, subs)) |cost| break cost;
+                } else return null;
+                worst_cost = @max(worst_cost, cost);
+            }
+            return worst_cost;
+        }
         if (expected_type == .protocol_constraint) {
             if (actual_type == .protocol_constraint) {
                 if (actual_type.protocol_constraint.protocol_name == expected_type.protocol_constraint.protocol_name) return 0;
@@ -5242,6 +5407,25 @@ pub const TypeChecker = struct {
         }
 
         return self.store.callMatchCostWithSubs(actual, expected, subs);
+    }
+
+    /// Whether `type_id` is a union with a protocol in it, like `Held | nil`. The
+    /// type store takes every type for one that has the protocol, as it does not
+    /// know the impls.
+    fn isUnionWithProtocol(self: *const TypeChecker, type_id: TypeId) bool {
+        const type_union = self.store.getType(type_id);
+        if (type_union != .union_type) return false;
+        for (type_union.union_type.members) |member| {
+            if (self.store.getType(member) == .protocol_constraint) return true;
+        }
+        return false;
+    }
+
+    /// Whether a value of type `actual` fits where `wanted` stands, for a field or
+    /// the result of a function. Nothing is widened there.
+    fn fitsWhereWanted(self: *const TypeChecker, actual: TypeId, wanted: TypeId) TypeGraphError!bool {
+        if (!self.store.typeEqualsModuloCallable(actual, wanted)) return false;
+        return !self.isUnionWithProtocol(wanted) or try self.callMatchCost(actual, wanted) != null;
     }
 
     fn isTypeVar(self: *const TypeChecker, type_id: TypeId) bool {
@@ -7407,9 +7591,16 @@ pub const TypeChecker = struct {
             .type_var => if (self.store.variableBound(type_id)) |bound|
                 self.interner.get(bound.variable_name)
             else
-                "{type_var}",
+                self.typeVariableName(type_id) orelse "{type_var}",
             else => null,
         };
+    }
+
+    /// The name of a type variable in the clause that is being checked.
+    fn typeVariableName(self: *const TypeChecker, type_id: TypeId) ?[]const u8 {
+        var variables = self.type_var_scope.iterator();
+        while (variables.next()) |variable| if (variable.value_ptr.* == type_id) return variable.key_ptr.*;
+        return null;
     }
 
     /// Convert a TypeId to a human-readable diagnostic string.
@@ -8138,6 +8329,37 @@ pub const TypeChecker = struct {
             },
         });
         return instantiation;
+    }
+
+    /// The name under which the type of the struct `name` is known, or null.
+    fn structTypeName(self: *TypeChecker, name: ast.StructName) !?ast.StringId {
+        const type_id = (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), name)) orelse return null;
+        return self.graph.types.items[type_id].name;
+    }
+
+    /// The instance that the literal `expr` of the generic struct `declaration`
+    /// is, if it has no type arguments and its fields tell all of them. Null
+    /// otherwise, and for a struct whose parameters have defaults: they stand for
+    /// what a literal leaves out.
+    fn instanceToldByFields(
+        self: *TypeChecker,
+        expr: *const ast.Expr,
+        struct_type: Type.StructType,
+        type_name: ast.StringId,
+        declaration: TypeId,
+    ) !?TypeId {
+        const literal = expr.struct_expr;
+        if (struct_type.type_params.len == 0 or literal.type_args.len > 0 or literal.type_args_parens_present) return null;
+        if (try self.defaultedAppliedForBareName(type_name, declaration) != null) return null;
+        const values = try self.allocator.alloc(TypeStore.FieldValueType, literal.fields.len);
+        defer self.allocator.free(values);
+        for (literal.fields, values) |field, *value| value.* = .{ .name = field.name, .type_id = try self.inferExpr(field.value) };
+        const instance = (try self.store.instanceToldBy(declaration, values)) orelse return null;
+        // What a called function returns may be open still. It is found when the
+        // function is made for its arguments (`hir.typeFromParts`).
+        if (try self.store.containsTypeVars(instance)) return null;
+        try self.store.literal_instances.put(self.store.allocator, expr, instance);
+        return instance;
     }
 
     /// Diagnostic for `Plain(i64)` when `Plain` has no type
@@ -9272,8 +9494,6 @@ pub const TypeChecker = struct {
         }
     }
 
-
-
     /// Recursively traverse statements to infer and record binding types.
     /// Handles nested blocks, case expressions, and if expressions that
     /// may contain assignments in macro-generated test function bodies.
@@ -10034,11 +10254,12 @@ pub const TypeChecker = struct {
             }
         }
 
-        // Verify return type matches (suppress if either side is ERROR/UNKNOWN/type_var from cascading)
+        // Verify return type matches (suppress if either side is ERROR/UNKNOWN from cascading)
         const declared_is_checkable = declared_return != TypeStore.UNKNOWN and
-            declared_return != TypeStore.ERROR and
-            self.store.getType(declared_return) != .type_var;
+            declared_return != TypeStore.ERROR;
         if (declared_is_checkable and body_type != TypeStore.UNKNOWN and body_type != TypeStore.ERROR) {
+            const hides_nil = self.blockHidesNil(clause.body.?);
+            const loses_nil = (hides_nil or self.store.mayBeNil(body_type)) and !self.store.takesNil(declared_return);
             // task #361: a bare untyped numeric literal (int, float, negated, or
             // an if/case/block whose every arm tail is one) in return position
             // adopts the declared non-default return type, range-checked. The
@@ -10046,12 +10267,16 @@ pub const TypeChecker = struct {
             // `classifyArgLiteralAdoption`, which recurses through control flow,
             // so this single call covers the plain, if-result, and case-result
             // return positions for both int and float literals.
-            const return_matches_declared = (self.store.typeEqualsModuloCallable(body_type, declared_return) and
-                !self.store.losesNil(body_type, declared_return)) or
-                if (last_expr) |expr| try self.acceptsIntegerLiteralForExpectedType(expr, declared_return) else false;
+            const return_matches_declared = !loses_nil and
+                (self.store.getType(declared_return) == .type_var or
+                    (try self.fitsWhereWanted(body_type, declared_return)) or
+                    if (last_expr) |expr| try self.acceptsIntegerLiteralForExpectedType(expr, declared_return) else false);
             if (!return_matches_declared) {
                 const expected = try self.typeToString(declared_return);
-                const got = try self.typeToString(body_type);
+                const got = if (hides_nil)
+                    try std.fmt.allocPrint(self.allocator, "{s} | nil", .{try self.typeToString(body_type)})
+                else
+                    try self.typeToString(body_type);
 
                 // Build the secondary span pointing to the return type
                 // annotation (inline `~~~` underline). This is the legacy
@@ -10107,6 +10332,12 @@ pub const TypeChecker = struct {
                     value_ownership,
                     assign.value.getMeta().span,
                 );
+                if (self.hidesNil(assign.value)) {
+                    if (self.graph.patternOccurrence(assign.pattern)) |occurrence| switch (occurrence) {
+                        .fresh_bind => |binding_id| try self.names_that_hide_nil.put(self.allocator, binding_id, {}),
+                        else => {},
+                    };
+                }
                 return value_type;
             },
             .function_decl => |func| {
@@ -10384,9 +10615,12 @@ pub const TypeChecker = struct {
                     try self.restoreOwnershipBindings(&ownership_before_then);
                     try self.mergeMovedOwnershipFromBranch(&then_ownership);
                     try self.mergeMovedOwnershipFromBranch(&else_ownership);
-                    if (try self.store.commonType(then_type, else_type)) |common_type| return common_type;
-                    if (self.store.typeEquals(then_type, else_type)) return then_type;
-                    return TypeStore.UNKNOWN;
+                    var branch = BranchType{};
+                    try self.addWay(&branch, ie.then_block, then_type);
+                    try self.addWay(&branch, else_block, else_type);
+                    if (!branch.hides_nil and (try self.store.commonType(then_type, else_type)) == null and
+                        !self.store.typeEquals(then_type, else_type)) return TypeStore.UNKNOWN;
+                    return try self.finishBranch(expr, branch);
                 }
                 try self.mergeMovedOwnershipFromBranch(&then_ownership);
                 return then_type;
@@ -10425,7 +10659,7 @@ pub const TypeChecker = struct {
                     for (clause_ownerships.items) |*snapshot| snapshot.deinit();
                     clause_ownerships.deinit(self.allocator);
                 }
-                var result_type: TypeId = TypeStore.UNKNOWN;
+                var branch = BranchType{};
                 var has_wildcard = false;
                 const optional_payload_type = self.store.optionalPayload(scrutinee_type);
                 var nil_excluded = false;
@@ -10442,7 +10676,7 @@ pub const TypeChecker = struct {
                         scrutinee_type;
                     const clause_type = try self.checkCaseClause(clause, scrutinee_type, binding_scrutinee_type, scrutinee_ownership);
                     try clause_ownerships.append(self.allocator, try self.cloneOwnershipBindings());
-                    result_type = try self.typeWithWay(result_type, clause_type);
+                    try self.addWay(&branch, clause.body, clause_type);
                     if (clause.guard == null and casePatternIsNilLiteral(clause.pattern)) {
                         nil_excluded = true;
                     }
@@ -10460,7 +10694,7 @@ pub const TypeChecker = struct {
                 // message-union check instead reasons over the USER arms only.
                 if (ce.receive_lowering) |receive_info| {
                     try self.checkReceiveMessageUnion(ce, scrutinee_type, receive_info);
-                    return result_type;
+                    return try self.finishBranch(expr, branch);
                 }
                 // Enum exhaustiveness check
                 if (!has_wildcard and scrutinee_type != TypeStore.UNKNOWN) {
@@ -10477,7 +10711,7 @@ pub const TypeChecker = struct {
                         }
                     }
                 }
-                return result_type;
+                return try self.finishBranch(expr, branch);
             },
 
             // `with pat <- expr, … { do } else { … }` (Phase 3.c).
@@ -10494,20 +10728,22 @@ pub const TypeChecker = struct {
                 for (we.steps) |step| {
                     _ = try self.inferExpr(step.expr);
                 }
-                var result_type: TypeId = TypeStore.NIL;
+                var do_type: TypeId = TypeStore.NIL;
                 for (we.do_body) |stmt| {
-                    result_type = try self.checkStmt(stmt);
+                    do_type = try self.checkStmt(stmt);
                 }
+                var branch = BranchType{};
+                try self.addWay(&branch, we.do_body, do_type);
                 if (we.else_clauses) |clauses| {
                     for (clauses) |clause| {
                         var clause_type: TypeId = TypeStore.NIL;
                         for (clause.body) |stmt| {
                             clause_type = try self.checkStmt(stmt);
                         }
-                        result_type = try self.typeWithWay(result_type, clause_type);
+                        try self.addWay(&branch, clause.body, clause_type);
                     }
                 }
-                return result_type;
+                return try self.finishBranch(expr, branch);
             },
 
             // `try { body } rescue { pat -> … } after { … }` (Phase 3.a).
@@ -10552,7 +10788,8 @@ pub const TypeChecker = struct {
 
                 // Type the rescue clauses; track which body-raised types each
                 // clause covers and whether a catch-all is present.
-                var result_type: TypeId = body_type;
+                var branch = BranchType{};
+                try self.addWay(&branch, tr.body, body_type);
                 var has_catch_all = false;
                 var covered: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer covered.deinit(self.allocator);
@@ -10614,7 +10851,7 @@ pub const TypeChecker = struct {
                     for (clause.body) |stmt| {
                         clause_type = try self.checkStmt(stmt);
                     }
-                    result_type = try self.typeWithWay(result_type, clause_type);
+                    try self.addWay(&branch, clause.body, clause_type);
                 }
 
                 // Re-record any body-raised error type not covered by a
@@ -10643,7 +10880,7 @@ pub const TypeChecker = struct {
                     }
                 }
 
-                return result_type;
+                return try self.finishBranch(expr, branch);
             },
 
             .block => |blk| {
@@ -10747,13 +10984,8 @@ pub const TypeChecker = struct {
                 const obj_type = try self.inferExpr(fa.object);
                 if (obj_type == TypeStore.ERROR) return TypeStore.ERROR;
                 if (obj_type != TypeStore.UNKNOWN) {
+                    if (try self.store.structFieldType(obj_type, fa.field)) |field_type| return field_type;
                     const t = self.store.getType(obj_type);
-                    if (t == .struct_type) {
-                        // Look up the field's type in the struct definition
-                        for (t.struct_type.fields) |field| {
-                            if (field.name == fa.field) return field.type_id;
-                        }
-                    }
                     if (t == .tuple) {
                         const field_name = self.interner.get(fa.field);
                         const tuple_index = std.fmt.parseUnsigned(u32, field_name, 10) catch {
@@ -10824,8 +11056,7 @@ pub const TypeChecker = struct {
                 return try self.store.addType(.{ .map = .{ .key = key_var, .value = value_var } });
             },
             .struct_expr => |se| {
-                if (try self.graph.resolveTypeByStructName(self.allocator, @constCast(self.interner), se.struct_name)) |scope_type_id| {
-                    const type_name_id = self.graph.types.items[scope_type_id].name;
+                if (try self.structTypeName(se.struct_name)) |type_name_id| {
                     if (self.store.name_to_type.get(type_name_id)) |tid| {
                         const typ = self.store.getType(tid);
                         if (typ == .struct_type) {
@@ -10893,7 +11124,7 @@ pub const TypeChecker = struct {
                                         // (`callMatchCost`: type-var expected ⇒ cost 0).
                                         if (val_type != TypeStore.UNKNOWN and expected_type != TypeStore.UNKNOWN and
                                             !(try self.store.containsTypeVars(expected_type)) and
-                                            !self.store.typeEquals(val_type, expected_type) and
+                                            !(try self.fitsWhereWanted(val_type, expected_type)) and
                                             !(try self.acceptsIntegerLiteralForExpectedType(provided.value, expected_type)))
                                         {
                                             const expected_type_name = try self.typeToString(expected_type);
@@ -11036,6 +11267,9 @@ pub const TypeChecker = struct {
                             // structs keep returning the declaration
                             // TypeId so existing call-sites are
                             // unchanged.
+                            if (try self.instanceToldByFields(expr, st, type_name_id, instantiation.literal_type_id)) |instance| {
+                                return instance;
+                            }
                             return instantiation.literal_type_id;
                         }
                     }
@@ -12343,19 +12577,7 @@ pub const TypeChecker = struct {
     /// existential regardless of whether the `fn` type was written inline or
     /// reached through a `type` alias.
     fn callableConstraintFromFunctionTypeId(self: *TypeChecker, type_id: TypeId) !TypeId {
-        const typ = self.store.getType(type_id);
-        if (typ != .function) return type_id;
-        const ft = typ.function;
-        const args_tuple = try self.store.addType(.{ .tuple = .{ .elements = try self.allocator.dupe(TypeId, ft.params) } });
-        const interner_mut: *ast.StringInterner = @constCast(self.interner);
-        const callable_name = try interner_mut.intern("Callable");
-        const type_params = try self.allocator.alloc(TypeId, 2);
-        type_params[0] = args_tuple;
-        type_params[1] = ft.return_type;
-        return try self.store.addType(.{ .protocol_constraint = .{
-            .protocol_name = callable_name,
-            .type_params = type_params,
-        } });
+        return self.store.boxedFunctionType(type_id);
     }
 
     /// Build the `Callable({params}, ret)` `protocol_constraint` TypeId
@@ -12681,7 +12903,7 @@ pub const TypeChecker = struct {
             .union_type => |ut| {
                 var member_types: std.ArrayList(TypeId) = .empty;
                 for (ut.members) |member| {
-                    try member_types.append(self.allocator, try self.resolveTypeExpr(member));
+                    try member_types.append(self.allocator, try self.store.boxedFunctionType(try self.resolveTypeExpr(member)));
                 }
                 return try self.store.addType(.{
                     .union_type = .{ .members = try member_types.toOwnedSlice(self.allocator) },
@@ -17418,16 +17640,16 @@ test "typeIdMangledName composes applied parametric struct names" {
     const box_box_i64 = try store.addType(.{ .applied = .{ .base = box_decl, .args = nested_outer_args } });
 
     const box_i64_name = try typeIdMangledName(alloc, &store, box_i64);
-    try std.testing.expectEqualStrings("Box_i64", box_i64_name);
+    try std.testing.expectEqualStrings("Box(i64)", box_i64_name);
 
     const box_string_name = try typeIdMangledName(alloc, &store, box_string);
-    try std.testing.expectEqualStrings("Box_String", box_string_name);
+    try std.testing.expectEqualStrings("Box(String)", box_string_name);
 
     const pair_name_str = try typeIdMangledName(alloc, &store, pair_i64_string);
-    try std.testing.expectEqualStrings("Pair_i64_String", pair_name_str);
+    try std.testing.expectEqualStrings("Pair(i64,String)", pair_name_str);
 
     const nested_name = try typeIdMangledName(alloc, &store, box_box_i64);
-    try std.testing.expectEqualStrings("Box_Box_i64", nested_name);
+    try std.testing.expectEqualStrings("Box(Box(i64))", nested_name);
 
     // Primitives and bare nominal types pass through unchanged.
     const i64_name = try typeIdMangledName(alloc, &store, TypeStore.I64);
@@ -17522,7 +17744,7 @@ test "typeIdMangledName preserves mixed structural graph output" {
 
     const mixed_type = try addMangledNameStressLayer(alloc, &store, box_decl, callable_name, TypeStore.I64);
     const mixed_name = try typeIdMangledName(alloc, &store, mixed_type);
-    try std.testing.expectEqualStrings("Box_Callable_Tuple_Fn_ret_i64", mixed_name);
+    try std.testing.expectEqualStrings("Box(Callable({fn()->i64}))", mixed_name);
 }
 
 test "a branch that yields nil on one way has a type that may be nil" {
@@ -17548,9 +17770,14 @@ test "a branch that yields nil on one way has a type that may be nil" {
         try std.testing.expectEqual(list_or_nil, (try store.commonType(ways[0], ways[1])).?);
     }
 
-    // Nothing is known of a way that has no type yet or never comes back.
-    for ([_]TypeId{ TypeStore.UNKNOWN, TypeStore.NEVER, try store.freshVar() }) |unknown| {
+    // Nothing is known of a way that has no type yet, and one that raises has no
+    // value.
+    for ([_]TypeId{ TypeStore.UNKNOWN, try store.freshVar() }) |unknown| {
         try std.testing.expectEqual(@as(?TypeId, null), try store.commonType(unknown, TypeStore.NIL));
+    }
+    for ([_]TypeId{ TypeStore.UNKNOWN, TypeStore.NIL, TypeStore.NEVER, list, list_or_nil }) |way| {
+        try std.testing.expectEqual(way, (try store.commonType(TypeStore.NEVER, way)).?);
+        try std.testing.expectEqual(way, (try store.commonType(way, TypeStore.NEVER)).?);
     }
     try std.testing.expectEqual(@as(?TypeId, null), try store.commonType(list, TypeStore.I64));
 }
@@ -17568,12 +17795,12 @@ test "typeIdMangledName includes anonymous union member identities" {
     const union_members = [_]TypeId{ TypeStore.I64, TypeStore.STRING };
     const union_type = try store.addType(.{ .union_type = .{ .members = &union_members } });
     const union_name = try typeIdMangledName(alloc, &store, union_type);
-    try std.testing.expectEqualStrings("Union_i64_String", union_name);
+    try std.testing.expectEqualStrings("(i64|String)", union_name);
 
     const nullable_members = [_]TypeId{ TypeStore.STRING, TypeStore.NIL };
     const nullable_type = try store.addType(.{ .union_type = .{ .members = &nullable_members } });
     const nullable_name = try typeIdMangledName(alloc, &store, nullable_type);
-    try std.testing.expectEqualStrings("Union_String_Nil", nullable_name);
+    try std.testing.expectEqualStrings("(String|Nil)", nullable_name);
 }
 
 test "typeIdMangledName composes applied names with anonymous union arguments" {
@@ -17600,7 +17827,7 @@ test "typeIdMangledName composes applied names with anonymous union arguments" {
     const box_union = try store.addType(.{ .applied = .{ .base = box_decl, .args = applied_args } });
 
     const box_union_name = try typeIdMangledName(alloc, &store, box_union);
-    try std.testing.expectEqualStrings("Box_Union_i64_String", box_union_name);
+    try std.testing.expectEqualStrings("Box((i64|String))", box_union_name);
 }
 
 test "typeIdMangledName composes applied names with type variable arguments" {
@@ -17626,10 +17853,10 @@ test "typeIdMangledName composes applied names with type variable arguments" {
     const box_type_var = try store.addType(.{ .applied = .{ .base = box_decl, .args = applied_args } });
 
     const type_var_name = try typeIdMangledName(alloc, &store, type_var);
-    try std.testing.expectEqualStrings("TypeVar0", type_var_name);
+    try std.testing.expectEqualStrings("var0", type_var_name);
 
     const box_type_var_name = try typeIdMangledName(alloc, &store, box_type_var);
-    try std.testing.expectEqualStrings("Box_TypeVar0", box_type_var_name);
+    try std.testing.expectEqualStrings("Box(var0)", box_type_var_name);
 }
 
 test "typeIdMangledName handles deeply nested mixed structural graphs" {
@@ -17657,9 +17884,7 @@ test "typeIdMangledName handles deeply nested mixed structural graphs" {
     }
 
     const mixed_name = try typeIdMangledName(alloc, &store, current_type);
-    try std.testing.expect(std.mem.startsWith(u8, mixed_name, "Box_Callable_Tuple_Fn_ret_"));
-    try std.testing.expect(std.mem.endsWith(u8, mixed_name, "i64"));
-    try std.testing.expect(mixed_name.len > 2_000);
+    try std.testing.expectEqualStrings(("Box(Callable({fn()->" ** 96) ++ "i64" ++ ("}))" ** 96), mixed_name);
 }
 
 test "typeIdMangledName reports depth budget exhaustion" {
@@ -17709,6 +17934,496 @@ test "typeIdMangledName reports node budget exhaustion" {
         typeIdMangledNameWithLimits(alloc, &store, tuple_type, .{ .max_depth = 8, .max_nodes = 2 }),
     );
 }
+
+/// The types that the tests of `typeIdMangledName` are about: declarations
+/// whose names look like parts of other names, and what is made of them.
+const TypeNamesForTest = struct {
+    arena: *std.heap.ArenaAllocator,
+    store: *TypeStore,
+    /// Structs and unions, also the ones a type is applied to.
+    declared: []const TypeId,
+    protocols: []const ast.StringId,
+
+    /// Names that a program may give its types. Joined by `_` alone they spell
+    /// each other and the names of built-in constructors.
+    const declared_names = [_][]const u8{
+        "Foo",           "Bar",         "Foo_Bar",        "Foo__Bar",     "Foo.Bar",
+        "Box",           "Box_i64",     "Option",         "Option_i64",   "Option_Union_i64_String",
+        "List",          "List_i64",    "Map",            "Map_Atom_i64", "Tuple",
+        "Tuple_i64_i64", "Fn",          "Fn_i64_ret_i64", "FnRaises",     "Union",
+        "TypeVar0",      "Socket.Recv", "Socket_Recv",    "i64_Pair",     "Pair_i64",
+    };
+    const protocol_names = [_][]const u8{
+        "Callable", "Callable_Tuple_i64_i64", "Error", "Socket.Stream", "Socket_Stream", "Foo_i64",
+    };
+
+    fn init(arena: *std.heap.ArenaAllocator) !TypeNamesForTest {
+        const allocator = arena.allocator();
+        const interner = try allocator.create(ast.StringInterner);
+        interner.* = ast.StringInterner.init(allocator);
+        const store = try allocator.create(TypeStore);
+        store.* = try TypeStore.init(allocator, interner);
+        const declared = try allocator.alloc(TypeId, declared_names.len);
+        for (declared, declared_names, 0..) |*type_id, name, index| {
+            const name_id = try interner.intern(name);
+            type_id.* = try store.addType(if (index % 3 == 2)
+                .{ .tagged_union = .{ .name = name_id, .variants = &.{} } }
+            else
+                .{ .struct_type = .{ .name = name_id, .fields = &.{} } });
+        }
+        const protocols = try allocator.alloc(ast.StringId, protocol_names.len);
+        for (protocols, protocol_names) |*name_id, name| name_id.* = try interner.intern(name);
+        return .{ .arena = arena, .store = store, .declared = declared, .protocols = protocols };
+    }
+
+    fn declaration(self: *const TypeNamesForTest, name: []const u8) TypeId {
+        for (declared_names, self.declared) |declared_name, type_id| {
+            if (std.mem.eql(u8, declared_name, name)) return type_id;
+        }
+        unreachable;
+    }
+
+    fn components(self: *const TypeNamesForTest, type_ids: []const TypeId) ![]const TypeId {
+        return self.arena.allocator().dupe(TypeId, type_ids);
+    }
+
+    fn list(self: *const TypeNamesForTest, element: TypeId) !TypeId {
+        return self.store.addType(.{ .list = .{ .element = element } });
+    }
+
+    fn map(self: *const TypeNamesForTest, key: TypeId, value: TypeId) !TypeId {
+        return self.store.addType(.{ .map = .{ .key = key, .value = value } });
+    }
+
+    fn tuple(self: *const TypeNamesForTest, elements: []const TypeId) !TypeId {
+        return self.store.addType(.{ .tuple = .{ .elements = try self.components(elements) } });
+    }
+
+    fn unionOf(self: *const TypeNamesForTest, members: []const TypeId) !TypeId {
+        return self.store.addType(.{ .union_type = .{ .members = try self.components(members) } });
+    }
+
+    fn function(self: *const TypeNamesForTest, params: []const TypeId, return_type: TypeId, raises: bool) !TypeId {
+        return self.store.addType(.{ .function = .{ .params = try self.components(params), .return_type = return_type, .raises = raises } });
+    }
+
+    fn applied(self: *const TypeNamesForTest, name: []const u8, args: []const TypeId) !TypeId {
+        return self.store.addType(.{ .applied = .{ .base = self.declaration(name), .args = try self.components(args) } });
+    }
+
+    fn protocol(self: *const TypeNamesForTest, name: []const u8, args: []const TypeId) !TypeId {
+        return self.store.addType(.{ .protocol_constraint = .{
+            .protocol_name = try self.store.interner.intern(name),
+            .type_params = try self.components(args),
+        } });
+    }
+
+    /// The name of `type_id` in the name of a function that is specialized for it.
+    fn nameOf(self: *const TypeNamesForTest, type_id: TypeId) ![]const u8 {
+        const name = try specializedFunctionName(self.arena.allocator(), self.store, "of", &.{type_id});
+        try std.testing.expectStringStartsWith(name, "of(");
+        try std.testing.expectStringEndsWith(name, ")");
+        return name["of(".len .. name.len - ")".len];
+    }
+
+    fn definitionNameOf(self: *const TypeNamesForTest, type_id: TypeId) ![]const u8 {
+        return typeIdMangledName(self.arena.allocator(), self.store, type_id);
+    }
+
+    /// `{:tag, elements...}`
+    fn taggedTuple(self: *const TypeNamesForTest, tag: []const u8, elements: []const TypeId) !TypeId {
+        const all_elements = try self.arena.allocator().alloc(TypeId, elements.len + 1);
+        all_elements[0] = TypeStore.ATOM;
+        @memcpy(all_elements[1..], elements);
+        return self.store.addType(.{ .tuple = .{ .elements = all_elements, .tag = try self.store.interner.intern(tag) } });
+    }
+
+    const tags = [_][]const u8{ "ok", "error", "not_found", "Foo", "i64", "two words", "a,b", "}", "(", "%41", "", "A" };
+
+    fn randomTaggedTuple(self: *const TypeNamesForTest, random: std.Random, parts: []const TypeId) !TypeId {
+        return self.taggedTuple(tags[random.uintLessThan(usize, tags.len)], parts[0..random.uintAtMost(usize, @min(parts.len, 2))]);
+    }
+
+    /// A type made of up to three of `parts`.
+    fn randomType(self: *const TypeNamesForTest, random: std.Random, parts: []const TypeId) !TypeId {
+        var chosen: [3]TypeId = undefined;
+        for (&chosen) |*part| part.* = parts[random.uintLessThan(usize, parts.len)];
+        const some = chosen[0..random.uintAtMost(usize, chosen.len)];
+        return switch (random.uintLessThan(u8, 10)) {
+            0 => self.list(chosen[0]),
+            1 => self.map(chosen[0], chosen[1]),
+            2 => self.tuple(some),
+            3 => self.unionOf(chosen[0..random.intRangeAtMost(usize, 2, 3)]),
+            4 => self.randomFunction(random, some[0..@min(some.len, 2)], chosen[2]),
+            5 => self.applied(declared_names[random.uintLessThan(usize, declared_names.len)], chosen[0..random.intRangeAtMost(usize, 1, 3)]),
+            6 => self.protocol(protocol_names[random.uintLessThan(usize, protocol_names.len)], some),
+            7 => self.store.addType(.{ .int = .{
+                .signedness = if (random.boolean()) .signed else .unsigned,
+                .bits = random.uintAtMost(u16, 70),
+            } }),
+            8 => self.randomTaggedTuple(random, some),
+            9 => {
+                var members: [3]TypeId = undefined;
+                for (&members) |*member| member.* = try self.randomTaggedTuple(random, some);
+                return self.unionOf(members[0..random.intRangeAtMost(usize, 2, 3)]);
+            },
+            else => unreachable,
+        };
+    }
+
+    fn randomFunction(self: *const TypeNamesForTest, random: std.Random, params: []const TypeId, return_type: TypeId) !TypeId {
+        const ownerships = try self.arena.allocator().alloc(Ownership, params.len);
+        for (ownerships) |*ownership| ownership.* = random.enumValue(Ownership);
+        return self.store.addType(.{ .function = .{
+            .params = try self.components(params),
+            .return_type = return_type,
+            .param_ownerships = ownerships,
+            .return_ownership = random.enumValue(Ownership),
+            .raises = random.boolean(),
+        } });
+    }
+};
+
+test "P0-05 typeIdMangledName is injective" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const types = try TypeNamesForTest.init(&arena);
+
+    const i64_type = TypeStore.I64;
+    const string = TypeStore.STRING;
+    const pairs = [_]struct { what: []const u8, first: TypeId, second: TypeId }{
+        .{
+            .what = "lists of different elements",
+            .first = try types.list(try types.list(i64_type)),
+            .second = try types.list(try types.list(string)),
+        },
+        .{
+            .what = "maps of different values",
+            .first = try types.map(TypeStore.ATOM, i64_type),
+            .second = try types.map(TypeStore.ATOM, string),
+        },
+        .{
+            .what = "maps of different keys",
+            .first = try types.map(TypeStore.ATOM, i64_type),
+            .second = try types.map(string, i64_type),
+        },
+        .{
+            .what = "the arguments of two closures over lists",
+            .first = try types.protocol("Callable", &.{ try types.tuple(&.{try types.list(i64_type)}), i64_type }),
+            .second = try types.protocol("Callable", &.{ try types.tuple(&.{try types.list(string)}), i64_type }),
+        },
+        .{
+            .what = "tuples nested in another way",
+            .first = try types.protocol("Callable", &.{ try types.tuple(&.{ try types.tuple(&.{ i64_type, i64_type }), i64_type }), i64_type }),
+            .second = try types.protocol("Callable", &.{ try types.tuple(&.{try types.tuple(&.{ i64_type, i64_type, i64_type })}), i64_type }),
+        },
+        .{
+            .what = "one name with `_` and two names",
+            .first = try types.tuple(&.{types.declaration("Foo_Bar")}),
+            .second = try types.tuple(&.{ types.declaration("Foo"), types.declaration("Bar") }),
+        },
+        .{
+            .what = "a struct and an instance of another",
+            .first = types.declaration("Option_i64"),
+            .second = try types.applied("Option", &.{i64_type}),
+        },
+        .{
+            .what = "a protocol and an instance of another",
+            .first = try types.protocol("Callable_Tuple_i64_i64", &.{}),
+            .second = try types.protocol("Callable", &.{ try types.tuple(&.{i64_type}), i64_type }),
+        },
+        .{
+            .what = "an instance for a union and a struct",
+            .first = try types.applied("Option", &.{try types.unionOf(&.{ i64_type, string })}),
+            .second = types.declaration("Option_Union_i64_String"),
+        },
+        .{
+            .what = "a declared type and a constructor of the language",
+            .first = types.declaration("Tuple_i64_i64"),
+            .second = try types.tuple(&.{ i64_type, i64_type }),
+        },
+        .{
+            .what = "a declared type and a function",
+            .first = types.declaration("Fn_i64_ret_i64"),
+            .second = try types.function(&.{i64_type}, i64_type, false),
+        },
+        .{
+            .what = "a function that may raise and one that does not",
+            .first = try types.function(&.{i64_type}, i64_type, false),
+            .second = try types.function(&.{i64_type}, i64_type, true),
+        },
+        .{
+            .what = "functions that take a parameter over and borrow it",
+            .first = try types.store.addFunctionType(&.{string}, i64_type, &.{.unique}, .shared),
+            .second = try types.store.addFunctionType(&.{string}, i64_type, &.{.borrowed}, .shared),
+        },
+        .{
+            .what = "tuples with different tags",
+            .first = try types.taggedTuple("ok", &.{i64_type}),
+            .second = try types.taggedTuple("error", &.{i64_type}),
+        },
+        .{ .what = "usize and u64", .first = TypeStore.USIZE, .second = TypeStore.U64 },
+        .{ .what = "isize and i64", .first = TypeStore.ISIZE, .second = TypeStore.I64 },
+        .{ .what = "a declared type and a type variable", .first = types.declaration("TypeVar0"), .second = try types.store.freshVar() },
+        .{ .what = "a protocol and a type in error", .first = try types.protocol("Error", &.{}), .second = TypeStore.ERROR },
+        .{ .what = "a dotted name and one with `_`", .first = types.declaration("Foo.Bar"), .second = types.declaration("Foo_Bar") },
+    };
+    var shared_names: usize = 0;
+    for (pairs) |pair| {
+        try std.testing.expect(pair.first != pair.second);
+        const first_name = try types.nameOf(pair.first);
+        if (!std.mem.eql(u8, first_name, try types.nameOf(pair.second))) continue;
+        shared_names += 1;
+        std.debug.print("{s}: both are `{s}`\n", .{ pair.what, first_name });
+    }
+    try std.testing.expectEqual(@as(usize, 0), shared_names);
+
+    var corpus = try RandomTypesForTest.init(&types);
+    var owners: std.StringHashMapUnmanaged(TypeId) = .empty;
+    while (try corpus.next()) |random_type| {
+        const owner = try owners.getOrPut(arena.allocator(), random_type.name);
+        if (!owner.found_existing) {
+            owner.value_ptr.* = random_type.id;
+        } else if (owner.value_ptr.* != random_type.id) {
+            std.debug.print("types {d} and {d} are both `{s}`\n", .{ owner.value_ptr.*, random_type.id, random_type.name });
+            return error.TestSharedName;
+        }
+    }
+}
+
+test "P0-05 the name of a type says everything about it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const types = try TypeNamesForTest.init(&arena);
+
+    var corpus = try RandomTypesForTest.init(&types);
+    while (try corpus.next()) |random_type| {
+        const read_type = TypeNameReader.read(&types, random_type.name) catch |err| {
+            std.debug.print("`{s}` cannot be read: {t}\n", .{ random_type.name, err });
+            return err;
+        };
+        if (read_type != random_type.id) {
+            std.debug.print("`{s}` is type {d}, but reads as type {d}, `{s}`\n", .{
+                random_type.name, random_type.id, read_type, try types.nameOf(read_type),
+            });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+test "the name of a definition leaves out what only the checker knows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const types = try TypeNamesForTest.init(&arena);
+
+    // One pair at run time, and the checker takes the tagged ones for the last.
+    const ok = try types.taggedTuple("ok", &.{TypeStore.I64});
+    const failed = try types.taggedTuple("error", &.{TypeStore.I64});
+    const pair = try types.tuple(&.{ TypeStore.ATOM, TypeStore.I64 });
+    for ([_]TypeId{ ok, failed, pair }) |type_id| {
+        try std.testing.expectEqualStrings("{Atom,i64}", try types.definitionNameOf(type_id));
+        try std.testing.expectEqualStrings("Option({Atom,i64})", try types.definitionNameOf(try types.applied("Option", &.{type_id})));
+        try std.testing.expectEqualStrings(
+            "Callable({{Atom,i64}},i64)",
+            try instanceTypeName(arena.allocator(), types.store, "Callable", &.{ try types.tuple(&.{type_id}), TypeStore.I64 }),
+        );
+    }
+    try std.testing.expectEqualStrings("({Atom,i64}|Nil)", try types.definitionNameOf(try types.unionOf(&.{ ok, TypeStore.NIL })));
+
+    // A union of tagged tuples has a variant for each tag, and a definition of
+    // its own. So has what holds it.
+    try std.testing.expectEqualStrings("({:ok,i64}|{:error,i64})", try types.definitionNameOf(try types.unionOf(&.{ ok, failed })));
+    const nested = try types.unionOf(&.{ try types.taggedTuple("reply", &.{ok}), try types.taggedTuple("two words", &.{}) });
+    try std.testing.expectEqualStrings("({:reply,{:ok,i64}}|{:two%20words})", try types.definitionNameOf(nested));
+    try std.testing.expectEqualStrings(
+        "Option({({:reply,{:ok,i64}}|{:two%20words}),{Atom,i64}})",
+        try types.definitionNameOf(try types.applied("Option", &.{try types.tuple(&.{ nested, ok })})),
+    );
+
+    // What a function may raise is no part of its type definition either.
+    const raising = try types.store.addFunctionTypeWithEffectAndRow(&.{}, TypeStore.I64, null, .shared, true, null, &.{types.declaration("Foo")});
+    try std.testing.expectEqualStrings("fn!()->i64", try types.definitionNameOf(raising));
+
+    // A bare name is that of the declaration.
+    try std.testing.expectEqualStrings("Error", try instanceTypeName(arena.allocator(), types.store, "Error", &.{}));
+}
+
+test "the name of a specialized function shows where its types begin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const types = try TypeNamesForTest.init(&arena);
+
+    const cases = [_]struct { function_name: []const u8, type_name: []const u8, name: []const u8 }{
+        .{ .function_name = "East:Cache:owner", .type_name = "Foo__Bar", .name = "East:Cache:owner(Foo__Bar)" },
+        .{ .function_name = "East:Cache:owner__Foo", .type_name = "Bar", .name = "East:Cache:owner__Foo(Bar)" },
+    };
+    for (cases) |case| {
+        const name = try specializedFunctionName(arena.allocator(), types.store, case.function_name, &.{types.declaration(case.type_name)});
+        try std.testing.expectEqualStrings(case.name, name);
+    }
+    try std.testing.expectEqualStrings("owner", try specializedFunctionName(arena.allocator(), types.store, "owner", &.{}));
+}
+
+/// Every builtin type, every declaration, and 4,000 types made at random of them
+/// and of each other.
+const RandomTypesForTest = struct {
+    types: *const TypeNamesForTest,
+    parts: std.ArrayListUnmanaged(TypeId) = .empty,
+    given: usize = 0,
+    remaining: usize = 4_000,
+    source: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0x9e37_79b9),
+
+    const RandomType = struct { id: TypeId, name: []const u8 };
+
+    fn init(types: *const TypeNamesForTest) !RandomTypesForTest {
+        var self: RandomTypesForTest = .{ .types = types };
+        const allocator = types.arena.allocator();
+        for (0..TypeStore.F128 + 1) |type_id| try self.parts.append(allocator, @intCast(type_id));
+        try self.parts.appendSlice(allocator, types.declared);
+        return self;
+    }
+
+    fn next(self: *RandomTypesForTest) !?RandomType {
+        if (self.given < self.parts.items.len and self.remaining == 4_000) {
+            const id = self.parts.items[self.given];
+            self.given += 1;
+            return .{ .id = id, .name = try self.types.nameOf(id) };
+        }
+        if (self.remaining == 0) return null;
+        self.remaining -= 1;
+        const id = try self.types.randomType(self.source.random(), self.parts.items);
+        const name = try self.types.nameOf(id);
+        // Short names keep those of the types that are made of this one readable.
+        if (name.len < 80) try self.parts.append(self.types.arena.allocator(), id);
+        return .{ .id = id, .name = name };
+    }
+};
+
+/// Reads a type from the name it has in the name of a specialized function.
+/// Only the tests need that: it shows that the name says everything.
+const TypeNameReader = struct {
+    types: *const TypeNamesForTest,
+    name: []const u8,
+    position: usize = 0,
+
+    const Error = std.mem.Allocator.Error || error{InvalidTypeName};
+
+    fn read(types: *const TypeNamesForTest, name: []const u8) Error!TypeId {
+        var reader = TypeNameReader{ .types = types, .name = name };
+        const type_id = try reader.readType();
+        return if (reader.position == name.len) type_id else error.InvalidTypeName;
+    }
+
+    fn rest(self: *const TypeNameReader) []const u8 {
+        return self.name[self.position..];
+    }
+
+    fn take(self: *TypeNameReader, text: []const u8) bool {
+        if (!std.mem.startsWith(u8, self.rest(), text)) return false;
+        self.position += text.len;
+        return true;
+    }
+
+    fn expect(self: *TypeNameReader, text: []const u8) Error!void {
+        if (!self.take(text)) return error.InvalidTypeName;
+    }
+
+    fn takeWord(self: *TypeNameReader) Error![]const u8 {
+        const word = self.rest()[0..for (self.rest(), 0..) |byte, index| {
+            if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '.') break index;
+        } else self.rest().len];
+        if (word.len == 0) return error.InvalidTypeName;
+        self.position += word.len;
+        return word;
+    }
+
+    /// The types up to `end`, which `separator` keeps apart.
+    fn readTypes(self: *TypeNameReader, separator: []const u8, end: []const u8) Error![]const TypeId {
+        var type_ids: std.ArrayListUnmanaged(TypeId) = .empty;
+        while (!self.take(end)) {
+            if (type_ids.items.len > 0) try self.expect(separator);
+            try type_ids.append(self.types.arena.allocator(), try self.readType());
+        }
+        return type_ids.items;
+    }
+
+    fn readType(self: *TypeNameReader) Error!TypeId {
+        const types = self.types;
+        if (self.take("[")) {
+            const element = try self.readType();
+            try self.expect("]");
+            return types.list(element);
+        }
+        if (self.take("%{")) {
+            const key = try self.readType();
+            try self.expect("=>");
+            const value = try self.readType();
+            try self.expect("}");
+            return types.map(key, value);
+        }
+        if (self.take("{:")) return self.readTaggedTuple();
+        if (self.take("{")) return types.tuple(try self.readTypes(",", "}"));
+        if (self.take("(")) return types.unionOf(try self.readTypes("|", ")"));
+        if (self.take("fn(")) return self.readFunction(false);
+        if (self.take("fn!(")) return self.readFunction(true);
+
+        const word = try self.takeWord();
+        if (std.mem.eql(u8, word, "error")) return TypeStore.ERROR;
+        if (try types.store.resolveTypeName(word)) |type_id| return type_id;
+        for (TypeNamesForTest.protocol_names) |protocol_name| {
+            if (!std.mem.eql(u8, word, protocol_name)) continue;
+            return types.protocol(word, if (self.take("(")) try self.readTypes(",", ")") else &.{});
+        }
+        for (TypeNamesForTest.declared_names) |declared_name| {
+            if (!std.mem.eql(u8, word, declared_name)) continue;
+            return if (self.take("(")) types.applied(word, try self.readTypes(",", ")")) else types.declaration(word);
+        }
+        return error.InvalidTypeName;
+    }
+
+    fn readTaggedTuple(self: *TypeNameReader) Error!TypeId {
+        var tag: std.ArrayListUnmanaged(u8) = .empty;
+        const allocator = self.types.arena.allocator();
+        while (!self.take("}")) {
+            if (self.take(",")) return self.types.taggedTuple(tag.items, try self.readTypes(",", "}"));
+            const text = self.rest();
+            if (text.len == 0) return error.InvalidTypeName;
+            if (text[0] == '%') {
+                if (text.len < 3) return error.InvalidTypeName;
+                try tag.append(allocator, std.fmt.parseInt(u8, text[1..3], 16) catch return error.InvalidTypeName);
+                self.position += 3;
+            } else {
+                try tag.append(allocator, text[0]);
+                self.position += 1;
+            }
+        }
+        return self.types.taggedTuple(tag.items, &.{});
+    }
+
+    fn readFunction(self: *TypeNameReader, raises: bool) Error!TypeId {
+        const allocator = self.types.arena.allocator();
+        var params: std.ArrayListUnmanaged(TypeId) = .empty;
+        var param_ownerships: std.ArrayListUnmanaged(Ownership) = .empty;
+        while (!self.take(")->")) {
+            if (params.items.len > 0) try self.expect(",");
+            try param_ownerships.append(allocator, self.readOwnership());
+            try params.append(allocator, try self.readType());
+        }
+        const return_ownership = self.readOwnership();
+        return self.types.store.addType(.{ .function = .{
+            .params = params.items,
+            .return_type = try self.readType(),
+            .param_ownerships = param_ownerships.items,
+            .return_ownership = return_ownership,
+            .raises = raises,
+        } });
+    }
+
+    fn readOwnership(self: *TypeNameReader) Ownership {
+        if (self.take("unique ")) return .unique;
+        return if (self.take("borrowed ")) .borrowed else .shared;
+    }
+};
 
 test "typeIdMangledName preserves OutOfMemory" {
     var interner = ast.StringInterner.init(std.testing.allocator);
@@ -19172,6 +19887,178 @@ test "a function that may give nil has to say so" {
         const undeclared = try std.fmt.allocPrint(arena.allocator(), source, .{ "[i64]", arms[0], arms[1] });
         try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
     }
+}
+
+test "a way that raises says nothing about the value of a branch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raises = "raise \"none\"";
+    // Wherever the way stands that raises, and wherever the value goes.
+    inline for (.{
+        "case seed { 0 -> " ++ raises ++ "\n1 -> nil\n_ -> [seed] }",
+        "case seed { 0 -> nil\n1 -> " ++ raises ++ "\n_ -> [seed] }",
+        "case seed { 0 -> nil\n1 -> [seed]\n_ -> " ++ raises ++ " }",
+        "case seed { 0 -> [seed]\n1 -> " ++ raises ++ "\n_ -> nil }",
+        "case seed { 0 -> " ++ raises ++ "\n_ -> case seed { 1 -> nil\n_ -> [seed] } }",
+        "if seed == 0 { " ++ raises ++ " } else { if seed == 1 { nil } else { [seed] } }",
+        "try { " ++ raises ++ " } rescue { _ -> case seed { 0 -> nil\n_ -> [seed] } }",
+    }) |branch| {
+        inline for (.{ branch, "made = " ++ branch ++ "\n    made" }) |body| {
+            const declared = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] | nil {\n    " ++ body ++ "\n  }\n}\n";
+            try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
+            const undeclared = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] {\n    " ++ body ++ "\n  }\n}\n";
+            try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
+        }
+    }
+
+    // One that has no other way gives no value at all, which fits everything.
+    const never = "pub struct Test {\n  pub fn numbers(seed :: i64) -> [i64] {\n    case seed { 0 -> " ++ raises ++ "\n_ -> " ++ raises ++ " }\n  }\n}\n";
+    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), never));
+
+    // A literal on the other way still takes the type of the result.
+    inline for (.{ "0 -> " ++ raises ++ "\n_ -> 5", "0 -> 5\n_ -> " ++ raises }) |ways| {
+        const small = "pub struct Test {\n  pub fn small(seed :: i64) -> u8 {\n    case seed { " ++ ways ++ " }\n  }\n}\n";
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), small));
+    }
+}
+
+test "nil does not fit a type variable" {
+    // Whatever the variable stands for later: for a list, nil arrived as an
+    // empty one.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    inline for (.{
+        .{ "nil", "expected `item`, got `Nil`" },
+        .{ "case wanted { true -> value\nfalse -> nil }", "expected `item`, got `item | nil`" },
+        .{ "case wanted { true -> nil\nfalse -> value }", "expected `item`, got `item | nil`" },
+        .{ "case wanted { true -> raise \"none\"\nfalse -> case wanted { true -> nil\n_ -> value } }", "expected `item`, got `item | nil`" },
+        .{ "found = case wanted { true -> value\nfalse -> nil }\n    found", "expected `item`, got `item | nil`" },
+        .{ "if wanted { value } else { nil }", "expected `item`, got `item | nil`" },
+    }) |case| {
+        const checker = try typeCheckSourceForTest(
+            arena.allocator(),
+            "pub struct Test {\n  pub fn chosen(wanted :: Bool, value :: item) -> item {\n    " ++ case[0] ++ "\n  }\n}\n",
+        );
+        try expectTypeErrorForTest(checker, "this function returns the wrong type");
+        for (checker.errors.items) |diagnostic| {
+            if (!isErrorSeverityForTest(diagnostic)) continue;
+            try std.testing.expectEqualStrings(case[1], diagnostic.label.?);
+        }
+    }
+
+    // The same holds for a type with a variable in it, unless it says that there
+    // may be nil.
+    const listed = "pub struct Test {{\n  pub fn chosen(wanted :: Bool, value :: item) -> {s} {{\n    case wanted {{ true -> [value]\nfalse -> nil }}\n  }}\n}}\n";
+    const undeclared = try std.fmt.allocPrint(arena.allocator(), listed, .{"[item]"});
+    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), undeclared), "this function returns the wrong type");
+    const declared = try std.fmt.allocPrint(arena.allocator(), listed, .{"[item] | nil"});
+    try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), declared));
+}
+
+test "only a function or nil fits where a function may be missing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub protocol Callable(args, result) {{
+        \\  fn call(self, arguments :: args) -> result
+        \\}}
+        \\
+        \\pub struct Job {{
+        \\  work :: (fn(i64) -> i64) | nil
+        \\}}
+        \\
+        \\pub struct Test {{
+        \\  pub fn told(work :: (fn(i64) -> i64) | nil) -> Bool {{
+        \\    work == nil
+        \\  }}
+        \\
+        \\  pub fn made(change :: fn(i64) -> i64) -> (fn(i64) -> i64) | nil {{
+        \\    {s}
+        \\  }}
+        \\
+        \\  pub fn run(change :: fn(i64) -> i64) -> Bool {{
+        \\    job = %Job{{work: {s}}}
+        \\    told({s})
+        \\  }}
+        \\}}
+    ;
+    inline for (.{ "change", "nil" }) |fitting| {
+        const text = try std.fmt.allocPrint(arena.allocator(), source, .{ fitting, fitting, fitting });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), text));
+    }
+    inline for (.{
+        .{ "5", "nil", "nil", "this function returns the wrong type" },
+        .{ "nil", "5", "nil", "field `work` expects `fn(i64) -> i64 | Nil`, got `i64`" },
+        .{ "nil", "nil", "5", "i64" },
+    }) |case| {
+        const text = try std.fmt.allocPrint(arena.allocator(), source, .{ case[0], case[1], case[2] });
+        try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), text), case[3]);
+    }
+}
+
+test "a name in a head has the type that the instance of a generic struct has for the field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub struct Crate(item) {{
+        \\  value :: item
+        \\  size :: i64
+        \\}}
+        \\
+        \\pub struct Test {{
+        \\  pub fn total(%Crate{{value: value, size: size}} :: Crate([i64])) -> {s} {{
+        \\    {s}
+        \\  }}
+        \\}}
+    ;
+    inline for (.{ .{ "value", "[i64]" }, .{ "size", "i64" } }) |part| {
+        const right = try std.fmt.allocPrint(arena.allocator(), source, .{ part[1], part[0] });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), right));
+        const wrong = try std.fmt.allocPrint(arena.allocator(), source, .{ "String", part[0] });
+        try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), wrong), "this function returns the wrong type");
+    }
+}
+
+test "a literal of a generic struct is the instance that its fields tell" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\pub struct Crate(item) {{
+        \\  value :: item
+        \\  size :: i64
+        \\}}
+        \\
+        \\pub struct Test {{
+        \\  pub fn made(number :: i64, word :: String) -> {s} {{
+        \\    {s}
+        \\  }}
+        \\}}
+    ;
+    inline for (.{
+        .{ "%Crate{value: [number, 1], size: 1}", "Crate([i64])" },
+        .{ "%Crate{value: {word, [1]}, size: number}", "Crate({String, [i64]})" },
+        .{ "crate = %Crate{value: [word], size: number}\n    crate", "Crate([String])" },
+        .{ "crate = %Crate{value: [word], size: number}\n    crate.value", "[String]" },
+        .{ "outer = %Crate{value: %Crate{value: word, size: 1}, size: 2}\n    outer.value", "Crate(String)" },
+    }) |literal| {
+        const right = try std.fmt.allocPrint(arena.allocator(), source, .{ literal[1], literal[0] });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), right));
+        const wrong = try std.fmt.allocPrint(arena.allocator(), source, .{ "Atom", literal[0] });
+        const checker = try typeCheckSourceForTest(arena.allocator(), wrong);
+        try expectTypeErrorForTest(checker, "this function returns the wrong type");
+        for (checker.errors.items) |diagnostic| {
+            if (!isErrorSeverityForTest(diagnostic)) continue;
+            try std.testing.expectEqualStrings("expected `Atom`, got `" ++ literal[1] ++ "`", diagnostic.label.?);
+        }
+    }
+
+    // A plain number takes the type that the place asks for, if it fits.
+    inline for (.{ "%Crate{value: 7, size: 1}", "%Crate{value: 7, size: number}" }) |literal| {
+        const small = try std.fmt.allocPrint(arena.allocator(), source, .{ "Crate(u8)", literal });
+        try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), small));
+    }
+    const large = try std.fmt.allocPrint(arena.allocator(), source, .{ "Crate(u8)", "%Crate{value: 700, size: 1}" });
+    try expectTypeErrorForTest(try typeCheckSourceForTest(arena.allocator(), large), "this function returns the wrong type");
 }
 
 test "the value of a branch with nil in it can be used behind a check for nil" {

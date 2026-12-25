@@ -92,7 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them. Delete them by hand once no such zap is left.
 - A function that gives nil on one way has to say so in its result. With
   `-> [i64]`, the body `case seed { 0 -> nil  _ -> [seed] }` is an error now.
-  Write `-> [i64] | nil`; the function returned an empty list for nil. (#608)
+  Write `-> [i64] | nil`; the function returned an empty list for nil. The same
+  holds for an `if` without `else` and a `cond` without `true ->`, which give nil
+  when nothing fits. (#608)
+- A program built with ReleaseSafe looks at the reference count before a list or
+  map changes in place because the compiler said that nothing else refers to it.
+  If something does, the program stops and reports a compiler bug, instead of
+  going on with a changed value. ReleaseFast and ReleaseSmall do not look. (#543)
 - Some programs that compiled by mistake are errors now. In most of them a value
   had no type, or the wrong one, and nobody was told:
   - What a macro gets is checked like other code, such as the body of a `test`.
@@ -135,6 +141,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Option(user-struct)` values miscompiled (or crashed the compiler) in
   gate-on builds; option specialization payloads are now importable across
   struct boundaries.
+- A function inside a function that uses a list from around it takes its own
+  arguments like any other function. A list that was passed to it could be
+  released twice. A `unique` parameter, a call of the function to itself, and a
+  list as an argument beside a `unique` one from around it did not compile. When
+  such a function changes a list from around it and nothing uses that list
+  afterwards, the list may now change in place; it was copied. (#619, #127)
+- A function inside a function that uses a value from around it cannot be used yet
+  in a function that is written before it, in one inside of it or as a step before
+  `~>`. The compiler says so and names the place. That was an internal error,
+  except in two cases that are refused now as well: in a function that nothing
+  calls, and as a step before `~>` with a default for the argument that the pipe
+  passes. That step took the piped value and the value from around it for each
+  other, which is right only where it makes no difference, as in
+  `number + limit`. (#619, #127)
+- In the release modes a list or map stays as it is when a copy of it changes.
+  When a function had returned, stored or captured a list, a later `List.set` on
+  the original could change that one too, and the same with maps. (#543)
+- In the release modes a call does all that the called function does when that
+  function calls the runtime to change a list or map. In
+  `:zig.List.set(values, index, value + 1)` the `+ 1` could be lost. (#571)
+- Types that differ only in the elements of a list or a map, in how their parts
+  are joined, in `usize` and `u64`, or in the tag of a tuple could count as one
+  type. A struct that called a generic function for two of them did not compile
+  (`List.push` for `[[i64]]` and for `[[String]]`), or both calls ran the
+  function of one. Leak reports now name an instance of a parametric type as it
+  is written, `Option(String)`.
 - Lists, maps and strings stay as they are while a program can still use them,
   and are released when it no longer can. Some were changed or freed too early,
   and others stayed for good:
@@ -144,16 +176,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     #484);
   - the value of a `try` when nothing is raised (#630);
   - what a closure captured, when the closure leaves the arm in which it was
-    made, and a closure that another closure returns (#565, #618).
+    made, and a closure that another closure returns (#565, #618);
+  - what a function that calls itself in its last step makes for its next round
+    (#111, #621);
+  - a protocol value or a closure that comes out of a branch or a struct, a
+    struct that is passed as a protocol value, and a list that a method gets
+    through a protocol value (#660, #655, #657);
+  - a list or a map that `List.new_filled` puts into every place (#624);
+  - a list or a map that the arm of a `case` gives a second name (#676).
+- A protocol value stays what it was for everybody who has it. A method that
+  uses its receiver up, as `Enumerable.next` does, changed it for all of them.
+  (#659, #509)
 - Nil stays nil beside a value. An `if` or a `case` that gives a list on one way
   and nil on another gave an empty list for nil, and an empty list that was
   passed to a parameter `[i64] | nil` arrived as nil. (#608, #115)
+- A function can be missing: `(fn(i64) -> i64) | nil` can be a parameter, a
+  result, a field and the value of a branch. (#608)
 - A number or a string can be passed to a parameter `i64 | nil` or
   `String | nil`. (#115)
 - The clauses of a function can bind a list and a number in the same place.
   (#593)
+- A pattern can take a list, a map, a struct or a protocol value out of a map.
+  (#677)
+- A pattern in the head of a function can take a struct with type arguments
+  apart, such a struct can be updated, and its literal needs no type arguments
+  where the fields tell them. (#549, #565)
 - A union without payloads can be a field, the element of a tuple, and a value
-  that may be nil, and a protocol can have a method with a tuple in its
-  signature. (#481, #73)
+  that may be nil, and can be compared with `==` there. A protocol can have a
+  method with a tuple in its signature. (#481, #73)
 
 [Unreleased]: https://github.com/DockYard/zap/commits/main

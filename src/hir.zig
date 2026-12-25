@@ -60,7 +60,7 @@ pub const ProtocolInfo = struct {
 /// `<Instantiation>VTable_for_<Target>` instance whose adapters call
 /// the specialized method symbols recorded here.
 pub const BoxedImplSpec = struct {
-    /// Mangled per-instantiation protocol name (`Enumerable_i64`) —
+    /// Mangled per-instantiation protocol name (`Enumerable(i64)`) —
     /// the `.protocol_box` vtable-family key construction and dispatch
     /// sites carry.
     protocol_instantiation: []const u8,
@@ -91,8 +91,8 @@ pub const BoxedImplMethodSpec = struct {
     impl_module: []const u8,
     /// The specialized method's published local symbol inside
     /// `impl_module`'s file: the specialization-mangled group name packed
-    /// by `ir.qualifiedFunctionSymbol` (`List:next__i64` at arity 1 is
-    /// `List_colonnext____i64__1`), exactly as the IR names the group.
+    /// by `ir.qualifiedFunctionSymbol` (`List:next(i64)` at arity 1 is
+    /// `List_colonnext(i64)__1`), exactly as the IR names the group.
     local_symbol: []const u8,
     /// The specialized method's concrete return TypeId — the impl
     /// side of the adapter's return-bridging comparison.
@@ -140,7 +140,7 @@ pub const FunctionGroup = struct {
     /// byte-for-byte as today.
     reclamation_model: ?ReclamationModel = null,
     /// The source function name of a group the monomorphizer derived from
-    /// another group — a type specialization (`Mapper_pick_first__i64`) or a
+    /// another group — a type specialization (`Mapper:pick_first(i64)`) or a
     /// memory-model clone (`worker__mm_bulk_or_never`): the origin group's
     /// source name (`pick_first`, `worker`), which crash traces and the
     /// symbol sidecar print. `name` stays the derived name, which the group's
@@ -945,9 +945,30 @@ pub fn typeFromParts(
             }
             return try store.addTypeWithOwnedTypeIds(.{ .tuple = .{ .elements = element_types } }, element_types);
         },
+        .struct_init => |literal| {
+            const struct_type = store.getType(literal.type_id);
+            if (struct_type != .applied) return null;
+            const values = try store.allocator.alloc(types_mod.TypeStore.FieldValueType, literal.fields.len);
+            defer store.allocator.free(values);
+            for (literal.fields, values) |field, *value| value.* = .{ .name = field.name, .type_id = try context.typeOfPart(field.value) };
+            const instance = (try store.instanceToldBy(struct_type.applied.base, values)) orelse return null;
+            return if (try context.isResolvedType(instance)) instance else null;
+        },
         .list_init => |elements| for (elements) |element| {
             const element_type = try context.typeOfPart(element);
             if (try context.isResolvedType(element_type)) return try store.addType(.{ .list = .{ .element = element_type } });
+        },
+        .list_cons => |cons| {
+            const element_type = try context.typeOfPart(cons.head);
+            if (try context.isResolvedType(element_type)) return try store.addType(.{ .list = .{ .element = element_type } });
+            const tail_type = try context.typeOfPart(cons.tail);
+            if (try context.isResolvedType(tail_type)) return tail_type;
+        },
+        .map_init => |entries| for (entries) |entry| {
+            const key_type = try context.typeOfPart(entry.key);
+            const value_type = try context.typeOfPart(entry.value);
+            if (!try context.isResolvedType(key_type) or !try context.isResolvedType(value_type)) continue;
+            return try store.addType(.{ .map = .{ .key = key_type, .value = value_type } });
         },
         else => {},
     }
@@ -3993,6 +4014,11 @@ pub const HirBuilder = struct {
     current_function_emits_error_union: bool = false,
     family_to_group: std.AutoHashMap(scope_mod.FunctionFamilyId, u32),
     group_captures: std.AutoHashMap(u32, []const Capture),
+    /// The local functions that have not been built yet, with their uses so
+    /// far. Such a use cannot pass on what the function captures.
+    uses_before_captures: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(UseBeforeCaptures)) = .empty,
+    /// The groups of local functions that are being built, the innermost last.
+    groups_being_built: std.ArrayListUnmanaged(u32) = .empty,
     current_capture_map: std.AutoHashMap(scope_mod.BindingId, u32),
     /// AST reference nodes minted by the HIR builder itself (synthetic
     /// rescue re-raise, Callable receiver). ONLY these may resolve
@@ -4096,6 +4122,10 @@ pub const HirBuilder = struct {
     pub fn deinit(self: *HirBuilder) void {
         self.family_to_group.deinit();
         self.group_captures.deinit();
+        var uses_before_captures = self.uses_before_captures.valueIterator();
+        while (uses_before_captures.next()) |uses| uses.deinit(self.allocator);
+        self.uses_before_captures.deinit(self.allocator);
+        self.groups_being_built.deinit(self.allocator);
         self.current_capture_map.deinit();
         self.synthetic_references.deinit();
         self.current_capture_list.deinit(self.allocator);
@@ -5469,7 +5499,7 @@ pub const HirBuilder = struct {
     }
 
     fn buildFunctionValueExpr(self: *HirBuilder, group_id: u32, type_id: types_mod.TypeId, span: ast.SourceSpan) anyerror!*const Expr {
-        const group_captures = self.group_captures.get(group_id) orelse &.{};
+        const group_captures = try self.capturesForUse(group_id, span);
         var capture_values: std.ArrayList(CaptureValue) = .empty;
         for (group_captures) |capture| {
             try capture_values.append(self.allocator, .{
@@ -5488,6 +5518,68 @@ pub const HirBuilder = struct {
             } },
             .type_id = type_id,
             .span = span,
+        });
+    }
+
+    /// A use of a local function at a place that does not know what the
+    /// function captures.
+    const UseBeforeCaptures = struct {
+        span: ast.SourceSpan,
+        place: Place,
+
+        const Place = enum {
+            /// In a local function that is written before it.
+            before,
+            /// In a function inside of it, or as a value in its own body.
+            inside,
+            /// As a step before `~>`. The piped value is its first argument, so
+            /// nothing can come in front of it.
+            step,
+        };
+    };
+
+    /// What a use of the function `group_id` at `span` has to pass on. If that
+    /// is not known yet, the use is an error as soon as it is known and not
+    /// nothing. Without that, an argument would take the place of a captured
+    /// value, and a default the place of the argument.
+    fn capturesForUse(self: *HirBuilder, group_id: u32, span: ast.SourceSpan) ![]const Capture {
+        if (self.group_captures.get(group_id)) |captures| return captures;
+        const uses = self.uses_before_captures.getPtr(group_id) orelse return &.{};
+        const inside = std.mem.indexOfScalar(u32, self.groups_being_built.items, group_id) != null;
+        try uses.append(self.allocator, .{ .span = span, .place = if (inside) .inside else .before });
+        return &.{};
+    }
+
+    /// Records what the function `name` captures, now that it has been built.
+    fn recordCaptures(self: *HirBuilder, group_id: u32, name: ast.StringId, captures: []const Capture) !void {
+        try self.group_captures.put(group_id, captures);
+        var uses = (self.uses_before_captures.fetchRemove(group_id) orelse return).value;
+        defer uses.deinit(self.allocator);
+        if (captures.len == 0) return;
+        for (uses.items) |use| try self.reportUseBeforeCaptures(name, captures, use);
+    }
+
+    fn reportUseBeforeCaptures(self: *HirBuilder, name_id: ast.StringId, captures: []const Capture, use: UseBeforeCaptures) !void {
+        const name = self.interner.get(name_id);
+        var captured: std.ArrayListUnmanaged(u8) = .empty;
+        for (captures, 0..) |capture, index| {
+            const separator = if (index == 0) "" else if (index + 1 == captures.len) " and " else ", ";
+            try captured.print(self.allocator, "{s}`{s}`", .{ separator, self.interner.get(capture.name) });
+        }
+        const parameters = if (captures.len == 1) "a parameter" else "parameters";
+        try self.errors.append(self.allocator, .{
+            .message = switch (use.place) {
+                .before => try std.fmt.allocPrint(self.allocator, "`{s}` is used before it is written", .{name}),
+                .inside => try std.fmt.allocPrint(self.allocator, "`{s}` cannot be used here, inside of itself", .{name}),
+                .step => try std.fmt.allocPrint(self.allocator, "`{s}` cannot be a step before `~>`", .{name}),
+            },
+            .span = use.span,
+            .label = try std.fmt.allocPrint(self.allocator, "`{s}` uses {s}, which cannot be passed on from here yet", .{ name, captured.items }),
+            .help = switch (use.place) {
+                .before => try std.fmt.allocPrint(self.allocator, "write `{s}` above the function that uses it, or give it {s} as {s}", .{ name, captured.items, parameters }),
+                .inside => try std.fmt.allocPrint(self.allocator, "call `{s}` directly in its own body, or give it {s} as {s}", .{ name, captured.items, parameters }),
+                .step => try std.fmt.allocPrint(self.allocator, "call `{s}` outside of the pipe, or give it {s} as {s}", .{ name, captured.items, parameters }),
+            },
         });
     }
 
@@ -6007,6 +6099,9 @@ pub const HirBuilder = struct {
             try self.family_to_group.put(family_id, group_id);
         }
 
+        try self.groups_being_built.append(self.allocator, group_id);
+        defer _ = self.groups_being_built.pop();
+
         const saved_function_name = self.current_function_name;
         const saved_function_name_id = self.current_function_name_id;
         self.current_function_name = self.interner.get(first.name);
@@ -6085,7 +6180,7 @@ pub const HirBuilder = struct {
         }
 
         const captures = try self.current_capture_list.toOwnedSlice(self.allocator);
-        try self.group_captures.put(group_id, captures);
+        try self.recordCaptures(group_id, first.name, captures);
 
         // Validate function naming conventions:
         // - Functions ending with ? must return Bool
@@ -7166,6 +7261,7 @@ pub const HirBuilder = struct {
         for (local_families.order.items, local_group_ids) |key, *group_id| {
             group_id.* = self.next_group_id;
             self.next_group_id += 1;
+            try self.uses_before_captures.put(self.allocator, group_id.*, .empty);
             if (self.graph.resolveFamily(group_scope, key.name, key.arity)) |family_id| {
                 try self.family_to_group.put(family_id, group_id.*);
             }
@@ -8189,7 +8285,10 @@ pub const HirBuilder = struct {
 
                 if (target == .direct) {
                     const group_id = target.direct.function_group_id;
-                    const group_captures = self.group_captures.get(group_id) orelse &.{};
+                    // `ir.passCapturesAsParameters` completes the calls of a
+                    // function to itself.
+                    const calls_itself = self.groups_being_built.getLastOrNull() == group_id;
+                    const group_captures = if (calls_itself) &.{} else try self.capturesForUse(group_id, call.meta.span);
                     if (group_captures.len > 0) {
                         var full_args: std.ArrayList(CallArg) = .empty;
                         for (group_captures) |capture| {
@@ -8199,9 +8298,12 @@ pub const HirBuilder = struct {
                                     capture.type_id,
                                     call.meta.span,
                                 )) orelse return error.OutOfMemory,
+                                // The parameter decides how an argument is passed, and what
+                                // a function captured is an ordinary parameter of it
+                                // (`ir.passCapturesAsParameters`). So the function around it
+                                // stays the owner of a unique value too, and may call again.
                                 .mode = switch (capture.ownership) {
-                                    .shared => .share,
-                                    .unique => .move,
+                                    .shared, .unique => .share,
                                     .borrowed => .borrow,
                                 },
                             });
@@ -8434,8 +8536,12 @@ pub const HirBuilder = struct {
                         chosen = try self.type_store.commonType(chosen, t) orelse
                             break :blk types_mod.TypeStore.UNKNOWN;
                     }
-                    // Nil says nothing about an arm whose type is not known.
-                    break :blk if (has_unknown and chosen == types_mod.TypeStore.NIL) types_mod.TypeStore.UNKNOWN else chosen;
+                    // Nil says nothing about an arm whose type is not known, and
+                    // neither does an arm that raises.
+                    break :blk if (has_unknown and (chosen == types_mod.TypeStore.NIL or chosen == types_mod.TypeStore.NEVER))
+                        types_mod.TypeStore.UNKNOWN
+                    else
+                        chosen;
                 };
                 // When a unified type is known, propagate it back into
                 // any arm whose result is structurally compatible but
@@ -8764,6 +8870,8 @@ pub const HirBuilder = struct {
                     // formal type params) are unaffected.
                     if (self.inferAppliedFromExpectedType(declaration_type_id)) |inferred| {
                         literal_type_id = inferred;
+                    } else if (self.type_store.literal_instances.get(expr)) |told_by_fields| {
+                        literal_type_id = told_by_fields;
                     }
                 }
                 // Build field expressions. For each field, push the
@@ -8789,12 +8897,15 @@ pub const HirBuilder = struct {
                     });
                 }
                 try self.appendStructDefaults(&hir_fields, declaration_type_id);
+                if (literal_type_id == declaration_type_id) literal_type_id = try self.openInstance(declaration_type_id, hir_fields.items) orelse literal_type_id;
+                // The struct of a closure is only what its box holds: the value
+                // is a `Callable`, as the type checker says too.
                 return try self.create(Expr, .{
                     .kind = .{ .struct_init = .{
                         .type_id = literal_type_id,
                         .fields = try hir_fields.toOwnedSlice(self.allocator),
                     } },
-                    .type_id = literal_type_id,
+                    .type_id = try self.redirectClosureStructToCallable(literal_type_id),
                     .span = se.meta.span,
                 });
             },
@@ -9855,8 +9966,10 @@ pub const HirBuilder = struct {
         else
             null;
         if (piped_group_id) |group_id| {
+            try self.checkCapturesOfStep(group_id, callee_name, step.call.meta.span);
             step_call.target = .{ .direct = .{ .function_group_id = group_id } };
-            step_call.args = try self.pipeStepArgumentsAtPipedArity(step_call.args, resolved_family.?.family_id);
+            const own_args = step_call.args[step_call.args.len - step.call.args.len ..];
+            step_call.args = try self.pipeStepArgumentsAtPipedArity(own_args, resolved_family.?.family_id);
         } else if (step_call.target == .direct) {
             step_call.target = .{ .named = .{
                 .struct_name = null,
@@ -9866,6 +9979,24 @@ pub const HirBuilder = struct {
         var step_expr = built_expr.*;
         step_expr.kind = .{ .call = step_call };
         return try self.create(Expr, step_expr);
+    }
+
+    /// Reports a step whose function captures something, or remembers the step
+    /// until that is known.
+    fn checkCapturesOfStep(self: *HirBuilder, group_id: u32, name: ast.StringId, span: ast.SourceSpan) !void {
+        // The step was built as a call at its own arity first. What that found
+        // is not about the function that the step calls.
+        var uses_of_functions = self.uses_before_captures.valueIterator();
+        while (uses_of_functions.next()) |uses| {
+            const last = uses.getLastOrNull() orelse continue;
+            if (last.place != .step and std.meta.eql(last.span, span)) _ = uses.pop();
+        }
+        const step: UseBeforeCaptures = .{ .span = span, .place = .step };
+        if (self.group_captures.get(group_id)) |captures| {
+            if (captures.len != 0) try self.reportUseBeforeCaptures(name, captures, step);
+        } else if (self.uses_before_captures.getPtr(group_id)) |uses| {
+            try uses.append(self.allocator, step);
+        }
     }
 
     /// A step's own arguments were built at the call's arity, so their modes
@@ -10339,8 +10470,11 @@ pub const HirBuilder = struct {
                 // General union type — resolve each member
                 var member_types: std.ArrayList(TypeId) = .empty;
                 errdefer member_types.deinit(self.allocator);
+                // A function beside something else is a box, as it is in a
+                // collection. Mirrors the TypeChecker resolver.
+                const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
                 for (ut.members) |member| {
-                    try member_types.append(self.allocator, try self.resolveTypeExprBudgeted(member, budget));
+                    try member_types.append(self.allocator, try store_ptr.boxedFunctionType(try self.resolveTypeExprBudgeted(member, budget)));
                 }
                 const members = try member_types.toOwnedSlice(self.allocator);
                 for (self.type_store.types.items, 0..) |typ, i| {
@@ -10651,6 +10785,19 @@ pub const HirBuilder = struct {
         }
         const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
         return try subs.applyToType(store_ptr, declared_field_type);
+    }
+
+    /// The instance of the generic struct `declaration_type_id` that a literal with
+    /// `fields` is, if what a called function returns belongs to its type arguments.
+    /// The type checker knows the others (`TypeStore.literal_instances`). This one is
+    /// open until the function is made for its arguments (`typeFromParts`).
+    fn openInstance(self: *HirBuilder, declaration_type_id: types_mod.TypeId, fields: []const StructFieldInit) !?types_mod.TypeId {
+        if (declaration_type_id == types_mod.TypeStore.UNKNOWN) return null;
+        const values = try self.allocator.alloc(types_mod.TypeStore.FieldValueType, fields.len);
+        defer self.allocator.free(values);
+        for (fields, values) |field, *value| value.* = .{ .name = field.name, .type_id = field.value.type_id };
+        const instance = (try self.type_store.instanceToldBy(declaration_type_id, values)) orelse return null;
+        return if (try self.type_store.containsTypeVars(instance)) instance else null;
     }
 
     /// Context-driven inference for `%Box{...}` (no explicit `(...)`).
@@ -11284,9 +11431,9 @@ pub const HirBuilder = struct {
             // get (search for `expected_field_type` in the struct-
             // literal lowering); it lets a default expression like
             // `Option.None` lower as the right parametric variant
-            // construction (`union_init(Option_Error, .None, ...)`)
+            // construction (`union_init(Option(Error), .None, ...)`)
             // instead of a bare `enum_literal` whose type Sema later
-            // rejects against the field's `Option_Error` slot. The
+            // rejects against the field's `Option(Error)` slot. The
             // pub error `cause :: Option(Error) = Option.None` desugar
             // depends on this propagation to type-check.
             const apply_expected = declared_field.type_id != types_mod.TypeStore.UNKNOWN;
@@ -11866,10 +12013,7 @@ pub const HirBuilder = struct {
         if (expected_kind != .union_type) return false;
         // Only unions whose EVERY member is a tagged tuple participate —
         // mixed unions keep their existing (optional / erased) lowering.
-        for (expected_kind.union_type.members) |member_id| {
-            const member = self.type_store.getType(member_id);
-            if (member != .tuple or member.tuple.tag == null) return false;
-        }
+        if (!self.type_store.areTaggedTuples(expected_kind.union_type.members)) return false;
         const mut: *Expr = @constCast(expr);
         switch (expr.kind) {
             .tuple_init => |elements| {
@@ -12437,7 +12581,7 @@ pub const HirBuilder = struct {
             .struct_pattern => |sp| {
                 for (sp.fields) |field| {
                     if (field.pattern.* == .wildcard or field.pattern.* == .literal) continue;
-                    const field_type = self.resolveStructFieldType(parent_type, field.name);
+                    const field_type = try self.resolveStructFieldType(parent_type, field.name);
                     const field_local = try self.emitDestructureStep(.{ .field = .{
                         .object = try self.create(Expr, .{ .kind = .{ .local_get = parent_local }, .type_id = parent_type, .span = span }),
                         .field = field.name,
@@ -12512,13 +12656,9 @@ pub const HirBuilder = struct {
         return dest_local;
     }
 
-    fn resolveStructFieldType(self: *const HirBuilder, struct_type: TypeId, field_name: ast.StringId) TypeId {
-        const typ = self.type_store.getType(struct_type);
-        if (typ != .struct_type) return types_mod.TypeStore.UNKNOWN;
-        for (typ.struct_type.fields) |f| {
-            if (f.name == field_name) return f.type_id;
-        }
-        return types_mod.TypeStore.UNKNOWN;
+    fn resolveStructFieldType(self: *const HirBuilder, struct_type: TypeId, field_name: ast.StringId) !TypeId {
+        const store: *types_mod.TypeStore = @constCast(self.type_store);
+        return (try store.structFieldType(struct_type, field_name)) orelse types_mod.TypeStore.UNKNOWN;
     }
 };
 
@@ -18153,6 +18293,129 @@ test "a local function's later clause calls a sibling declared between its claus
     const target = tail.expr.kind.call.target;
     try std.testing.expect(target == .direct);
     try std.testing.expectEqual(step.?.id, target.direct.function_group_id);
+}
+
+test "a call passes what a local function captured like any other argument" {
+    const source =
+        \\pub struct Demo {
+        \\  pub fn run(kept :: i64, owned :: unique i64, lent :: borrowed i64) -> i64 {
+        \\    fn sum(number :: i64) -> i64 {
+        \\      kept + owned + lent + number
+        \\    }
+        \\
+        \\    sum(4)
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const built = try hirBuildForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), built.builder.errors.items.len);
+    const body = built.program.structs[0].functions[0].clauses[0].body;
+    const call = body.stmts[body.stmts.len - 1].expr.kind.call;
+    try std.testing.expect(call.target == .direct);
+    var modes: [4]ValueMode = undefined;
+    for (call.args, &modes) |arg, *mode| mode.* = arg.mode;
+    try std.testing.expectEqualSlices(ValueMode, &.{ .share, .share, .borrow, .share }, &modes);
+}
+
+test "a local function that captures is not used where its captures are unknown" {
+    const Case = struct {
+        /// The body of `run(base :: i64, seed :: i64) -> i64`.
+        body: []const u8,
+        /// The use that is wrong, and what is said about it.
+        use: []const u8 = "",
+        message: []const u8 = "",
+        help: []const u8 = "",
+    };
+    const early = "`second` is used before it is written";
+    const move_or_pass = "write `second` above the function that uses it, or give it `base` as a parameter";
+    for ([_]Case{
+        // The default of `more` could take the place of what is missing.
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64 = 1, more :: i64 = 5) -> i64 { base * 100 + number * 10 + more }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64) -> i64 { base * 100 + number }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64) -> i64 { base * 100 + number + seed }\n first(seed)",
+            .use = "second(number)",
+            .message = early,
+            .help = "write `second` above the function that uses it, or give it `base` and `seed` as parameters",
+        },
+        // In a closure inside of the function that stands before it.
+        .{
+            .body = "fn first(number :: i64) -> i64 {\n apply = fn(value :: i64) -> i64 { second(value) }\n apply(number)\n }\n fn second(number :: i64) -> i64 { base + number }\n first(seed)",
+            .use = "second(value)",
+            .message = early,
+            .help = move_or_pass,
+        },
+        // Inside of itself: in a closure, and as a value.
+        .{
+            .body = "fn count(number :: i64) -> i64 {\n again = fn(value :: i64) -> i64 { count(value - 1) }\n case number {\n 0 -> base\n _ -> again(number)\n }\n }\n count(seed)",
+            .use = "count(value - 1)",
+            .message = "`count` cannot be used here, inside of itself",
+            .help = "call `count` directly in its own body, or give it `base` as a parameter",
+        },
+        .{
+            .body = "fn count(number :: i64) -> i64 {\n again = count\n case number {\n 0 -> base\n _ -> again(number - 1)\n }\n }\n count(seed)",
+            .use = "count",
+            .message = "`count` cannot be used here, inside of itself",
+            .help = "call `count` directly in its own body, or give it `base` as a parameter",
+        },
+        // In a local function inside of itself, which captures as well.
+        .{
+            .body = "fn outer(number :: i64 = 1, more :: i64 = 5) -> i64 {\n fn inner(one :: i64) -> i64 { outer(one) + seed }\n case number {\n 0 -> base\n _ -> inner(number - 1) + more\n }\n }\n outer(seed)",
+            .use = "outer(one)",
+            .message = "`outer` cannot be used here, inside of itself",
+            .help = "call `outer` directly in its own body, or give it `base` and `seed` as parameters",
+        },
+        // As a step, which has no place for them: written before its use, and after it.
+        .{
+            .body = "fn over(value :: i64 = 1, more :: i64 = 2) -> i64 { value + more - base }\n seed\n |> over()\n ~> {\n _ -> 8\n }",
+            .use = "over()",
+            .message = "`over` cannot be a step before `~>`",
+            .help = "call `over` outside of the pipe, or give it `base` as a parameter",
+        },
+        .{
+            .body = "fn first(number :: i64) -> i64 {\n number\n |> over()\n ~> {\n _ -> 8\n }\n }\n fn over(value :: i64) -> i64 { value - base }\n first(seed)",
+            .use = "over()",
+            .message = "`over` cannot be a step before `~>`",
+            .help = "call `over` outside of the pipe, or give it `base` as a parameter",
+        },
+        // These are right: written before, without captures, by itself, by the function around it.
+        .{ .body = "fn second(number :: i64 = 1, more :: i64 = 5) -> i64 { base * 100 + number * 10 + more }\n fn first(number :: i64) -> i64 { second(number) }\n first(seed)" },
+        .{ .body = "fn first(number :: i64) -> i64 { second(number) }\n fn second(number :: i64, more :: i64 = 5) -> i64 { number * 10 + more }\n first(seed) + base" },
+        .{ .body = "fn count(number :: i64) -> i64 {\n case number {\n 0 -> base\n _ -> count(number - 1)\n }\n }\n count(seed)" },
+        .{ .body = "early = second(seed)\n fn second(number :: i64) -> i64 { base + number }\n early + second(1)" },
+        .{ .body = "fn over(value :: i64, more :: i64 = 2) -> i64 { value + more }\n base\n |> over()\n ~> {\n _ -> seed\n }" },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const source = try std.fmt.allocPrint(
+            arena.allocator(),
+            "pub struct Demo {{\n pub fn run(base :: i64, seed :: i64) -> i64 {{\n {s}\n }}\n}}\n",
+            .{case.body},
+        );
+        const errors = try hirBuildErrorsForTest(arena.allocator(), source);
+        if (case.use.len == 0) {
+            for (errors) |found| std.debug.print("{s}\n", .{found.message});
+            try std.testing.expectEqual(@as(usize, 0), errors.len);
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 1), errors.len);
+        try std.testing.expectEqualStrings(case.message, errors[0].message);
+        try std.testing.expectEqualStrings(case.help, errors[0].help.?);
+        try std.testing.expectEqualStrings(case.use, source[errors[0].span.start..errors[0].span.end]);
+    }
 }
 
 test "where bound: clauses with different bounds cannot also be chosen by a guard" {

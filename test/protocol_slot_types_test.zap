@@ -43,6 +43,23 @@ pub struct ProtocolSlotTypesTest {
     }
   }
 
+  # The type of the field stands before `i64 | nil` in the table of types, which
+  # functions with a clause for nil look up.
+  describe("a field for a boxed value or nil") {
+    test("is empty by default, filled and emptied again") {
+      assert(ProtocolSlotTypesTest.shelved(%SlotShelf{count: 3}) == 3)
+      shelf = ProtocolSlotTypesTest.shelve(%SlotCable{pins: 2}, 4)
+      assert(ProtocolSlotTypesTest.shelved(shelf) == 11)
+      assert(ProtocolSlotTypesTest.shelved(ProtocolSlotTypesTest.emptied(shelf)) == 4)
+      assert(ProtocolSlotTypesTest.shelved(shelf) == 11)
+    }
+
+    test("leaves a function with a clause for nil alone") {
+      assert(ProtocolSlotTypesTest.or_zero(nil) == 0)
+      assert(ProtocolSlotTypesTest.or_zero(6) == 6)
+    }
+  }
+
   describe("a value that functions pass in a form of its own, through a boxed value") {
     test("a union without payloads") {
       assert(ProtocolSlotTypesTest.flip(%SlotLamp{turns: 1}, SlotState.On) == SlotState.Off)
@@ -233,6 +250,29 @@ pub struct ProtocolSlotTypesTest {
     SlotChannel.relay(channel, bits)
   }
 
+  fn shelve(channel :: SlotChannel(u13), count :: i64) -> SlotShelf {
+    %SlotShelf{channel: channel, count: count}
+  }
+
+  fn emptied(shelf :: SlotShelf) -> SlotShelf {
+    %SlotShelf{shelf | channel: nil}
+  }
+
+  fn shelved(shelf :: SlotShelf) -> i64 {
+    case shelf.channel {
+      nil -> shelf.count
+      channel -> if ProtocolSlotTypesTest.relay_bits(channel, (7 :: u13)) == (7 :: u13) { shelf.count + 7 } else { -1 }
+    }
+  }
+
+  fn or_zero(nil) -> i64 {
+    0
+  }
+
+  fn or_zero(number :: i64) -> i64 {
+    number
+  }
+
   fn relay_span(channel :: SlotChannel(SlotSpan), ends :: SlotSpan) -> SlotSpan {
     SlotChannel.relay(channel, ends)
   }
@@ -287,6 +327,11 @@ pub protocol SlotChannel(member) {
 }
 
 type SlotSpan = {i64, i64}
+
+pub struct SlotShelf {
+  channel :: SlotChannel(u13) | nil = nil
+  count :: i64
+}
 
 pub protocol SlotDesk {
   fn find(desk, key :: i64 | nil) -> SlotDoor | nil

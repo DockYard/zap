@@ -222,7 +222,7 @@ pub const LocalLiveness = struct {
     }
 
     /// What is read after an instruction has read its operands.
-    fn liveOnceRead(self: *const LocalLiveness, id: InstructionId) *const LocalSet {
+    pub fn liveOnceRead(self: *const LocalLiveness, id: InstructionId) *const LocalSet {
         return self.live_into_arms.getPtr(id) orelse &self.live_after[id];
     }
 
