@@ -19934,6 +19934,47 @@ test "a way that raises says nothing about the value of a branch" {
     }
 }
 
+test "a value behind a way that raises goes wherever the backend can bring it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raises = "raise \"none\"";
+    const at = "pub struct Test {\n  pub fn at(seed :: i64) -> ";
+    inline for (.{
+        .{ "%{Atom => i64}", "case seed { 0 -> " ++ raises ++ "\n1 -> %{}\n_ -> %{a: seed} }" },
+        .{ "%{Atom => i64}", "if seed == 0 { " ++ raises ++ " } else { %{} }" },
+        .{ "%{Atom => i64}", "case seed { 0 -> case seed { 1 -> " ++ raises ++ "\n_ -> " ++ raises ++ " }\n_ -> %{} }" },
+        .{ "{[i64], %{Atom => i64}}", "case seed { 0 -> " ++ raises ++ "\n_ -> {[], %{}} }" },
+        .{ "u8", "try { " ++ raises ++ " } rescue { _ -> 9 }" },
+        .{ "u8", "case seed { 0 -> " ++ raises ++ "\n_ -> try { " ++ raises ++ " } rescue { _ -> 9 } }" },
+        .{ "f64", "case seed { 0 -> " ++ raises ++ "\n_ -> 2 }" },
+    }) |case| {
+        // As the result, also through a name, as an argument and in a field.
+        inline for (.{
+            at ++ case[0] ++ " {\n    " ++ case[1] ++ "\n  }\n}\n",
+            at ++ case[0] ++ " {\n    found = " ++ case[1] ++ "\n    found\n  }\n}\n",
+            at ++ "i64 {\n    found = " ++ case[1] ++ "\n    taken(found)\n  }\n  fn taken(_value :: " ++ case[0] ++ ") -> i64 { 1 }\n}\n",
+            at ++ "i64 {\n    taken(" ++ case[1] ++ ")\n  }\n  fn taken(_value :: " ++ case[0] ++ ") -> i64 { 1 }\n}\n",
+            at ++ "Row {\n    %Row{cell: " ++ case[1] ++ "}\n  }\n}\npub struct Row {\n  cell :: " ++ case[0] ++ "\n}\n",
+        }) |source| {
+            errdefer std.debug.print("{s}", .{source});
+            try expectNoTypeErrorsForTest(try typeCheckSourceForTest(arena.allocator(), source));
+        }
+    }
+
+    // What no way of the backend leads to is an error as everywhere else.
+    inline for (.{
+        .{ "String", "case seed { 0 -> " ++ raises ++ "\n_ -> 5 }", "expected `String`, got `i64`" },
+        .{ "i64", "try { " ++ raises ++ " } rescue { _ -> \"nine\" }", "expected `i64`, got `String`" },
+        .{ "[i64]", "case seed { 0 -> " ++ raises ++ "\n_ -> %{} }", null },
+    }) |case| {
+        const checker = try typeCheckSourceForTest(arena.allocator(), at ++ case[0] ++ " {\n    " ++ case[1] ++ "\n  }\n}\n");
+        try expectTypeErrorForTest(checker, "this function returns the wrong type");
+        if (@as(?[]const u8, case[2])) |label| for (checker.errors.items) |diagnostic| {
+            if (isErrorSeverityForTest(diagnostic)) try std.testing.expectEqualStrings(label, diagnostic.label.?);
+        };
+    }
+}
+
 test "nil does not fit a type variable" {
     // Whatever the variable stands for later: for a list, nil arrived as an
     // empty one.
