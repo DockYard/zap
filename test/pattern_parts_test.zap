@@ -15,6 +15,16 @@ pub struct PatternPartsTest.Crate(item) {
 }
 
 @doc = """
+  A generic struct with a name without a dot. An update of one with a dot sets the
+  fields that it does not name to their defaults (#459).
+  """
+
+pub struct PatternPartsCrate(item) {
+  value :: item
+  size :: i64
+}
+
+@doc = """
   A struct with a list and a map.
   """
 
@@ -306,23 +316,27 @@ pub struct PatternPartsTest {
     }
   }
 
+  fn plain_crate(items :: [i64]) -> PatternPartsCrate([i64]) {
+    %PatternPartsCrate([i64]){value: items, size: 2}
+  }
+
   fn updated_number(seed :: i64) -> i64 {
-    first = crate([seed, 2])
-    second = %PatternPartsTest.Crate([i64]){first | size: 5}
+    first = plain_crate([seed, 2])
+    second = %PatternPartsCrate([i64]){first | size: 5}
     List.length(first.value) * 1000 + List.length(second.value) * 100 + List.get(second.value, 0) * 10 + second.size
   }
 
   fn updated_list(seed :: i64) -> i64 {
-    first = crate([seed, 2])
-    second = %PatternPartsTest.Crate([i64]){first | value: List.push(first.value, 9)}
+    first = plain_crate([seed, 2])
+    second = %PatternPartsCrate([i64]){first | value: List.push(first.value, 9)}
     third = List.push(second.value, 4)
     List.length(second.value) * 1000 + (List.length(third) - 1) * 100 + List.length(first.value) * 10 + List.get(first.value, 0)
   }
 
   fn updated_twice(seed :: i64) -> i64 {
-    first = crate([seed, 2])
-    second = %PatternPartsTest.Crate([i64]){first | value: List.push(first.value, 9)}
-    third = %PatternPartsTest.Crate([i64]){second | size: 5}
+    first = plain_crate([seed, 2])
+    second = %PatternPartsCrate([i64]){first | value: List.push(first.value, 9)}
+    third = %PatternPartsCrate([i64]){second | size: 5}
     List.length(third.value) * 1000 + List.length(second.value) * 100 + List.length(first.value) * 10 + third.size
   }
 
