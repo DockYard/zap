@@ -387,7 +387,8 @@ pub const Program = struct {
         const module = instance.impl_module orelse return null;
         const symbol = try method.implLocalSymbol(allocator);
         defer allocator.free(symbol);
-        for (self.functions) |*function| {
+        var functions = self.callees();
+        while (functions.next()) |function| {
             const struct_name = function.struct_name orelse continue;
             if (std.mem.eql(u8, struct_name, module) and std.mem.eql(u8, function.local_name, symbol)) return function;
         }
@@ -4547,7 +4548,8 @@ fn markVTableMethodsEscaping(
         }
     }
     if (methods.count() == 0) return;
-    for (program.functions) |function| {
+    var functions = program.callees();
+    while (functions.next()) |function| {
         const module = function.struct_name orelse continue;
         if (!methods.contains(.{ .module = module, .symbol = function.local_name })) continue;
         try markGroupEscaping(allocator, program, function.source_group_id orelse function.id, result);
@@ -4605,7 +4607,8 @@ fn markGroupEscaping(
     result: *ValueEscapingFunctions,
 ) error{OutOfMemory}!void {
     try result.set.put(allocator, group_id, {});
-    for (program.functions) |function| {
+    var functions = program.callees();
+    while (functions.next()) |function| {
         if (function.source_group_id) |source_group| {
             if (source_group == group_id) {
                 try result.set.put(allocator, function.id, {});
