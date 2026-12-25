@@ -3364,15 +3364,7 @@ pub const TypeChecker = struct {
                     return;
                 }
                 for (sp.fields) |field| {
-                    var field_type: TypeId = TypeStore.UNKNOWN;
-                    if (parent_typ == .struct_type) {
-                        for (parent_typ.struct_type.fields) |sf| {
-                            if (sf.name == field.name) {
-                                field_type = sf.type_id;
-                                break;
-                            }
-                        }
-                    }
+                    const field_type = try self.store.structFieldType(parent_type, field.name) orelse TypeStore.UNKNOWN;
                     try self.recordAssignmentBindingTypesWithOwnership(field.pattern, field_type, parent_ownership, source_span);
                 }
             },
@@ -3487,51 +3479,11 @@ pub const TypeChecker = struct {
                     }
                     return;
                 }
-                // For a parametric receiver — `case b { %Box{value: v} -> v }`
-                // where `b :: Box(i64)` — look through `.applied { base, args }`
-                // to the underlying struct_type and build the per-
-                // instantiation substitution. Each bound field's
-                // declared type is then rewritten through that
-                // substitution so the pattern variable's binding type
-                // carries the concrete instantiation (`v :: i64`) rather
-                // than the raw type variable that lives on the
-                // declaration. Without this the binding records
-                // UNKNOWN and any body expression depending on `v`'s
-                // concrete type falls back to unconstrained dispatch.
-                const struct_shape, const subs_opt = blk: {
-                    if (parent_typ == .struct_type) {
-                        break :blk .{ parent_typ.struct_type, @as(?SubstitutionMap, null) };
-                    }
-                    if (parent_typ == .applied) {
-                        const base_typ = self.store.getType(parent_typ.applied.base);
-                        if (base_typ != .struct_type) break :blk .{ Type.StructType{ .name = 0, .fields = &.{} }, @as(?SubstitutionMap, null) };
-                        const decl_struct = base_typ.struct_type;
-                        var subs = SubstitutionMap.init(self.allocator);
-                        const pair_count = @min(decl_struct.type_params.len, parent_typ.applied.args.len);
-                        for (decl_struct.type_params[0..pair_count], parent_typ.applied.args[0..pair_count]) |formal_id, arg_id| {
-                            const formal_typ = self.store.getType(formal_id);
-                            if (formal_typ != .type_var) continue;
-                            try subs.bind(formal_typ.type_var, arg_id);
-                        }
-                        break :blk .{ decl_struct, @as(?SubstitutionMap, subs) };
-                    }
-                    break :blk .{ Type.StructType{ .name = 0, .fields = &.{} }, @as(?SubstitutionMap, null) };
-                };
-                var subs_mut = subs_opt;
-                defer if (subs_mut) |*owned| owned.deinit();
+                // The fields of an instance of a parametric struct have the
+                // types of the instance: `v :: i64` in `case b { %Box{value: v}
+                // -> v }` with `b :: Box(i64)`.
                 for (sp.fields) |field| {
-                    var field_type: TypeId = TypeStore.UNKNOWN;
-                    for (struct_shape.fields) |sf| {
-                        if (sf.name == field.name) {
-                            field_type = sf.type_id;
-                            break;
-                        }
-                    }
-                    if (subs_mut) |*subs| {
-                        if (field_type != TypeStore.UNKNOWN) {
-                            field_type = try subs.applyToType(self.store, field_type);
-                        }
-                    }
+                    const field_type = try self.store.structFieldType(parent_type, field.name) orelse TypeStore.UNKNOWN;
                     try self.recordCasePatternBindingTypesWithOwnership(field.pattern, field_type, parent_ownership, source_span);
                 }
             },
