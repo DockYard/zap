@@ -306,6 +306,7 @@ const Search = struct {
                 .protocol_vtable_instance_def => |instance| instance,
                 else => continue,
             };
+            if (!vtable.boxed) continue;
             const module = vtable.impl_module orelse continue;
             for (vtable.methods) |method| {
                 const symbol = method.impl_local_symbol orelse try ir.qualifiedFunctionSymbol(scratch, .{
@@ -679,6 +680,11 @@ test "uniqueness: a parameter of the entry point, or of a function in a vtable" 
     var vtable: ir.ProtocolVTableInstanceDef = .{ .protocol_name = "Change", .target_type_name = "Changer.Of_Lists", .impl_module = "Changer.Of__Lists", .methods = &methods };
     program.type_defs = &.{.{ .name = "ChangeVTable_for_Changer", .kind = .{ .protocol_vtable_instance_def = vtable } }};
     try testing.expect(!try parameterIsUnique(&program));
+    // No box has the vtable, so nothing calls the function through it.
+    vtable.boxed = false;
+    program.type_defs = &.{.{ .name = "ChangeVTable_for_Changer", .kind = .{ .protocol_vtable_instance_def = vtable } }};
+    try testing.expect(try parameterIsUnique(&program));
+    vtable.boxed = true;
     // The function of another struct with the same name.
     vtable.impl_module = "Changer.Of.Lists";
     program.type_defs = &.{.{ .name = "ChangeVTable_for_Changer", .kind = .{ .protocol_vtable_instance_def = vtable } }};

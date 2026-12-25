@@ -7407,6 +7407,7 @@ fn compileStructsToPreFinalIr(
         .entry = entry_id,
     };
     try ir.passCapturesAsParameters(alloc, &program);
+    try ir.findBoxedVTables(alloc, &program);
     return .{ .shared_store = shared_store, .program = program };
 }
 
@@ -7770,6 +7771,9 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             const right_inst = right.kind.protocol_vtable_instance_def;
             if (!std.mem.eql(u8, left_inst.protocol_name, right_inst.protocol_name)) break :blk false;
             if (!std.mem.eql(u8, left_inst.target_type_name, right_inst.target_type_name)) break :blk false;
+            // The first box of a type ends what the final code of its methods
+            // relies on (`ProtocolVTableInstanceDef.boxed`).
+            if (left_inst.boxed != right_inst.boxed) break :blk false;
             if (left_inst.methods.len != right_inst.methods.len) break :blk false;
             for (left_inst.methods, right_inst.methods) |left_method, right_method| {
                 if (!std.mem.eql(u8, left_method.method_name, right_method.method_name)) break :blk false;

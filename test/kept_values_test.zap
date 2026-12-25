@@ -52,6 +52,64 @@ pub impl KeptValuesTest.Numbered for KeptValuesTest.Holder {
 }
 
 @doc = """
+  Something that writes its number into a list.
+  """
+
+pub protocol KeptValuesTest.Writer {
+  @doc = """
+    `values` with the number of `writer` in it.
+    """
+
+  fn write(writer, values :: [i64]) -> [i64]
+}
+
+@doc = """
+  A writer that is never boxed, so that every call of its `write` is a direct
+  one. One of them passes a list that it uses again.
+  """
+
+pub struct KeptValuesTest.Pen {
+  number :: i64
+}
+
+@doc = """
+  Writes over the first number.
+  """
+
+pub impl KeptValuesTest.Writer for KeptValuesTest.Pen {
+  @doc = """
+    `values` with the number of `pen` in the first place.
+    """
+
+  pub fn write(pen :: KeptValuesTest.Pen, values :: [i64]) -> [i64] {
+    List.set(values, 0, pen.number)
+  }
+}
+
+@doc = """
+  A writer that is never boxed either. Every call passes a list that nothing
+  else refers to, so its `write` may change the list in place.
+  """
+
+pub struct KeptValuesTest.Brush {
+  number :: i64
+}
+
+@doc = """
+  Writes at the end.
+  """
+
+pub impl KeptValuesTest.Writer for KeptValuesTest.Brush {
+  @doc = """
+    `values` with the number of `brush` at the end.
+    """
+
+  pub fn write(brush :: KeptValuesTest.Brush, values :: [i64]) -> [i64] {
+    List.push(values, brush.number)
+  }
+}
+
+@doc = """
   Functions that keep their argument, hand it on, or only look at it.
   """
 
@@ -775,6 +833,19 @@ pub struct KeptValuesTest {
     }
   }
 
+  describe("a method that changes its list") {
+    test("with a list that is used again") {
+      values = [one(), 2, 3]
+      changed = KeptValuesTest.Writer.write(%KeptValuesTest.Pen{number: 9}, values)
+      assert(changed == [9, 2, 3])
+      assert(values == [1, 2, 3])
+    }
+
+    test("in a loop") {
+      assert(written(%KeptValuesTest.Brush{number: 5}, [one(), 2], 3) == [1, 2, 5, 5, 5])
+    }
+  }
+
   describe("a map that something keeps") {
     test("returned") {
       values = %{1 => one(), 2 => 2}
@@ -936,6 +1007,14 @@ pub struct KeptValuesTest {
     case values {
       [_first | others] -> List.set(others, 0, 9)
       [] -> []
+    }
+  }
+
+  fn written(brush :: KeptValuesTest.Brush, values :: [i64], times :: i64) -> [i64] {
+    if times == 0 {
+      values
+    } else {
+      written(brush, KeptValuesTest.Writer.write(brush, values), times - 1)
     }
   }
 
