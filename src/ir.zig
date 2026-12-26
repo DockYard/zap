@@ -26984,7 +26984,8 @@ test "a definition of a name that the program has is left out only if it is the 
 test "functions that only the checker tells apart share one definition in an instance" {
     // The checker keeps ownerships that are written out apart from those that are
     // not, and knows what a function may raise. The name of an instance and its
-    // definition only have that a function may raise.
+    // definition only have that a function may raise. A union of tagged tuples is
+    // named after what is in it, too, and not after its number in the type store.
     const source =
         \\pub struct Box(t) {
         \\  value :: t
@@ -27014,9 +27015,14 @@ test "functions that only the checker tells apart share one definition in an ins
         try store.addFunctionTypeWithEffectAndRow(&.{I64}, I64, null, .shared, true, null, &.{refused}),
         try store.addFunctionTypeWithEffectAndRow(&.{I64}, I64, null, .shared, true, null, &.{types_mod.TypeStore.STRING}),
     };
+    const failed = try store.addType(.{ .tuple = .{ .elements = &.{ types_mod.TypeStore.ATOM, types_mod.TypeStore.STRING }, .tag = try parser.interner.intern("error") } });
     for (functions, 0..) |function, index| {
         try std.testing.expectEqual(null, std.mem.indexOfScalar(types_mod.TypeId, functions[0..index], function));
-        _ = try store.addType(.{ .applied = .{ .base = box, .args = try alloc.dupe(types_mod.TypeId, &.{function}) } });
+        const found = try store.addType(.{ .tuple = .{ .elements = try alloc.dupe(types_mod.TypeId, &.{ types_mod.TypeStore.ATOM, function }), .tag = try parser.interner.intern("ok") } });
+        const outcome = try store.addType(.{ .union_type = .{ .members = try alloc.dupe(types_mod.TypeId, &.{ found, failed }) } });
+        for ([_]types_mod.TypeId{ function, outcome }) |argument| {
+            _ = try store.addType(.{ .applied = .{ .base = box, .args = try alloc.dupe(types_mod.TypeId, &.{argument}) } });
+        }
     }
 
     var ir_builder = IrBuilder.init(alloc, parser.interner);
@@ -27024,7 +27030,14 @@ test "functions that only the checker tells apart share one definition in an ins
     const lowered = try ir_builder.buildProgram(&.{ .structs = &.{}, .top_functions = &.{} });
     for (ir_builder.errors.items) |problem| std.debug.print("{s}\n", .{problem.message});
     try std.testing.expectEqual(0, ir_builder.errors.items.len);
-    for ([_][]const u8{ "Box(fn(i64)->i64)", "Box(fn!(i64)->i64)" }) |name| {
+    for ([_][]const u8{
+        "Box(fn(i64)->i64)",
+        "Box(fn!(i64)->i64)",
+        "({:ok,fn(i64)->i64}|{:error,String})",
+        "({:ok,fn!(i64)->i64}|{:error,String})",
+        "Box(({:ok,fn(i64)->i64}|{:error,String}))",
+        "Box(({:ok,fn!(i64)->i64}|{:error,String}))",
+    }) |name| {
         var definitions: usize = 0;
         for (lowered.type_defs) |type_def| definitions += @intFromBool(std.mem.eql(u8, type_def.name, name));
         errdefer std.debug.print("{s} has {d} definitions\n", .{ name, definitions });
