@@ -85,25 +85,27 @@ Each fact has one place, chosen so that `gh` can filter on it:
 - **`area:` label** (at least one).
 - **Parent**: the program or tracking issue it belongs to. Do not list it in the parent's body as well.
 - **Blocked by**: the issues that must be finished first. The body says why.
-- **`status:` label** (at most one):
-  - none: free to take, unless something blocks it
-  - `in-progress`: someone is working on it now, on the branch a comment names
-  - `paused`: unfinished work is on the branch a comment names, and nobody is on it
-  - `needs-critic`: finished on a branch, waiting for the independent review
-  - `needs-decision`: waiting for an answer only a maintainer can give
-  - `needs-user-verification`: waiting for something only the user can do; a comment says exactly what
+- **Status** (always): GitHub's own status of the issue, not a label. It has to be true at every moment, because the maintainers follow the work there:
+  - `Backlog`: nobody has started it
+  - `Todo`: unfinished work is on the branch a comment names, and nobody is on it
+  - `In progress`: someone is working on it now, on the branch a comment names
+  - `In review`: finished on a branch, waiting for the independent review
+  - Closing sets `Done`, `Not planned` or `Duplicate`.
+- **`status:` label** (at most one), for what waits for a person: `needs-decision` for an answer only a maintainer can give, `needs-user-verification` for something only the user can do; a comment says exactly what.
+
+`gh issue edit` cannot set the status yet: `gh api repos/DockYard/zap/issues/123 -X PATCH -f status="In progress"`.
 
 ### Choosing work
 
 ```sh
 gh issue list --milestone 0.1 --limit 200 --label "priority: P0" \
-  --search '-is:blocked -label:"status: in-progress" -label:"status: needs-critic" -label:"status: needs-decision"'
+  --search '-is:blocked -status:"In progress" -status:"In review" -label:"status: needs-decision"'
 ```
 
 - Take `P0` before `P1` before `P2`. An issue that blocks a `P0` counts as `P0`; `--search 'is:blocking'` lists what others wait for.
-- At equal priority, finish `paused` work first, then take what blocks the most.
-- Before you start, comment with the branch and set `in-progress`. If you stop before it is finished, comment what is done and what comes next, and set `paused`.
-- When a session starts, set every `in-progress` issue that nobody is working on to `paused`.
+- At equal priority, finish what is in `Todo` first (`--search 'status:Todo'`), then take what blocks the most.
+- Before you start, comment with the branch and set the status to `In progress`. If you stop before it is finished, comment what is done and what comes next, and set it to `Todo`. When it waits for the review, set `In review`; a blocking finding brings it back to `In progress`.
+- When a session starts, set every issue in `In progress` that nobody is working on to `Todo`.
 
 ### Recording what you find
 
