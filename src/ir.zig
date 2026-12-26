@@ -860,13 +860,6 @@ pub fn isFunctionBox(family_name: []const u8) bool {
     return std.mem.eql(u8, protocolOfVTableFamily(family_name), "Callable");
 }
 
-/// Optional-payload counterpart of `zigTypeEql` (`null` = unit variant).
-pub fn zigTypeOptionalEql(left: ?ZigType, right: ?ZigType) bool {
-    if (left == null and right == null) return true;
-    if (left == null or right == null) return false;
-    return zigTypeEql(left.?, right.?);
-}
-
 /// Per-value ownership classification at IR sites that produce or
 /// reference ARC-managed cells (parameters, locals, call results,
 /// aggregate arm results, captures, and return values).
