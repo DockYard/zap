@@ -2284,35 +2284,6 @@ const Analyzer = struct {
     }
 };
 
-/// Run the ARC ownership pass over every function in `program`.
-/// The result for each function is computed, observed (no-op in
-/// Phase 2), and immediately deinitialised. Phase 4 will replace
-/// this caller with one that retains the per-function ownership
-/// table and writes consume modes back into the IR.
-///
-/// The pass is read-only with respect to the IR. It exists in this
-/// phase to (a) exercise the pass on every function during normal
-/// compilation, surfacing crashes early, and (b) provide a stable
-/// surface for downstream phases.
-pub fn runProgramArcLiveness(
-    allocator: std.mem.Allocator,
-    program: *const ir.Program,
-    type_store: *const types_mod.TypeStore,
-) !void {
-    var conventions = try ConventionIndex.build(allocator, program);
-    defer conventions.deinit();
-    for (program.functions) |*function| {
-        var ownership = try computeArcOwnershipWithConventions(
-            allocator,
-            function,
-            type_store,
-            defaultArcManagedTypeId,
-            &conventions,
-        );
-        defer ownership.deinit(allocator);
-    }
-}
-
 // ============================================================
 // Phase 4: per-program ownership orchestration + IR write-back.
 // ============================================================

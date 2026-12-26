@@ -6723,9 +6723,6 @@ fn rebuildStagedIr(
     };
     reportIrBuilderErrors(diag_engine, ir_builder.errors.items) catch return error.OutOfMemory;
     if (ir_builder.errors.items.len > 0) return error.IrFailed;
-    zap.arc_liveness.runProgramArcLiveness(alloc, &program, shared_store) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
     return program;
 }
 
