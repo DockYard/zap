@@ -4438,9 +4438,9 @@ pub fn collectAllFromUnits(
     const unused_in_source = try collector.graph.unusedVariables(alloc);
 
     // Run macro expansion and desugaring. When the discovery graph supplies a
-    // struct order, expand one struct at a time and compile each completed
-    // dependency level to IR so later macros can call already compiled Zap
-    // functions through CTFE. Without a graph order, keep the legacy merged
+    // struct order, expand one struct at a time, so that the code of a macro can
+    // call the functions of the structs before it through CTFE
+    // (`StagedExpansion`). Without a graph order, keep the legacy merged
     // expansion path.
     step += 1;
     progressStage(options, "[{d}/{d}] Macro expand", .{ step, total_steps });
