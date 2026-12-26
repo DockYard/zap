@@ -26930,6 +26930,57 @@ test "IR emits per-instantiation TypeDef for each parametric struct applied form
     try std.testing.expectEqual(ZigType.string, box_string_def.fields[0].type_expr);
 }
 
+test "functions that only the checker tells apart share one definition in an instance" {
+    // The checker keeps ownerships that are written out apart from those that are
+    // not, and knows what a function may raise. The name of an instance and its
+    // definition only have that a function may raise.
+    const source =
+        \\pub struct Box(t) {
+        \\  value :: t
+        \\}
+        \\pub struct Refused {
+        \\  code :: i64
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    var checker = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    try checker.checkProgram(&program);
+
+    const store = checker.store;
+    const I64 = types_mod.TypeStore.I64;
+    const box = store.name_to_type.get(parser.interner.lookupExisting("Box").?).?;
+    const refused = store.name_to_type.get(parser.interner.lookupExisting("Refused").?).?;
+    const functions = [_]types_mod.TypeId{
+        try store.addFunctionType(&.{I64}, I64, null, .shared),
+        try store.addFunctionType(&.{I64}, I64, &.{.shared}, .shared),
+        try store.addFunctionTypeWithEffect(&.{I64}, I64, null, .shared, false, try store.freshVar()),
+        try store.addFunctionTypeWithEffectAndRow(&.{I64}, I64, null, .shared, true, null, &.{refused}),
+        try store.addFunctionTypeWithEffectAndRow(&.{I64}, I64, null, .shared, true, null, &.{types_mod.TypeStore.STRING}),
+    };
+    for (functions, 0..) |function, index| {
+        try std.testing.expectEqual(null, std.mem.indexOfScalar(types_mod.TypeId, functions[0..index], function));
+        _ = try store.addType(.{ .applied = .{ .base = box, .args = try alloc.dupe(types_mod.TypeId, &.{function}) } });
+    }
+
+    var ir_builder = IrBuilder.init(alloc, parser.interner);
+    ir_builder.type_store = store;
+    const lowered = try ir_builder.buildProgram(&.{ .structs = &.{}, .top_functions = &.{} });
+    for (ir_builder.errors.items) |problem| std.debug.print("{s}\n", .{problem.message});
+    try std.testing.expectEqual(0, ir_builder.errors.items.len);
+    for ([_][]const u8{ "Box(fn(i64)->i64)", "Box(fn!(i64)->i64)" }) |name| {
+        var definitions: usize = 0;
+        for (lowered.type_defs) |type_def| definitions += @intFromBool(std.mem.eql(u8, type_def.name, name));
+        errdefer std.debug.print("{s} has {d} definitions\n", .{ name, definitions });
+        try std.testing.expectEqual(1, definitions);
+    }
+}
+
 test "IR struct_init for parametric literal names its per-instantiation type" {
     // The HIR `.struct_init` carries the canonical .applied TypeId.
     // The IR `lowerExpr` for struct_init resolves that TypeId through

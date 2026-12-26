@@ -16794,6 +16794,44 @@ test "compileStructByStruct defines each type of a program once" {
     try std.testing.expectEqual(definitions.count(), result.ir_program.type_defs.len);
 }
 
+test "types that only the tag of a tuple tells apart share one definition" {
+    // `{:ok, i64}` and `{:error, i64}` are the same pair at run time, so
+    // `Box({Atom,i64})` is the name of both instances and of their definition.
+    const box = SourceUnit{
+        .file_path = "lib/box.zap",
+        .source =
+        \\pub struct Box(item) {
+        \\  value :: item
+        \\  count :: i64
+        \\}
+        \\
+        ,
+    };
+    const good = "pub fn good(number :: i64) -> Box({:ok, i64}) { %Box{value: {:ok, number}, count: 1} }";
+    const bad = "pub fn bad(number :: i64) -> Box({:error, i64}) { %Box{value: {:error, number}, count: 2} }";
+    const in_one_struct = [_]SourceUnit{ box, .{ .file_path = "lib/both.zap", .source = "pub struct Both {\n  " ++ good ++ "\n  " ++ bad ++ "\n}\n" } };
+    const in_two_structs = [_]SourceUnit{
+        box,
+        .{ .file_path = "lib/good.zap", .source = "pub struct Good {\n  " ++ good ++ "\n}\n" },
+        .{ .file_path = "lib/bad.zap", .source = "pub struct Bad {\n  " ++ bad ++ "\n}\n" },
+    };
+    for ([_][]const SourceUnit{ &in_one_struct, &in_two_structs }, [_][]const []const u8{ &.{ "Box", "Both" }, &.{ "Box", "Good", "Bad" } }) |source_units, struct_order| {
+        errdefer std.debug.print("in {d} structs\n", .{source_units.len - 1});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const options = CompileOptions{ .show_progress = false, .struct_order = struct_order };
+        var ctx = try collectAllFromUnits(alloc, source_units, options);
+        const result = try compileStructByStruct(alloc, &ctx, struct_order, options);
+
+        var definitions: usize = 0;
+        for (result.ir_program.type_defs) |type_def| {
+            if (std.mem.eql(u8, type_def.name, "Box({Atom,i64})")) definitions += 1;
+        }
+        try std.testing.expectEqual(1, definitions);
+    }
+}
+
 test "compileStructByStruct refuses an unknown type in the signature of a protocol" {
     // Each struct is checked by itself, and a protocol belongs to none of them.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
