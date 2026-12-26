@@ -92,6 +92,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them. Delete them by hand once no such zap is left.
 - zap needs less memory to compile a program with many functions: 1.2 GB instead of
   1.6 for one with 2,000 small ones.
+- A project with many files is built from nothing in less than half the time, and
+  needs much less memory: 32 s of processor time instead of 79, and 2.1 GB instead of
+  11.8, for 2,000 small functions in 57 files, in Debug. Projects that could not be
+  built for lack of memory can be now. (#726, #727, #728, #490)
+- A build reports the type errors of all structs. It ended at the first struct that
+  had one, so the errors of the others only showed after that was repaired. (#726)
 - A function that gives nil on one way has to say so in its result. With
   `-> [i64]`, the body `case seed { 0 -> nil  _ -> [seed] }` is an error now.
   Write `-> [i64] | nil`; the function returned an empty list for nil. The same
