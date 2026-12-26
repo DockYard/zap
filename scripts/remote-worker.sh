@@ -455,6 +455,10 @@ run_command() { # run_command [-j <cores>] <command...>
   export XDG_CACHE_HOME=$HOME/.cache
   mkdir -p "$HOME"
   cd "$tree"
+  # Only the other commands build zap first.
+  if [ -x "$zap" ] && [ -n "$(find src build.zig build.zig.zon .zig-fork-commit -newer "$zap" -print -quit)" ]; then
+    echo "note: \$ZAP is from $(date -r "$zap" "+%m-%d %H:%M") and older than the sources here; \`scripts/remote.sh zap\` builds it" >&2
+  fi
   timeout --kill-after=5 "${ZAP_REMOTE_TIMEOUT:-1800}" "$@"
 }
 
