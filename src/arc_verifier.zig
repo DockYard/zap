@@ -135,61 +135,51 @@ pub const VerifyError = error{
 /// compile path predictable.
 ///
 /// `program` is the IR program in scope. Phase E.9 V7 reads each
-/// callee's `param_conventions` through this pointer to confirm
-/// caller and callee agree on the consume/borrow convention at
-/// every ARC-managed call argument.
+/// callee's `param_conventions` from it to confirm caller and callee
+/// agree on the consume/borrow convention at every ARC-managed call
+/// argument.
 pub fn verify(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     program: *const ir.Program,
 ) VerifyError!void {
-    return verifyWithFixpoint(allocator, function, program, null);
+    var conventions = try arc_liveness.ConventionIndex.build(allocator, program);
+    defer conventions.deinit();
+    return verifyFull(allocator, function, &conventions, null, null);
 }
 
-/// Variant of `verify` that consults a whole-program uniqueness
-/// fixpoint when running uniqueness. The fixpoint feeds through to the
-/// per-function uniqueness analysis so `param_get` for slots proven
-/// unique-on-entry is treated as definitely unique. Required when
-/// the codegen used the same fixpoint to emit `*_owned_unchecked`
-/// calls — the verifier must agree on which sites pass uniqueness or it
-/// will reject codegen's output.
-pub fn verifyWithFixpoint(
-    allocator: std.mem.Allocator,
-    function: *const ir.Function,
-    program: *const ir.Program,
-    fixpoint: ?*const uniqueness_interprocedural.ProgramUniqueness,
-) VerifyError!void {
-    return verifyFull(allocator, function, program, fixpoint, null);
-}
-
-/// Variant of `verifyWithFixpoint` that also takes the per-function
-/// `ownership` table. The rewrite to the `_owned_unchecked` functions
-/// (`uniqueness.analyzeUniquenessWithOwnership`) uses both, so the
-/// verifier has to get both as well, or it would reject calls that were
-/// rewritten rightly.
+/// Variant of `verify` for whoever verifies many functions of a program:
+/// `conventions` is the index of all of them.
+///
+/// `fixpoint` tells which parameters are unique on entry in the whole
+/// program, so `param_get` of such a slot counts as definitely unique. The
+/// rewrite to the `_owned_unchecked` functions
+/// (`uniqueness.analyzeUniquenessWithOwnership`) uses it and the per-function
+/// `ownership` table, so the verifier has to get both as well, or it would
+/// reject calls that were rewritten rightly.
 pub fn verifyFull(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
-    program: *const ir.Program,
+    conventions: *const arc_liveness.ConventionIndex,
     fixpoint: ?*const uniqueness_interprocedural.ProgramUniqueness,
     ownership: ?*const arc_liveness.ArcOwnership,
 ) VerifyError!void {
-    var ctx = VerifyContext{ .allocator = allocator, .function = function, .program = program };
+    var ctx = VerifyContext{ .allocator = allocator, .function = function, .conventions = conventions };
     for (function.body) |block| {
         try verifyStream(&ctx, block.instructions);
     }
     try runUniquenessCheck(allocator, function, fixpoint, ownership);
 }
 
-/// Per-verification context. Phase E.9 V7 added the `program`
-/// pointer so call-site invariants can resolve the callee's
+/// Per-verification context. Phase E.9 V7 added the `conventions`
+/// so call-site invariants can resolve the callee's
 /// `param_conventions`. A future tightening (per-CFG-path bitset
 /// dataflow for the "destroyed exactly once" invariant) would
 /// extend this struct with `live_owned` / `live_borrowed` bitsets.
 const VerifyContext = struct {
     allocator: std.mem.Allocator,
     function: *const ir.Function,
-    program: *const ir.Program,
+    conventions: *const arc_liveness.ConventionIndex,
 };
 
 /// Visit every instruction in `stream` (and recursively in every
@@ -488,14 +478,14 @@ fn verifyCallSiteConventions(
     ctx: *VerifyContext,
     stream: []const ir.Instruction,
 ) VerifyError!void {
-    const program = ctx.program;
+    const conventions = ctx.conventions;
     var index: usize = 0;
     while (index < stream.len) : (index += 1) {
         const instr = stream[index];
         const callee_conv: []const ir.ParamConvention = switch (instr) {
-            .call_named => |cn| lookupConventionByName(program, cn.name) orelse continue,
-            .call_direct => |cd| lookupConventionById(program, cd.function) orelse continue,
-            .try_call_named => |tcn| lookupConventionByName(program, tcn.name) orelse continue,
+            .call_named => |cn| conventions.lookupByName(cn.name) orelse continue,
+            .call_direct => |cd| conventions.lookupById(cd.function) orelse continue,
+            .try_call_named => |tcn| conventions.lookupByName(tcn.name) orelse continue,
             else => continue,
         };
         const args: []const ir.LocalId = switch (instr) {
@@ -576,58 +566,6 @@ fn findArgProducerKind(
         }
     }
     return .none;
-}
-
-fn lookupConventionByName(
-    program: *const ir.Program,
-    name: []const u8,
-) ?[]const ir.ParamConvention {
-    // Last-wins for `func.name`: the per-struct → merged compilation
-    // pipeline (`compileStructByStruct`) registers the same function
-    // multiple times — once per per-struct compilation, once for the
-    // merged whole-program IR. Both `arc_param_convention.inferConventions`
-    // and `arc_ownership.ConventionIndex.build` use `put` (last-wins) on
-    // a `StringHashMap` keyed by `func.name`, so the post-merge
-    // `param_conventions` slice is the LATEST registration. The verifier
-    // must agree, otherwise it reads a STALE per-struct convention while
-    // the rewriter applied promotions from the MERGED convention,
-    // surfacing as spurious V7 violations whenever the merged inference
-    // upgrades a slot that the per-struct inference left `.borrowed`.
-    //
-    // First-wins for `local_name` (matching `arc_param_convention` /
-    // `arc_ownership`'s `getOrPut`): a colliding `local_name` between
-    // sibling functions would cost a missed conventional check, never
-    // a wrong one — V7's job here is to validate, not to disambiguate
-    // ambiguous identifiers.
-    var by_name_match: ?[]const ir.ParamConvention = null;
-    var by_local_name_match: ?[]const ir.ParamConvention = null;
-    var callees = program.callees();
-    while (callees.next()) |func| {
-        if (std.mem.eql(u8, func.name, name)) {
-            // Last-wins: keep overwriting so the final iteration's
-            // registration wins.
-            by_name_match = func.param_conventions;
-        }
-        if (func.local_name.len != 0 and std.mem.eql(u8, func.local_name, name)) {
-            // First-wins: only set the local-name match once.
-            if (by_local_name_match == null) {
-                by_local_name_match = func.param_conventions;
-            }
-        }
-    }
-    if (by_name_match) |conv| return conv;
-    return by_local_name_match;
-}
-
-fn lookupConventionById(
-    program: *const ir.Program,
-    function_id: ir.FunctionId,
-) ?[]const ir.ParamConvention {
-    var callees = program.callees();
-    while (callees.next()) |func| {
-        if (func.id == function_id) return func.param_conventions;
-    }
-    return null;
 }
 
 fn emitV7Diagnostic(
@@ -1065,7 +1003,7 @@ fn verifyInstruction(
         // V13: the next round gives back exactly the slots that the function
         // owns.
         .tail_call => |tc| {
-            const conventions = lookupConventionByName(ctx.program, tc.name) orelse function.param_conventions;
+            const conventions = ctx.conventions.lookupByName(tc.name) orelse function.param_conventions;
             for (tc.args, 0..) |arg, slot| {
                 if (slot >= conventions.len) break;
                 const class = ownershipOf(function, arg);
@@ -3431,93 +3369,9 @@ test "arc_verifier: uniqueness accepts unchecked Map.put with fixpoint-proven un
     slots[0] = true;
     try fixpoint.by_function.put(testing.allocator, function.id, slots);
 
-    try verifyWithFixpoint(testing.allocator, &functions[0], &program, &fixpoint);
-}
-
-test "arc_verifier: lookupConventionByName is last-wins for duplicate names" {
-    // Regression: the per-struct → merged compilation pipeline can
-    // register the same function name twice (once per per-struct
-    // pipeline run, once for the merged whole-program IR). The
-    // rewriter (`arc_ownership.ConventionIndex`) and the convention
-    // inference (`arc_param_convention.inferConventions`) both use
-    // last-wins semantics on `func.name`. The verifier MUST agree —
-    // otherwise it reads a STALE per-struct convention while the
-    // rewriter applied promotions from the merged convention,
-    // surfacing as spurious V7 violations whenever the merged
-    // inference upgrades a slot.
-    const allocator = testing.allocator;
-
-    // Two functions with the same `name`. The first registers a
-    // `.borrowed` convention (the pre-merge inference state); the
-    // second registers `.owned` (the post-merge promotion). The
-    // verifier MUST return the second slice's `.owned` convention,
-    // matching the rewriter's view of the world.
-    const stale_convs = try allocator.alloc(ir.ParamConvention, 1);
-    defer allocator.free(stale_convs);
-    stale_convs[0] = .borrowed;
-    const fresh_convs = try allocator.alloc(ir.ParamConvention, 1);
-    defer allocator.free(fresh_convs);
-    fresh_convs[0] = .owned;
-
-    const empty_blocks = try allocator.alloc(ir.Block, 1);
-    defer allocator.free(empty_blocks);
-    const empty_instrs = try allocator.alloc(ir.Instruction, 0);
-    defer allocator.free(empty_instrs);
-    empty_blocks[0] = .{ .label = 0, .instructions = empty_instrs };
-    const empty_ownership = try allocator.alloc(ir.OwnershipClass, 1);
-    defer allocator.free(empty_ownership);
-    empty_ownership[0] = .owned;
-    const params_a = try allocator.alloc(ir.Param, 1);
-    defer allocator.free(params_a);
-    params_a[0] = .{ .name = "x", .type_expr = .void, .type_id = null };
-    const params_b = try allocator.alloc(ir.Param, 1);
-    defer allocator.free(params_b);
-    params_b[0] = .{ .name = "x", .type_expr = .void, .type_id = null };
-
-    const functions = try allocator.alloc(ir.Function, 2);
-    defer allocator.free(functions);
-    functions[0] = ir.Function{
-        .id = 1,
-        .name = "Mod__shared_name__1",
-        .scope_id = 0,
-        .arity = 1,
-        .params = params_a,
-        .return_type = .void,
-        .body = empty_blocks,
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
-        .param_conventions = stale_convs,
-        .local_ownership = empty_ownership,
-        .result_convention = .trivial,
-    };
-    functions[1] = ir.Function{
-        .id = 2,
-        .name = "Mod__shared_name__1",
-        .scope_id = 0,
-        .arity = 1,
-        .params = params_b,
-        .return_type = .void,
-        .body = empty_blocks,
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 1,
-        .param_conventions = fresh_convs,
-        .local_ownership = empty_ownership,
-        .result_convention = .trivial,
-    };
-    const program = ir.Program{
-        .functions = functions,
-        .type_defs = &.{},
-        .entry = null,
-    };
-
-    const looked_up = lookupConventionByName(&program, "Mod__shared_name__1") orelse {
-        try testing.expect(false);
-        return;
-    };
-    try testing.expectEqual(@as(usize, 1), looked_up.len);
-    try testing.expectEqual(ir.ParamConvention.owned, looked_up[0]);
+    var program_conventions = try arc_liveness.ConventionIndex.build(testing.allocator, &program);
+    defer program_conventions.deinit();
+    try verifyFull(testing.allocator, &functions[0], &program_conventions, &fixpoint, null);
 }
 
 // ============================================================

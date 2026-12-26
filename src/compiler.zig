@@ -9514,9 +9514,11 @@ const WarmBuilds = struct {
         const alloc = self.arena.allocator();
         var facts = try zap.uniqueness_interprocedural.analyzeProgram(alloc, &program, null);
         defer facts.deinit(alloc);
+        var conventions = try zap.arc_liveness.ConventionIndex.build(alloc, &program);
+        defer conventions.deinit();
         for (program.functions) |*function| {
             errdefer std.debug.print("{s}\n", .{function.name});
-            try zap.arc_verifier.verifyWithFixpoint(alloc, function, &program, &facts);
+            try zap.arc_verifier.verifyFull(alloc, function, &conventions, &facts, null);
             var handed_over: HandedOver = .{ .alloc = alloc, .program = &program };
             try ir.forEachInstruction(alloc, function, &handed_over, HandedOver.addCall);
             try ir.forEachInstruction(alloc, function, &handed_over, HandedOver.findRelease);
@@ -11368,11 +11370,11 @@ fn runRequiredArcOwnershipNormalization(
     // `classifyFunction` computes the table itself, for the instructions
     // that it walks.
     progressStage(options, "ARC: classifying ownership", .{});
-    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
     defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        zap.arc_ownership.classifyFunction(alloc, function, type_store, program, &conventions) catch return error.OutOfMemory;
+        zap.arc_ownership.classifyFunction(alloc, function, type_store, &conventions) catch return error.OutOfMemory;
     }
 
     // `classifyFunction` can rewrite alias instructions
@@ -11430,7 +11432,7 @@ fn runOptionalBorrowedPassThroughElision(
     // `local_ownership` and skips scope-exit releases for the now-
     // borrowed aliases.
     progressStage(options, "ARC: eliding borrowed pass-throughs", .{});
-    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
     defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
@@ -11482,6 +11484,8 @@ fn runOptionalUncheckedUniquenessRewrite(
     options: CompileOptions,
 ) CompileError!void {
     progressStage(options, "ARC: rewriting unique call sites", .{});
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = uniqueness_artifacts.post_ownership.get(function.id);
@@ -11525,12 +11529,12 @@ fn runOptionalUncheckedUniquenessRewrite(
         // ownership against its post-uniqueness-rewrite IR and feed the fresh
         // table to the re-run. Only this function's IR changed, so the
         // shared `post_ownership` artifact stays valid for later iterations.
-        var rerun_ownership = zap.arc_liveness.computeArcOwnershipWithProgram(
+        var rerun_ownership = zap.arc_liveness.computeArcOwnershipWithConventions(
             alloc,
             function,
             type_store,
             zap.arc_liveness.defaultArcManagedTypeId,
-            program,
+            &conventions,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -11578,12 +11582,14 @@ fn runArcOwnershipVerifier(
     // post-drop dump): a pre-drop verifier abort is exactly when this
     // stage's IR is needed for diagnosis.
     dumpIrIfRequested(program, "pre-drop-verify");
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions) |*function| {
         const fn_ownership = verify_ownership.get(function.id);
         zap.arc_verifier.verifyFull(
             alloc,
             function,
-            program,
+            &conventions,
             &uniqueness_artifacts.program_uniqueness,
             fn_ownership,
         ) catch |err| switch (err) {
@@ -11709,12 +11715,14 @@ fn runArcVerifier(
     defer program_uniqueness.deinit(alloc);
 
     progressStage(options, "ARC: verifying materialized functions", .{});
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions) |*function| {
         const fn_ownership = post_materialize_ownership.get(function.id);
         zap.arc_verifier.verifyFull(
             alloc,
             function,
-            program,
+            &conventions,
             &program_uniqueness,
             fn_ownership,
         ) catch |err| switch (err) {
@@ -11803,12 +11811,14 @@ fn runArcDropInsertionVerifier(
     defer program_uniqueness.deinit(alloc);
 
     progressStage(options, "ARC: verifying drop functions", .{});
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions) |*function| {
         const fn_ownership = post_drop_ownership.get(function.id);
         zap.arc_verifier.verifyFull(
             alloc,
             function,
-            program,
+            &conventions,
             &program_uniqueness,
             fn_ownership,
         ) catch |err| switch (err) {
