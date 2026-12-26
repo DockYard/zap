@@ -4,7 +4,7 @@
   return types and as parametric `type` aliases must construct (tail
   tuples wrap into the synthesized union), return through case joins, and
   case-dispatch with payload binds. Lowered onto the nominal
-  payload-union machinery via ZapTaggedUnion synthesized defs.
+  payload-union machinery via definitions of their own.
   """
 
 pub struct Zap.TaggedTupleUnionTest {

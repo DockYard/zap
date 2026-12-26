@@ -22128,12 +22128,13 @@ fn classifyUnionRepresentation(
     return if (type_store.areTaggedTuples(members)) .tagged_tuple else .general;
 }
 
-/// The synthesized Zig type name for a structural TAGGED-TUPLE union —
+/// The name of the definition of a structural TAGGED-TUPLE union —
 /// a `.union_type` whose every member is a tuple type carrying a literal
 /// atom tag (`{:continue, s} | {:close, Atom, s}`, the Server verdict
 /// shape; docs/server-design.md #10). Returns null for any other union.
-/// The name keys on the union's own TypeId: `typeStructEq` dedups
-/// structurally (tag-aware), so equal unions share one id and one def.
+/// It says what is in the union, like the name of every composed type. The
+/// number of the type would not do: unions that only the checker tells apart
+/// have one definition, and the numbers change with the rest of the program.
 fn taggedTupleUnionDefName(allocator: std.mem.Allocator, type_store: *const types_mod.TypeStore, type_id: types_mod.TypeId) !?[]const u8 {
     const typ = type_store.getType(type_id);
     if (typ != .union_type) return null;
@@ -22141,7 +22142,7 @@ fn taggedTupleUnionDefName(allocator: std.mem.Allocator, type_store: *const type
         .tagged_tuple => {},
         else => return null,
     }
-    return try std.fmt.allocPrint(allocator, "ZapTaggedUnion_{d}", .{type_id});
+    return try types_mod.typeIdMangledName(allocator, type_store, type_id);
 }
 
 fn typeIdToZigTypeWithStore(type_id: types_mod.TypeId, type_store: ?*const types_mod.TypeStore) TypeWalkError!ZigType {

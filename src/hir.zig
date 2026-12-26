@@ -12128,12 +12128,11 @@ pub const HirBuilder = struct {
         return wrapped;
     }
 
-    /// Interned Zig-def name for a structural tagged-tuple union — must
-    /// agree with `ir.taggedTupleUnionDefName` (name keys on the
-    /// structurally-deduped TypeId).
+    /// The name of the definition of a structural tagged-tuple union, the same
+    /// as `ir.taggedTupleUnionDefName` gives it.
     fn taggedTupleUnionHirName(self: *HirBuilder, union_type_id: types_mod.TypeId) !ast.StringId {
-        var name_buf: [64]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "ZapTaggedUnion_{d}", .{union_type_id}) catch unreachable;
+        const name = try types_mod.typeIdMangledName(self.allocator, self.type_store, union_type_id);
+        defer self.allocator.free(name);
         const interner_mut: *ast.StringInterner = @constCast(self.interner);
         return try interner_mut.intern(name);
     }
