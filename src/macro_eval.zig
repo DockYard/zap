@@ -68,6 +68,31 @@ pub const StructContext = struct {
     attribute_struct_scope: ?scope.ScopeId = null,
 };
 
+/// The functions that the code of a macro can call, compiled to IR. Compiling
+/// them takes far longer than expanding all macros, and few macros call one, so
+/// they are compiled when a macro does.
+pub const CompiledFunctions = struct {
+    context: *anyopaque,
+    compile: *const fn (context: *anyopaque) Error!*const ir.Program,
+
+    /// `CompileFailed` when they have an error. Whoever compiles them reports it.
+    pub const Error = error{ OutOfMemory, CompileFailed };
+
+    /// The functions of a program that is compiled already.
+    pub fn of(compiled: *const ir.Program) CompiledFunctions {
+        const Compiled = struct {
+            fn get(context: *anyopaque) Error!*const ir.Program {
+                return @ptrCast(@alignCast(context));
+            }
+        };
+        return .{ .context = @constCast(compiled), .compile = Compiled.get };
+    }
+
+    pub fn program(self: CompiledFunctions) Error!*const ir.Program {
+        return self.compile(self.context);
+    }
+};
+
 pub const Env = struct {
     alloc: Allocator,
     store: *AllocationStore,
@@ -76,10 +101,9 @@ pub const Env = struct {
     /// `case` is tried that may turn out not to match.
     replaced_bindings: ?*std.ArrayListUnmanaged(ReplacedBinding) = null,
     struct_ctx: ?StructContext = null,
-    /// IR program containing Zap functions compiled before the
-    /// current macro expansion. Qualified Zap function calls are
-    /// executed through this program when available.
-    compiled_program: ?*const ir.Program = null,
+    /// The functions of the structs that are expanded before the macro.
+    /// Qualified calls run through them if they have the function.
+    compiled_functions: ?CompiledFunctions = null,
     /// The build that the macro is expanded for, if there is one. It reads
     /// for the macro, so it knows what its program depends on.
     build_reader: ?*build_inputs.Reader = null,
@@ -3685,8 +3709,12 @@ fn evalCompiledQualifiedFunction(
     segments: []const []const u8,
     arg_forms: []const CtValue,
 ) MacroEvalError!?CtValue {
-    const program = env.compiled_program orelse return null;
+    const functions = env.compiled_functions orelse return null;
     if (segments.len < 2) return null;
+    const program = functions.program() catch |err| return switch (err) {
+        error.OutOfMemory => MacroEvalError.OutOfMemory,
+        error.CompileFailed => MacroEvalError.EvalFailed,
+    };
 
     const compiled_name = try compiledFunctionName(env.alloc, segments, arg_forms.len);
     defer env.alloc.free(compiled_name);
@@ -3799,7 +3827,7 @@ fn evalDispatchedClause(
         .current_struct_scope = callee_scope,
         .attribute_struct_scope = attributeStructScope(ctx),
     };
-    child_env.compiled_program = env.compiled_program;
+    child_env.compiled_functions = env.compiled_functions;
     child_env.build_reader = env.build_reader;
     child_env.dispatch_depth = env.dispatch_depth + 1;
     if (callee_is_macro) {
@@ -4117,7 +4145,7 @@ fn dispatchComptimeCall(
         .current_struct_scope = callee_scope,
         .attribute_struct_scope = attributeStructScope(ctx),
     };
-    child_env.compiled_program = env.compiled_program;
+    child_env.compiled_functions = env.compiled_functions;
     child_env.build_reader = env.build_reader;
     child_env.dispatch_depth = env.dispatch_depth + 1;
     // When dispatching into a macro body, narrow the child env's
@@ -6255,7 +6283,7 @@ test "P4J2: evalCompiledQualifiedFunction frees compiled name on lookup miss" {
     var store = AllocationStore{};
     var env = Env.init(allocator, &store);
     defer env.deinit();
-    env.compiled_program = &program;
+    env.compiled_functions = .of(&program);
 
     const segments = [_][]const u8{ "Math", "Ops", "<>" };
     const arg_forms: []const CtValue = &.{};
@@ -6446,7 +6474,7 @@ fn exerciseCompiledQualifiedFunctionArgAllocationFailures(allocator: Allocator) 
     defer store.deinit(allocator);
     var env = Env.init(allocator, &store);
     defer env.deinit();
-    env.compiled_program = &program;
+    env.compiled_functions = .of(&program);
 
     const left_list_elems = [_]CtValue{.{ .int = 1 }};
     const right_list_elems = [_]CtValue{.{ .int = 2 }};

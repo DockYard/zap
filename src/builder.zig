@@ -351,7 +351,7 @@ fn evaluateManifestSourceUnits(
     // this, the legacy expansion path runs without a compiled IR, and any
     // macro `__using__` body that calls a regular Zap function via CTFE
     // (e.g. the glob helper from `Zap.Doc.Builder.__using__`) hits a null
-    // `compiled_program` and falls through to AST evaluation that can't
+    // `compiled_functions` and falls through to AST evaluation that can't
     // execute `:zig.*` builtins. See `dispatchQualifiedComptimeCall` in
     // `macro_eval.zig` for the diagnostic path that surfaces the failure.
     if (progress) |reporter| reporter.stage("Manifest: resolving build graph", .{});

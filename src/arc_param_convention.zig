@@ -1408,6 +1408,9 @@ fn liftSetSurvivesUniquenessCheck(
 ) !void {
     if (candidates.count() == 0) return;
 
+    var functions = try uniqueness_decision.ProgramFunctionIndex.init(allocator, program);
+    defer functions.deinit();
+
     // Save originals and tentatively promote slots.
     //
     // Two sources of tentative promotion:
@@ -1444,7 +1447,7 @@ fn liftSetSurvivesUniquenessCheck(
         const key = entry.key_ptr.*;
         const fid: ir.FunctionId = @intCast(key >> 32);
         const slot: usize = @intCast(key & 0xFFFFFFFF);
-        const function = lookupFunctionMut(program, fid) orelse continue;
+        const function = functions.withId(fid) orelse continue;
         if (slot >= function.param_conventions.len) continue;
         const original = function.param_conventions[slot];
         if (original == .owned) continue;
@@ -1458,7 +1461,7 @@ fn liftSetSurvivesUniquenessCheck(
         const key = entry.key_ptr.*;
         const fid: ir.FunctionId = @intCast(key >> 32);
         const slot: usize = @intCast(key & 0xFFFFFFFF);
-        const function = lookupFunctionMut(program, fid) orelse continue;
+        const function = functions.withId(fid) orelse continue;
         if (slot >= function.param_conventions.len) continue;
         const original = function.param_conventions[slot];
         try saved.put(allocator, key, original);
@@ -1473,7 +1476,7 @@ fn liftSetSurvivesUniquenessCheck(
             const key = entry.key_ptr.*;
             const fid: ir.FunctionId = @intCast(key >> 32);
             const slot: usize = @intCast(key & 0xFFFFFFFF);
-            if (lookupFunctionMut(program, fid)) |function| {
+            if (functions.withId(fid)) |function| {
                 if (slot < function.param_conventions.len) {
                     const conventions: MutableConventions = @constCast(function.param_conventions);
                     conventions[slot] = entry.value_ptr.*;
@@ -1488,7 +1491,7 @@ fn liftSetSurvivesUniquenessCheck(
     // through to `TentativeAnalyzer` for its tuple_pending propagation,
     // including Phase 2.7 last-use entries for non-ARC aggregates that
     // hold ARC-managed components.
-    var uniqueness = try analyzeProgramTentative(allocator, program, signatures, ownerships);
+    var uniqueness = try analyzeProgramTentative(allocator, program, &functions, signatures, ownerships);
     defer uniqueness.deinit(allocator);
 
     // Filter candidates by uniqueness fixpoint result.
@@ -1738,6 +1741,7 @@ const ShareSetWalker = struct {
 fn analyzeProgramTentative(
     allocator: std.mem.Allocator,
     program: *const ir.Program,
+    functions: *const uniqueness_decision.ProgramFunctionIndex,
     signatures: *const uniqueness_signature.ProgramSignatures,
     ownerships: *const arc_liveness.ProgramArcOwnership,
 ) !uniqueness_interprocedural.ProgramUniqueness {
@@ -1764,15 +1768,10 @@ fn analyzeProgramTentative(
         try result.by_function.put(allocator, func.id, slots);
     }
 
-    // Per-callee-name memo for the fresh-allocator-wrapper decision,
-    // shared by every per-function tentative analyzer in this pass. The
-    // decision is a pure function of (program, name), and the dataflow
-    // queries it once per call SITE — without the memo each query rebuilds
-    // `uniqueness_decision.ProgramFunctionIndex` from scratch, an
-    // O(call sites × program functions) compile-time grind on the merged
-    // whole-program analysis.
-    var fresh_wrapper_memo: std.StringHashMapUnmanaged(bool) = .empty;
-    defer fresh_wrapper_memo.deinit(allocator);
+    // Which functions are fresh-allocator wrappers, for every per-function
+    // analyzer in this pass: the dataflow asks once per call SITE.
+    var fresh_wrappers: uniqueness_decision.FreshAllocatorWrappers = .empty;
+    defer fresh_wrappers.deinit(allocator);
 
     // Build name → id lookup.
     var name_to_id: std.StringHashMapUnmanaged(ir.FunctionId) = .empty;
@@ -1817,7 +1816,7 @@ fn analyzeProgramTentative(
 
     while (worklist.pop()) |func_id| {
         _ = in_worklist.remove(func_id);
-        const caller = lookupTentativeFunction(program, func_id) orelse continue;
+        const caller = functions.withId(func_id) orelse continue;
 
         // Phase 2.6.2 — per-function ARC ownership lookup. May be
         // null when the function had no ARC-managed locals (the
@@ -1829,19 +1828,19 @@ fn analyzeProgramTentative(
         var caller_uniqueness = try analyzeFunctionTentative(
             allocator,
             caller,
-            program,
+            functions,
             &result,
             &rewritten,
             signatures,
             function_ownership,
-            &fresh_wrapper_memo,
+            &fresh_wrappers,
         );
         defer caller_uniqueness.deinit(allocator);
 
         var demote_walker = TentativeDemotionWalker{
             .allocator = allocator,
             .caller = caller,
-            .program = program,
+            .functions = functions,
             .name_to_id = &name_to_id,
             .uniqueness = &caller_uniqueness,
             .program_uniqueness = &result,
@@ -1856,13 +1855,6 @@ fn analyzeProgramTentative(
     }
 
     return result;
-}
-
-fn lookupTentativeFunction(program: *const ir.Program, function_id: ir.FunctionId) ?*const ir.Function {
-    for (program.functions) |*func| {
-        if (func.id == function_id) return func;
-    }
-    return null;
 }
 
 fn collectTentativeCalleeFunctionIds(
@@ -2002,22 +1994,22 @@ const TentativeFunctionUniqueness = struct {
 fn analyzeFunctionTentative(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
-    program: *const ir.Program,
+    functions: *const uniqueness_decision.ProgramFunctionIndex,
     fixpoint: *const uniqueness_interprocedural.ProgramUniqueness,
     rewritten: *const RewrittenShareSet,
     signatures: *const uniqueness_signature.ProgramSignatures,
     ownership: ?*const arc_liveness.ArcOwnership,
-    fresh_wrapper_memo: ?*std.StringHashMapUnmanaged(bool),
+    fresh_wrappers: *uniqueness_decision.FreshAllocatorWrappers,
 ) !TentativeFunctionUniqueness {
     var analyzer = TentativeAnalyzer{
         .allocator = allocator,
         .function = function,
-        .program = program,
+        .functions = functions,
         .fixpoint = fixpoint,
         .rewritten = rewritten,
         .signatures = signatures,
         .ownership = ownership,
-        .fresh_wrapper_memo = fresh_wrapper_memo,
+        .fresh_wrappers = fresh_wrappers,
         .unique = .empty,
         .tuple_pending = .empty,
         .extracted = .empty,
@@ -2076,14 +2068,12 @@ const TentativeExtractedSource = struct {
 const TentativeAnalyzer = struct {
     allocator: std.mem.Allocator,
     function: *const ir.Function,
-    program: *const ir.Program,
+    functions: *const uniqueness_decision.ProgramFunctionIndex,
     fixpoint: *const uniqueness_interprocedural.ProgramUniqueness,
     rewritten: *const RewrittenShareSet,
-    /// Pass-scoped fresh-allocator-wrapper memo shared across every
-    /// per-function analyzer of one `analyzeProgramTentative` run (see
-    /// its declaration for the O(call sites × functions) rationale), or
-    /// null in single-function test scaffolding (no sharing to win).
-    fresh_wrapper_memo: ?*std.StringHashMapUnmanaged(bool) = null,
+    /// What is known of the functions as fresh-allocator wrappers, shared by
+    /// every per-function analyzer of one `analyzeProgramTentative` run.
+    fresh_wrappers: *uniqueness_decision.FreshAllocatorWrappers,
     /// Phase 2.6.2 — whole-program signatures. Used to synthesize
     /// per-component `tuple_pending` entries on call dests when the
     /// callee's `return_components` table records per-slot witnesses.
@@ -2305,13 +2295,8 @@ const TentativeAnalyzer = struct {
         dest: ir.LocalId,
         pre_arg_unique: []const bool,
     ) error{OutOfMemory}!void {
-        const target_id: ir.FunctionId = blk: {
-            for (self.program.functions) |func| {
-                if (std.mem.eql(u8, func.name, name)) break :blk func.id;
-            }
-            return;
-        };
-        try self.synthesizeReturnPendingFromSig(target_id, args, dest, pre_arg_unique);
+        const target = self.functions.named(name) orelse return;
+        try self.synthesizeReturnPendingFromSig(target.id, args, dest, pre_arg_unique);
     }
 
     /// Phase 2.6.2 — snapshot per-arg uniqueness at the call site.
@@ -2918,7 +2903,7 @@ const TentativeAnalyzer = struct {
                 return null;
             },
             .call_direct => |cd| {
-                const callee = lookupTentativeFunction(self.program, cd.function) orelse return null;
+                const callee = self.functions.withId(cd.function) orelse return null;
                 if (arc_liveness.ownedMutatingBuiltinSlot(callee.name)) |slot| {
                     if (slot >= cd.args.len) return null;
                     return .{ .receiver = cd.args[slot] };
@@ -2966,15 +2951,11 @@ const TentativeAnalyzer = struct {
     }
 
     fn lookupByName(self: *const TentativeAnalyzer, name: []const u8) ?ir.FunctionId {
-        for (self.program.functions) |func| {
-            if (std.mem.eql(u8, func.name, name)) return func.id;
-            if (func.local_name.len != 0 and std.mem.eql(u8, func.local_name, name)) return func.id;
-        }
-        return null;
+        return (self.functions.namedOrLocal(name) orelse return null).id;
     }
 
     fn calleeOwnedReceiverSlot(self: *const TentativeAnalyzer, name: []const u8) ?usize {
-        return uniqueness_decision.ownedReceiverSlotByName(self.program, name);
+        return uniqueness_decision.ownedReceiverSlotByName(self.functions, name);
     }
 
     fn applyEffect(self: *TentativeAnalyzer, instr: *const ir.Instruction, my_id: arc_liveness.InstructionId) error{OutOfMemory}!void {
@@ -3111,7 +3092,7 @@ const TentativeAnalyzer = struct {
                     self.escapeIfExtractedLocal(arg);
                     self.escapePending(arg);
                 }
-                const callee = lookupTentativeFunction(self.program, cd.function);
+                const callee = self.functions.withId(cd.function);
                 if (callee) |func| {
                     try self.applyCalleeEffectWithFunction(func, cd.args, cd.dest, pre);
                 } else {
@@ -3328,7 +3309,7 @@ const TentativeAnalyzer = struct {
         slot: usize,
         pre_arg_unique: []const bool,
     ) bool {
-        return uniqueness_decision.conventionPairResultUnique(self.signatures, self.program, name, slot, pre_arg_unique);
+        return uniqueness_decision.conventionPairResultUnique(self.signatures, self.functions, name, slot, pre_arg_unique);
     }
 
     /// uniqueness--04 — convention-pair result-unique
@@ -3353,7 +3334,7 @@ const TentativeAnalyzer = struct {
         name: []const u8,
         pre_arg_unique: []const bool,
     ) std.mem.Allocator.Error!bool {
-        return try uniqueness_decision.calleeContractResultUnique(self.allocator, self.signatures, self.program, name, pre_arg_unique);
+        return try uniqueness_decision.calleeContractResultUnique(self.allocator, self.signatures, self.functions, self.fresh_wrappers, name, pre_arg_unique);
     }
 
     /// GAP-P2-03T — the receiver slot a `try_call_named`
@@ -3362,7 +3343,7 @@ const TentativeAnalyzer = struct {
     /// clear the consumed receiver's uniqueness, matching the plain-call
     /// receiver removal.
     fn calleeReceiverSlotForTryCall(self: *const TentativeAnalyzer, name: []const u8) ?usize {
-        return uniqueness_decision.calleeReceiverSlotForTryCall(self.program, name);
+        return uniqueness_decision.calleeReceiverSlotForTryCall(self.functions, name);
     }
 
     fn applyCalleeEffect(
@@ -3423,7 +3404,7 @@ const TentativeAnalyzer = struct {
         }
         // uniqueness--04: fresh-allocator wrappers take precedence over the
         // convention-pair gate.
-        if (try uniqueness_decision.isFreshAllocatorWrapper(self.allocator, function, self.program)) {
+        if (try uniqueness_decision.isFreshAllocatorWrapper(self.allocator, self.functions, self.fresh_wrappers, function)) {
             try self.unique.put(self.allocator, dest, {});
             return;
         }
@@ -3447,14 +3428,8 @@ const TentativeAnalyzer = struct {
     }
 
     fn calleeIsFreshAllocatorWrapper(self: *const TentativeAnalyzer, name: []const u8) std.mem.Allocator.Error!bool {
-        if (self.fresh_wrapper_memo) |memo| {
-            if (memo.get(name)) |cached| return cached;
-        }
-        const fresh = try uniqueness_decision.isFreshAllocatorWrapperByName(self.allocator, self.program, name);
-        if (self.fresh_wrapper_memo) |memo| {
-            try memo.put(self.allocator, name, fresh);
-        }
-        return fresh;
+        const function = self.functions.named(name) orelse return false;
+        return uniqueness_decision.isFreshAllocatorWrapper(self.allocator, self.functions, self.fresh_wrappers, function);
     }
 
     fn snapshot(self: *TentativeAnalyzer) error{OutOfMemory}!TentativeSnapshot {
@@ -3492,7 +3467,7 @@ const TentativeSnapshot = struct {
 const TentativeDemotionWalker = struct {
     allocator: std.mem.Allocator,
     caller: *const ir.Function,
-    program: *const ir.Program,
+    functions: *const uniqueness_decision.ProgramFunctionIndex,
     name_to_id: *const std.StringHashMapUnmanaged(ir.FunctionId),
     uniqueness: *const TentativeFunctionUniqueness,
     program_uniqueness: *uniqueness_interprocedural.ProgramUniqueness,
@@ -3537,7 +3512,7 @@ const TentativeDemotionWalker = struct {
 
     fn maybeDemoteCallee(self: *TentativeDemotionWalker, my_id: arc_liveness.InstructionId) error{OutOfMemory}!void {
         const arg_info = self.uniqueness.arg_sites.get(my_id) orelse return;
-        const callee = lookupTentativeFunction(self.program, arg_info.target) orelse return;
+        const callee = self.functions.withId(arg_info.target) orelse return;
 
         const callee_slots = self.program_uniqueness.by_function.get(callee.id) orelse return;
         for (callee.param_conventions, 0..) |conv, slot_idx| {
@@ -3570,18 +3545,6 @@ const TentativeDemotionWalker = struct {
         }
     }
 };
-
-/// Look up a function by id and return a mutable pointer (the IR
-/// builder's slice is conceptually const, but the inference pass
-/// mutates `param_conventions` via @constCast at the seam).
-fn lookupFunctionMut(program: *const ir.Program, function_id: ir.FunctionId) ?*ir.Function {
-    for (program.functions, 0..) |func, idx| {
-        if (func.id == function_id) {
-            return @constCast(&program.functions[idx]);
-        }
-    }
-    return null;
-}
 
 /// Single-iteration audit predicate: does `(function, slot_index)`
 /// pass conditions (1)–(3)?
@@ -7240,15 +7203,20 @@ fn runTentativeForTest(
     var rewritten: RewrittenShareSet = .{};
     defer rewritten.deinit(allocator);
 
+    var functions = try uniqueness_decision.ProgramFunctionIndex.init(allocator, program);
+    defer functions.deinit();
+    var fresh_wrappers: uniqueness_decision.FreshAllocatorWrappers = .empty;
+    defer fresh_wrappers.deinit(allocator);
+
     return analyzeFunctionTentative(
         allocator,
         caller,
-        program,
+        &functions,
         &fixpoint,
         &rewritten,
         signatures,
         null,
-        null,
+        &fresh_wrappers,
     );
 }
 

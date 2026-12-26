@@ -532,6 +532,55 @@ const ParentLink = union(enum) {
 };
 
 // ============================================================
+// What a call does with its arguments.
+// ============================================================
+
+/// The parameter conventions of every function that a call can reach, by the name
+/// and by the number of the function. An entry points into the program, so it
+/// holds until somebody replaces the conventions of the function.
+///
+/// What a call does with its arguments is asked at every call. So a pass makes one
+/// index for all the functions that it walks. And the passes have to agree on the
+/// answer: the rewriter hands an argument over because of it, the analysis of the
+/// owners counts it as handed over, and the verifier checks both.
+///
+/// If several functions have a name, the last of them counts. A local name counts
+/// only if no function has it as its name, and then it is the first function with
+/// it.
+pub const ConventionIndex = struct {
+    allocator: std.mem.Allocator,
+    by_name: std.StringHashMapUnmanaged([]const ir.ParamConvention) = .empty,
+    by_id: std.AutoHashMapUnmanaged(ir.FunctionId, []const ir.ParamConvention) = .empty,
+
+    pub fn build(allocator: std.mem.Allocator, program: *const ir.Program) std.mem.Allocator.Error!ConventionIndex {
+        var index = ConventionIndex{ .allocator = allocator };
+        errdefer index.deinit();
+        var callees = program.callees();
+        while (callees.next()) |function| {
+            try index.by_name.put(allocator, function.name, function.param_conventions);
+            if (function.local_name.len != 0) {
+                _ = try index.by_name.getOrPutValue(allocator, function.local_name, function.param_conventions);
+            }
+            try index.by_id.put(allocator, function.id, function.param_conventions);
+        }
+        return index;
+    }
+
+    pub fn deinit(self: *ConventionIndex) void {
+        self.by_name.deinit(self.allocator);
+        self.by_id.deinit(self.allocator);
+    }
+
+    pub fn lookupByName(self: *const ConventionIndex, name: []const u8) ?[]const ir.ParamConvention {
+        return self.by_name.get(name);
+    }
+
+    pub fn lookupById(self: *const ConventionIndex, id: ir.FunctionId) ?[]const ir.ParamConvention {
+        return self.by_id.get(id);
+    }
+};
+
+// ============================================================
 // Public entry point.
 // ============================================================
 
@@ -541,13 +590,13 @@ pub fn computeArcOwnership(
     type_store: *const types_mod.TypeStore,
     arc_managed: ArcManagedFn,
 ) !ArcOwnership {
-    return computeArcOwnershipWithProgram(allocator, function, type_store, arc_managed, null);
+    return computeArcOwnershipWithConventions(allocator, function, type_store, arc_managed, null);
 }
 
-/// Variant of `computeArcOwnership` that accepts an optional program
-/// reference so the per-call ownership-effect analysis can look up
-/// the callee's `param_conventions` and clear the source local's
-/// owns bit when the callee consumes the arg (`.owned` convention).
+/// Variant of `computeArcOwnership` that knows the conventions of the
+/// callees, so the per-call ownership-effect analysis can clear the
+/// source local's owns bit when the callee consumes the arg (`.owned`
+/// convention).
 ///
 /// Without this, a `move_value` produced by `arc_ownership.rewrite
 /// OwnedConsumeSites` for an `.owned`-convention call site sets the
@@ -556,19 +605,19 @@ pub fn computeArcOwnership(
 /// the local through to ret, and `arc_drop_insertion` emits a stale
 /// `release` that double-decrements a cell the callee already
 /// consumed via its own scope-exit drop.
-pub fn computeArcOwnershipWithProgram(
+pub fn computeArcOwnershipWithConventions(
     allocator: std.mem.Allocator,
     function: *const ir.Function,
     type_store: *const types_mod.TypeStore,
     arc_managed: ArcManagedFn,
-    program: ?*const ir.Program,
+    conventions: ?*const ConventionIndex,
 ) !ArcOwnership {
     var analyzer = Analyzer{
         .allocator = allocator,
         .function = function,
         .type_store = type_store,
         .arc_managed = arc_managed,
-        .program = program,
+        .conventions = conventions,
         .records = .empty,
         .pointer_to_id = .empty,
         .arc_locals = .empty,
@@ -634,7 +683,7 @@ const Analyzer = struct {
     function: *const ir.Function,
     type_store: *const types_mod.TypeStore,
     arc_managed: ArcManagedFn,
-    /// Optional program reference. When non-null, the per-call
+    /// What the callees do with their arguments. When non-null, the per-call
     /// ownership-effect analysis (`applyOwnsEffect` for
     /// `.call_direct` / `.call_named` / `.call_dispatch`) consults
     /// the callee's `param_conventions` and clears each arg local's
@@ -648,7 +697,7 @@ const Analyzer = struct {
     /// release the rewrite was trying to elide. Left null when the
     /// caller doesn't have a program in hand (analyzer tests build
     /// hand-rolled `ir.Function` values without a containing program).
-    program: ?*const ir.Program = null,
+    conventions: ?*const ConventionIndex = null,
 
     records: std.ArrayListUnmanaged(InstructionRecord),
 
@@ -1630,7 +1679,7 @@ const Analyzer = struct {
                 // arm runs: the `__try` variant owns them whether or not a
                 // clause matches (its no-match exit releases them).
                 self.read_later = self.liveness.?.liveOnceRead(id);
-                self.applyCallConsumeEffect(null, x.name, x.args, &owners.locals, &owners.consumed_slots);
+                self.applyCallConsumeEffect(self.conventionsOfName(x.name), x.args, &owners.locals, &owners.consumed_slots);
                 try self.forwardOwnsArm(&join, id, 0, x.handler_instrs, x.handler_result, owners, enclosing_case, ownership);
                 try self.forwardOwnsArm(&join, id, 1, x.success_instrs, x.success_result, owners, enclosing_case, ownership);
             },
@@ -1965,11 +2014,11 @@ const Analyzer = struct {
             // by checking `defs` directly so the def-local's owns
             // bit gets set when the call returns an `.owned` value.
             .call_direct => |cd| {
-                self.applyCallConsumeEffect(cd.function, null, cd.args, owns, consumed_owned_param_slots);
+                self.applyCallConsumeEffect(self.conventionsOfId(cd.function), cd.args, owns, consumed_owned_param_slots);
                 self.applyCallDestEffect(cd.dest, owns);
             },
             .call_named => |cn| {
-                self.applyCallConsumeEffect(null, cn.name, cn.args, owns, consumed_owned_param_slots);
+                self.applyCallConsumeEffect(self.conventionsOfName(cn.name), cn.args, owns, consumed_owned_param_slots);
                 self.applyCallDestEffect(cn.dest, owns);
             },
             .call_dispatch => |cdsp| {
@@ -2102,12 +2151,10 @@ const Analyzer = struct {
         }
     }
 
-    /// Look up the callee's `param_conventions` slice via the
-    /// program reference, and clear each arg local's owns bit at
-    /// the slots whose convention is `.owned` (consume sites). When
-    /// the program reference is null (analyzer tests construct
-    /// hand-rolled functions outside any program), or the callee
-    /// cannot be located, the call is treated as borrowing — every
+    /// Clear each arg local's owns bit at the slots whose convention
+    /// is `.owned` (consume sites). When the conventions of the callee
+    /// are not known (analyzer tests construct hand-rolled functions
+    /// outside any program), the call is treated as borrowing — every
     /// arg's owns bit stays set and the post-call dataflow falls
     /// through to the existing scope-exit drop discipline. This is
     /// the conservative choice: missing the consume signal at most
@@ -2116,14 +2163,12 @@ const Analyzer = struct {
     /// drop.
     fn applyCallConsumeEffect(
         self: *Analyzer,
-        callee_id: ?ir.FunctionId,
-        callee_name: ?[]const u8,
+        callee_conventions: ?[]const ir.ParamConvention,
         args: []const ir.LocalId,
         owns: *LocalSet,
         consumed_owned_param_slots: *LocalSet,
     ) void {
-        const program = self.program orelse return;
-        const conventions = lookupCalleeConventions(program, callee_id, callee_name) orelse return;
+        const conventions = callee_conventions orelse return;
         const slot_count = @min(args.len, conventions.len);
         var slot: usize = 0;
         while (slot < slot_count) : (slot += 1) {
@@ -2131,6 +2176,18 @@ const Analyzer = struct {
             const arg_local = args[slot];
             self.clearOwnsForLocalAndAliases(arg_local, owns, consumed_owned_param_slots);
         }
+    }
+
+    /// What the function `id` does with its arguments, if that is known.
+    fn conventionsOfId(self: *const Analyzer, id: ir.FunctionId) ?[]const ir.ParamConvention {
+        const conventions = self.conventions orelse return null;
+        return conventions.lookupById(id);
+    }
+
+    /// What the function `name` does with its arguments, if that is known.
+    fn conventionsOfName(self: *const Analyzer, name: []const u8) ?[]const ir.ParamConvention {
+        const conventions = self.conventions orelse return null;
+        return conventions.lookupByName(name);
     }
 
     /// Phase 4 helper: clear the owns bit for `local` AND, when
@@ -2227,33 +2284,6 @@ const Analyzer = struct {
     }
 };
 
-/// Run the ARC ownership pass over every function in `program`.
-/// The result for each function is computed, observed (no-op in
-/// Phase 2), and immediately deinitialised. Phase 4 will replace
-/// this caller with one that retains the per-function ownership
-/// table and writes consume modes back into the IR.
-///
-/// The pass is read-only with respect to the IR. It exists in this
-/// phase to (a) exercise the pass on every function during normal
-/// compilation, surfacing crashes early, and (b) provide a stable
-/// surface for downstream phases.
-pub fn runProgramArcLiveness(
-    allocator: std.mem.Allocator,
-    program: *const ir.Program,
-    type_store: *const types_mod.TypeStore,
-) !void {
-    for (program.functions) |*function| {
-        var ownership = try computeArcOwnershipWithProgram(
-            allocator,
-            function,
-            type_store,
-            defaultArcManagedTypeId,
-            program,
-        );
-        defer ownership.deinit(allocator);
-    }
-}
-
 // ============================================================
 // Phase 4: per-program ownership orchestration + IR write-back.
 // ============================================================
@@ -2323,14 +2353,16 @@ pub fn runProgramArcOwnership(
 ) !ProgramArcOwnership {
     var table = ProgramArcOwnership.init(allocator);
     errdefer table.deinit();
+    var conventions = try ConventionIndex.build(allocator, program);
+    defer conventions.deinit();
 
     for (program.functions) |*function| {
-        var ownership = try computeArcOwnershipWithProgram(
+        var ownership = try computeArcOwnershipWithConventions(
             allocator,
             function,
             type_store,
             defaultArcManagedTypeId,
-            program,
+            &conventions,
         );
 
         // Soundness contract from §2.3 of the implementation plan:
@@ -2431,46 +2463,6 @@ const WriteBackWalker = struct {
         self.consumes_marked += 1;
     }
 };
-
-/// Resolve a callee's `param_conventions` slice from either its
-/// `FunctionId` or its symbolic `name`. Returns null when neither
-/// lookup hits a registered function — for the analyzer this means
-/// "treat the callee as borrowing every arg" (the conservative
-/// default). Used by the per-call ownership-effect analysis
-/// (`Analyzer.applyCallConsumeEffect`) so the dataflow can clear
-/// owns bits for arg slots whose callee convention was promoted to
-/// `.owned` by `arc_param_convention.inferConventions`.
-///
-/// Linear scan: programs typically contain hundreds of functions,
-/// the call sites that invoke this helper are bounded by the
-/// program's call-site count, and the lookup never recurses. A
-/// hash-index would be marginally faster but we'd have to thread
-/// it through every analyzer construction site (including the
-/// hand-rolled-Function tests). The straight-line scan keeps the
-/// public surface minimal and the per-call cost negligible at
-/// today's program sizes.
-fn lookupCalleeConventions(
-    program: *const ir.Program,
-    callee_id: ?ir.FunctionId,
-    callee_name: ?[]const u8,
-) ?[]const ir.ParamConvention {
-    if (callee_id) |id| {
-        var callees = program.callees();
-        while (callees.next()) |func| {
-            if (func.id == id) return func.param_conventions;
-        }
-    }
-    if (callee_name) |name| {
-        var callees = program.callees();
-        while (callees.next()) |func| {
-            if (std.mem.eql(u8, func.name, name)) return func.param_conventions;
-            if (func.local_name.len != 0 and std.mem.eql(u8, func.local_name, name)) {
-                return func.param_conventions;
-            }
-        }
-    }
-    return null;
-}
 
 /// Curated list of `call_builtin` names whose first argument is a
 /// "consume" slot when the source local is at last use. The runtime
@@ -3296,6 +3288,68 @@ test "arc_liveness: List.release and Map.release consume iterator state" {
     try std.testing.expect(!builtinArgCanMoveAtLastUse("String.release", 0));
     try std.testing.expect(!alwaysConsumingBuiltinArg("List.length", 0));
     try std.testing.expect(!alwaysConsumingBuiltinArg("Map.get", 0));
+}
+
+test "arc_liveness: a call by name gets the conventions of the last function with the name" {
+    const allocator = std.testing.allocator;
+    const Declared = struct {
+        fn function(id: ir.FunctionId, name: []const u8, local_name: []const u8, conventions: []const ir.ParamConvention) ir.Function {
+            return .{
+                .id = id,
+                .name = name,
+                .local_name = local_name,
+                .scope_id = 0,
+                .arity = 1,
+                .params = &.{},
+                .return_type = .void,
+                .body = &.{},
+                .is_closure = false,
+                .captures = &.{},
+                .param_conventions = conventions,
+            };
+        }
+    };
+    const functions = [_]ir.Function{
+        Declared.function(1, "One__same__1", "same__1", &.{.borrowed}),
+        Declared.function(2, "Two__other__1", "same__1", &.{.owned}),
+        Declared.function(3, "One__same__1", "", &.{.owned}),
+        Declared.function(4, "Three__first__1", "whole__1", &.{.borrowed}),
+        Declared.function(5, "whole__1", "", &.{.trivial}),
+    };
+    // A build that finishes only a part of the program hands on the rest of it.
+    const program = ir.Program{ .functions = functions[0..4], .finished = functions[4..], .type_defs = &.{}, .entry = null };
+    var conventions = try ConventionIndex.build(allocator, &program);
+    defer conventions.deinit();
+
+    try std.testing.expectEqualSlices(ir.ParamConvention, &.{.owned}, conventions.lookupByName("One__same__1").?);
+    try std.testing.expectEqualSlices(ir.ParamConvention, &.{.borrowed}, conventions.lookupByName("same__1").?);
+    try std.testing.expectEqualSlices(ir.ParamConvention, &.{.trivial}, conventions.lookupByName("whole__1").?);
+    try std.testing.expectEqualSlices(ir.ParamConvention, &.{.borrowed}, conventions.lookupById(1).?);
+    try std.testing.expectEqualSlices(ir.ParamConvention, &.{.trivial}, conventions.lookupById(5).?);
+    try std.testing.expectEqual(@as(?[]const ir.ParamConvention, null), conventions.lookupByName("missing__1"));
+    try std.testing.expectEqual(@as(?[]const ir.ParamConvention, null), conventions.lookupById(6));
+}
+
+test "arc_liveness: the index of the conventions reports a lack of memory" {
+    const functions = [_]ir.Function{.{
+        .id = 1,
+        .name = "One__same__1",
+        .local_name = "same__1",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .void,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+    }};
+    const program = ir.Program{ .functions = &functions, .type_defs = &.{}, .entry = null };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn build(allocator: std.mem.Allocator, all: *const ir.Program) !void {
+            var conventions = try ConventionIndex.build(allocator, all);
+            conventions.deinit();
+        }
+    }.build, .{&program});
 }
 
 test "arc_liveness: iterator next call_builtin clears consumed state owner" {

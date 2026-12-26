@@ -4438,9 +4438,9 @@ pub fn collectAllFromUnits(
     const unused_in_source = try collector.graph.unusedVariables(alloc);
 
     // Run macro expansion and desugaring. When the discovery graph supplies a
-    // struct order, expand one struct at a time and compile each completed
-    // dependency level to IR so later macros can call already compiled Zap
-    // functions through CTFE. Without a graph order, keep the legacy merged
+    // struct order, expand one struct at a time, so that the code of a macro can
+    // call the functions of the structs before it through CTFE
+    // (`StagedExpansion`). Without a graph order, keep the legacy merged
     // expansion path.
     step += 1;
     progressStage(options, "[{d}/{d}] Macro expand", .{ step, total_steps });
@@ -5398,6 +5398,7 @@ const Pipeline = struct {
         requested_try_variants: ?*const std.StringHashMap(void),
         program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
         program_protocol_vtables: ?*const zap.ir.IrBuilder.ProtocolVTableRegistry,
+        program_defined_types: ?*zap.ir.IrBuilder.DefinedTypes,
     ) CompileError!ir.Program {
         self.progress("IR");
         var ir_builder = zap.ir.IrBuilder.init(self.alloc, self.ctx.interner);
@@ -5408,6 +5409,7 @@ const Pipeline = struct {
         ir_builder.requested_try_variants = requested_try_variants;
         ir_builder.program_union_dispatches = program_union_dispatches;
         ir_builder.program_protocol_vtables = program_protocol_vtables;
+        ir_builder.program_defined_types = program_defined_types;
         ir_builder.boxed_impl_specs = self.boxed_impl_specs;
         defer ir_builder.deinit();
         const program = ir_builder.buildProgram(hir_program) catch |err| {
@@ -5667,12 +5669,13 @@ fn compileHirToIr(
     requested_try_variants: ?*const std.StringHashMap(void),
     program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
     program_protocol_vtables: ?*const zap.ir.IrBuilder.ProtocolVTableRegistry,
+    program_defined_types: ?*zap.ir.IrBuilder.DefinedTypes,
     boxed_impl_specs: []const zap.hir.BoxedImplSpec,
 ) CompileError!ir.Program {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
     pipeline.boxed_impl_specs = boxed_impl_specs;
-    var program = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches, program_protocol_vtables);
+    var program = try pipeline.runIrLoweringWithTryIdSeed(hir_program, type_store, next_try_id, known_name_program, requested_try_variants, program_union_dispatches, program_protocol_vtables, program_defined_types);
     try pipeline.runCtfeAttributesForStruct(mod_name, &program);
     return program;
 }
@@ -5715,6 +5718,211 @@ fn legacyMacroExpandAndDesugar(
     };
 }
 
+/// The expansion of a project, one struct after the other, each behind those that
+/// it uses.
+///
+/// The code of a macro can call the functions of every struct that is expanded
+/// before the call. Few macros call one, and compiling the functions takes a
+/// hundred times as long as expanding all structs. So they are compiled when a
+/// macro asks for them.
+const StagedExpansion = struct {
+    /// Keeps what lives as long as the whole expansion.
+    alloc: std.mem.Allocator,
+    interner: *ast.StringInterner,
+    collector: *zap.Collector,
+    diag_engine: *zap.DiagnosticEngine,
+    options: CompileOptions,
+    macro_executor: zap.CompiledMacroExecutor,
+    /// Numbers the `__closure_N` structs for all structs together, so that no two
+    /// of them have one name.
+    desugar_counters: zap.Desugarer.SharedCounters = .{},
+    /// The structs that are expanded, in the order in which that happened.
+    expanded: std.ArrayListUnmanaged(StructProgram) = .empty,
+
+    type_store: ?*zap.types.TypeStore = null,
+    /// The HIR of the first structs of `expanded`, as many as a macro needed.
+    hir_results: std.ArrayListUnmanaged(StructHirResult) = .empty,
+    /// The next function group id, shared by every struct's HIR build and the
+    /// monomorphization runs, whose specializations stay in `specializations`.
+    next_group_id: u32 = 0,
+    specializations: zap.monomorphize.Specializations = .{},
+    /// The functions of the structs in `hir_results`.
+    compiled: ir.Program = .{ .functions = &.{}, .type_defs = &.{}, .entry = null },
+    /// Why the functions could not be compiled that a macro asked for. The
+    /// diagnostics say it already.
+    compile_failure: ?CompileError = null,
+
+    fn init(
+        self: *StagedExpansion,
+        alloc: std.mem.Allocator,
+        interner: *ast.StringInterner,
+        collector: *zap.Collector,
+        diag_engine: *zap.DiagnosticEngine,
+        options: CompileOptions,
+    ) void {
+        self.* = .{
+            .alloc = alloc,
+            .interner = interner,
+            .collector = collector,
+            .diag_engine = diag_engine,
+            .options = options,
+            .macro_executor = .init(alloc, .{ .context = self, .compile = functionsForMacro }),
+        };
+    }
+
+    fn deinit(self: *StagedExpansion) void {
+        self.macro_executor.deinit();
+        self.specializations.deinit(self.alloc);
+    }
+
+    fn functionsForMacro(context: *anyopaque) zap.macro_eval.CompiledFunctions.Error!*const ir.Program {
+        const self: *StagedExpansion = @ptrCast(@alignCast(context));
+        if (self.compile_failure == null) {
+            self.compileExpanded() catch |err| {
+                self.compile_failure = err;
+            };
+        }
+        const failure = self.compile_failure orelse return &self.compiled;
+        return if (failure == error.OutOfMemory) error.OutOfMemory else error.CompileFailed;
+    }
+
+    /// Compiles the structs that were expanded since the last time.
+    fn compileExpanded(self: *StagedExpansion) CompileError!void {
+        const compiled_count = self.hir_results.items.len;
+        if (compiled_count == self.expanded.items.len) return;
+        var timer = ZapTimer.start();
+        const type_store = self.type_store orelse store: {
+            const store = try self.alloc.create(zap.types.TypeStore);
+            store.* = try zap.types.TypeStore.init(self.alloc, self.interner);
+            self.type_store = store;
+            break :store store;
+        };
+        for (self.expanded.items[compiled_count..]) |*structure| {
+            const hir_result = try compileStagedStructHir(
+                self.alloc,
+                &structure.program,
+                structure.name,
+                self.interner,
+                self.collector,
+                self.diag_engine,
+                type_store,
+                self.next_group_id,
+                self.options.allow_external_static_references,
+                self.options.ctfe_target,
+            );
+            self.next_group_id = hir_result.next_group_id;
+            try self.hir_results.append(self.alloc, hir_result);
+        }
+        const hir_ms = timer.lapMs();
+        self.compiled = try rebuildStagedIr(
+            self.alloc,
+            self.hir_results.items,
+            self.interner,
+            self.collector,
+            self.diag_engine,
+            type_store,
+            &self.next_group_id,
+            &self.specializations,
+        );
+        if (profilingEnabled()) {
+            std.debug.print("\n[functions for macros structs={d} new={d} hir_ms={d} ir_ms={d}]\n", .{
+                self.hir_results.items.len,
+                self.hir_results.items.len - compiled_count,
+                hir_ms,
+                timer.lapMs(),
+            });
+        }
+    }
+
+    /// Expands the macros of `program`, which is a part of the project.
+    fn expandMacros(
+        self: *StagedExpansion,
+        alloc: std.mem.Allocator,
+        program: *const ast.Program,
+        cache: ?*ExpansionCacheWork,
+        dependency_key_allocator: std.mem.Allocator,
+    ) CompileError!ast.Program {
+        const error_baseline = self.diag_engine.errorCount();
+        var macro_engine = zap.MacroEngine.init(alloc, self.interner, &self.collector.graph);
+        defer macro_engine.deinit();
+        macro_engine.build_reader = self.options.build_reader;
+        macro_engine.setCompiledExecutor(&self.macro_executor);
+        const expansion = macro_engine.expandProgram(program);
+        const failed = if (expansion) |_| macro_engine.errors.items.len != 0 else |_| true;
+        // The structs before this one have the code of the macros and what it
+        // calls. An error in there is reported there, instead of what became of
+        // the macro.
+        if (failed) _ = functionsForMacro(self) catch {};
+        if (self.compile_failure) |failure| return failure;
+        const expanded = expansion catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            for (macro_engine.errors.items) |macro_err| {
+                try self.diag_engine.err(macro_err.message, macro_err.span);
+            }
+            return error.MacroExpansionFailed;
+        };
+        for (macro_engine.errors.items) |macro_err| {
+            try self.diag_engine.err(macro_err.message, macro_err.span);
+        }
+        if (self.diag_engine.errorCount() > error_baseline) return error.MacroExpansionFailed;
+        if (cache) |expansion_cache| {
+            try appendMacroExpansionDependenciesFromEngine(
+                alloc,
+                dependency_key_allocator,
+                expansion_cache.macro_expansion_dependencies,
+                &self.collector.graph,
+                self.interner,
+                macro_engine.expansionDependencies(),
+            );
+        }
+        return expanded;
+    }
+
+    /// Notes that `structure` is expanded, so that the macros behind it can call
+    /// its functions.
+    fn finishStruct(self: *StagedExpansion, structure: StructProgram) CompileError!void {
+        if (findUndesugaredMacroForm(&structure.program) orelse findUndesugaredMacroFormInGraphImpls(&self.collector.graph, &structure.program)) |form| {
+            const message = try std.fmt.allocPrint(
+                self.alloc,
+                "staged macro expansion left raw `{s}` before HIR in `{s}`",
+                .{ form.name, structure.name },
+            );
+            try self.diag_engine.err(message, form.span);
+            return error.MacroExpansionFailed;
+        }
+        try self.expanded.append(self.alloc, structure);
+    }
+
+    /// The whole program: every struct, and what belongs to none.
+    fn mergedProgram(self: *const StagedExpansion, top_level_program: ?ast.Program) CompileError!ast.Program {
+        const extra_top_level_count: usize = if (top_level_program != null) 1 else 0;
+        const slices = try self.alloc.alloc(ast.Program, self.expanded.items.len + extra_top_level_count);
+        for (self.expanded.items, 0..) |entry, index| slices[index] = entry.program;
+        if (top_level_program) |top_program| slices[self.expanded.items.len] = top_program;
+        return mergePrograms(self.alloc, slices) catch return error.OutOfMemory;
+    }
+};
+
+/// The structs of `program` in the order in which they are expanded: those of
+/// `struct_order`, then the ones that it does not know.
+fn structsInExpansionOrder(
+    alloc: std.mem.Allocator,
+    original_structs: []const StructProgram,
+    struct_order: []const []const u8,
+) std.mem.Allocator.Error![]const *const StructProgram {
+    var ordered_structs: std.ArrayListUnmanaged(*const StructProgram) = .empty;
+    var seen_structs = std.StringHashMap(void).init(alloc);
+    for (struct_order) |struct_name| {
+        const original = lookupStructProgramInSlice(original_structs, struct_name) orelse continue;
+        try ordered_structs.append(alloc, original);
+        try seen_structs.put(original.name, {});
+    }
+    for (original_structs) |*original| {
+        if (!seen_structs.contains(original.name)) try ordered_structs.append(alloc, original);
+    }
+    return ordered_structs.items;
+}
+
 fn stagedMacroExpandAndDesugar(
     alloc: std.mem.Allocator,
     program: *const ast.Program,
@@ -5725,129 +5933,22 @@ fn stagedMacroExpandAndDesugar(
     options: CompileOptions,
 ) CompileError!ast.Program {
     const original_structs = buildStructPrograms(alloc, program, interner) catch return error.OutOfMemory;
-    var expanded_structs: std.ArrayListUnmanaged(StructProgram) = .empty;
-    var seen_structs = std.StringHashMap(void).init(alloc);
+    const ordered_structs = try structsInExpansionOrder(alloc, original_structs, struct_order);
 
-    var cumulative_ir = ir.Program{
-        .functions = &.{},
-        .type_defs = &.{},
-        .entry = null,
-    };
-    var compiled_executor = @import("macro.zig").CompiledMacroExecutor.init(alloc, &cumulative_ir);
-    defer compiled_executor.deinit();
-
-    const shared_store = alloc.create(zap.types.TypeStore) catch return error.OutOfMemory;
-    shared_store.* = try zap.types.TypeStore.init(alloc, interner);
-
-    var hir_results: std.ArrayListUnmanaged(StructHirResult) = .empty;
-    // The next function group id, shared by every struct's HIR build and the
-    // staged monomorphization runs, whose specializations stay in
-    // `staged_specializations` for the whole staged compilation.
-    var group_id_offset: u32 = 0;
-    var staged_specializations: zap.monomorphize.Specializations = .{};
-    defer staged_specializations.deinit(alloc);
-    // Shared monotonic closure counter for the WHOLE staged compilation, so
-    // synthesized `__closure_N` names stay globally unique across every
-    // per-struct pass + the top-level program (no cross-file collisions).
-    var shared_desugar_counters: zap.Desugarer.SharedCounters = .{};
-
-    var staged_timer = ZapTimer.start();
-    for (struct_order, 0..) |struct_name, struct_index| {
-        const original = lookupStructProgramInSlice(original_structs, struct_name) orelse continue;
-        progressStage(options, "[macro {d}/{d}] {s}", .{ struct_index + 1, struct_order.len, struct_name });
-        staged_timer.reset();
-        const desugared = try expandAndDesugarStagedStruct(
-            alloc,
-            original,
-            interner,
-            collector,
-            diag_engine,
-            options.build_reader,
-            &compiled_executor,
-            null,
-            alloc,
-            &shared_desugar_counters,
-        );
-        const expand_ms = staged_timer.lapMs();
-        try expanded_structs.append(alloc, .{ .name = original.name, .program = desugared });
-        try seen_structs.put(original.name, {});
-
-        const hir_result = try compileStagedStructHir(
-            alloc,
-            &desugared,
-            original.name,
-            interner,
-            collector,
-            diag_engine,
-            shared_store,
-            group_id_offset,
-            options.allow_external_static_references,
-            options.ctfe_target,
-        );
-        const hir_ms = staged_timer.lapMs();
-        group_id_offset = hir_result.next_group_id;
-        try hir_results.append(alloc, hir_result);
-
-        cumulative_ir = try rebuildStagedIr(
-            alloc,
-            hir_results.items,
-            interner,
-            collector,
-            diag_engine,
-            shared_store,
-            &group_id_offset,
-            &staged_specializations,
-        );
-        const rebuild_ms = staged_timer.lapMs();
-        if (profilingEnabled() and (expand_ms + hir_ms + rebuild_ms) >= 100) {
-            std.debug.print("\n[staged struct={s} expand+desugar_ms={d} stagedHIR_ms={d} rebuildIR_ms={d}]\n", .{ struct_name, expand_ms, hir_ms, rebuild_ms });
-        }
-    }
-
-    for (original_structs, 0..) |original, original_index| {
-        if (seen_structs.contains(original.name)) continue;
-        progressStage(options, "[macro extra {d}/{d}] {s}", .{ original_index + 1, original_structs.len, original.name });
-        const desugared = try expandAndDesugarStagedStruct(
-            alloc,
-            &original,
-            interner,
-            collector,
-            diag_engine,
-            options.build_reader,
-            &compiled_executor,
-            null,
-            alloc,
-            &shared_desugar_counters,
-        );
-        try expanded_structs.append(alloc, .{ .name = original.name, .program = desugared });
+    var staged: StagedExpansion = undefined;
+    staged.init(alloc, interner, collector, diag_engine, options);
+    defer staged.deinit();
+    for (ordered_structs, 0..) |original, struct_index| {
+        progressStage(options, "[macro {d}/{d}] {s}", .{ struct_index + 1, ordered_structs.len, original.name });
+        const desugared = try expandAndDesugarStagedStruct(&staged, alloc, original, null, alloc);
+        try staged.finishStruct(.{ .name = original.name, .program = desugared });
     }
 
     const top_level_items = try collectUnassignedTopLevelItems(alloc, program);
-    const top_level_program: ?ast.Program = if (top_level_items.len > 0) blk: {
-        const expanded = try expandAndDesugarTopLevelProgram(
-            alloc,
-            top_level_items,
-            interner,
-            collector,
-            diag_engine,
-            options.build_reader,
-            &compiled_executor,
-            null,
-            alloc,
-            &shared_desugar_counters,
-        );
-        break :blk expanded;
-    } else null;
-
-    const extra_top_level_count: usize = if (top_level_program != null) 1 else 0;
-    const slices = try alloc.alloc(ast.Program, expanded_structs.items.len + extra_top_level_count);
-    for (expanded_structs.items, 0..) |entry, index| {
-        slices[index] = entry.program;
-    }
-    if (top_level_program) |top_program| {
-        slices[expanded_structs.items.len] = top_program;
-    }
-    return mergePrograms(alloc, slices) catch return error.OutOfMemory;
+    return staged.mergedProgram(if (top_level_items.len > 0)
+        try expandAndDesugarTopLevelProgram(&staged, alloc, top_level_items, null, alloc)
+    else
+        null);
 }
 
 fn stagedMacroExpandAndDesugarCached(
@@ -5861,17 +5962,7 @@ fn stagedMacroExpandAndDesugarCached(
     cache: *ExpansionCacheWork,
 ) CompileError!ast.Program {
     const original_structs = buildStructPrograms(alloc, program, interner) catch return error.OutOfMemory;
-    var ordered_structs: std.ArrayListUnmanaged(*const StructProgram) = .empty;
-    var ordered_seen_structs = std.StringHashMap(void).init(alloc);
-    for (struct_order) |struct_name| {
-        const original = lookupStructProgramInSlice(original_structs, struct_name) orelse continue;
-        try ordered_structs.append(alloc, original);
-        try ordered_seen_structs.put(original.name, {});
-    }
-    for (original_structs) |*original| {
-        if (ordered_seen_structs.contains(original.name)) continue;
-        try ordered_structs.append(alloc, original);
-    }
+    const ordered_structs = try structsInExpansionOrder(alloc, original_structs, struct_order);
 
     const top_level_items = try collectUnassignedTopLevelItems(alloc, program);
     cache.has_unassigned_top_level_items = top_level_items.len > 0;
@@ -5882,150 +5973,26 @@ fn stagedMacroExpandAndDesugarCached(
         cache,
         original_structs,
     );
-    const expansion_required = try alloc.alloc(bool, ordered_structs.items.len);
-    for (ordered_structs.items, 0..) |original, index| {
-        expansion_required[index] = cache.invalidated_structs.contains(original.name) or
-            cache.changed_declaration_structs.contains(original.name) or
-            cache.state.expanded_structs.get(original.name) == null;
-    }
-    const later_expansion_required = try alloc.alloc(bool, ordered_structs.items.len);
-    var later_required = top_level_expansion_required;
-    var reverse_index = ordered_structs.items.len;
-    while (reverse_index > 0) {
-        reverse_index -= 1;
-        later_expansion_required[reverse_index] = later_required;
-        later_required = later_required or expansion_required[reverse_index];
+
+    // A struct out of the cache keeps the names of its closures, so the counter
+    // of the expansion only numbers those of the other structs.
+    var staged: StagedExpansion = undefined;
+    staged.init(alloc, interner, collector, diag_engine, options);
+    defer staged.deinit();
+    for (ordered_structs, 0..) |original, struct_index| {
+        progressStage(options, "[macro {d}/{d}] {s}", .{ struct_index + 1, ordered_structs.len, original.name });
+        const expanded = try cachedOrExpandStagedStruct(&staged, alloc, original, cache);
+        try staged.finishStruct(.{ .name = original.name, .program = expanded.program });
     }
 
-    var expanded_structs: std.ArrayListUnmanaged(StructProgram) = .empty;
-
-    var cumulative_ir = ir.Program{
-        .functions = &.{},
-        .type_defs = &.{},
-        .entry = null,
-    };
-    var compiled_executor = @import("macro.zig").CompiledMacroExecutor.init(alloc, &cumulative_ir);
-    defer compiled_executor.deinit();
-
-    const shared_store = alloc.create(zap.types.TypeStore) catch return error.OutOfMemory;
-    shared_store.* = try zap.types.TypeStore.init(alloc, interner);
-
-    var hir_results: std.ArrayListUnmanaged(StructHirResult) = .empty;
-    // The next function group id, shared by every struct's HIR build and the
-    // staged monomorphization runs, whose specializations stay in
-    // `staged_specializations` for the whole staged compilation.
-    var group_id_offset: u32 = 0;
-    var staged_specializations: zap.monomorphize.Specializations = .{};
-    defer staged_specializations.deinit(alloc);
-    var staged_ir_dirty = false;
-    // Shared monotonic closure counter for the WHOLE cached staged
-    // compilation, so freshly re-expanded structs + the top-level program
-    // get globally-unique `__closure_N` names (no cross-file collisions).
-    // Cache-HIT structs keep their already-baked closure names (they are not
-    // re-desugared), so this counter only sequences the re-expanded ones.
-    var shared_desugar_counters: zap.Desugarer.SharedCounters = .{};
-
-    var staged_timer = ZapTimer.start();
-    for (ordered_structs.items, 0..) |original, struct_index| {
-        progressStage(options, "[macro {d}/{d}] {s}", .{ struct_index + 1, ordered_structs.items.len, original.name });
-        staged_timer.reset();
-
-        var rebuild_ms: u64 = 0;
-        if (expansion_required[struct_index] and staged_ir_dirty) {
-            cumulative_ir = try rebuildStagedIr(
-                alloc,
-                hir_results.items,
-                interner,
-                collector,
-                diag_engine,
-                shared_store,
-                &group_id_offset,
-                &staged_specializations,
-            );
-            rebuild_ms = staged_timer.lapMs();
-            staged_ir_dirty = false;
-        }
-
-        const expanded = try cachedOrExpandStagedStruct(
-            alloc,
-            original,
-            interner,
-            collector,
-            diag_engine,
-            options.build_reader,
-            &compiled_executor,
-            cache,
-            &shared_desugar_counters,
-        );
-        const desugared = expanded.program;
-        const expand_ms = staged_timer.lapMs();
-        try expanded_structs.append(alloc, .{ .name = original.name, .program = desugared });
-
-        if (!later_expansion_required[struct_index]) {
-            if (profilingEnabled() and expand_ms >= 100) {
-                std.debug.print("\n[staged struct={s} expand+desugar_ms={d} stagedHIR_ms=0 rebuildIR_ms=0]\n", .{ original.name, expand_ms });
-            }
-            continue;
-        }
-
-        const hir_result = try compileStagedStructHir(
-            alloc,
-            &desugared,
-            original.name,
-            interner,
-            collector,
-            diag_engine,
-            shared_store,
-            group_id_offset,
-            options.allow_external_static_references,
-            options.ctfe_target,
-        );
-        const hir_ms = staged_timer.lapMs();
-        group_id_offset = hir_result.next_group_id;
-        try hir_results.append(alloc, hir_result);
-        staged_ir_dirty = true;
-        if (profilingEnabled() and (expand_ms + hir_ms + rebuild_ms) >= 100) {
-            std.debug.print("\n[staged struct={s} expand+desugar_ms={d} stagedHIR_ms={d} rebuildIR_ms={d}]\n", .{ original.name, expand_ms, hir_ms, rebuild_ms });
-        }
-    }
-
-    if (top_level_expansion_required and staged_ir_dirty) {
-        cumulative_ir = try rebuildStagedIr(
-            alloc,
-            hir_results.items,
-            interner,
-            collector,
-            diag_engine,
-            shared_store,
-            &group_id_offset,
-            &staged_specializations,
-        );
-        staged_ir_dirty = false;
-    }
-
-    const top_level_program = try cachedOrExpandTopLevelProgram(
+    return staged.mergedProgram(try cachedOrExpandTopLevelProgram(
+        &staged,
         alloc,
         top_level_items,
         top_level_signature,
         top_level_expansion_required,
-        interner,
-        collector,
-        diag_engine,
-        options.build_reader,
-        &compiled_executor,
         cache,
-        &shared_desugar_counters,
-    );
-
-    const extra_top_level_count: usize = if (top_level_program != null) 1 else 0;
-    const slices = try alloc.alloc(ast.Program, expanded_structs.items.len + extra_top_level_count);
-    for (expanded_structs.items, 0..) |entry, index| {
-        slices[index] = entry.program;
-    }
-    if (top_level_program) |top_program| {
-        slices[expanded_structs.items.len] = top_program;
-    }
-    return mergePrograms(alloc, slices) catch return error.OutOfMemory;
+    ));
 }
 
 fn topLevelExpansionRequired(
@@ -6139,18 +6106,14 @@ fn topItemSourceSpan(item: ast.TopItem) ast.SourceSpan {
 }
 
 fn cachedOrExpandTopLevelProgram(
+    staged: *StagedExpansion,
     alloc: std.mem.Allocator,
     top_level_items: []const ast.TopItem,
     top_level_signature: ?u64,
     expansion_required: bool,
-    interner: *ast.StringInterner,
-    collector: *zap.Collector,
-    diag_engine: *zap.DiagnosticEngine,
-    build_reader: ?*build_inputs.Reader,
-    compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: *ExpansionCacheWork,
-    shared_desugar_counters: *zap.Desugarer.SharedCounters,
 ) CompileError!?ast.Program {
+    const collector = staged.collector;
     if (top_level_items.len == 0) return null;
 
     if (!expansion_required) {
@@ -6166,18 +6129,7 @@ fn cachedOrExpandTopLevelProgram(
     }
 
     const signature = top_level_signature orelse {
-        const expanded = try expandAndDesugarTopLevelProgram(
-            alloc,
-            top_level_items,
-            interner,
-            collector,
-            diag_engine,
-            build_reader,
-            compiled_executor,
-            cache,
-            alloc,
-            shared_desugar_counters,
-        );
+        const expanded = try expandAndDesugarTopLevelProgram(staged, alloc, top_level_items, cache, alloc);
         try updateImplDeclsInProgram(collector, &expanded);
         return expanded;
     };
@@ -6194,39 +6146,25 @@ fn cachedOrExpandTopLevelProgram(
 
     const artifact_alloc = artifact.arena.allocator();
     const dependency_start = cache.macro_expansion_dependencies.items.len;
-    const expanded_program = try expandAndDesugarTopLevelProgram(
-        artifact_alloc,
-        top_level_items,
-        interner,
-        collector,
-        diag_engine,
-        build_reader,
-        compiled_executor,
-        cache,
-        artifact_alloc,
-        shared_desugar_counters,
-    );
+    const expanded_program = try expandAndDesugarTopLevelProgram(staged, artifact_alloc, top_level_items, cache, artifact_alloc);
     artifact.macro_expansion_dependencies = try cloneMacroExpansionDependencySlice(
         artifact_alloc,
         cache.macro_expansion_dependencies.items[dependency_start..],
     );
-    artifact.program = try cloneAstProgramOwned(artifact_alloc, expanded_program, interner, diag_engine);
+    artifact.program = try cloneAstProgramOwned(artifact_alloc, expanded_program, staged.interner, staged.diag_engine);
     try updateImplDeclsInProgram(collector, &artifact.program);
     cache.new_expanded_top_level.* = artifact;
     return artifact.program;
 }
 
 fn cachedOrExpandStagedStruct(
+    staged: *StagedExpansion,
     alloc: std.mem.Allocator,
     original: *const StructProgram,
-    interner: *ast.StringInterner,
-    collector: *zap.Collector,
-    diag_engine: *zap.DiagnosticEngine,
-    build_reader: ?*build_inputs.Reader,
-    compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: *ExpansionCacheWork,
-    shared_desugar_counters: *zap.Desugarer.SharedCounters,
 ) CompileError!StagedExpansionResult {
+    const collector = staged.collector;
+    const diag_engine = staged.diag_engine;
     const cached = cache.state.expanded_structs.get(original.name);
     if (!cache.invalidated_structs.contains(original.name) and
         !cache.changed_declaration_structs.contains(original.name))
@@ -6257,23 +6195,12 @@ fn cachedOrExpandStagedStruct(
     const artifact_alloc = artifact.arena.allocator();
     artifact.name = artifact_alloc.dupe(u8, original.name) catch return error.OutOfMemory;
     const dependency_start = cache.macro_expansion_dependencies.items.len;
-    const expanded_program = try expandAndDesugarStagedStruct(
-        artifact_alloc,
-        original,
-        interner,
-        collector,
-        diag_engine,
-        build_reader,
-        compiled_executor,
-        cache,
-        artifact_alloc,
-        shared_desugar_counters,
-    );
+    const expanded_program = try expandAndDesugarStagedStruct(staged, artifact_alloc, original, cache, artifact_alloc);
     artifact.macro_expansion_dependencies = try cloneMacroExpansionDependencySlice(
         artifact_alloc,
         cache.macro_expansion_dependencies.items[dependency_start..],
     );
-    artifact.program = try cloneAstProgramOwned(artifact_alloc, expanded_program, interner, diag_engine);
+    artifact.program = try cloneAstProgramOwned(artifact_alloc, expanded_program, staged.interner, staged.diag_engine);
     try reCollectFunctionsInProgram(diag_engine, collector, &artifact.program);
     try updateImplDeclsInProgram(collector, &artifact.program);
     try cache.new_expanded_structs.append(alloc, artifact);
@@ -6305,47 +6232,18 @@ fn topItemIsAssignedToStruct(item: ast.TopItem, structs: []const ast.StructDecl)
 }
 
 fn expandAndDesugarTopLevelProgram(
+    staged: *StagedExpansion,
     alloc: std.mem.Allocator,
     top_items: []const ast.TopItem,
-    interner: *ast.StringInterner,
-    collector: *zap.Collector,
-    diag_engine: *zap.DiagnosticEngine,
-    build_reader: ?*build_inputs.Reader,
-    compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
-    shared_desugar_counters: *zap.Desugarer.SharedCounters,
 ) CompileError!ast.Program {
+    const collector = staged.collector;
+    const diag_engine = staged.diag_engine;
     const top_program = ast.Program{ .structs = &.{}, .top_items = top_items };
-    const error_baseline = diag_engine.errorCount();
+    const expanded = try staged.expandMacros(alloc, &top_program, cache, dependency_key_allocator);
 
-    var macro_engine = zap.MacroEngine.init(alloc, interner, &collector.graph);
-    defer macro_engine.deinit();
-    macro_engine.build_reader = build_reader;
-    macro_engine.setCompiledExecutor(compiled_executor);
-    const expanded = macro_engine.expandProgram(&top_program) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        for (macro_engine.errors.items) |macro_err| {
-            diag_engine.err(macro_err.message, macro_err.span) catch return error.OutOfMemory;
-        }
-        return error.MacroExpansionFailed;
-    };
-    for (macro_engine.errors.items) |macro_err| {
-        diag_engine.err(macro_err.message, macro_err.span) catch return error.OutOfMemory;
-    }
-    if (diag_engine.errorCount() > error_baseline) return error.MacroExpansionFailed;
-    if (cache) |expansion_cache| {
-        try appendMacroExpansionDependenciesFromEngine(
-            alloc,
-            dependency_key_allocator,
-            expansion_cache.macro_expansion_dependencies,
-            &collector.graph,
-            interner,
-            macro_engine.expansionDependencies(),
-        );
-    }
-
-    var desugarer = zap.Desugarer.initWithSharedCounters(alloc, interner, &collector.graph, shared_desugar_counters);
+    var desugarer = zap.Desugarer.initWithSharedCounters(alloc, staged.interner, &collector.graph, &staged.desugar_counters);
     const desugared = desugarer.desugarProgram(&expanded) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         diag_engine.err("Error during top-level desugaring", .{ .start = 0, .end = 0 }) catch return error.OutOfMemory;
@@ -6359,17 +6257,14 @@ fn expandAndDesugarTopLevelProgram(
 }
 
 fn expandAndDesugarStagedStruct(
+    staged: *StagedExpansion,
     alloc: std.mem.Allocator,
     struct_program: *const StructProgram,
-    interner: *ast.StringInterner,
-    collector: *zap.Collector,
-    diag_engine: *zap.DiagnosticEngine,
-    build_reader: ?*build_inputs.Reader,
-    compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
-    shared_desugar_counters: *zap.Desugarer.SharedCounters,
 ) CompileError!ast.Program {
+    const collector = staged.collector;
+    const diag_engine = staged.diag_engine;
     const error_baseline = diag_engine.errorCount();
 
     // Substitute @attr references with their values before macro
@@ -6381,7 +6276,7 @@ fn expandAndDesugarStagedStruct(
         alloc,
         &struct_program.program,
         &collector.graph,
-        interner,
+        staged.interner,
         &subst_errors,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -6391,36 +6286,12 @@ fn expandAndDesugarStagedStruct(
     }
     if (diag_engine.errorCount() > error_baseline) return error.DesugarFailed;
 
-    var macro_engine = zap.MacroEngine.init(alloc, interner, &collector.graph);
-    defer macro_engine.deinit();
-    macro_engine.build_reader = build_reader;
-    macro_engine.setCompiledExecutor(compiled_executor);
-    const expanded = macro_engine.expandProgram(&substituted) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        for (macro_engine.errors.items) |macro_err| {
-            diag_engine.err(macro_err.message, macro_err.span) catch return error.OutOfMemory;
-        }
-        return error.MacroExpansionFailed;
-    };
-    for (macro_engine.errors.items) |macro_err| {
-        diag_engine.err(macro_err.message, macro_err.span) catch return error.OutOfMemory;
-    }
-    if (diag_engine.errorCount() > error_baseline) return error.MacroExpansionFailed;
-    if (cache) |expansion_cache| {
-        try appendMacroExpansionDependenciesFromEngine(
-            alloc,
-            dependency_key_allocator,
-            expansion_cache.macro_expansion_dependencies,
-            &collector.graph,
-            interner,
-            macro_engine.expansionDependencies(),
-        );
-    }
+    const expanded = try staged.expandMacros(alloc, &substituted, cache, dependency_key_allocator);
 
     try reCollectFunctionsInProgram(diag_engine, collector, &expanded);
     try updateImplDeclsInProgram(collector, &expanded);
 
-    var desugarer = zap.Desugarer.initWithSharedCounters(alloc, interner, &collector.graph, shared_desugar_counters);
+    var desugarer = zap.Desugarer.initWithSharedCounters(alloc, staged.interner, &collector.graph, &staged.desugar_counters);
     const desugared = desugarer.desugarProgram(&expanded) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         diag_engine.err("Error during desugaring", .{ .start = 0, .end = 0 }) catch return error.OutOfMemory;
@@ -6439,19 +6310,7 @@ fn expandAndDesugarStagedStruct(
     // struct program.
     var programs: std.ArrayListUnmanaged(ast.Program) = .empty;
     try programs.append(alloc, desugared);
-    try expandGraphImplsForProgram(
-        alloc,
-        &desugared,
-        interner,
-        collector,
-        diag_engine,
-        build_reader,
-        compiled_executor,
-        cache,
-        dependency_key_allocator,
-        shared_desugar_counters,
-        &programs,
-    );
+    try expandGraphImplsForProgram(staged, alloc, &desugared, cache, dependency_key_allocator, &programs);
     if (programs.items.len == 1) return desugared;
     const with_closures = try mergePrograms(alloc, programs.items);
     try registerSynthesizedClosureTypes(diag_engine, collector, &with_closures);
@@ -6473,20 +6332,17 @@ fn programDeclaresImpl(program: *const ast.Program, decl: *const ast.ImplDecl) b
 }
 
 fn expandGraphImplsForProgram(
+    staged: *StagedExpansion,
     alloc: std.mem.Allocator,
     program: *const ast.Program,
-    interner: *ast.StringInterner,
-    collector: *zap.Collector,
-    diag_engine: *zap.DiagnosticEngine,
-    build_reader: ?*build_inputs.Reader,
-    compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
-    shared_desugar_counters: *zap.Desugarer.SharedCounters,
     /// Receives, per graph impl that synthesized any, a program of the
     /// `__closure_N` structs and `impl Callable` items its desugar produced.
     synthesized_closure_programs: *std.ArrayListUnmanaged(ast.Program),
 ) CompileError!void {
+    const collector = staged.collector;
+    const diag_engine = staged.diag_engine;
     for (collector.graph.impls.items) |*entry| {
         var target_in_program = false;
         for (program.structs) |struct_decl| {
@@ -6513,32 +6369,9 @@ fn expandGraphImplsForProgram(
         top_items[0] = top_item;
         const impl_program = ast.Program{ .structs = &.{}, .top_items = top_items };
 
-        var macro_engine = zap.MacroEngine.init(alloc, interner, &collector.graph);
-        defer macro_engine.deinit();
-        macro_engine.build_reader = build_reader;
-        macro_engine.setCompiledExecutor(compiled_executor);
-        const expanded = macro_engine.expandProgram(&impl_program) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            for (macro_engine.errors.items) |macro_err| {
-                diag_engine.err(macro_err.message, macro_err.span) catch return error.OutOfMemory;
-            }
-            return error.MacroExpansionFailed;
-        };
-        for (macro_engine.errors.items) |macro_err| {
-            diag_engine.err(macro_err.message, macro_err.span) catch return error.OutOfMemory;
-        }
-        if (cache) |expansion_cache| {
-            try appendMacroExpansionDependenciesFromEngine(
-                alloc,
-                dependency_key_allocator,
-                expansion_cache.macro_expansion_dependencies,
-                &collector.graph,
-                interner,
-                macro_engine.expansionDependencies(),
-            );
-        }
+        const expanded = try staged.expandMacros(alloc, &impl_program, cache, dependency_key_allocator);
 
-        var desugarer = zap.Desugarer.initWithSharedCounters(alloc, interner, &collector.graph, shared_desugar_counters);
+        var desugarer = zap.Desugarer.initWithSharedCounters(alloc, staged.interner, &collector.graph, &staged.desugar_counters);
         const desugared_impl_program = desugarer.desugarProgram(&expanded) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             diag_engine.err("Error during impl desugaring", .{ .start = 0, .end = 0 }) catch return error.OutOfMemory;
@@ -6589,15 +6422,6 @@ fn compileStagedStructHir(
     ctfe_target: ?[]const u8,
 ) CompileError!StructHirResult {
     const error_baseline = diag_engine.errorCount();
-    if (findUndesugaredMacroForm(desugared) orelse findUndesugaredMacroFormInGraphImpls(&collector.graph, desugared)) |form| {
-        const message = std.fmt.allocPrint(
-            alloc,
-            "staged macro expansion left raw `{s}` before HIR in `{s}`",
-            .{ form.name, struct_name },
-        ) catch return error.OutOfMemory;
-        try diag_engine.err(message, form.span);
-        return error.MacroExpansionFailed;
-    }
     shared_store.inferred_signatures.clearRetainingCapacity();
 
     var sub_timer = ZapTimer.start();
@@ -6873,10 +6697,11 @@ fn rebuildStagedIr(
         .impls = all_hir_impls.toOwnedSlice(alloc) catch return error.OutOfMemory,
     };
 
-    // The per-struct HIR is monomorphized again after every later struct, and
-    // a run rewrites its calls in place: `specializations` carries the
-    // specializations those calls now target into every later run, and
-    // `next_group_id` hands the ids after them to the next struct's groups.
+    // The per-struct HIR is monomorphized again when a macro needs structs that
+    // were expanded since, and a run rewrites its calls in place:
+    // `specializations` carries the specializations those calls now target into
+    // every later run, and `next_group_id` hands the ids after them to the next
+    // struct's groups.
     const mono_result = zap.monomorphize.monomorphize(alloc, &combined_hir, shared_store, next_group_id, interner, specializations) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -6898,9 +6723,6 @@ fn rebuildStagedIr(
     };
     reportIrBuilderErrors(diag_engine, ir_builder.errors.items) catch return error.OutOfMemory;
     if (ir_builder.errors.items.len > 0) return error.IrFailed;
-    zap.arc_liveness.runProgramArcLiveness(alloc, &program, shared_store) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
     return program;
 }
 
@@ -7240,6 +7062,10 @@ fn compileStructsToPreFinalIr(
         hir_results.append(alloc, hir_result) catch return error.OutOfMemory;
         lowered_structs.put(mod_name, {}) catch return error.OutOfMemory;
     }
+    // Every struct has been checked, so all errors are known. The program lacks
+    // the structs that have one, and the steps behind this one would only report
+    // what is missing.
+    if (ctx.diag_engine.hasErrors()) return error.TypeCheckFailed;
     if (profilingEnabled()) {
         std.debug.print("\n[stage Phase1-AllHIR] ms={d}\n", .{phase_timer.lapMs()});
     } else {
@@ -7308,8 +7134,9 @@ fn compileStructsToPreFinalIr(
     // every union-dispatched function once, over the whole program, so each
     // build wraps the argument of every call into one -- whatever struct
     // emits it -- without classifying the program's groups again, and
-    // resolve the types that the program's vtables name, which each build
-    // emits.
+    // resolve the types that the program's vtables name. The builds share the
+    // list of the types that are defined, so that the program gets one
+    // definition of each.
     var try_variant_scan = zap.ir.IrBuilder.init(alloc, ctx.interner);
     defer try_variant_scan.deinit();
     try_variant_scan.type_store = shared_store;
@@ -7343,7 +7170,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = &.{},
         };
         per_struct_timer.reset();
-        const mod_ir = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, &try_variant_scan.defined_types, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.IrFailed => {
                 any_struct_failed_lowering = true;
                 continue;
@@ -7371,7 +7198,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = combined_hir.top_functions,
             .impls = combined_hir.impls,
         };
-        const mod_ir = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_ir = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, &try_variant_scan.protocol_vtables, &try_variant_scan.defined_types, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.IrFailed => return error.IrFailed,
             else => return err,
@@ -7476,25 +7303,7 @@ fn finishMergedIr(
         break :blk merged_ownership;
     };
 
-    if (ctx.diag_engine.hasErrors()) {
-        pipeline.clearProgress();
-        try emitContextDiagnostics(ctx, alloc);
-        // The merged-IR path reports per-struct semantic frontend errors and
-        // CONTINUES (the `compileSingleStructHir(...) orelse continue` loop),
-        // so the whole
-        // program's errors surface together; callers gate on `errorCount()`,
-        // and a genuine type/name error still fails end-to-end because it trips
-        // a backend "undeclared identifier" (the
-        // `compileStructByStruct isolates per-struct diagnostics` test pins
-        // this continue-and-collect behavior). We must therefore halt HERE only
-        // for an error the backend would NOT catch: a `target_capability` gate
-        // error lowers a perfectly valid symbol, so without an explicit halt
-        // the binary would be wrongly produced despite a reported compile
-        // error. `hasBuildHaltingError` is exactly that narrow set.
-        if (ctx.diag_engine.hasBuildHaltingError()) {
-            return pipeline.failWithExisting(error.TypeCheckFailed);
-        }
-    }
+    if (ctx.diag_engine.hasErrors()) return pipeline.failWithExisting(error.IrFailed);
 
     return .{
         .ir_program = merged_ir,
@@ -7697,118 +7506,9 @@ fn hasSameFunctions(
 fn typeDefinitionsStable(current: []const ir.TypeDef, cached: []const ir.TypeDef) bool {
     if (current.len != cached.len) return false;
     for (current, cached) |current_type, cached_type| {
-        if (!typeDefinitionEqual(current_type, cached_type)) return false;
+        if (!current_type.eql(cached_type)) return false;
     }
     return true;
-}
-
-fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
-    if (!std.mem.eql(u8, left.name, right.name)) return false;
-    if (std.meta.activeTag(left.kind) != std.meta.activeTag(right.kind)) return false;
-    return switch (left.kind) {
-        .struct_def => |left_struct| blk: {
-            const right_struct = right.kind.struct_def;
-            if (left_struct.fields.len != right_struct.fields.len) break :blk false;
-            for (left_struct.fields, right_struct.fields) |left_field, right_field| {
-                if (!std.mem.eql(u8, left_field.name, right_field.name)) break :blk false;
-                if (!zigTypeEqual(left_field.type_expr, right_field.type_expr)) break :blk false;
-                if (left_field.storage != right_field.storage) break :blk false;
-            }
-            break :blk true;
-        },
-        .enum_def => |left_enum| blk: {
-            const right_enum = right.kind.enum_def;
-            if (left_enum.variants.len != right_enum.variants.len) break :blk false;
-            for (left_enum.variants, right_enum.variants) |left_variant, right_variant| {
-                if (!std.mem.eql(u8, left_variant, right_variant)) break :blk false;
-            }
-            break :blk true;
-        },
-        .union_def => |left_union| blk: {
-            const right_union = right.kind.union_def;
-            if (left_union.variants.len != right_union.variants.len) break :blk false;
-            for (left_union.variants, right_union.variants) |left_variant, right_variant| {
-                if (!std.mem.eql(u8, left_variant.name, right_variant.name)) break :blk false;
-                if (!ir.zigTypeOptionalEql(left_variant.payload_type, right_variant.payload_type)) break :blk false;
-            }
-            break :blk true;
-        },
-        .protocol_vtable_def => |left_vt| blk: {
-            // Per-protocol vtable types compare equal when their
-            // protocol name and method-slot shape are identical.
-            // Stable across rebuilds is essential for the cache
-            // sidecar — if the per-impl vtable constants depend on
-            // a vtable type that was recomputed with a different
-            // method order, every dependent impl rebuilds.
-            const right_vt = right.kind.protocol_vtable_def;
-            if (!std.mem.eql(u8, left_vt.protocol_name, right_vt.protocol_name)) break :blk false;
-            if (left_vt.methods.len != right_vt.methods.len) break :blk false;
-            for (left_vt.methods, right_vt.methods) |left_method, right_method| {
-                if (!protocolVTableSlotEqual(left_method, right_method)) break :blk false;
-            }
-            break :blk true;
-        },
-        .protocol_vtable_instance_def => |left_inst| blk: {
-            // Per-impl vtable instance constants compare equal when
-            // their protocol/target pair and method-slot pointers
-            // are identical. A change to either side (e.g. a new
-            // method on the protocol, a renamed monomorphized impl
-            // method) must invalidate the cache for this entry so
-            // the synthetic source file is rebuilt with the right
-            // names.
-            const right_inst = right.kind.protocol_vtable_instance_def;
-            if (!std.mem.eql(u8, left_inst.protocol_name, right_inst.protocol_name)) break :blk false;
-            if (!std.mem.eql(u8, left_inst.target_type_name, right_inst.target_type_name)) break :blk false;
-            // The first box of a type ends what the final code of its methods
-            // relies on (`ProtocolVTableInstanceDef.boxed`).
-            if (left_inst.boxed != right_inst.boxed) break :blk false;
-            if (left_inst.methods.len != right_inst.methods.len) break :blk false;
-            for (left_inst.methods, right_inst.methods) |left_method, right_method| {
-                if (!optionalStringEql(left_method.impl_local_symbol, right_method.impl_local_symbol)) break :blk false;
-                if (!protocolVTableSlotEqual(left_method.slot, right_method.slot)) break :blk false;
-            }
-            break :blk true;
-        },
-    };
-}
-
-fn protocolVTableSlotEqual(left: ir.ProtocolVTableMethod, right: ir.ProtocolVTableMethod) bool {
-    if (!std.mem.eql(u8, left.name, right.name)) return false;
-    if (left.arity != right.arity) return false;
-    if (left.extra_param_types.len != right.extra_param_types.len) return false;
-    for (left.extra_param_types, right.extra_param_types) |left_param, right_param| {
-        if (!zigTypeEqual(left_param, right_param)) return false;
-    }
-    return zigTypeEqual(left.return_type, right.return_type);
-}
-
-fn zigTypeEqual(left: ir.ZigType, right: ir.ZigType) bool {
-    if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
-    return switch (left) {
-        .tuple => |left_items| blk: {
-            const right_items = right.tuple;
-            if (left_items.len != right_items.len) break :blk false;
-            for (left_items, right_items) |left_item, right_item| {
-                if (!zigTypeEqual(left_item, right_item)) break :blk false;
-            }
-            break :blk true;
-        },
-        .list => |left_item| zigTypeEqual(left_item.*, right.list.*),
-        .map => |left_map| zigTypeEqual(left_map.key.*, right.map.key.*) and zigTypeEqual(left_map.value.*, right.map.value.*),
-        .struct_ref => |left_name| std.mem.eql(u8, left_name, right.struct_ref),
-        .function => |left_fn| blk: {
-            const right_fn = right.function;
-            if (left_fn.params.len != right_fn.params.len) break :blk false;
-            for (left_fn.params, right_fn.params) |left_param, right_param| {
-                if (!zigTypeEqual(left_param, right_param)) break :blk false;
-            }
-            break :blk zigTypeEqual(left_fn.return_type.*, right_fn.return_type.*);
-        },
-        .tagged_union => |left_name| std.mem.eql(u8, left_name, right.tagged_union),
-        .optional => |left_item| zigTypeEqual(left_item.*, right.optional.*),
-        .ptr => |left_item| zigTypeEqual(left_item.*, right.ptr.*),
-        else => true,
-    };
 }
 
 fn seedAffectedFunctionsFromStructs(
@@ -9702,9 +9402,11 @@ const WarmBuilds = struct {
         const alloc = self.arena.allocator();
         var facts = try zap.uniqueness_interprocedural.analyzeProgram(alloc, &program, null);
         defer facts.deinit(alloc);
+        var conventions = try zap.arc_liveness.ConventionIndex.build(alloc, &program);
+        defer conventions.deinit();
         for (program.functions) |*function| {
             errdefer std.debug.print("{s}\n", .{function.name});
-            try zap.arc_verifier.verifyWithFixpoint(alloc, function, &program, &facts);
+            try zap.arc_verifier.verifyFull(alloc, function, &conventions, &facts, null);
             var handed_over: HandedOver = .{ .alloc = alloc, .program = &program };
             try ir.forEachInstruction(alloc, function, &handed_over, HandedOver.addCall);
             try ir.forEachInstruction(alloc, function, &handed_over, HandedOver.findRelease);
@@ -11556,11 +11258,11 @@ fn runRequiredArcOwnershipNormalization(
     // `classifyFunction` computes the table itself, for the instructions
     // that it walks.
     progressStage(options, "ARC: classifying ownership", .{});
-    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
     defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
-        zap.arc_ownership.classifyFunction(alloc, function, type_store, program, &conventions) catch return error.OutOfMemory;
+        zap.arc_ownership.classifyFunction(alloc, function, type_store, &conventions) catch return error.OutOfMemory;
     }
 
     // `classifyFunction` can rewrite alias instructions
@@ -11618,7 +11320,7 @@ fn runOptionalBorrowedPassThroughElision(
     // `local_ownership` and skips scope-exit releases for the now-
     // borrowed aliases.
     progressStage(options, "ARC: eliding borrowed pass-throughs", .{});
-    var conventions = zap.arc_ownership.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
     defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
@@ -11670,6 +11372,8 @@ fn runOptionalUncheckedUniquenessRewrite(
     options: CompileOptions,
 ) CompileError!void {
     progressStage(options, "ARC: rewriting unique call sites", .{});
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions, 0..) |_, i| {
         const function: *ir.Function = @constCast(&program.functions[i]);
         const fn_ownership = uniqueness_artifacts.post_ownership.get(function.id);
@@ -11713,12 +11417,12 @@ fn runOptionalUncheckedUniquenessRewrite(
         // ownership against its post-uniqueness-rewrite IR and feed the fresh
         // table to the re-run. Only this function's IR changed, so the
         // shared `post_ownership` artifact stays valid for later iterations.
-        var rerun_ownership = zap.arc_liveness.computeArcOwnershipWithProgram(
+        var rerun_ownership = zap.arc_liveness.computeArcOwnershipWithConventions(
             alloc,
             function,
             type_store,
             zap.arc_liveness.defaultArcManagedTypeId,
-            program,
+            &conventions,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -11766,12 +11470,14 @@ fn runArcOwnershipVerifier(
     // post-drop dump): a pre-drop verifier abort is exactly when this
     // stage's IR is needed for diagnosis.
     dumpIrIfRequested(program, "pre-drop-verify");
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions) |*function| {
         const fn_ownership = verify_ownership.get(function.id);
         zap.arc_verifier.verifyFull(
             alloc,
             function,
-            program,
+            &conventions,
             &uniqueness_artifacts.program_uniqueness,
             fn_ownership,
         ) catch |err| switch (err) {
@@ -11897,12 +11603,14 @@ fn runArcVerifier(
     defer program_uniqueness.deinit(alloc);
 
     progressStage(options, "ARC: verifying materialized functions", .{});
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions) |*function| {
         const fn_ownership = post_materialize_ownership.get(function.id);
         zap.arc_verifier.verifyFull(
             alloc,
             function,
-            program,
+            &conventions,
             &program_uniqueness,
             fn_ownership,
         ) catch |err| switch (err) {
@@ -11991,12 +11699,14 @@ fn runArcDropInsertionVerifier(
     defer program_uniqueness.deinit(alloc);
 
     progressStage(options, "ARC: verifying drop functions", .{});
+    var conventions = zap.arc_liveness.ConventionIndex.build(alloc, program) catch return error.OutOfMemory;
+    defer conventions.deinit();
     for (program.functions) |*function| {
         const fn_ownership = post_drop_ownership.get(function.id);
         zap.arc_verifier.verifyFull(
             alloc,
             function,
-            program,
+            &conventions,
             &program_uniqueness,
             fn_ownership,
         ) catch |err| switch (err) {
@@ -16144,7 +15854,7 @@ test "P4J2: IR lowering wrapper propagates OutOfMemory" {
     failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(
         error.OutOfMemory,
-        pipeline.runIrLoweringWithTryIdSeed(&hir_result.hir_program, &shared_store, &next_try_id, null, null, null, null),
+        pipeline.runIrLoweringWithTryIdSeed(&hir_result.hir_program, &shared_store, &next_try_id, null, null, null, null, null),
     );
     try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
 }
@@ -16844,24 +16554,19 @@ test "P4J2: per-struct HIR infrastructure OOM is not a semantic skip" {
     );
 }
 
-test "compileStructByStruct isolates per-struct diagnostics" {
-    // Regression: errors from one struct would re-fire downstream because
-    // `failWithExisting` rendered the entire diagnostic engine on every
-    // per-struct failure, and `hasErrors()` checks tripped on prior
-    // structs' residual errors. The downstream symptom is that any struct
-    // following a failed one would itself fail — even when its own source
-    // was perfectly clean — and the same error block would print over and
-    // over with each subsequent struct's progress label.
-    //
-    // Fix verification: with one broken struct followed by two clean ones,
-    // the clean structs must still produce IR functions.
+test "compileStructByStruct reports the errors of each struct once" {
+    // Regression: `failWithExisting` rendered the whole diagnostic engine for
+    // every struct that failed, and `hasErrors()` checks tripped on the errors
+    // of the structs before. So every struct behind a failed one failed too,
+    // however clean its own source was, and the same errors were printed again
+    // and again.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     const source_units = [_]SourceUnit{
         .{
-            .file_path = "broken.zap",
+            .file_path = "first.zap",
             .source = "pub struct Broken {\n" ++
                 "  pub fn go() -> i64 {\n" ++
                 "    nonexistent_function(1)\n" ++
@@ -16869,15 +16574,15 @@ test "compileStructByStruct isolates per-struct diagnostics" {
                 "}\n",
         },
         .{
-            .file_path = "clean_a.zap",
-            .source = "pub struct CleanA {\n" ++
+            .file_path = "clean.zap",
+            .source = "pub struct Clean {\n" ++
                 "  pub fn ok() -> i64 { 1 }\n" ++
                 "}\n",
         },
         .{
-            .file_path = "clean_b.zap",
-            .source = "pub struct CleanB {\n" ++
-                "  pub fn ok() -> i64 { 2 }\n" ++
+            .file_path = "last.zap",
+            .source = "pub struct AlsoBroken {\n" ++
+                "  pub fn go() -> i64 { also_nonexistent(2) }\n" ++
                 "}\n",
         },
     };
@@ -16885,32 +16590,137 @@ test "compileStructByStruct isolates per-struct diagnostics" {
     var ctx = try collectAllFromUnits(alloc, &source_units, .{ .show_progress = false });
 
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
-    for (ctx.struct_programs) |mp| {
-        names.append(alloc, mp.name) catch {};
-    }
+    for (ctx.struct_programs) |mp| try names.append(alloc, mp.name);
 
-    const result = compileStructByStruct(
-        alloc,
-        &ctx,
-        names.items,
-        .{ .show_progress = false },
-    ) catch |err| {
-        std.debug.print("compileStructByStruct failed unexpectedly: {}\n", .{err});
-        return error.TestUnexpectedResult;
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &captured, .allocator = alloc });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    try std.testing.expectError(
+        error.TypeCheckFailed,
+        compileStructByStruct(alloc, &ctx, names.items, .{ .show_progress = false }),
+    );
+
+    errdefer std.debug.print("{s}\n", .{captured.items});
+    try std.testing.expectEqual(@as(usize, 2), ctx.diag_engine.errorCount());
+    for ([_][]const u8{ "first.zap:3:", "clean.zap:", "last.zap:2:" }, [_]usize{ 1, 0, 1 }) |place, times| {
+        const footer = try std.fmt.allocPrint(alloc, "\u{2514}\u{2500} {s}", .{place});
+        try std.testing.expectEqual(times, std.mem.count(u8, captured.items, footer));
+    }
+}
+
+test "compileStructByStruct defines each type of a program once" {
+    // The build of a struct sees all types of the program. Each of them defined
+    // them all, and the backend made a module of every copy.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/shape.zap",
+            .source =
+            \\pub protocol Shape {
+            \\  fn area(shape) -> i64
+            \\}
+            \\pub union Side { Left, Right }
+            \\pub struct Square {
+            \\  side :: i64
+            \\
+            \\  pub fn doubled(square :: Square) -> i64 { square.side * 2 }
+            \\}
+            \\pub impl Shape for Square {
+            \\  pub fn area(square :: Square) -> i64 { square.side * square.side }
+            \\}
+            \\
+            ,
+        },
+        .{
+            .file_path = "lib/holder.zap",
+            .source =
+            \\pub struct Holder(item) {
+            \\  item :: item
+            \\
+            \\  pub fn of(value :: i64) -> Holder(i64) { %Holder(i64){item: value} }
+            \\}
+            \\
+            ,
+        },
+        .{
+            .file_path = "lib/app.zap",
+            .source =
+            \\pub struct App {
+            \\  pub fn boxed(side :: i64) -> Shape { %Square{side: side} }
+            \\
+            \\  pub fn main() -> i64 {
+            \\    Shape.area(App.boxed(3)) + Square.doubled(%Square{side: 2}) + Holder.of(4).item
+            \\  }
+            \\}
+            \\
+            ,
+        },
     };
+    const struct_order = [_][]const u8{ "Square", "Holder", "App" };
+    const options = CompileOptions{ .show_progress = false, .struct_order = &struct_order };
+    var ctx = try collectAllFromUnits(alloc, &source_units, options);
+    const result = try compileStructByStruct(alloc, &ctx, &struct_order, options);
 
-    try std.testing.expect(ctx.diag_engine.errorCount() >= 1);
-
-    var found_clean_a = false;
-    var found_clean_b = false;
-    for (result.ir_program.functions) |func| {
-        if (func.struct_name) |mod_name| {
-            if (std.mem.eql(u8, mod_name, "CleanA")) found_clean_a = true;
-            if (std.mem.eql(u8, mod_name, "CleanB")) found_clean_b = true;
-        }
+    var definitions: std.StringHashMapUnmanaged(usize) = .empty;
+    for (result.ir_program.type_defs) |type_def| {
+        const name = try std.fmt.allocPrint(alloc, "{t} {s}", .{ type_def.kind, type_def.name });
+        (try definitions.getOrPutValue(alloc, name, 0)).value_ptr.* += 1;
     }
-    try std.testing.expect(found_clean_a);
-    try std.testing.expect(found_clean_b);
+    for ([_][]const u8{
+        "struct_def Square",
+        "enum_def Side",
+        "struct_def Holder(i64)",
+        "protocol_vtable_def ShapeVTable",
+        "protocol_vtable_instance_def ShapeVTable_for_Square",
+    }) |name| {
+        errdefer {
+            std.debug.print("{s} is defined {d} times; there are:\n", .{ name, definitions.get(name) orelse 0 });
+            for (result.ir_program.type_defs) |type_def| std.debug.print("  {t} {s}\n", .{ type_def.kind, type_def.name });
+        }
+        try std.testing.expectEqual(@as(?usize, 1), definitions.get(name));
+    }
+    try std.testing.expectEqual(definitions.count(), result.ir_program.type_defs.len);
+}
+
+test "types that only the tag of a tuple tells apart share one definition" {
+    // `{:ok, i64}` and `{:error, i64}` are the same pair at run time, so
+    // `Box({Atom,i64})` is the name of both instances and of their definition.
+    const box = SourceUnit{
+        .file_path = "lib/box.zap",
+        .source =
+        \\pub struct Box(item) {
+        \\  value :: item
+        \\  count :: i64
+        \\}
+        \\
+        ,
+    };
+    const good = "pub fn good(number :: i64) -> Box({:ok, i64}) { %Box{value: {:ok, number}, count: 1} }";
+    const bad = "pub fn bad(number :: i64) -> Box({:error, i64}) { %Box{value: {:error, number}, count: 2} }";
+    const in_one_struct = [_]SourceUnit{ box, .{ .file_path = "lib/both.zap", .source = "pub struct Both {\n  " ++ good ++ "\n  " ++ bad ++ "\n}\n" } };
+    const in_two_structs = [_]SourceUnit{
+        box,
+        .{ .file_path = "lib/good.zap", .source = "pub struct Good {\n  " ++ good ++ "\n}\n" },
+        .{ .file_path = "lib/bad.zap", .source = "pub struct Bad {\n  " ++ bad ++ "\n}\n" },
+    };
+    for ([_][]const SourceUnit{ &in_one_struct, &in_two_structs }, [_][]const []const u8{ &.{ "Box", "Both" }, &.{ "Box", "Good", "Bad" } }) |source_units, struct_order| {
+        errdefer std.debug.print("in {d} structs\n", .{source_units.len - 1});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const options = CompileOptions{ .show_progress = false, .struct_order = struct_order };
+        var ctx = try collectAllFromUnits(alloc, source_units, options);
+        const result = try compileStructByStruct(alloc, &ctx, struct_order, options);
+
+        var definitions: usize = 0;
+        for (result.ir_program.type_defs) |type_def| {
+            if (std.mem.eql(u8, type_def.name, "Box({Atom,i64})")) definitions += 1;
+        }
+        try std.testing.expectEqual(1, definitions);
+    }
 }
 
 test "compileStructByStruct refuses an unknown type in the signature of a protocol" {
@@ -17507,7 +17317,149 @@ test "staged desugar: an escaping capturing closure registers its closure type o
     try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
 }
 
-test "staged macro provider rejects direct underscore-prefixed call before compilation" {
+test "a build reports the type errors of every struct, and nothing that only follows from them" {
+    // A project's structs were type checked while its macros were expanded, for
+    // the case that a macro calls one of their functions. The first error there
+    // ended the build.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/first.zap",
+            .source = "pub struct First {\n" ++
+                "  pub fn go() -> i64 { missing_in_first(1) }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/second.zap",
+            .source = "pub struct Second {\n" ++
+                "  pub fn go() -> i64 { missing_in_second(1) }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/caller.zap",
+            .source = "pub struct Caller {\n" ++
+                "  pub fn main() -> i64 { First.go() + Second.go() }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "First", "Second", "Caller" };
+    const options = CompileOptions{ .show_progress = false, .struct_order = &struct_order };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, options);
+    try std.testing.expectError(error.TypeCheckFailed, compileStructByStruct(alloc, &ctx, &struct_order, options));
+
+    try std.testing.expectEqual(@as(usize, 2), ctx.diag_engine.errorCount());
+    for ([_][]const u8{ "missing_in_first", "missing_in_second" }, 0..) |name, index| {
+        const message = ctx.diag_engine.diagnostics.items[index].message;
+        errdefer std.debug.print("error {d} is: {s}\n", .{ index, message });
+        try std.testing.expect(std.mem.indexOf(u8, message, name) != null);
+    }
+}
+
+test "a macro can call the functions of all structs that are expanded before the call" {
+    // `Counts.first` calls `Globber`, which is compiled for that while `Middle`
+    // is expanded. `Counts.second` calls `Middle`, which is not among those yet.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/globber.zap",
+            .source = "pub struct Globber {\n" ++
+                "  pub fn files() -> [String] { :zig.Prim.glob(\"test/zap/zest_runner_test.zap\") }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/counts.zap",
+            .source = "pub struct Counts {\n" ++
+                "  pub macro first() -> Expr {\n" ++
+                "    count = list_length(Globber.files())\n" ++
+                "    quote { unquote(count) }\n" ++
+                "  }\n" ++
+                "\n" ++
+                "  pub macro second() -> Expr {\n" ++
+                "    count = list_length(Middle.files())\n" ++
+                "    quote { unquote(count) }\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/middle.zap",
+            .source = "pub struct Middle {\n" ++
+                "  pub fn one() -> i64 { Counts.first() }\n" ++
+                "\n" ++
+                "  pub fn files() -> [String] { :zig.Prim.glob(\"test/zap/zest_features_test.zap\") }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/caller.zap",
+            .source = "pub struct Caller {\n" ++
+                "  pub fn main() -> i64 { Middle.one() * 100 + Counts.first() * 10 + Counts.second() }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "Globber", "Counts", "Middle", "Caller" };
+    const options = CompileOptions{ .show_progress = false, .struct_order = &struct_order };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, options);
+    var result = try compileStructByStruct(alloc, &ctx, &struct_order, options);
+
+    var interpreter = try zap.ctfe.Interpreter.init(alloc, &result.ir_program);
+    defer interpreter.deinit();
+    const value = try interpreter.evalByName("Caller__main__0", &.{});
+
+    try std.testing.expect(value == .int);
+    try std.testing.expectEqual(@as(i64, 111), value.int);
+}
+
+test "a macro that calls a function with a type error reports that error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/broken.zap",
+            .source = "pub struct Broken {\n" ++
+                "  pub fn value() -> i64 { missing_in_broken(1) }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/macro_provider.zap",
+            .source = "pub struct MacroProvider {\n" ++
+                "  pub macro build() -> Expr {\n" ++
+                "    value = Broken.value()\n" ++
+                "    quote { unquote(value) }\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/caller.zap",
+            .source = "pub struct Caller {\n" ++
+                "  pub fn main() -> i64 { MacroProvider.build() }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "Broken", "MacroProvider", "Caller" };
+
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &captured, .allocator = alloc });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    try std.testing.expectError(error.TypeCheckFailed, collectAllFromUnits(alloc, &source_units, .{
+        .show_progress = false,
+        .struct_order = &struct_order,
+    }));
+    errdefer std.debug.print("{s}\n", .{captured.items});
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "missing_in_broken") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "MacroProvider") == null);
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "expansion") == null);
+}
+
+test "a macro cannot call an underscore-prefixed function" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -17523,14 +17475,47 @@ test "staged macro provider rejects direct underscore-prefixed call before compi
         },
     };
     const struct_order = [_][]const u8{"MacroProvider"};
+    const options = CompileOptions{ .show_progress = false, .struct_order = &struct_order };
 
-    try std.testing.expectError(
-        error.TypeCheckFailed,
-        collectAllFromUnits(alloc, &source_units, .{
-            .show_progress = false,
-            .struct_order = &struct_order,
-        }),
-    );
+    var ctx = try collectAllFromUnits(alloc, &source_units, options);
+    try std.testing.expectError(error.TypeCheckFailed, compileStructByStruct(alloc, &ctx, &struct_order, options));
+}
+
+test "an error in the code of a macro is reported there, not where the macro is called" {
+    // The macro fails when it runs, which says nothing about its code.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/macro_provider.zap",
+            .source = "pub struct MacroProvider {\n" ++
+                "  pub macro build() -> Expr {\n" ++
+                "    value = MacroProvider._helper(1)\n" ++
+                "    quote { unquote(value) }\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/caller.zap",
+            .source = "pub struct Caller {\n" ++
+                "  pub fn main() -> i64 { MacroProvider.build() }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "MacroProvider", "Caller" };
+
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &captured, .allocator = alloc });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    try std.testing.expectError(error.TypeCheckFailed, collectAllFromUnits(alloc, &source_units, .{
+        .show_progress = false,
+        .struct_order = &struct_order,
+    }));
+    errdefer std.debug.print("{s}\n", .{captured.items});
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "lib/macro_provider.zap:3:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "lib/caller.zap") == null);
 }
 
 test "compiler routes monomorphization diagnostics with original spans" {

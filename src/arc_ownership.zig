@@ -7,6 +7,8 @@ const uniqueness_analysis = @import("uniqueness.zig");
 const uniqueness_interprocedural = @import("uniqueness_interprocedural.zig");
 const arc_verifier = @import("arc_verifier.zig");
 
+const ConventionIndex = arc_liveness.ConventionIndex;
+
 // ============================================================
 // ARC ownership classification and normalization pass.
 //
@@ -478,7 +480,6 @@ pub fn classifyFunction(
     allocator: std.mem.Allocator,
     function: *ir.Function,
     type_store: *const types_mod.TypeStore,
-    program: *const ir.Program,
     conventions: *const ConventionIndex,
 ) !void {
     var use_summary: UseSummary = .{};
@@ -487,12 +488,12 @@ pub fn classifyFunction(
     defer owning_names.deinit(allocator);
     try findBorrowedNames(allocator, function, conventions, &use_summary, &owning_names);
     while (true) {
-        var ownership = try arc_liveness.computeArcOwnershipWithProgram(
+        var ownership = try arc_liveness.computeArcOwnershipWithConventions(
             allocator,
             function,
             type_store,
             arc_liveness.defaultArcManagedTypeId,
-            program,
+            conventions,
         );
         defer ownership.deinit(allocator);
         if (ownership.arc_managed_locals.count() == 0) return;
@@ -2434,57 +2435,6 @@ pub fn rewriteOwnedConsumeSites(
         }
     }
 }
-
-/// Index from function name (and FunctionId) to that function's
-/// param_conventions slice. The index is read-only; entries point
-/// directly into the program's IR.
-///
-/// It has an entry for every function of the program, so a pass makes one
-/// for all the functions that it walks.
-pub const ConventionIndex = struct {
-    by_name: std.StringHashMapUnmanaged([]const ir.ParamConvention),
-    by_id: std.AutoHashMapUnmanaged(ir.FunctionId, []const ir.ParamConvention),
-    allocator: std.mem.Allocator,
-
-    pub fn build(
-        allocator: std.mem.Allocator,
-        program: *const ir.Program,
-    ) error{OutOfMemory}!ConventionIndex {
-        var idx = ConventionIndex{
-            .by_name = .empty,
-            .by_id = .empty,
-            .allocator = allocator,
-        };
-        var callees = program.callees();
-        while (callees.next()) |func| {
-            try idx.by_name.put(allocator, func.name, func.param_conventions);
-            // The local_name index is best-effort: collisions favour
-            // the first registration. Fall back to `by_id` lookups
-            // when the name resolves ambiguously.
-            if (func.local_name.len != 0) {
-                const gop = try idx.by_name.getOrPut(allocator, func.local_name);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = func.param_conventions;
-                }
-            }
-            try idx.by_id.put(allocator, func.id, func.param_conventions);
-        }
-        return idx;
-    }
-
-    pub fn deinit(self: *ConventionIndex) void {
-        self.by_name.deinit(self.allocator);
-        self.by_id.deinit(self.allocator);
-    }
-
-    fn lookupByName(self: *const ConventionIndex, name: []const u8) ?[]const ir.ParamConvention {
-        return self.by_name.get(name);
-    }
-
-    fn lookupById(self: *const ConventionIndex, id: ir.FunctionId) ?[]const ir.ParamConvention {
-        return self.by_id.get(id);
-    }
-};
 
 const ConsumeSiteRewriter = struct {
     allocator: std.mem.Allocator,
@@ -4887,7 +4837,7 @@ test "arc_ownership: collectConsumeShareDestsInStream walks nested child streams
         .{ .guard_block = .{ .condition = 9, .body = child_stream } },
     });
 
-    var index = ConventionIndex{ .by_name = .empty, .by_id = .empty, .allocator = arena };
+    var index = ConventionIndex{ .allocator = arena };
     defer index.deinit();
     var consume_share_dests: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
     defer consume_share_dests.deinit(arena);
@@ -4943,7 +4893,7 @@ test "arc_ownership: explicit child-stream stacks propagate OutOfMemory" {
 
     {
         var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-        var index = ConventionIndex{ .by_name = .empty, .by_id = .empty, .allocator = failing_allocator.allocator() };
+        var index = ConventionIndex{ .allocator = failing_allocator.allocator() };
         defer index.deinit();
         var consume_share_dests: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
         defer consume_share_dests.deinit(failing_allocator.allocator());

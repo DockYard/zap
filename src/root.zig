@@ -12,6 +12,7 @@ pub const Parser = @import("parser.zig").Parser;
 pub const scope = @import("scope.zig");
 pub const Collector = @import("collector.zig").Collector;
 pub const MacroEngine = @import("macro.zig").MacroEngine;
+pub const CompiledMacroExecutor = @import("macro.zig").CompiledMacroExecutor;
 pub const Desugarer = @import("desugar.zig").Desugarer;
 pub const Resolver = @import("resolver.zig").Resolver;
 pub const types = @import("types.zig");
