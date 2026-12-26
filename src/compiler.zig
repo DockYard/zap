@@ -5848,7 +5848,11 @@ const StagedExpansion = struct {
         macro_engine.build_reader = self.options.build_reader;
         macro_engine.setCompiledExecutor(&self.macro_executor);
         const expansion = macro_engine.expandProgram(program);
-        // Then the macro has nothing to say beside what is wrong with the function.
+        const failed = if (expansion) |_| macro_engine.errors.items.len != 0 else |_| true;
+        // The structs before this one have the code of the macros and what it
+        // calls. An error in there is reported there, instead of what became of
+        // the macro.
+        if (failed) _ = functionsForMacro(self) catch {};
         if (self.compile_failure) |failure| return failure;
         const expanded = expansion catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -17519,7 +17523,7 @@ test "a macro that calls a function with a type error reports that error" {
     try std.testing.expect(std.mem.indexOf(u8, captured.items, "expansion") == null);
 }
 
-test "staged macro provider rejects direct underscore-prefixed call before compilation" {
+test "a macro cannot call an underscore-prefixed function" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -17535,14 +17539,47 @@ test "staged macro provider rejects direct underscore-prefixed call before compi
         },
     };
     const struct_order = [_][]const u8{"MacroProvider"};
+    const options = CompileOptions{ .show_progress = false, .struct_order = &struct_order };
 
-    try std.testing.expectError(
-        error.TypeCheckFailed,
-        collectAllFromUnits(alloc, &source_units, .{
-            .show_progress = false,
-            .struct_order = &struct_order,
-        }),
-    );
+    var ctx = try collectAllFromUnits(alloc, &source_units, options);
+    try std.testing.expectError(error.TypeCheckFailed, compileStructByStruct(alloc, &ctx, &struct_order, options));
+}
+
+test "an error in the code of a macro is reported there, not where the macro is called" {
+    // The macro fails when it runs, which says nothing about its code.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/macro_provider.zap",
+            .source = "pub struct MacroProvider {\n" ++
+                "  pub macro build() -> Expr {\n" ++
+                "    value = MacroProvider._helper(1)\n" ++
+                "    quote { unquote(value) }\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/caller.zap",
+            .source = "pub struct Caller {\n" ++
+                "  pub fn main() -> i64 { MacroProvider.build() }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "MacroProvider", "Caller" };
+
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{ .list = &captured, .allocator = alloc });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    try std.testing.expectError(error.TypeCheckFailed, collectAllFromUnits(alloc, &source_units, .{
+        .show_progress = false,
+        .struct_order = &struct_order,
+    }));
+    errdefer std.debug.print("{s}\n", .{captured.items});
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "lib/macro_provider.zap:3:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "lib/caller.zap") == null);
 }
 
 test "compiler routes monomorphization diagnostics with original spans" {
