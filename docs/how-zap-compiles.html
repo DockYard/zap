@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>:root{color-scheme:light}body{margin:0}img{max-width:100%}</style>
+<title>How Zap compiles</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
+<style>
+/* Layout: one reading column; the diagram and the code are wider than the prose.
+   Colors and type come from Zap's own documentation. Sky is Zap's work, amber is Zig's. */
+:root {
+  --bg: #f7f6f2;
+  --raised: #ffffff;
+  --hair: #e3e0d7;
+  --fg: #1a1f26;
+  --muted: #55616d;
+  --zap: #0369a1;
+  --zap-soft: rgba(3, 105, 161, 0.08);
+  --zig: #b45309;
+  --zig-soft: rgba(180, 83, 9, 0.09);
+  --keyword: #7c3aed;
+  --string: #15803d;
+  --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --serif: 'Source Serif 4', 'Iowan Old Style', Charter, Georgia, serif;
+  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0b0f14;
+    --raised: #10161d;
+    --hair: #253342;
+    --fg: #e6edf3;
+    --muted: #9aa7b4;
+    --zap: #7dd3fc;
+    --zap-soft: rgba(125, 211, 252, 0.12);
+    --zig: #fcd34d;
+    --zig-soft: rgba(252, 211, 77, 0.1);
+    --keyword: #c4b5fd;
+    --string: #86efac;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0b0f14;
+  --raised: #10161d;
+  --hair: #253342;
+  --fg: #e6edf3;
+  --muted: #9aa7b4;
+  --zap: #7dd3fc;
+  --zap-soft: rgba(125, 211, 252, 0.12);
+  --zig: #fcd34d;
+  --zig-soft: rgba(252, 211, 77, 0.1);
+  --keyword: #c4b5fd;
+  --string: #86efac;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 400 1.125rem/1.6 var(--serif);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 3.5rem 4rem;
+  -webkit-font-smoothing: antialiased;
+}
+
+main {
+  max-width: 60rem;
+  margin-inline: auto;
+  display: grid;
+  gap: 4rem;
+}
+
+h1, h2, p, figure, ol, dl, dd, pre { margin: 0; }
+/* A grid column that may be narrower than the code or the table inside it. */
+main, header, .section, .prose, .flow, .code div { grid-template-columns: minmax(0, 1fr); }
+p, dd { max-width: 40rem; text-wrap: pretty; }
+
+h1, h2 {
+  font-family: var(--sans);
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+h1 { font-size: clamp(2.25rem, 1.6rem + 3vw, 3.25rem); font-weight: 700; line-height: 1.1; }
+h2 { font-size: 1.625rem; font-weight: 600; line-height: 1.25; }
+
+header { display: grid; gap: 1.25rem; }
+.lede { font-size: 1.375rem; line-height: 1.5; max-width: 42rem; }
+
+.section { display: grid; gap: 1.5rem; }
+.prose { display: grid; gap: 1rem; }
+
+code { font-family: var(--mono); font-size: 0.86em; font-variant-ligatures: none; }
+
+a { color: var(--zap); text-underline-offset: 0.2em; }
+a:focus-visible, pre:focus-visible, .scroll:focus-visible {
+  outline: 2px solid var(--zap);
+  outline-offset: 3px;
+}
+
+figcaption, .note {
+  font: 400 0.9375rem/1.5 var(--sans);
+  color: var(--muted);
+  max-width: 42rem;
+}
+
+/* ---- The diagram ---- */
+.flow { display: grid; gap: 1.25rem; font-family: var(--sans); }
+.lanes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 1.5rem; }
+.lane { display: flex; flex-direction: column; min-width: 0; }
+.by-zap { --who: var(--zap); --who-soft: var(--zap-soft); }
+.by-zig { --who: var(--zig); --who-soft: var(--zig-soft); }
+
+.node {
+  border: 1.5px solid var(--who);
+  background: var(--who-soft);
+  border-radius: 4px;
+  padding: 0.65rem 0.9rem;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.node small {
+  display: block;
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+.source { background: var(--who); border-color: var(--who); color: var(--bg); }
+.source small { color: inherit; }
+.lanes .source { min-height: 4.1rem; }
+
+.edge {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 3.75rem;
+  padding: 0.6rem 0 0.9rem 2.5rem;
+  font-size: 0.9375rem;
+  line-height: 1.4;
+}
+.edge::before {
+  content: "";
+  position: absolute;
+  left: 1.25rem;
+  top: 0;
+  bottom: 6px;
+  width: 2px;
+  background: var(--who);
+}
+.edge::after {
+  content: "";
+  position: absolute;
+  left: calc(1.25rem - 4px);
+  bottom: 0;
+  border: 5px solid transparent;
+  border-top: 7px solid var(--who);
+  border-bottom: 0;
+}
+.edge.fill { flex: 1; }
+
+.zir {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 1.25rem;
+  padding: 1.35rem 1.25rem 1.1rem;
+  border-radius: 4px;
+  color: var(--bg);
+  background:
+    linear-gradient(90deg, var(--zap) 50%, var(--zig) 50%) top / 100% 6px no-repeat,
+    var(--fg);
+}
+.zir strong { font: 600 1.75rem/1.1 var(--mono); }
+.zir span { font-size: 1rem; line-height: 1.45; }
+
+.join { display: grid; }
+.trunk { display: flex; align-items: stretch; }
+.trunk .node { flex: 0 1 auto; align-self: center; }
+.trunk .edge {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-rows: 1fr 2px 1fr;
+  min-height: 0;
+  padding: 0 0.35rem;
+  text-align: center;
+}
+.trunk .edge span { grid-area: 1 / 1; align-self: end; padding: 0 0.75rem 0.4rem; }
+.trunk .edge::before { position: static; grid-area: 2 / 1; width: auto; height: 2px; }
+.trunk .edge::after {
+  position: static;
+  grid-area: 2 / 1;
+  justify-self: end;
+  align-self: center;
+  border: 5px solid transparent;
+  border-left: 7px solid var(--who);
+  border-right: 0;
+}
+
+/* ---- The five steps ---- */
+.steps { list-style: none; padding: 0; counter-reset: step; display: grid; }
+.steps li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 1.75rem 11rem minmax(0, 1fr);
+  gap: 0 1rem;
+  padding-block: 1.1rem;
+  border-top: 1px solid var(--hair);
+}
+.steps li::before {
+  content: counter(step);
+  font: 600 1.0625rem/1.7 var(--mono);
+  color: var(--zap);
+}
+.steps strong { font: 600 1.0625rem/1.7 var(--sans); }
+
+/* ---- Code ---- */
+.code { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.5rem; }
+.code div { display: grid; grid-template-rows: auto 1fr; gap: 0.5rem; min-width: 0; }
+.code .wide { grid-column: 1 / -1; }
+.code h3 { margin: 0; font: 600 1rem/1.4 var(--sans); }
+pre {
+  overflow-x: auto;
+  padding: 1rem 1.1rem;
+  background: var(--raised);
+  border: 1px solid var(--hair);
+  border-radius: 4px;
+  font: 400 0.875rem/1.65 var(--mono);
+}
+pre code { font-size: inherit; }
+.k { color: var(--keyword); }
+.t { font-weight: 600; }
+.s { color: var(--string); }
+.f { color: var(--zap); }
+
+/* ---- Table and terms ---- */
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font: 400 0.9375rem/1.5 var(--sans); }
+th, td { text-align: left; vertical-align: top; padding: 0.8rem 1rem; border-top: 1px solid var(--hair); min-width: 9.5rem; }
+thead th, thead td { border-top: 0; font-weight: 600; }
+tbody th { font-weight: 500; color: var(--muted); padding-left: 0; }
+.pick { background: var(--zap-soft); }
+thead .pick { color: var(--zap); }
+
+.terms { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem 2.5rem; }
+.terms dt { font: 600 1rem/1.5 var(--mono); }
+.terms dd { font: 400 1rem/1.5 var(--sans); color: var(--muted); }
+
+footer { border-top: 1px solid var(--hair); padding-top: 1.25rem; }
+
+@media (max-width: 44rem) {
+  body { font-size: 1.0625rem; padding-block: 2rem 3rem; }
+  main { gap: 3rem; }
+  .lede { font-size: 1.1875rem; }
+  .lanes { column-gap: 0.75rem; }
+  .lanes .source { min-height: 7.4rem; }
+  .node { padding: 0.55rem 0.7rem; }
+  .edge { font-size: 0.875rem; padding-left: 1.9rem; }
+  .edge::before { left: 0.7rem; }
+  .edge::after { left: calc(0.7rem - 4px); }
+  .trunk { flex-direction: column; }
+  .trunk .node { align-self: stretch; }
+  .trunk .edge {
+    display: flex;
+    flex: none;
+    min-height: 3.25rem;
+    padding: 0.6rem 0 0.9rem 1.9rem;
+    text-align: left;
+  }
+  .trunk .edge span { padding: 0; align-self: center; }
+  .trunk .edge::before { position: absolute; width: 2px; height: auto; }
+  .trunk .edge::after {
+    position: absolute;
+    border: 5px solid transparent;
+    border-top: 7px solid var(--who);
+    border-bottom: 0;
+  }
+  .steps li { grid-template-columns: 1.75rem minmax(0, 1fr); }
+  .steps p { grid-column: 2; }
+  .code, .terms { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>How Zap compiles</h1>
+    <p class="lede">Zap has its own parser, macros, type checker and memory management. Partway through, it hands your program to Zig's compiler as if Zig had parsed it itself. Zig does the rest.</p>
+  </header>
+
+  <figure class="flow" aria-label="Two paths, one from Zap source and one from Zig source, meet at ZIR. From there Zig's compiler produces a native binary.">
+    <div>
+      <div class="lanes">
+        <div class="lane by-zap">
+          <div class="node source">Your program <small>.zap files</small></div>
+          <div class="edge"><span>Parse</span></div>
+          <div class="node">Syntax tree</div>
+          <div class="edge"><span>Run macros, simplify the syntax, check types</span></div>
+          <div class="node">HIR <small>the program with all its types</small></div>
+          <div class="edge"><span>Copy generic functions for each type, then lower</span></div>
+          <div class="node">IR <small>small, explicit steps</small></div>
+          <div class="edge"><span>Work out ownership, add reference counting, build ZIR</span></div>
+        </div>
+        <div class="lane by-zig">
+          <div class="node source">Zap's runtime and Zig's standard library <small>.zig files</small></div>
+          <div class="edge"><span>Parse</span></div>
+          <div class="node">Syntax tree</div>
+          <div class="edge fill"><span>AstGen, Zig's own step from syntax tree to ZIR</span></div>
+        </div>
+      </div>
+      <div class="zir"><strong>ZIR</strong><span>Zig's internal code. Both paths meet here, in memory.</span></div>
+      <div class="join by-zig">
+        <div class="edge"><span>Sema checks types and runs compile-time code</span></div>
+      </div>
+      <div class="trunk by-zig">
+        <div class="node">AIR <small>checked and typed</small></div>
+        <div class="edge"><span>LLVM</span></div>
+        <div class="node">Machine code</div>
+        <div class="edge"><span>Link</span></div>
+        <div class="node source">Native binary</div>
+      </div>
+    </div>
+    <figcaption>Every Zap build uses both paths. Blue is work done by Zap, amber is work done by Zig's compiler.</figcaption>
+  </figure>
+
+  <section class="section">
+    <h2>What Zap does</h2>
+    <ol class="steps">
+      <li><strong>Read the code</strong><p>Zap parses the files, records every struct, function and protocol, and rewrites convenient syntax into simpler forms. Macros are written in Zap, and an interpreter inside the compiler runs them.</p></li>
+      <li><strong>Check it</strong><p>It works out every type. It also decides which function clause and which protocol implementation each call uses.</p></li>
+      <li><strong>Copy the generics</strong><p>A generic function becomes one concrete copy for each type it is used with.</p></li>
+      <li><strong>Lower it</strong><p>The program becomes a list of small steps with explicit control flow, local variables, calls and closures.</p></li>
+      <li><strong>Manage memory</strong><p>Zap works out who owns each value, adds the reference counting, and finds the places where a list or a map can safely change in place. Zig knows nothing about this step.</p></li>
+    </ol>
+  </section>
+
+  <section class="section">
+    <h2>The handoff</h2>
+    <div class="prose">
+      <p>Zap uses a fork of Zig that is built as a library and linked into the <code>zap</code> program. No separate <code>zig</code> program runs, and your code never becomes Zig source text. Zap calls functions in the library that build ZIR one instruction at a time.</p>
+    </div>
+    <figure class="section">
+      <div class="code">
+        <div>
+          <h3>What you write</h3>
+          <pre tabindex="0"><code><span class="k">pub struct</span> <span class="t">Price</span> {
+  <span class="k">pub fn</span> <span class="f">total</span>(amount :: <span class="t">i64</span>) -&gt; <span class="t">i64</span> {
+    <span class="t">Tax</span>.<span class="f">add</span>(amount)
+  }
+}</code></pre>
+        </div>
+        <div>
+          <h3>What Zap calls</h3>
+          <pre tabindex="0"><code><span class="f">begin_func</span>(<span class="s">"total__1"</span>, <span class="t">i64</span>)
+amount = <span class="f">emit_param</span>(<span class="s">"amount"</span>, <span class="t">i64</span>)
+tax    = <span class="f">emit_import</span>(<span class="s">"Tax"</span>)
+add    = <span class="f">emit_field_val</span>(tax, <span class="s">"add__1"</span>)
+result = <span class="f">emit_call_ref</span>(add, [amount])
+<span class="f">emit_ret</span>(result)
+<span class="f">end_func</span>()
+<span class="f">inject_struct</span>(<span class="s">"Price"</span>)</code></pre>
+        </div>
+        <div class="wide">
+          <h3>What Zig sees, written out as Zig</h3>
+          <pre tabindex="0"><code><span class="k">pub fn</span> <span class="f">total__1</span>(amount: <span class="t">i64</span>) <span class="t">i64</span> {
+    <span class="k">return</span> <span class="k">@import</span>(<span class="s">"Tax"</span>).<span class="f">add__1</span>(amount);
+}</code></pre>
+        </div>
+      </div>
+      <figcaption>Simplified. The real function names start with <code>zir_builder_</code>. The number after a name is how many parameters the function takes. Zap never produces the last block; it only shows what the calls mean.</figcaption>
+    </figure>
+    <div class="prose">
+      <p>Each Zap struct becomes a Zig module of its own, so a call from <code>Price</code> to <code>Tax</code> is an import. The fork marks these modules as already converted, and Zig skips parsing and AstGen for them.</p>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>What Zig does</h2>
+    <div class="prose">
+      <p><strong>It checks everything again.</strong> The types in ZIR are not checked yet, so Zig does that and runs its compile-time code. Zap has already reported the mistakes in your program by then. An error from Zig normally means a bug in Zap's compiler.</p>
+      <p><strong>It compiles Zap's runtime.</strong> Lists, maps and memory managers are ordinary Zig source and take the amber path in the same build. The scheduler for Zap's processes is compiled on its own first and then linked in.</p>
+      <p><strong>It produces the binary.</strong> LLVM generates the machine code, and Zig links it. The result is a native program without a virtual machine.</p>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>Why hand over at ZIR</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="Comparison of three ways to use an existing compiler">
+      <table>
+        <thead>
+          <tr><td></td><th scope="col">Print Zig source</th><th scope="col" class="pick">Build ZIR, as Zap does</th><th scope="col">Use LLVM directly</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">What is handed over</th><td>Text</td><td class="pick">Zig's internal code, in memory</td><td>LLVM's internal code</td></tr>
+          <tr><th scope="row">Extra parsing</th><td>Zig parses text that was only just printed</td><td class="pick">None</td><td>None</td></tr>
+          <tr><th scope="row">What comes from Zig</th><td>The whole compiler and the standard library</td><td class="pick">Everything after parsing: compile-time code, safety checks, cross-compiling, linking and the standard library</td><td>Nothing. The language has to supply all of it</td></tr>
+          <tr><th scope="row">The price</th><td>Limited to what Zig's syntax can say</td><td class="pick">ZIR changes between Zig versions, so Zap maintains a fork</td><td>The most work</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>Words to know</h2>
+    <dl class="terms">
+      <div><dt>HIR</dt><dd>High-level intermediate representation. Zap's program after type checking, with a type on every expression.</dd></div>
+      <div><dt>IR</dt><dd>Intermediate representation. Zap's low-level form, where ownership and reference counting are worked out.</dd></div>
+      <div><dt>ZIR</dt><dd>Zig intermediate representation. What Zig makes from source before it checks types, and the point where Zap joins.</dd></div>
+      <div><dt>AstGen</dt><dd>The step in Zig that turns a syntax tree into ZIR. Zap's own code skips it.</dd></div>
+      <div><dt>Sema</dt><dd>Semantic analysis. The step in Zig that checks types and runs compile-time code.</dd></div>
+      <div><dt>AIR</dt><dd>Analyzed intermediate representation. Zig's program after Sema, ready for LLVM.</dd></div>
+    </dl>
+  </section>
+
+  <footer>
+    <p class="note">Describes Zap at commit <code>90ac7836</code>, December 2026, with its fork of Zig 0.16.0. Source: <a href="https://github.com/DockYard/zap">github.com/DockYard/zap</a></p>
+  </footer>
+</main>
+</body>
+</html>
